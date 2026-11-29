@@ -46,8 +46,14 @@ mod imp {
     pub fn set_pid_volume(_pid: u32, _volume: Option<f32>, _mute: Option<bool>, _all: bool) -> u32 {
         0
     }
+    pub fn identity(_pid: u32) -> (String, u64) {
+        (String::new(), 0)
+    }
     pub fn device_peaks() -> (f32, f32) {
         (0.0, 0.0)
+    }
+    pub fn master(_render: bool, _volume: Option<f32>, _mute: Option<bool>) -> Result<(f32, bool), String> {
+        Err("Windows only".into())
     }
     pub fn mic_mute(_set: Option<bool>) -> Result<bool, String> {
         Err("Windows only".into())
@@ -196,6 +202,30 @@ mod imp {
         set_where(|p, render| p == pid && (render || all), volume, mute)
     }
 
+    /// Who a pid really is: the full exe path and the process start time
+    /// (FILETIME). Empty / 0 when the process cannot be queried (protected).
+    /// Together with the pid it names one process for good: a reused pid has
+    /// another start time.
+    pub fn identity(pid: u32) -> (String, u64) {
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return (String::new(), 0) };
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let path = if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            };
+            let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let started = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok() { ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64 } else { 0 };
+            let _ = CloseHandle(h);
+            (path, started)
+        }
+    }
+
     /// Peak level of the default output and the default microphone.
     pub fn device_peaks() -> (f32, f32) {
         let Some(en) = enumerator() else { return (0.0, 0.0) };
@@ -222,6 +252,24 @@ mod imp {
         }
     }
 
+
+    /// Reads (both None) or sets the volume (0..1) and mute of the default
+    /// playback (`render`) or recording device: Windows' own master volume.
+    /// Returns what it is now.
+    pub fn master(render: bool, volume: Option<f32>, mute: Option<bool>) -> Result<(f32, bool), String> {
+        let en = enumerator().ok_or("Windows audio is not available")?;
+        unsafe {
+            let dev = en.GetDefaultAudioEndpoint(if render { eRender } else { eCapture }, eConsole).map_err(|_| "There is no such device".to_string())?;
+            let vol = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
+            if let Some(v) = volume {
+                vol.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), &LASTSHOT_CONTEXT).map_err(|e| e.to_string())?;
+            }
+            if let Some(m) = mute {
+                vol.SetMute(BOOL::from(m), &LASTSHOT_CONTEXT).map_err(|e| e.to_string())?;
+            }
+            Ok((vol.GetMasterVolumeLevelScalar().map_err(|e| e.to_string())?, vol.GetMute().map(|b| b.as_bool()).map_err(|e| e.to_string())?))
+        }
+    }
     // -----------------------------------------------------------------------
     // Notifications
     // -----------------------------------------------------------------------

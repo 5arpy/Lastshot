@@ -2,10 +2,11 @@
 //! and no WebView unless a feature needs one), comes back after a crash or a
 //! Windows Update restart, and never runs twice.
 //!
-//! - `--autostart` (the Run-key launch) starts in the tray. The main window
-//!   (WebView) is made only when it is opened, or hidden at start when a
-//!   feature that lives in the window is on (auto profiles, privacy pause,
-//!   auto-save on game exit, adaptive eco).
+//! - `--autostart` (the Run-key launch) starts in the tray with no window and
+//!   no WebView. The main window is made when it is opened.
+//! - Closing the main window to the tray closes it for real (its WebView and
+//!   ~150-250 MB go), unless "Keep the window ready" is on or a job (shrink,
+//!   export) still runs in it: then it hides, and closes when the job ends.
 //! - A small watchdog process (`--watchdog`, the same exe, no WebView, ~2 MB)
 //!   starts Lastshot again if it crashes, waiting 2 s, 10 s, then 30 s; after
 //!   three crashes in a row it gives up. A normal quit is never restarted.
@@ -13,6 +14,7 @@
 //!   update restart.
 //! - Start-up times are written to `last_startup.json` (app data folder).
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -49,10 +51,6 @@ pub fn test_offscreen() -> bool {
     is_test_instance() && std::env::var("LASTSHOT_TEST_ONSCREEN").as_deref() != Ok("1")
 }
 
-/// Whether a feature that lives in the window must run while in the tray.
-pub fn window_needed_in_background(s: &crate::settings::Settings) -> bool {
-    s.auto_switch_profiles || s.privacy_pause_when_unfocused || s.autosave_on_game_exit || s.adaptive_eco
-}
 
 // ------------------------------------------------------------ main window
 
@@ -111,10 +109,28 @@ pub fn ensure_main(app: &AppHandle, visible: bool) -> Option<tauri::WebviewWindo
     Some(w)
 }
 
+/// `show_main` would not open the window now: a full-screen app (a game)
+/// is in front and the live hub did not ask for it. What kind it is.
+pub fn main_blocked() -> Option<crate::frames::FullKind> {
+    crate::frames::front().and_then(|f| f.kind).filter(|_| !crate::snip::live_hub_recent())
+}
+
 /// Shows (and makes, the first time) the main window.
 pub fn show_main(app: &AppHandle) {
+    // Never over a game in full screen: it would minimise.
+    if let Some(k) = main_blocked() {
+        log::info!("[focus] the main window is not opened: a full-screen app is in front ({})", k.name());
+        return;
+    }
+    CLOSE_WHEN_IDLE.store(false, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
+        crate::webmem::set_low(&w, false);
         crate::shell::bring_to_front(&w);
+        return;
+    }
+    // One window, however many calls arrive while it is being made (a tray
+    // click, a hotkey and a second launch at once made two main windows).
+    if MAKING_MAIN.swap(true, Ordering::SeqCst) {
         return;
     }
     let h = app.clone();
@@ -122,7 +138,142 @@ pub fn show_main(app: &AppHandle) {
         if let Some(w) = ensure_main(&h, true) {
             crate::shell::bring_to_front(&w);
         }
+        MAKING_MAIN.store(false, Ordering::SeqCst);
     });
+}
+
+/// The main window is being made by [`show_main`] right now.
+static MAKING_MAIN: AtomicBool = AtomicBool::new(false);
+
+// ------------------------------------------------------------ closing to the tray
+
+/// Running jobs in the main window (from the jobs broadcast every window sends).
+static MAIN_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// The main window went to the tray while a job ran in it: it is hidden and
+/// closes when the job ends (unless it is opened again first).
+static CLOSE_WHEN_IDLE: AtomicBool = AtomicBool::new(false);
+const EVT_JOBS: &str = "lastshot://jobs";
+
+/// What closing the main window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainClose {
+    /// Lastshot quits ("Closing the window keeps Lastshot in the tray" is off).
+    Quit,
+    /// Hidden, still loaded ("Keep the window ready", or work running in it).
+    Hide,
+    /// Closed for real: no window, no WebView, only the tray and the engine.
+    Close,
+}
+
+pub fn main_close_kind(to_tray: bool, keep_warm: bool, busy: usize) -> MainClose {
+    if !to_tray {
+        MainClose::Quit
+    } else if keep_warm || busy > 0 {
+        MainClose::Hide
+    } else {
+        MainClose::Close
+    }
+}
+
+/// Follows the jobs of the main window (their promises live in its page, so
+/// it must stay until they end), and closes a window that waited for them.
+pub fn watch_jobs(app: &AppHandle) {
+    use tauri::Listener;
+    #[derive(serde::Deserialize)]
+    struct Job {
+        state: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Jobs {
+        window: String,
+        #[serde(default)]
+        jobs: Vec<Job>,
+    }
+    let h = app.clone();
+    app.listen_any(EVT_JOBS, move |e| {
+        let Ok(p) = serde_json::from_str::<Jobs>(e.payload()) else { return };
+        if p.window != crate::shell::MAIN {
+            return;
+        }
+        let n = p.jobs.iter().filter(|j| j.state == "run").count();
+        MAIN_BUSY.store(n, Ordering::SeqCst);
+        if n == 0 && CLOSE_WHEN_IDLE.swap(false, Ordering::SeqCst) {
+            log::info!("[lastshot] the window's last job ended: closing it to the tray now");
+            let h = h.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(w) = h.get_webview_window(crate::shell::MAIN) {
+                    if !w.is_visible().unwrap_or(true) {
+                        let _ = w.close();
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// "Hide to tray", the close button, Alt+F4: the main window goes to the
+/// tray (see [`on_main_close`] for what that means).
+pub fn close_main_to_tray(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(crate::shell::MAIN) {
+        let _ = w.close();
+    }
+}
+
+/// The first time the window goes to the tray, one Windows notification says
+/// Lastshot is still running there (the X is not Quit). A marker file in the
+/// app data folder remembers it was said.
+fn tray_hint_once(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let Ok(dir) = app.path().app_data_dir() else { return };
+    let mark = dir.join("tray-hint-shown");
+    if mark.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&mark, b"1");
+    crate::toast::show_info(app, "Lastshot is still running", "It is in the tray, saving your replay. Click the tray icon to open it; Quit is in its menu.");
+}
+
+/// The main window was asked to close. Returns true when the close must be
+/// stopped (the window was hidden instead, or the app quits).
+pub fn on_main_close(window: &tauri::Window) -> bool {
+    let app = window.app_handle();
+    let (to_tray, warm) = app
+        .try_state::<crate::commands::AppState>()
+        .map(|s| {
+            let s = s.settings.read();
+            (s.minimize_to_tray, s.keep_window_warm)
+        })
+        .unwrap_or((true, false));
+    // Test copies have no tray: closing their window ends them.
+    let to_tray = to_tray && app.tray_by_id(crate::TRAY_ID).is_some();
+    let busy = MAIN_BUSY.load(Ordering::SeqCst);
+    match main_close_kind(to_tray, warm, busy) {
+        MainClose::Quit => {
+            // The same question as every other Quit (a recording, the replay, a running job or open project).
+            let h = app.clone();
+            tauri::async_runtime::spawn(async move { crate::quit_or_ask(&h) });
+            true
+        }
+        MainClose::Hide => {
+            tray_hint_once(app);
+            if busy > 0 && !warm {
+                log::info!("[lastshot] window to the tray with {busy} job(s) running: hidden until they end");
+                CLOSE_WHEN_IDLE.store(true, Ordering::SeqCst);
+            }
+            let _ = window.hide();
+            if let Some(w) = app.get_webview_window(window.label()) {
+                crate::webmem::set_low(&w, true);
+            }
+            true
+        }
+        MainClose::Close => {
+            tray_hint_once(app);
+            log::info!("[lastshot] window closed to the tray (its WebView is freed)");
+            crate::shell::before_close(window);
+            false
+        }
+    }
 }
 
 // ------------------------------------------------------------ timings
@@ -150,6 +301,11 @@ fn process_age_ms() -> Option<u64> {
 #[cfg(not(windows))]
 fn process_age_ms() -> Option<u64> {
     None
+}
+
+/// The marks so far, in order (name, ms since the process started).
+pub fn marks() -> Vec<(String, u64)> {
+    MARKS.lock().clone()
 }
 
 /// Records a start-up milestone ("tray", "hotkeys", "buffer", ...).
@@ -292,6 +448,197 @@ pub fn crash_for_test() {
     }
 }
 
+// ------------------------------------------------- starters (Task Scheduler)
+
+/// Name of the backup starter in Task Scheduler.
+const TASK_NAME: &str = "Lastshot autostart";
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The task: at sign-in (after a short delay, so the desktop is up) and when
+/// the session is unlocked, start Lastshot in the tray. A task only runs one
+/// copy at a time and Lastshot itself is single-instance, so while it runs
+/// nothing happens; after a crash, a missing Run entry or a Windows update
+/// restart it comes back. No time limit (the default kills a task after 3
+/// days), no battery rules, normal priority.
+pub fn task_xml(exe: &str, user: &str) -> String {
+    let (exe, user) = (xml_escape(exe), xml_escape(user));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts Lastshot in the tray at sign-in and when the PC is unlocked (backup to the Windows Run entry).</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT10S</Delay></LogonTrigger>
+    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange><UserId>{user}</UserId><Delay>PT3S</Delay></SessionStateChangeTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>{ARG_AUTOSTART}</Arguments></Exec></Actions>
+</Task>
+"#
+    )
+}
+
+#[cfg(windows)]
+fn schtasks(args: &[&str]) -> Option<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("schtasks.exe").args(args).creation_flags(0x0800_0000).output().ok()
+}
+
+/// The exe the task starts, when the task exists.
+#[cfg(windows)]
+pub fn task_exe() -> Option<String> {
+    let o = schtasks(&["/Query", "/TN", TASK_NAME, "/XML"])?;
+    if !o.status.success() {
+        return None;
+    }
+    // schtasks prints the XML in the console code page, the path is plain text.
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    let a = text.find("<Command>")? + 9;
+    let b = text[a..].find("</Command>")? + a;
+    Some(text[a..b].replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\""))
+}
+
+#[cfg(windows)]
+fn create_task(exe: &str) -> bool {
+    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    if user.len() < 3 {
+        return false;
+    }
+    let xml = task_xml(exe, &user);
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let file = std::env::temp_dir().join(format!("lastshot-task-{}.xml", std::process::id()));
+    if std::fs::write(&file, bytes).is_err() {
+        return false;
+    }
+    let ok = schtasks(&["/Create", "/F", "/TN", TASK_NAME, "/XML", &file.to_string_lossy()]).map(|o| o.status.success()).unwrap_or(false);
+    let _ = std::fs::remove_file(&file);
+    ok
+}
+
+/// Keeps the Task Scheduler starter in step with "Start with Windows": made
+/// (or pointed at the current exe, after a move or an update) when it is on,
+/// removed when it is off. Never from a test copy. Runs `schtasks`, so call it
+/// from a background thread.
+#[cfg(windows)]
+pub fn sync_task(want: bool) -> bool {
+    if is_test_instance() || (cfg!(debug_assertions) && std::env::var_os("LASTSHOT_TASK_IN_DEBUG").is_none()) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = exe.to_string_lossy().to_string();
+    let now = task_exe();
+    if want {
+        if now.as_deref().map(|p| p.trim_matches('"').eq_ignore_ascii_case(&exe)) == Some(true) {
+            return true;
+        }
+        let ok = create_task(&exe);
+        log::info!("[lastshot] startup task {}", if ok { "written" } else { "could not be written" });
+        ok
+    } else {
+        if now.is_some() {
+            let _ = schtasks(&["/Delete", "/F", "/TN", TASK_NAME]);
+        }
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sync_task(_want: bool) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn task_exe() -> Option<String> {
+    None
+}
+
+// ------------------------------------------------------------ start history
+
+/// How this run was started.
+fn start_kind() -> &'static str {
+    if crashes_arg() > 0 {
+        "after a crash"
+    } else if args().iter().any(|a| a == ARG_RESTARTED) {
+        "restarted by Windows"
+    } else if is_autostart() {
+        "at sign-in"
+    } else {
+        "opened by you"
+    }
+}
+
+fn flag_file() -> std::path::PathBuf {
+    crate::paths::app_file("running.flag")
+}
+
+/// Called once at start-up: notes this start (the last 8 are kept) and
+/// whether the run before ended without a normal quit.
+pub fn record_start() {
+    if is_test_instance() {
+        return;
+    }
+    let path = crate::paths::app_file("start_log.json");
+    let mut log: Vec<serde_json::Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let unclean = flag_file().exists();
+    log.push(serde_json::json!({
+        "unix": chrono::Utc::now().timestamp(),
+        "kind": start_kind(),
+        "previousEndedUnexpectedly": unclean,
+    }));
+    let n = log.len();
+    if n > 8 {
+        log.drain(0..n - 8);
+    }
+    // Whole or not at all: a kill in the middle must not lose the history (and the "unclean" note).
+    if let Err(e) = crate::paths::write_atomic(&path, serde_json::Value::Array(log).to_string().as_bytes()) {
+        log::warn!("[lastshot] start_log.json not saved: {e}");
+    }
+    let _ = std::fs::write(flag_file(), b"1");
+}
+
+/// A normal quit: the next start knows the run ended on purpose.
+pub fn mark_clean_exit() {
+    let _ = std::fs::remove_file(flag_file());
+}
+
+/// What Settings shows under "Start with Windows".
+#[tauri::command]
+pub async fn startup_status(app: AppHandle) -> serde_json::Value {
+    use tauri_plugin_autostart::ManagerExt;
+    let run_key = app.autolaunch().is_enabled().unwrap_or(false);
+    let task = tauri::async_runtime::spawn_blocking(task_exe).await.ok().flatten();
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let task_ok = task.as_deref().map(|p| p.trim_matches('"').eq_ignore_ascii_case(&exe)).unwrap_or(false);
+    let starts: Vec<serde_json::Value> =
+        std::fs::read(crate::paths::app_file("start_log.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    serde_json::json!({
+        "runKey": run_key,
+        "task": task.is_some(),
+        "taskCurrent": task_ok,
+        "watchdog": !cfg!(debug_assertions) && std::env::var_os("LASTSHOT_NO_WATCHDOG").is_none(),
+        "starts": starts,
+        "uptimeSecs": since_start_ms() / 1000,
+        "now": chrono::Utc::now().timestamp(),
+    })
+}
+
 // ------------------------------------------------------------ save sound
 
 /// The save chime (same two tones as the window's) as a WAV, for when Lastshot
@@ -375,6 +722,14 @@ mod tests {
         assert_eq!(backoff(1), Some(Duration::from_secs(2)));
         assert_eq!(backoff(3), Some(Duration::from_secs(30)));
         assert_eq!(backoff(4), None);
+    }
+
+    #[test]
+    fn task_runs_forever_and_escapes_paths() {
+        let x = task_xml(r"C:\Program Files\Last&shot\lastshot.exe", r"PC\me");
+        assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(x.contains("SessionUnlock") && x.contains("<LogonTrigger>"));
+        assert!(x.contains("Last&amp;shot") && x.contains("--autostart"));
     }
 
     #[test]

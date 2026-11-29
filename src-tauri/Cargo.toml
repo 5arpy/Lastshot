@@ -1,6 +1,6 @@
 [package]
 name = "lastshot"
-version = "1.9.1"
+version = "2.0.0-beta.1"
 description = "Lastshot - free instant replay & snipping tool for Windows. No account, fully local."
 authors = ["5arpy", "jaimitus", "drexjgobgt"]
 license = "MIT"
@@ -23,7 +23,6 @@ tauri = { version = "2.1.1", features = [
     "tray-icon",
     "image-png",
     "protocol-asset",
-    "devtools",
 ] }
 tauri-plugin-global-shortcut = "2.0.1"
 tauri-plugin-opener = "2.2.2"
@@ -42,14 +41,22 @@ tokio = { version = "1.42.0", features = ["rt-multi-thread", "sync", "time", "ma
 parking_lot = "0.12.3"
 thiserror = "2.0.6"
 log = "0.4.22"
-env_logger = "0.11.5"
+# No default features: the timestamp is written with chrono (already here),
+# so jiff, anstream/anstyle (console colours) and env_filter's regex use stay
+# out of the exe. Same line format as before.
+env_logger = { version = "0.11.5", default-features = false }
 chrono = { version = "0.4.39", features = ["clock"] }
 base64 = "0.22.1"
 
 # Thumbnail encoding only - no decoders pulled in, keeps the binary tiny.
-image = { version = "0.25.5", default-features = false, features = ["png"] }
+# Pinned below 0.25.7: later versions always link moxcms + pxfm (colour
+# management we never use: we only encode PNGs and decode our own).
+image = { version = ">=0.25.5, <0.25.7", default-features = false, features = ["png"] }
 # Snip: QR codes in a snip. Small, (MIT OR Apache-2.0) AND ISC.
 rqrr = { version = "0.10", default-features = false }
+# Scrolling capture: its tall PNG is written row by row (already in the build
+# through image; no new code beyond the stream writer).
+png = "0.17.16"
 
 # ------------------------------------------------- Windows Graphics / Media
 # Everything below is compiled only on Windows targets. The feature list is
@@ -87,6 +94,8 @@ features = [
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Storage_FileSystem",
+    # The live library's folder watch (ReadDirectoryChangesW, overlapped).
+    "Win32_System_IO",
     "Win32_System_DataExchange",
     "Win32_System_Ole",
     "Win32_UI_Shell",

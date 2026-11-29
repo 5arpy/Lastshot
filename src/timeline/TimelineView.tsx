@@ -1,8 +1,10 @@
+import { noteAltUsed } from "../lib/gestures";
 import { type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { EPS, type Item, type Marker, type Timeline, type Track, end, newId, timelineEnd, withLinked } from "./model";
+import { EPS, type Item, type Marker, type Timeline, type Track, end, newId, srcSpan, timelineEnd, withLinked } from "./model";
 import { type EditOpts, type Move, type PlaceMode, itemsInBox, moveItems, patchMarker, place, rollEdit, slipItem, splitAt, trimItem } from "./ops";
 import { nearest, snapPoints, snapSpan } from "./snap";
 import { type TlView, autoScrollSpeed, edgeNear, edgePx, endRoom, rulerLabel, tickStep, timeToX, viewOfSpan, xToTime, zoomAt } from "./view";
+import { clockMs } from "../lib/timefmt";
 
 /**
  * Timeline engine: the view. Generic over the item type, so the audio editor
@@ -77,6 +79,8 @@ export interface TimelineViewProps<I extends Item> {
   tool: "select" | "blade" | "slip";
   /** Ripple trims (and Ctrl while trimming). */
   ripple: boolean;
+  /** What a plain drag does where it meets another clip: fit (slides to a free spot), insert, overwrite. Ctrl = the other way (insert, or fit when insert is the setting). */
+  placeMode?: PlaceMode;
   editOpts: () => EditOpts;
   onEdit: (next: Timeline<I>, phase: EditPhase, label: string) => void;
   accepts: (track: Track, item: I) => boolean;
@@ -98,6 +102,8 @@ export interface TimelineViewProps<I extends Item> {
   /** Extra space under the tracks that accepts drops ("drop here for a new track"). */
   belowHint?: string | null;
   headerWidth?: number;
+  /** Given: a drag handle at the header edge changes the width (the caller keeps it). */
+  onHeaderWidth?: (w: number) => void;
   fps?: number;
   apiRef?: Ref<TimelineApi>;
 }
@@ -395,6 +401,11 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
 
   const onLaneDown = (e: React.PointerEvent) => {
     if (e.button === 1) return startPan(e);
+    // Alt+drag on empty lanes pans, like on the picture (on a clip it still moves a copy).
+    if (e.button === 0 && e.altKey && !itemOf(e.target)) {
+      noteAltUsed();
+      return startPan(e);
+    }
     if (e.button !== 0) return;
     const P = pRef.current;
     const hitEdge = P.tool === "select" ? edgeAt(e.clientX, e.clientY) : null;
@@ -498,7 +509,11 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
       const target = (i: I) => orig.tracks[orig.tracks.findIndex((x) => x.id === i.track) + dIdx];
       if (dIdx !== 0 && !items.every((i) => target(i) && !target(i).locked && P.accepts(target(i), i))) dIdx = 0;
       const moves: Move[] = items.map((i) => ({ id: i.id, start: i.start + dt, track: dIdx ? target(i).id : i.track }));
-      const mode: PlaceMode = e.ctrlKey ? "insert" : "overwrite";
+      // Default (fit): a drag never cuts or pushes anything, the group stops against the clip it meets.
+      // Insert cuts the clip under the drop and moves the rest right; overwrite replaces what is under it.
+      // Ctrl flips to the other way: insert (or fit when insert is already the setting).
+      const base: PlaceMode = P.placeMode ?? "fit";
+      const mode: PlaceMode = e.ctrlKey ? (base === "insert" ? "fit" : "insert") : base;
       let next: Timeline<I>;
       if (d.dup) {
         // Copies (new ids, their own links) go where the drag is; the originals stay.
@@ -518,7 +533,7 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
       setTip({
         x: e.clientX,
         y: e.clientY,
-        text: `${fmt(minStart + dt)} (${sign}${fmt(Math.abs(dt))})${tr ? ` · ${tr.name}` : ""}${mode === "insert" ? " · Insert" : ""}${d.dup ? " · Copy" : ""}`,
+        text: `${fmt(minStart + dt)} (${sign}${fmt(Math.abs(dt))})${tr ? ` · ${tr.name}` : ""}${mode === "insert" ? " · Insert" : mode === "overwrite" ? " · Overwrite" : ""}${d.dup ? " · Copy" : ""}`,
       });
     } else if (d.kind === "trim") {
       if (!d.moved) {
@@ -560,7 +575,7 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
       const next = slipItem(d.orig as Timeline<I>, d.id, d.t0 - timeAt(e.clientX));
       const it = next.items.find((i) => i.id === d.id);
       P.onEdit(next, "live", "Slip");
-      if (it) setTip({ x: e.clientX, y: e.clientY, text: `Slip · shows ${fmt(it.srcIn)} to ${fmt(it.srcIn + it.duration)}` });
+      if (it) setTip({ x: e.clientX, y: e.clientY, text: `Slip · shows ${fmt(it.srcIn)} to ${fmt(it.srcIn + srcSpan(it, it.duration))}` });
     } else if (d.kind === "marquee") {
       if (!d.moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 4) return;
       d.moved = true;
@@ -817,6 +832,27 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
         if (m) p.onMarkerEdit?.(m);
       }}
     >
+      {p.onHeaderWidth && (
+        <div
+          className="absolute inset-y-0 z-30 w-1.5 cursor-ew-resize hover:bg-accent/40"
+          style={{ left: HEAD - 3 }}
+          title="Drag to change the track name width (double-click: reset)"
+          onDoubleClick={() => p.onHeaderWidth?.(176)}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const x0 = e.clientX;
+            const w0 = HEAD;
+            const mv = (ev: PointerEvent) => p.onHeaderWidth?.(Math.max(96, Math.min(360, Math.round(w0 + ev.clientX - x0))));
+            const up = () => {
+              window.removeEventListener("pointermove", mv);
+              window.removeEventListener("pointerup", up);
+            };
+            window.addEventListener("pointermove", mv);
+            window.addEventListener("pointerup", up);
+          }}
+        />
+      )}
       {/* Overview: the whole edit, the shown part as a box */}
       <div className="flex shrink-0 border-b border-line bg-surface-2" style={{ height: OVERVIEW_H }}>
         <div className="shrink-0 border-r border-line" style={{ width: HEAD }} />
@@ -999,8 +1035,4 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
   );
 }
 
-function fmt(t: number): string {
-  const s = Math.max(0, t);
-  const m = Math.floor(s / 60);
-  return `${m}:${(s % 60).toFixed(2).padStart(5, "0")}`;
-}
+const fmt = clockMs;

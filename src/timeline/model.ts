@@ -41,6 +41,11 @@ export interface Item {
   disabled?: boolean;
   /** Items with the same link move, trim, split and delete together. */
   link?: string;
+  /**
+   * Source seconds per timeline second (clip speed): 2 plays twice as fast,
+   * 0.5 at half speed, 0 holds one frame (a freeze). Unset = 1.
+   */
+  rate?: number;
 }
 
 export interface Marker {
@@ -75,6 +80,27 @@ export function emptyTimeline<I extends Item>(tracks: Track[] = []): Timeline<I>
 }
 
 export const end = (i: Item): number => i.start + i.duration;
+
+/** The item's speed (source seconds per timeline second); 1 when unset or not a number. */
+export const rateOf = (i: Pick<Item, "rate">): number => (i.rate === undefined || !Number.isFinite(i.rate) || i.rate < 0 ? 1 : i.rate);
+
+/** The source time the item shows at timeline time `t` (a freeze always shows `srcIn`). */
+export const srcAt = (i: Pick<Item, "start" | "srcIn" | "rate">, t: number): number => i.srcIn + (t - i.start) * rateOf(i);
+
+/** How far the source moves over `d` timeline seconds of the item. */
+export const srcSpan = (i: Pick<Item, "rate">, d: number): number => d * rateOf(i);
+
+/** Timeline seconds the head can still be pulled out (the source before `srcIn`). */
+export function headRoom(i: Item): number {
+  const r = rateOf(i);
+  return i.srcDuration === undefined || r === 0 ? Infinity : i.srcIn / r;
+}
+
+/** The longest the item can be from its start (the source after `srcIn`). */
+export function maxLen(i: Item): number {
+  const r = rateOf(i);
+  return i.srcDuration === undefined || r === 0 ? Infinity : (i.srcDuration - i.srcIn) / r;
+}
 
 /** Items of one track, in time order. */
 export function trackItems<I extends Item>(tl: Timeline<I>, track: string): I[] {

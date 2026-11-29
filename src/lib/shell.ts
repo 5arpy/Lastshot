@@ -6,30 +6,46 @@
 import { useEffect, useState } from "react";
 import { currentWindowLabel, isTauri } from "./bridge";
 
-export type TabId = "home" | "clips" | "editor" | "studio" | "audio" | "settings";
-export const TAB_IDS: TabId[] = ["home", "clips", "editor", "studio", "audio", "settings"];
-export const TAB_NAMES: Record<TabId, string> = {
-  home: "Home",
-  clips: "Clips",
-  editor: "Editor",
-  studio: "Studio",
-  audio: "Audio",
-  settings: "Settings",
-};
-export const isTabId = (t: unknown): t is TabId => typeof t === "string" && (TAB_IDS as string[]).includes(t);
+import { HOME, pageIcon, pageOf, pageTitle, type PageKind } from "./pages";
+
+/** A tab's id (opaque: `t3`, or an old one like `clips`). A tab shows any page. */
+export type TabId = string;
 
 export interface ShellWin {
   label: string;
   tabs: TabId[];
   active: TabId;
 }
+/** A tab, like a browser tab: its address and where it was (back / forward). */
+export interface Tab {
+  address: string;
+  history: string[];
+  at: number;
+}
 export interface ShellLayout {
   windows: ShellWin[];
+  pinned?: TabId[];
+  tabs: Record<TabId, Tab>;
+}
+
+/** Where `open` puts a page. */
+export type Where = "here" | "tab" | "background" | "window";
+
+export const tabAddress = (id: TabId, layout?: ShellLayout): string => layout?.tabs?.[id]?.address ?? HOME;
+/** The page a tab shows now. */
+export const tabKind = (id: TabId, layout?: ShellLayout): PageKind => pageOf(tabAddress(id, layout)).kind;
+/** The name shown on a tab. */
+export const tabTitle = (id: TabId, layout?: ShellLayout): string => pageTitle(tabAddress(id, layout));
+export const tabIcon = (id: TabId, layout?: ShellLayout): string => pageIcon(tabAddress(id, layout));
+/** The tab of this window (else any window) that shows a page of `kind`. */
+export function tabOfKind(layout: ShellLayout, kind: PageKind, label = myLabel()): TabId | null {
+  const mine = layout.windows.find((w) => w.label === label)?.tabs ?? [];
+  const all = [...mine, ...layout.windows.flatMap((w) => w.tabs)];
+  return all.find((t) => tabKind(t, layout) === kind) ?? null;
 }
 
 export const EVT_SHELL = "lastshot://shell";
 export const EVT_HINT = "lastshot://shell-hint";
-export const EVT_OPEN = "lastshot://shell-open";
 export const MAIN = "main";
 
 /** This window's label ("main" in a browser). */
@@ -53,8 +69,17 @@ function listen<T>(e: string, h: (p: T) => void, mine = false): Promise<() => vo
   return (g.event.listen as Listen)<T>(e, (ev) => h(ev.payload), mine ? { target: myLabel() } : undefined);
 }
 
-/** The default layout: everything in the main window. */
-export const DEFAULT_LAYOUT: ShellLayout = { windows: [{ label: MAIN, tabs: [...TAB_IDS], active: "home" }] };
+/** The default layout (outside the app): Home. */
+export const DEFAULT_LAYOUT: ShellLayout = { windows: [{ label: MAIN, tabs: ["t1"], active: "t1" }], pinned: [], tabs: { t1: { address: HOME, history: [HOME], at: 0 } } };
+
+/** A request that waited for the user's answer (see `shell.moduleAsks`). */
+export interface ModuleAskReq {
+  module: string;
+  address: string;
+  at: Where;
+  from?: TabId | null;
+  after?: TabId | null;
+}
 
 export const shell = {
   layout: (): Promise<ShellLayout> => (isTauri() ? invoke<ShellLayout>("shell_layout") : Promise.resolve(DEFAULT_LAYOUT)),
@@ -69,16 +94,65 @@ export const shell = {
   drop: (label: string, tab: TabId): Promise<string> => invoke("shell_drop", { label, tab }),
   /** `to`: a window label, or "new" for a window of its own. */
   moveTab: (tab: TabId, to: string, index?: number): Promise<string> => invoke("shell_move_tab", { tab, to, index: index ?? null }),
-  /** Shows the window holding `tab`, makes it active and hands it `payload`. */
-  openTab: (tab: TabId, payload?: unknown): Promise<string> => invoke("shell_open_tab", { tab, payload: payload ?? null }),
+  /**
+   * The one way to show a page (APP-MODEL 2.3): `here` in tab `from`, a new
+   * tab after it (`after`: the opener chain), behind it, or a window. A page
+   * that exists once (Settings, the Editor, a file) goes to the tab that has
+   * it. Returns the tab that shows it.
+   */
+  open: (address: string, opts?: { at?: Where; from?: TabId | null; after?: TabId | null }): Promise<TabId> =>
+    invoke("shell_open", { address, at: opts?.at ?? "tab", from: opts?.from ?? null, after: opts?.after ?? null }),
+  /** Requests that waited for "Turn it on?" (the backend asks instead of going elsewhere). */
+  moduleAsks: (): Promise<ModuleAskReq[]> => (isTauri() ? invoke<ModuleAskReq[]>("module_asks") : Promise.resolve([])),
+  /** Loads a heavy module until Lastshot quits (`always`: also at every start). */
+  moduleTurnOn: (module: string, always: boolean): Promise<void> => invoke("module_turn_on", { module, always }),
+  /** Whether a heavy module is on; off asks the user (for sends that show nothing themselves). */
+  moduleNeed: (module: string): Promise<boolean> => (isTauri() ? invoke<boolean>("module_need", { module }) : Promise.resolve(true)),
+  onModuleAsk: (h: () => void) => listen<null>("module-ask", () => h()),
+  /** The page in `tab` went somewhere (a folder, a section): a step in its history (`replace`: no step). */
+  navigate: (tab: TabId, address: string, replace = false): Promise<void> => (isTauri() ? invoke("shell_navigate", { tab, address, replace }) : Promise.resolve()),
+  /** Back (-1) / forward (1), or several steps. */
+  go: (tab: TabId, delta: number): Promise<boolean> => invoke("shell_go", { tab, delta }),
+  duplicate: (tab: TabId): Promise<TabId> => invoke("shell_duplicate", { tab }),
+  /** Shows a tab wherever it is: the active tab of its window, which comes up. */
+  show: (tab: TabId): Promise<void> => invoke("shell_show_tab", { tab }),
+  /** Closes a tab (the last tab of a window closes the window: the main window follows its close setting, to the tray or quit, and shows Home when opened again). */
+  closeTab: (tab: TabId): Promise<ShellLayout> => invoke("shell_close_tab", { tab }),
+  /** Reopens the last closed tab; its id, or null when none is left. */
+  reopenClosed: (): Promise<string | null> => invoke("shell_reopen_closed"),
+  pin: (tab: TabId, on: boolean): Promise<void> => invoke("shell_pin_tab", { tab, on }),
+  /** Every Lastshot window onto the screen under the mouse ("Bring all windows here"). */
+  gather: (): Promise<void> => invoke("shell_gather"),
   onLayout: (h: (l: ShellLayout) => void) => listen<ShellLayout>(EVT_SHELL, h),
   onHint: (h: (index: number | null) => void) => listen<number | null>(EVT_HINT, h, true),
-  onOpen: (h: (o: { tab: TabId; payload: unknown }) => void) => listen<{ tab: TabId; payload: unknown }>(EVT_OPEN, h, true),
   closeWindow: async (): Promise<void> => {
     const w = (t()?.window?.getCurrentWindow() as unknown as { close?: () => Promise<void> }) ?? null;
     await w?.close?.();
   },
 };
+
+/** Opens a page from any window or overlay (the hub, frames, the snip). */
+export function openPage(address: string, at: Where = "tab"): Promise<TabId | void> {
+  return shell.open(address, { at }).catch((e) => {
+    console.warn("[shell] open", address, e);
+    reportOpenFail(address, e);
+  });
+}
+
+export const EVT_OPEN_FAILED = "lastshot://open-failed";
+let openFailHandler: ((address: string, reason: string) => void) | null = null;
+/** The window that shows toasts (App) registers here; overlays without a toast stack send the failure to the main window. */
+export function setOpenFailHandler(h: typeof openFailHandler): void {
+  openFailHandler = h;
+}
+export function onOpenFailed(h: (address: string, reason: string) => void): Promise<() => void> {
+  return listen<{ address: string; reason: string }>(EVT_OPEN_FAILED, (p) => h(p.address, p.reason), true);
+}
+function reportOpenFail(address: string, e: unknown): void {
+  const reason = String(e instanceof Error ? e.message : e).replace(/^Error: /, "");
+  if (openFailHandler) return openFailHandler(address, reason);
+  void t()?.event.emitTo(MAIN, EVT_OPEN_FAILED, { address, reason })?.catch(() => undefined);
+}
 
 /** Index of the tab `step` away from `active`, wrapping. */
 export function cycleTab(tabs: TabId[], active: TabId, step: number): TabId {

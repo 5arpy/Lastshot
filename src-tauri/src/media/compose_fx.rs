@@ -288,6 +288,133 @@ pub fn wav_header(frames: u32, rate: u32, channels: u16) -> [u8; 44] {
     h
 }
 
+// ------------------------------------------------------------------ speed
+
+/// Changes the speed of a stereo stream without changing its pitch (WSOLA:
+/// overlapping Hann windows taken from the input at `rate` times the output
+/// pace, each nudged by up to a few milliseconds to where it lines up best
+/// with the one before, so voices stay clean). `rate` = input frames per
+/// output frame: 2 plays twice as fast, 0.5 at half speed.
+///
+/// Streaming: `push` input as it is decoded and take what is ready; `finish`
+/// gives the tail. Memory stays a few windows long.
+pub struct Stretch {
+    rate: f64,
+    win: usize,
+    hop: usize,
+    seek: usize,
+    window: Vec<f32>,
+    /// Input not used yet; `input[0]` is input frame `in0`.
+    input: Vec<[f32; 2]>,
+    in0: usize,
+    /// Output frames made so far (the next window starts at `hops * hop`).
+    hops: usize,
+    /// Where the window taken last started (input frame), for the next alignment.
+    last: Option<usize>,
+    /// Overlap-add buffer, `win` long; its first `hop` frames are final after each window.
+    acc: Vec<[f32; 2]>,
+}
+
+impl Stretch {
+    pub fn new(rate: f64, sample_rate: f64) -> Stretch {
+        let rate = if rate.is_finite() { rate.clamp(0.05, 20.0) } else { 1.0 };
+        // About 40 ms windows (a power of two is not needed), half overlap, 10 ms search.
+        let win = ((sample_rate * 0.04) as usize).max(64) & !1;
+        let hop = win / 2;
+        let seek = ((sample_rate * 0.01) as usize).max(8);
+        let window = (0..win).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / win as f64).cos()) as f32).collect();
+        Stretch { rate, win, hop, seek, window, input: Vec::new(), in0: 0, hops: 0, last: None, acc: vec![[0.0; 2]; win] }
+    }
+
+    /// Input frame where the window for output hop `k` would start with no nudge.
+    fn ideal(&self, k: usize) -> usize {
+        (k as f64 * self.hop as f64 * self.rate).round() as usize
+    }
+
+    /// Feeds frames; returns the output frames that are final.
+    pub fn push(&mut self, frames: &[[f32; 2]]) -> Vec<[f32; 2]> {
+        self.input.extend_from_slice(frames);
+        let mut out = Vec::new();
+        loop {
+            let ideal = self.ideal(self.hops);
+            // The window may be nudged up to `seek` later, and needs `win` frames from there.
+            let need = ideal + self.seek + self.win;
+            if need > self.in0 + self.input.len() {
+                break;
+            }
+            self.step(ideal, &mut out);
+        }
+        out
+    }
+
+    /// The rest, once the input has ended.
+    pub fn finish(&mut self) -> Vec<[f32; 2]> {
+        let mut out = Vec::new();
+        // Windows that still find input (shorter at the very end: padded with silence).
+        let end = self.in0 + self.input.len();
+        while self.ideal(self.hops) < end {
+            let have = self.in0 + self.input.len();
+            let ideal = self.ideal(self.hops);
+            let pad = (ideal + self.seek + self.win).saturating_sub(have);
+            self.input.extend(std::iter::repeat([0.0; 2]).take(pad));
+            self.step(ideal, &mut out);
+        }
+        out.extend_from_slice(&self.acc[..self.hop]);
+        self.acc.iter_mut().for_each(|f| *f = [0.0; 2]);
+        out
+    }
+
+    fn step(&mut self, ideal: usize, out: &mut Vec<[f32; 2]>) {
+        let at = |s: &Stretch, i: usize| -> [f32; 2] { s.input.get(i.wrapping_sub(s.in0)).copied().unwrap_or([0.0; 2]) };
+        let pick = match self.last {
+            None => ideal.max(self.in0),
+            Some(prev) => {
+                // The natural continuation of the last window, compared with candidates around the ideal place.
+                let nat = prev + self.hop;
+                let lo = ideal.saturating_sub(self.seek).max(self.in0);
+                let hi = ideal + self.seek;
+                let mut best = (f32::MIN, ideal.max(lo));
+                let mut c = lo;
+                while c <= hi {
+                    let mut sum = 0.0f32;
+                    let mut j = 0;
+                    while j < self.hop {
+                        let a = at(self, nat + j);
+                        let b = at(self, c + j);
+                        sum += (a[0] + a[1]) * (b[0] + b[1]);
+                        j += 2;
+                    }
+                    if sum > best.0 {
+                        best = (sum, c);
+                    }
+                    c += 2;
+                }
+                best.1
+            }
+        };
+        let first = self.last.is_none();
+        for j in 0..self.win {
+            let f = at(self, pick + j);
+            // The very first window starts at full level (no fade-in at the start of a piece).
+            let w = if first && j < self.hop { 1.0 } else { self.window[j] };
+            self.acc[j][0] += f[0] * w;
+            self.acc[j][1] += f[1] * w;
+        }
+        out.extend_from_slice(&self.acc[..self.hop]);
+        self.acc.drain(..self.hop);
+        self.acc.extend(std::iter::repeat([0.0; 2]).take(self.hop));
+        self.last = Some(pick);
+        self.hops += 1;
+        // Drop input no later window can reach (the next natural place or the next search start).
+        let keep_from = (pick + self.hop).min(self.ideal(self.hops).saturating_sub(self.seek));
+        if keep_from > self.in0 {
+            let n = (keep_from - self.in0).min(self.input.len());
+            self.input.drain(..n);
+            self.in0 += n;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +545,33 @@ mod tests {
         assert_eq!(u16::from_le_bytes([h[34], h[35]]), 16);
         assert_eq!(&h[36..40], b"data");
         assert_eq!(u32::from_le_bytes(h[40..44].try_into().unwrap()), 192_000);
+    }
+
+    #[test]
+    fn stretch_keeps_the_pitch_and_changes_the_length() {
+        // Zero crossings per second of the left channel, in the steady middle.
+        fn crossings(v: &[[f32; 2]]) -> f64 {
+            let m = &v[v.len() / 4..v.len() * 3 / 4];
+            let n = m.windows(2).filter(|w| (w[0][0] >= 0.0) != (w[1][0] >= 0.0)).count();
+            n as f64 / (m.len() as f64 / FS)
+        }
+        let n = 48_000 * 2;
+        let input = sine(440.0, 0.5, n);
+        for rate in [0.5, 0.75, 1.5, 2.0, 4.0] {
+            let mut s = Stretch::new(rate, FS);
+            let mut out = Vec::new();
+            for c in input.chunks(997) {
+                out.extend(s.push(c));
+            }
+            out.extend(s.finish());
+            let want = n as f64 / rate;
+            assert!((out.len() as f64 - want).abs() < want * 0.04 + 2000.0, "rate {rate}: {} vs {want}", out.len());
+            let z = crossings(&out);
+            assert!((z - 880.0).abs() < 25.0, "rate {rate}: {z} crossings per second");
+            // No level jumps: the middle keeps the sine's level.
+            let mid = &out[out.len() / 3..out.len() * 2 / 3];
+            let peak = mid.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+            assert!((0.4..0.62).contains(&peak), "rate {rate}: peak {peak}");
+        }
     }
 }

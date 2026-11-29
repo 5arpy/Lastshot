@@ -109,6 +109,8 @@ mod imp {
         staging: ID3D11Texture2D,
         src: Option<(SourceTexture, usize)>,
         pending: bool,
+        /// Fingerprint of the last thumbnail read (a frozen picture repeats it).
+        pub last_print: u64,
     }
 
     impl LumaProbe {
@@ -128,7 +130,7 @@ mod imp {
             };
             let mut staging = None;
             unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }.map_err(|e| e.to_string())?;
-            Ok(Self { comp, staging: staging.ok_or("staging: none")?, src: None, pending: false })
+            Ok(Self { comp, staging: staging.ok_or("staging: none")?, src: None, pending: false, last_print: 0 })
         }
 
         fn draw(&mut self, tex: &ID3D11Texture2D) -> bool {
@@ -153,6 +155,12 @@ mod imp {
             let pitch = m.RowPitch as usize;
             let data = unsafe { std::slice::from_raw_parts(m.pData as *const u8, pitch * H as usize) };
             let f = super::dark_fraction(data, W as usize, H as usize, pitch);
+            let mut print = 0u64;
+            for y in 0..H as usize {
+                let row = &data[y * pitch..y * pitch + W as usize * 4];
+                print = print.rotate_left(5) ^ crate::media::selfcheck::fingerprint(row);
+            }
+            self.last_print = print;
             unsafe { ctx.Unmap(&self.staging, 0) };
             Some(f)
         }

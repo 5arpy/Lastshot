@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dragBox, lastAreaIn, monitorAt, monitorsOf, moveBox, resizeBox, sizeBox } from "./snipGeo";
+import { dragBox, lastAreaIn, monitorAt, monitorsOf, moveBox, pickBox, resizeBox, resizeBoxMods, sizeBox } from "./snipGeo";
 
 // Two screens in one picture: 1920×1080 lower left, 1280×1024 higher right
 // (black above the left one and below the right one).
@@ -55,5 +55,39 @@ describe("the picked area", () => {
     expect(lastAreaIn({ x: -1820, y: -100, w: 200, h: 100 }, [-1920, -200], { width: 3200, height: 1280 })).toEqual({ x: 100, y: 100, w: 200, h: 100 });
     expect(lastAreaIn({ x: 3000, y: 0, w: 400, h: 100 }, [0, 0], { width: 3200, height: 1280 })).toBeNull();
     expect(lastAreaIn(null, [0, 0], { width: 10, height: 10 })).toBeNull();
+  });
+});
+
+describe("area resize modifiers and centre drag", () => {
+  const pic = { x: 0, y: 0, w: 1000, h: 800 };
+  const b = { x: 400, y: 300, w: 200, h: 100 };
+  it("no modifier is plain resize", () => {
+    expect(resizeBoxMods(b, "se", 30, 10, pic, {})).toEqual(resizeBox(b, "se", 30, 10, pic));
+  });
+  it("Shift keeps the proportions from a corner, anchored at the opposite corner", () => {
+    const r = resizeBoxMods(b, "se", 100, 0, pic, { shift: true });
+    expect(r).toEqual({ x: 400, y: 300, w: 300, h: 150 });
+  });
+  it("Shift on an edge scales the other side about its middle", () => {
+    const r = resizeBoxMods(b, "e", 100, 0, pic, { shift: true });
+    expect(r.w).toBe(300);
+    expect(r.h).toBe(150);
+    expect(r.x).toBe(400);
+    expect(r.y).toBe(275);
+  });
+  it("Alt resizes about the centre", () => {
+    expect(resizeBoxMods(b, "e", 50, 0, pic, { alt: true })).toEqual({ x: 350, y: 300, w: 300, h: 100 });
+    expect(resizeBoxMods(b, "nw", -20, -10, pic, { alt: true })).toEqual({ x: 380, y: 290, w: 240, h: 120 });
+  });
+  it("stays in the picture and keeps its shape when it hits the edge", () => {
+    const r = resizeBoxMods(b, "se", 5000, 0, pic, { shift: true });
+    expect(r.x + r.w).toBeLessThanOrEqual(1000);
+    expect(r.y + r.h).toBeLessThanOrEqual(800);
+    expect(Math.abs(r.w / r.h - 2)).toBeLessThan(0.02);
+  });
+  it("a centre drag grows both ways from the press point", () => {
+    expect(pickBox(500, 400, 560, 430, false, true)).toEqual({ x: 440, y: 370, w: 120, h: 60 });
+    expect(pickBox(500, 400, 560, 430, true, true)).toEqual({ x: 440, y: 340, w: 120, h: 120 });
+    expect(pickBox(100, 100, 150, 130, false, false)).toEqual({ x: 100, y: 100, w: 50, h: 30 });
   });
 });

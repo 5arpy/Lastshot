@@ -66,3 +66,19 @@ pub fn read_power_state() -> Result<PowerState, String> {
         })
     }
 }
+
+/// Free and total physical memory in bytes (one cheap call; the replay's
+/// memory check runs it every 2 s).
+pub fn memory() -> Option<(u64, u64)> {
+    #[cfg(all(windows, not(feature = "headless-sim")))]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut mem = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        unsafe { GlobalMemoryStatusEx(&mut mem) }.ok()?;
+        Some((mem.ullAvailPhys, mem.ullTotalPhys))
+    }
+    #[cfg(any(not(windows), feature = "headless-sim"))]
+    {
+        read_power_state().ok().map(|p| (p.available_ram_bytes, p.total_ram_bytes))
+    }
+}

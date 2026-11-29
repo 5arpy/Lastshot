@@ -1,0 +1,82 @@
+name: Bug report
+description: Something in Lastshot doesn't work the way it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. One problem per report, please.
+
+        Found a security problem? Don't post it here: [report it privately](https://github.com/5arpy/Lastshot/security/advisories/new) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Lastshot version
+      description: Settings › App shows it.
+      placeholder: "1.9.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Win+R, type `winver` and press Enter.
+      placeholder: "Windows 11 24H2 (build 26100)"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What went wrong? Include any error message you saw, word for word.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The shortest way to make it happen again.
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs, screenshots or clips
+      description: |
+        Drag files into this box. If Lastshot showed an error screen, its **Copy diagnostics** button copies details you can paste here.
+        The log of each start is in **Settings › App › Advanced › Log** (Only problems, Copy); the last 10 are in its folder.
+        Please remove anything private first.
+    validations:
+      required: false
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver (optional)
+      description: Settings › Instant replay › Advanced shows the GPU and encoder Lastshot uses.
+      placeholder: "NVIDIA GeForce RTX 3070, driver 566.36"
+    validations:
+      required: false
+  - type: input
+    id: capture-mode
+    attributes:
+      label: Capture mode (optional)
+      description: 'Home shows it after the resolution and frame rate, for example "Desktop duplication" or "Window: Graphics Capture".'
+    validations:
+      required: false
+  - type: checkboxes
+    id: searched
+    attributes:
+      label: Before you post
+      options:
+        - label: I searched the existing issues and this hasn't been reported yet.
+          required: true

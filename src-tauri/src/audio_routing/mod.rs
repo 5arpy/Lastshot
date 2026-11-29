@@ -171,6 +171,12 @@ pub async fn set_app_output(
         }
         // Already applied to these processes.
         applied(&app).lock().extend(pids.iter().map(|p| (*p, exe.to_lowercase())));
+        if let Some(at) = app.try_state::<Attempts>() {
+            let mut at = at.lock();
+            for p in &pids {
+                at.insert(*p, (exe.clone(), Attempt::Done));
+            }
+        }
     }
     Ok(changed)
 }
@@ -185,11 +191,111 @@ fn applied(app: &AppHandle) -> &Applied {
     app.state::<Applied>().inner()
 }
 
+/// How sending one process to its remembered output went.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Attempt {
+    /// Still trying: `tries` so far, the first at `since_s`.
+    Trying { tries: u32, since_s: u64, last_err: Option<String> },
+    Done,
+    /// Gave up after the retries, with the last reason.
+    Failed(String),
+}
+
+/// Retries for about a minute: an app often opens its sound a few seconds
+/// after its process starts, and the per-app setting only sticks then.
+pub const RETRY_FOR_S: u64 = 60;
+pub const RETRY_MAX: u32 = 20;
+
+impl Attempt {
+    pub fn new(now_s: u64) -> Self {
+        Attempt::Trying { tries: 0, since_s: now_s, last_err: None }
+    }
+
+    /// Counts one try: `verified` = it was set and reads back as the rule's device.
+    pub fn record(&mut self, result: Result<bool, String>, now_s: u64) {
+        let Attempt::Trying { tries, since_s, .. } = self else { return };
+        let (tries, since_s) = (*tries + 1, *since_s);
+        let err = match result {
+            Ok(true) => {
+                *self = Attempt::Done;
+                return;
+            }
+            Ok(false) => "Windows did not keep the setting".to_string(),
+            Err(e) => e,
+        };
+        *self = if tries >= RETRY_MAX || now_s.saturating_sub(since_s) >= RETRY_FOR_S {
+            Attempt::Failed(err)
+        } else {
+            Attempt::Trying { tries, since_s, last_err: Some(err) }
+        };
+    }
+
+    pub fn pending(&self) -> bool {
+        matches!(self, Attempt::Trying { .. })
+    }
+}
+
+/// What the Audio tab shows next to one remembered rule.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleStatus {
+    pub exe: String,
+    /// "ok" | "trying" | "failed" | "notConnected" | "notRunning".
+    pub state: &'static str,
+    pub text: String,
+}
+
+/// One rule's status from its device and the attempts of its running copies.
+pub fn rule_status(rule: &AppOutputRule, connected: bool, attempts: &[&Attempt]) -> RuleStatus {
+    let name = if rule.device_name.is_empty() { "its output".to_string() } else { rule.device_name.clone() };
+    let app = rule.exe.strip_suffix(".exe").or_else(|| rule.exe.strip_suffix(".EXE")).unwrap_or(&rule.exe);
+    let (state, text) = if !connected {
+        ("notConnected", format!("{name} is not connected: {app} plays on the Windows default"))
+    } else if attempts.is_empty() {
+        ("notRunning", format!("Goes to {name} when {app} starts"))
+    } else if let Some(Attempt::Failed(e)) = attempts.iter().find(|a| matches!(a, Attempt::Failed(_))) {
+        ("failed", format!("{app} did not switch to {name} ({e}). Restart {app}, or pick the output in its own settings"))
+    } else if attempts.iter().any(|a| a.pending()) {
+        ("trying", format!("Sending {app} to {name}…"))
+    } else {
+        ("ok", format!("{app} plays on {name}"))
+    };
+    RuleStatus { exe: rule.exe.clone(), state, text }
+}
+
+type Attempts = parking_lot::Mutex<std::collections::HashMap<u32, (String, Attempt)>>;
+
+/// Each remembered rule's state now (for the Audio tab).
+#[tauri::command]
+pub async fn app_output_status(app: AppHandle) -> Result<Vec<RuleStatus>, String> {
+    blocking(move || {
+        let rules = app.state::<AppState>().settings.read().app_outputs.clone();
+        if rules.is_empty() {
+            return Vec::new();
+        }
+        let connected: HashSet<String> = app_output::list_render_devices().into_iter().map(|d| d.id).collect();
+        let at = app.state::<Attempts>();
+        let at = at.lock();
+        rules
+            .iter()
+            .map(|r| {
+                let mine: Vec<&Attempt> = at.values().filter(|(e, _)| e.eq_ignore_ascii_case(&r.exe)).map(|(_, a)| a).collect();
+                rule_status(r, connected.contains(&r.device_id), &mine)
+            })
+            .collect()
+    })
+    .await
+}
+
 /// Every 3 s, while any app has a remembered output: one process snapshot
-/// (no COM unless a new process of a listed app appeared).
+/// (no COM unless a process of a listed app is new or still being retried).
+/// A new process is tried until its setting reads back right, for about a
+/// minute; then the Audio tab says it did not switch, with what to do.
 pub fn start_watcher(app: &AppHandle) {
     app.manage::<Applied>(Default::default());
+    app.manage::<Attempts>(Default::default());
     let h = app.clone();
+    let t0 = std::time::Instant::now();
     std::thread::Builder::new()
         .name("app-output-watch".into())
         .spawn(move || loop {
@@ -199,25 +305,55 @@ pub fn start_watcher(app: &AppHandle) {
             if rules.is_empty() {
                 continue;
             }
+            let now_s = t0.elapsed().as_secs();
             let procs = app_output::processes();
             let done = applied(&h);
+            let attempts = h.state::<Attempts>();
             // Forget processes that ended.
             {
                 let alive: HashSet<u32> = procs.iter().map(|(p, _)| *p).collect();
                 done.lock().retain(|(p, _)| alive.contains(p));
+                attempts.lock().retain(|p, _| alive.contains(p));
             }
+            let mut connected: Option<HashSet<String>> = None;
             for (pid, exe) in &procs {
                 let Some(rule) = rules.iter().find(|r| r.exe.eq_ignore_ascii_case(exe)) else { continue };
                 let key = (*pid, exe.to_lowercase());
-                if done.lock().contains(&key) {
+                if done.lock().contains(&key) && !attempts.lock().get(pid).is_some_and(|a| a.1.pending()) {
                     continue;
                 }
-                match app_output::set_output(*pid, Some(&rule.device_id)) {
-                    Ok(()) => log::info!("[lastshot] {exe} ({pid}) sent to {}", rule.device_name),
-                    Err(e) => log::debug!("[lastshot] {exe} ({pid}): {e}"),
-                }
-                // Once per process, even on error (no retry storm).
                 done.lock().insert(key);
+                let conn = connected.get_or_insert_with(|| app_output::list_render_devices().into_iter().map(|d| d.id).collect());
+                if !conn.contains(&rule.device_id) {
+                    // Not plugged in: nothing to try (it plays on the Windows
+                    // default); tried again once the device is back.
+                    attempts.lock().remove(pid);
+                    done.lock().remove(&(*pid, exe.to_lowercase()));
+                    continue;
+                }
+                let before = app_output::get_output(*pid).ok().flatten();
+                if before.as_deref() == Some(rule.device_id.as_str()) {
+                    attempts.lock().insert(*pid, (exe.clone(), Attempt::Done));
+                    continue;
+                }
+                let result = app_output::set_output(*pid, Some(&rule.device_id))
+                    .map(|()| app_output::get_output(*pid).ok().flatten().as_deref() == Some(rule.device_id.as_str()));
+                let mut at = attempts.lock();
+                let entry = at.entry(*pid).or_insert_with(|| (exe.clone(), Attempt::new(now_s)));
+                entry.1.record(result, now_s);
+                match &entry.1 {
+                    Attempt::Done => {
+                        log::info!("[lastshot] {exe} ({pid}) sent to {}", rule.device_name);
+                        drop(at);
+                        crate::audio_guard::note_rule_change(
+                            &h,
+                            format!("Sent {} to {} (your rule)", exe.trim_end_matches(".exe"), rule.device_name),
+                            crate::audio_guard::Undo::AppDevice { exe: exe.clone(), pids: vec![*pid], render: true, id: before, name: String::new(), set: Some(rule.device_id.clone()) },
+                        );
+                    }
+                    Attempt::Failed(e) => log::warn!("[lastshot] {exe} ({pid}) did not switch to {}: {e}", rule.device_name),
+                    Attempt::Trying { .. } => {}
+                }
             }
         })
         .ok();
@@ -239,6 +375,40 @@ mod tests {
         assert!(upsert_rule(&mut r, "DISCORD.exe", None));
         assert_eq!(r.len(), 1);
         assert!(!upsert_rule(&mut r, "nothing.exe", None));
+    }
+
+    #[test]
+    fn a_rule_is_retried_then_says_it_did_not_switch() {
+        let mut a = Attempt::new(100);
+        a.record(Err("not yet".into()), 103);
+        assert!(a.pending(), "one failure is not the end: the app may not have opened its sound yet");
+        a.record(Ok(false), 106);
+        assert!(a.pending());
+        a.record(Ok(true), 109);
+        assert_eq!(a, Attempt::Done);
+        let mut b = Attempt::new(0);
+        b.record(Err("x".into()), 10);
+        b.record(Err("access denied".into()), RETRY_FOR_S);
+        assert_eq!(b, Attempt::Failed("access denied".into()));
+        let mut c = Attempt::new(0);
+        for _ in 0..RETRY_MAX {
+            c.record(Ok(false), 1);
+        }
+        assert!(matches!(c, Attempt::Failed(_)));
+    }
+
+    #[test]
+    fn every_rule_says_where_the_app_plays() {
+        let r = AppOutputRule { exe: "Discord.exe".into(), device_id: "id".into(), device_name: "AUX".into() };
+        assert_eq!(rule_status(&r, false, &[]).state, "notConnected");
+        assert!(rule_status(&r, false, &[]).text.contains("Windows default"));
+        assert_eq!(rule_status(&r, true, &[]).state, "notRunning");
+        let (t, d, f) = (Attempt::new(0), Attempt::Done, Attempt::Failed("denied".into()));
+        assert_eq!(rule_status(&r, true, &[&t]).state, "trying");
+        assert_eq!(rule_status(&r, true, &[&d]).text, "Discord plays on AUX");
+        let s = rule_status(&r, true, &[&d, &f]);
+        assert_eq!(s.state, "failed");
+        assert!(s.text.contains("Restart Discord"), "{}", s.text);
     }
 
     #[test]

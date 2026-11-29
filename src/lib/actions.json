@@ -1,0 +1,77 @@
+{
+  "save": {
+    "name": "Save replay",
+    "label": "Save replay",
+    "about": "Saves the last moments of your screen as a clip."
+  },
+  "toggle": {
+    "name": "Instant replay",
+    "label": "Instant replay on / off",
+    "about": "Starts or stops keeping the last moments in memory."
+  },
+  "record": {
+    "name": "Record",
+    "label": "Start / stop screen recording",
+    "about": "Records the screen until you press it again."
+  },
+  "pause": {
+    "name": "Pause",
+    "label": "Pause / resume recording",
+    "about": "Pauses the recording; press again to go on."
+  },
+  "mark": {
+    "name": "Mark",
+    "label": "Mark a moment while recording",
+    "about": "Puts a marker in the recording, to find the moment later."
+  },
+  "recmic": {
+    "name": "Mute mic in clips",
+    "label": "Mute mic in clips",
+    "about": "Your mic goes silent in clips and recordings until you press it again. Other apps (Discord) still hear you."
+  },
+  "hub": {
+    "name": "Capture hub",
+    "label": "Open the capture hub",
+    "about": "Freezes the screen and opens the hub over it: screenshot, record, draw, copy text, your recent shots. Press it again to close."
+  },
+  "area": {
+    "name": "Screenshot",
+    "label": "Take a screenshot of an area",
+    "about": "Freezes the screen and goes straight to the screenshot: drag an area, click a window, or press F for the whole screen."
+  },
+  "draw": {
+    "name": "Draw",
+    "label": "Draw on screen",
+    "about": "Pen, arrows and a spotlight over the live screen."
+  },
+  "text": {
+    "name": "Copy text",
+    "label": "Copy text from the screen",
+    "about": "Drag a box over text; it is copied (Windows' own text recognition)."
+  },
+  "colour": {
+    "name": "Pick colour",
+    "label": "Pick a colour from the screen",
+    "about": "Click anywhere; its colour is copied (HEX, RGB or HSL)."
+  },
+  "last": {
+    "name": "Last area",
+    "label": "Take a screenshot of the last area again",
+    "about": "Copies the same area at once, without the overlay."
+  },
+  "window": {
+    "name": "Window",
+    "label": "Take a screenshot of the window in front",
+    "about": "Copies the active window at once."
+  },
+  "rec": {
+    "name": "Record area",
+    "label": "Record an area",
+    "about": "Drag a box (or click a window) and press Start: only that area is recorded."
+  },
+  "live": {
+    "name": "Pin live",
+    "label": "Pin a part of the screen, live",
+    "about": "Drag a box (or click a window): it is mirrored live in a frame you can zoom, draw on and keep on top."
+  }
+}

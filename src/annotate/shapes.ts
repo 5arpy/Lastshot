@@ -21,6 +21,8 @@ export type ShapeKind =
   | "highlight"
   | "text"
   | "step"
+  /** A speech bubble: text in a rounded box with a tail pointing at something. */
+  | "callout"
   | "image"
   | "blur"
   | "pixelate"
@@ -29,6 +31,71 @@ export type ShapeKind =
   | "spotlight";
 
 export type Pt = [number, number];
+export const DEFAULT_TAIL: Pt = [0.18, 1.45];
+
+/** Text colour that reads on a callout's fill (dark on light, white on dark). */
+export function calloutInk(s: Pick<Shape, "fill">): string {
+  const m = /^#?([0-9a-f]{6})/i.exec(s.fill ?? "#ffffff");
+  if (!m) return "#ffffff";
+  const v = parseInt(m[1], 16);
+  return 0.299 * (v >> 16) + 0.587 * ((v >> 8) & 255) + 0.114 * (v & 255) > 160 ? "#111111" : "#ffffff";
+}
+
+/** A callout's bubble: corner radius and the tail wedge (base points on the box edge, and the tip), in the box's own frame. */
+export function calloutGeom(s: Pick<Shape, "x" | "y" | "w" | "h" | "size" | "tail">): {
+  radius: number;
+  tail: { a: Pt; b: Pt; tip: Pt } | null;
+} {
+  const radius = Math.min(s.h / 2, Math.max(8, (s.size ?? 32) * 0.45));
+  const t = s.tail ?? DEFAULT_TAIL;
+  const tip: Pt = [s.x + t[0] * s.w, s.y + t[1] * s.h];
+  const inside = tip[0] >= s.x && tip[0] <= s.x + s.w && tip[1] >= s.y && tip[1] <= s.y + s.h;
+  if (inside) return { radius, tail: null };
+  const cx = s.x + s.w / 2;
+  const cy = s.y + s.h / 2;
+  const vertical = Math.abs((tip[1] - cy) / Math.max(s.h, 1)) >= Math.abs((tip[0] - cx) / Math.max(s.w, 1));
+  const bw = Math.min(Math.max(14, (vertical ? s.w : s.h) * 0.22), (vertical ? s.w : s.h) / 2 - radius * 0.3);
+  // A box too small for the tail's room: the middle, not a point outside the box.
+  const clamp = (v: number, lo: number, hi: number) => (lo > hi ? (lo + hi) / 2 : Math.max(lo, Math.min(hi, v)));
+  if (vertical) {
+    const m = clamp(tip[0], s.x + radius + bw / 2, s.x + s.w - radius - bw / 2);
+    const y = tip[1] < cy ? s.y : s.y + s.h;
+    return { radius, tail: { a: [m - bw / 2, y], b: [m + bw / 2, y], tip } };
+  }
+  const m = clamp(tip[1], s.y + radius + bw / 2, s.y + s.h - radius - bw / 2);
+  const x = tip[0] < cx ? s.x : s.x + s.w;
+  return { radius, tail: { a: [x, m - bw / 2], b: [x, m + bw / 2], tip } };
+}
+export type StepFmt = "1" | "A" | "i";
+
+/** The label of step `n` (1-based) in a counting style. */
+export function stepLabel(n: number, fmt: StepFmt = "1"): string {
+  const k = Math.max(1, Math.round(n));
+  if (fmt === "A") {
+    let out = "";
+    let v = k;
+    while (v > 0) {
+      v -= 1;
+      out = String.fromCharCode(65 + (v % 26)) + out;
+      v = Math.floor(v / 26);
+    }
+    return out;
+  }
+  if (fmt === "i") {
+    const t: [number, string][] = [[1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"], [90, "xc"], [50, "l"], [40, "xl"], [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"]];
+    let out = "";
+    let v = k;
+    for (const [val, sym] of t) while (v >= val) ((out += sym), (v -= val));
+    return out;
+  }
+  return String(k);
+}
+
+/** Fonts offered in the picker (all ship with Windows); "" = the default Segoe UI. */
+export const FONTS = ["", "Arial", "Calibri", "Consolas", "Comic Sans MS", "Georgia", "Impact", "Segoe Print", "Times New Roman", "Trebuchet MS", "Verdana"];
+export const EMOJI_FONT = '"Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+/** Stickers in the picker grid (the system's emoji font draws them: no bundled set). */
+export const EMOJIS = ["👍", "👎", "❤️", "🔥", "⭐", "✅", "❌", "⚠️", "❓", "❗", "💡", "🎯", "👀", "😀", "😂", "😍", "😎", "😮", "😡", "🙏", "👉", "👆", "👇", "👈", "🐛", "🚀", "🎉", "💬", "📌", "🔒"];
 
 export interface Shape {
   id: string;
@@ -53,6 +120,10 @@ export interface Shape {
   radius?: number;
   /** Arrow at both ends. */
   double?: boolean;
+  /** Arrow head: filled (default), an open chevron, or a dot. */
+  head?: "filled" | "open" | "dot";
+  /** Callout tail tip, as fractions of the box (may lie outside it: 0.2, 1.4). */
+  tail?: Pt;
   /** Line / arrow end points (absolute). */
   pts?: Pt[];
   /** Pen / highlighter strokes, 0-1 inside the box. */
@@ -62,6 +133,8 @@ export interface Shape {
   size?: number;
   bold?: boolean;
   italic?: boolean;
+  /** Font family name (a system font); empty = the default; "emoji" = Segoe UI Emoji. */
+  font?: string;
   align?: "left" | "center" | "right";
   /** Outline colour around the letters (null = none). */
   outline?: string | null;
@@ -70,13 +143,16 @@ export interface Shape {
   src?: string;
   // Step number
   n?: number;
+  /** How the step counts: 1 2 3, A B C, i ii iii. */
+  fmt?: StepFmt;
   /** Pixelate block / blur radius, px. */
   strength?: number;
   locked?: boolean;
   hidden?: boolean;
 }
 
-export type Tool = "select" | ShapeKind;
+/** "emoji" places a sticker: a text shape drawn in the emoji font. */
+export type Tool = "select" | "emoji" | ShapeKind;
 
 /** Kinds whose box cannot turn (they read the picture under them straight). */
 export const NO_ROTATE: ReadonlySet<ShapeKind> = new Set(["blur", "pixelate", "redact", "spotlight"]);
@@ -98,6 +174,12 @@ export interface Style {
   outline: string | null;
   shadow: boolean;
   dash: boolean;
+  font: string;
+  stepFmt: StepFmt;
+  head: "filled" | "open" | "dot";
+  double: boolean;
+  /** The sticker the emoji tool places. */
+  emoji: string;
 }
 
 export const DEFAULT_STYLE: Style = {
@@ -112,6 +194,11 @@ export const DEFAULT_STYLE: Style = {
   outline: "#000000",
   shadow: true,
   dash: false,
+  font: "",
+  stepFmt: "1",
+  head: "filled",
+  double: false,
+  emoji: "👍",
 };
 
 export const PALETTE = ["#ff4d4f", "#ffc53d", "#52c41a", "#4096ff", "#b37feb", "#ffffff", "#111111"];
@@ -166,7 +253,8 @@ export function corners(s: Shape): Pt[] {
 /** Axis-aligned bounds of what the shape draws (stroke included). */
 export function drawnBounds(s: Shape): { x: number; y: number; w: number; h: number } {
   const pad = s.kind === "text" ? (s.size ?? 64) * 0.15 : s.width * 2 + (s.kind === "arrow" ? s.width * 4 + 8 : 2);
-  const b = IS_LINE(s.kind) && s.pts ? bounds(s.pts) : bounds(corners(s));
+  const tail = s.kind === "callout" ? calloutGeom(s).tail : null;
+  const b = IS_LINE(s.kind) && s.pts ? bounds(s.pts) : bounds([...corners(s), ...(tail ? [rotatePt(tail.tip, centre(s), s.rot)] : [])]);
   return { x: b.x - pad, y: b.y - pad, w: b.w + pad * 2, h: b.h + pad * 2 };
 }
 
@@ -183,6 +271,10 @@ export function hit(s: Shape, p: Pt, tol: number): boolean {
   if (s.hidden) return false;
   if (IS_LINE(s.kind) && s.pts) return segDist(p, s.pts[0], s.pts[1]) <= tol + s.width / 2;
   const [lx, ly] = toLocal(s, p);
+  if (s.kind === "callout") {
+    const t = calloutGeom(s).tail;
+    if (t && segDist([lx, ly], t.tip, [(t.a[0] + t.b[0]) / 2, (t.a[1] + t.b[1]) / 2]) <= tol + 4) return true;
+  }
   const inBox = lx >= s.x - tol && lx <= s.x + s.w + tol && ly >= s.y - tol && ly <= s.y + s.h + tol;
   if (!inBox) return false;
   if ((s.kind === "rect" || s.kind === "ellipse") && !s.fill) {
@@ -211,7 +303,7 @@ function st1(s: Shape, p: Pt, tol: number): boolean {
   return !!s.strokes?.some((st) => st.length === 1 && Math.hypot(p[0] - (s.x + st[0][0] * s.w), p[1] - (s.y + st[0][1] * s.h)) <= tol + s.width);
 }
 
-export type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "rot" | "p0" | "p1";
+export type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "rot" | "p0" | "p1" | "tail";
 
 /** Handle positions in content pixels (turned with the shape). */
 export function handlePoints(s: Shape, rotGap: number): { h: Handle; p: Pt }[] {
@@ -234,6 +326,10 @@ export function handlePoints(s: Shape, rotGap: number): { h: Handle; p: Pt }[] {
     { h: "w", p: [x, y + h / 2] },
   ];
   if (!NO_ROTATE.has(s.kind)) raw.push({ h: "rot", p: [x + w / 2, y - rotGap] });
+  if (s.kind === "callout") {
+    const t = s.tail ?? DEFAULT_TAIL;
+    raw.push({ h: "tail", p: [x + t[0] * w, y + t[1] * h] });
+  }
   return raw.map((r) => ({ h: r.h, p: rotatePt(r.p, c, s.rot) }));
 }
 
@@ -279,6 +375,7 @@ export function resize(s0: Shape, h: Handle, p: Pt, o: ResizeOpts = {}): Shape {
   }
   const c = centre(s0);
   const [lx, ly] = rotatePt(p, c, -s0.rot);
+  if (h === "tail") return { ...s0, tail: [(lx - s0.x) / Math.max(s0.w, 1), (ly - s0.y) / Math.max(s0.h, 1)] };
   let x0 = s0.x;
   let y0 = s0.y;
   let x1 = s0.x + s0.w;
@@ -428,8 +525,9 @@ export function thin(points: Pt[], min = 1.5): Pt[] {
 export const TEXT_FONT = '"Segoe UI", system-ui, sans-serif';
 export const TEXT_PAD = 0.25;
 
-export function fontOf(s: Pick<Shape, "size" | "bold" | "italic">): string {
-  return `${s.italic ? "italic " : ""}${s.bold === false ? 500 : 700} ${s.size ?? 64}px ${TEXT_FONT}`;
+export function fontOf(s: Pick<Shape, "size" | "bold" | "italic"> & { font?: string }): string {
+  const fam = s.font === "emoji" ? EMOJI_FONT : s.font ? `"${s.font.replace(/["\\]/g, "")}", ${TEXT_FONT}` : TEXT_FONT;
+  return `${s.italic ? "italic " : ""}${s.bold === false ? 500 : 700} ${s.size ?? 64}px ${fam}`;
 }
 
 let measureCtx: CanvasRenderingContext2D | null = null;
@@ -441,7 +539,7 @@ function ctx2d(): CanvasRenderingContext2D | null {
 }
 
 /** Box size of a text shape from its text and letter size. */
-export function measureText(s: Pick<Shape, "text" | "size" | "bold" | "italic">): { w: number; h: number } {
+export function measureText(s: Pick<Shape, "text" | "size" | "bold" | "italic" | "font">): { w: number; h: number } {
   const size = s.size ?? 64;
   const lines = (s.text || " ").split("\n");
   const g = ctx2d();
@@ -456,7 +554,7 @@ export function measureText(s: Pick<Shape, "text" | "size" | "bold" | "italic">)
 
 /** Re-fits a text shape's box to its text, keeping the box centre. */
 export function fitText(s: Shape): Shape {
-  if (s.kind !== "text") return s;
+  if (s.kind !== "text" && s.kind !== "callout") return s;
   const m = measureText(s);
   const [cx, cy] = centre(s);
   // Keep the side the text is aligned to still when the text is upright.

@@ -203,6 +203,7 @@ const MAX_BLOCK: usize = (1 << 28) - 2;
 
 pub struct MkvWriter {
     file: File,
+    _own: crate::media::library::OwnOutput,
     tracks: Vec<WTrack>,
     seg_size_at: u64,
     /// Start of the Segment data (where SeekHead and Cues positions count from,
@@ -361,6 +362,7 @@ impl MkvWriter {
         file.write_all(&b)?;
         let cue_track = wt.iter().position(|t| t.video).unwrap_or(0);
         Ok(Self {
+            _own: crate::media::library::OwnOutput::new(path),
             file,
             tracks: wt,
             seg_size_at,

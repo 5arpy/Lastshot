@@ -1,33 +1,52 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import HomeDashboard from "./components/HomeDashboard";
-import EditorView from "./editor/EditorView";
-import { hasEditorRequests, onEditorRequest, postToEditor } from "./editor/inbox";
-import StudioPanel from "./components/StudioPanel";
-import FolderSidebar, { matchesFolder } from "./components/FolderSidebar";
-import ClipsExplorer from "./components/ClipsExplorer";
-import FramesPanel from "./popout/FramesPanel";
+const EditorView = lazy(() => import("./editor/EditorView"));
+import { hasEditorRequests, onEditorRequest, postToEditor, takeEditorRequests } from "./editor/inbox";
+const StudioPanel = lazy(() => import("./components/StudioPanel"));
+import { matchesFolder } from "./components/FolderSidebar";
+const ClipsExplorer = lazy(() => import("./components/ClipsExplorer"));
+const SideBrowser = lazy(() => import("./components/SideBrowser"));
+const FramesPanel = lazy(() => import("./popout/FramesPanel"));
 import { PICTURE_FILE, frames as popFrames, isPictureType, popOutClip, popOutMany, popOutPicture, popOutPicturePath } from "./popout/frames";
 
 /** Many dropped pictures would open that many windows: ask first. */
-const askManyFrames = (n: number) => window.confirm(`Pop out ${n} pictures? Each opens a frame of its own.`);
+const askManyFrames = (n: number) => confirmAsk({ title: `Pin ${n} pictures to screen?`, body: "Each stays on top of other apps.", confirmLabel: `Pin ${n} pictures` });
 import type { Loc as ExplorerLoc } from "./lib/explorer";
-import { isInside as pathInside, samePath as pathSame } from "./lib/explorer";
+import { samePath as pathSame } from "./lib/explorer";
 import PipelinePanel from "./components/PipelinePanel";
+import ToastCard, { type Toast, type ToastTone } from "./components/ToastCard";
+import { capToasts, mergeToast, toastWords, visibleToasts } from "./lib/toasts";
+import { recordNotice } from "./lib/notices";
+import NotificationsButton from "./components/NotificationsButton";
+import { layerCount } from "./lib/focusTrap";
+import { errSentence, errText, type ErrContext } from "./lib/errors";
+import { errorToast, TOAST_EVENT } from "./lib/errorFixes";
+import { UI_SCALE_STEPS } from "./lib/uiScale";
+import { Banner, CloseX } from "./components/Popup";
+import { escOwner } from "./lib/focusTrap";
+import ChoiceDialog, { type ChoiceOption } from "./components/ChoiceDialog";
+import { patchRestartsEngine, quitQuestion } from "./lib/replayAsk";
 import ProfilesPanel from "./components/ProfilesPanel";
-import SettingsPanel from "./components/SettingsPanel";
-import StatsPanel from "./components/StatsPanel";
+const SettingsPanel = lazy(() => import("./components/SettingsPanel"));
 import TitleBar from "./components/TitleBar";
-import { AdvancedButton, useAdvanced } from "./components/ui";
+import TabToolbar, { type AddressSuggestion } from "./components/TabToolbar";
+import { around as histAround, type TabHistory } from "./lib/tabHistory";
 import { open } from "@tauri-apps/plugin-dialog";
+import { lowSpace, lowSpaceText } from "./lib/diskWarn";
 import { DEFAULT_SETTINGS, lastshot } from "./lib/bridge";
+import { guard as audioGuard, type AutoChange } from "./lib/devices";
+import { problemKey } from "./lib/clipSound";
 import { formatBytes, formatDuration, formatRelativeTime } from "./lib/format";
+import { overLimitNote, totalSizeNote } from "./lib/copyNote";
+import EtaText from "./components/EtaText";
 import { loadGalleryState, saveGalleryState, type SortKey } from "./lib/galleryState";
-import { PrivacyGateHysteresis, shouldGateForForeground } from "./lib/privacyGate";
-import { decideEco, EcoHysteresis } from "./lib/powerPolicy";
 import { EMPTY_SELECTION, selectionCount, selectionReducer } from "./lib/selection";
 import { playSaveSound } from "./lib/sound";
 import { isIntegratedAdapter } from "./lib/gpu";
-import { cacheThumbnail, getCachedThumbnail } from "./lib/thumbCache";
+import { getCachedThumbnail } from "./lib/thumbCache";
+import { thumbFor } from "./lib/thumbQueue";
+import { keyOf, library, useLibrary } from "./lib/libraryStore";
+import SavingBadge from "./components/SavingBadge";
 import type { CaptureSource,
   AppSettings,
   BarState,
@@ -45,34 +64,45 @@ import type { CaptureSource,
   UpdateProgress,
 } from "./lib/types";
 import { cn } from "./utils/cn";
-import AudioPanel from "./components/AudioPanel";
+const AudioPanel = lazy(() => import("./components/AudioPanel"));
 import TabStrip from "./components/TabStrip";
 import ShortcutsOverlay from "./components/ShortcutsOverlay";
-import { cycleTab, MAIN, myLabel, myWindow, shell, TAB_IDS, TAB_NAMES, useShellLayout, type TabId } from "./lib/shell";
+import PopMenu from "./components/PopMenu";
+import { cycleTab, MAIN, myLabel, onOpenFailed, setOpenFailHandler, myWindow, shell, tabAddress, tabIcon, tabKind, tabTitle, useShellLayout, type ModuleAskReq, type TabId, type Where } from "./lib/shell";
+import { MODULE_SETTINGS, moduleSettingsTitle } from "./lib/moduleSettings";
+import { explorerAddress, explorerPlace, HOME, PAGES, pageOf, pageTitle, readAddress, type PageKind } from "./lib/pages";
+import HomeLauncher from "./components/HomeLauncher";
+import ModulePicker from "./components/ModulePicker";
+import { ACTIONS, withKey } from "./lib/actions";
+import { addedModules, moduleInfo, type ModuleId } from "./lib/modules";
+import ModuleAsk from "./components/ModuleAsk";
+import { VIEWABLE } from "./viewer/viewable";
+import { dropFailText, fs as files, readDrop } from "./lib/files";
+import { draggedOut } from "./lib/dragOut";
+import { offerQueue } from "./viewer/handoff";
+import { dropSlot, MANY_TABS, planDrop, rejectedMessage, tabRects, type DropPlan } from "./lib/tabDrop";
+const ClipViewer = lazy(() => import("./viewer/ClipViewer"));
+import JobsButton from "./components/JobsButton";
+import { busyTabs, JobCancelled, runJob, setJobResult, shrinkEvent, useJobs } from "./lib/jobs";
+import { TabActiveContext } from "./lib/tabActive";
 import { useShortcuts } from "./lib/useShortcuts";
+import DeleteAskHost from "./components/DeleteAskHost";
+import ConfirmHost from "./components/ConfirmHost";
+import { confirmAsk } from "./lib/confirm";
+import { modulePrefs } from "./fileview/prefs";
+import { returnToFile } from "./fileview/returnTo";
+import type { SideBrowserArgs } from "./viewer/ClipViewer";
 import { ak, APP_SCOPE } from "./lib/appKeys";
-import { setShortcutOverrides } from "./lib/shortcuts";
+import { keyHint, setShortcutOverrides, withKeys } from "./lib/shortcuts";
 
 /** UI sizes Ctrl+Shift+= / Ctrl+Shift+- step through. */
-const UI_SCALES = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+const UI_SCALES = UI_SCALE_STEPS;
 import { screenshotsDir, setStreamerMode, shownPath } from "./lib/pathDisplay";
 
-const APP_VERSION = "1.9.1";
-
-/**
- * How long the privacy-gate state must stay put before it actually flips the
- * engine. A quick alt-tab (or a one-off foreground-detection blip) never wipes
- * the ring buffer, re-forces an encoder key frame or spams toasts; the ring
- * clear on gate-on still drops any stray desktop frames, so the guarantee
- * holds.
- */
-const PRIVACY_HYSTERESIS_MS = 5000;
-
-/**
- * How long the ECO state must hold before the buffer actually shrinks/restores.
- * A momentary free-RAM blip must never churn the rolling window or spam toasts.
- */
-const ECO_HYSTERESIS_MS = 6000;
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "2.0.0-dev";
+const APP_COMMIT = typeof __APP_COMMIT__ === "string" ? __APP_COMMIT__ : "";
+/** About: the stamped version (2.0.0-dev.N+commit) already names the commit; a plain one gets it added. */
+const APP_VERSION_LABEL = APP_VERSION.includes("+") || !APP_COMMIT ? APP_VERSION : `${APP_VERSION} · build ${APP_COMMIT}`;
 
 /** Gallery pagination: how many clips each LOAD MORE page reveals. The grid is
  * virtualised on top of this, so even the full library stays DOM-light; the
@@ -115,32 +145,19 @@ const IDLE_STATS: EngineStats = {
   last_error: null,
 };
 
-type ToastTone = "ok" | "warn" | "err" | "info";
-interface Toast {
-  id: number;
-  tone: ToastTone;
-  title: string;
-  body?: string;
-  action?: { label: string; run: () => void };
-}
-
 /** A start that the user cancelled during the countdown (not an error to show). */
-const isCancelled = (e: unknown) => /cancel/i.test(String(e));
-
-const TONE_STYLES: Record<ToastTone, string> = {
-  ok: "border-emerald-500/40 bg-surface text-ink shadow-xl",
-  warn: "border-amber-500/40 bg-surface text-ink shadow-xl",
-  err: "border-red-500/40 bg-surface text-ink shadow-xl",
-  info: "border-accent/40 bg-surface text-ink shadow-xl",
-};
+const isCancelled = (e: unknown) => /cancel/i.test(errText(e));
 
 export default function App() {
   const [stats, setStats] = useState<EngineStats>(IDLE_STATS);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   setStreamerMode(settings.streamerMode);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
-  const [clips, setClips] = useState<ClipMetadata[]>([]);
-  const [loadingClips, setLoadingClips] = useState(true);
+  // The live library (one per window): our saves and file actions and the
+  // folder watch arrive as deltas, so nothing here re-scans the folders.
+  const lib = useLibrary();
+  const clips = lib.clips;
+  const loadingClips = lib.status === "idle" || lib.status === "loading";
   const [busy, setBusy] = useState(false);
   // ------------------------------------------------- windows and tabs
   // Every app window runs this component: "main" (the primary, which owns
@@ -150,38 +167,163 @@ export default function App() {
   const primary = !lastshot.isTauri() || myLabel() === MAIN;
   const layout = useShellLayout();
   const me = myWindow(layout);
-  const myTabs: TabId[] = me?.tabs ?? (primary ? TAB_IDS : []);
+  const myTabs: TabId[] = me?.tabs ?? [];
   const myTabsRef = useRef(myTabs);
   myTabsRef.current = myTabs;
-  const [tab, setTab] = useState<TabId>("home");
+  const [tab, setTab] = useState<TabId>(() => me?.active ?? "t1");
   // The layout says which tab is showing (it changes from other windows too).
   useEffect(() => {
     if (me) setTab(me.active);
   }, [me?.active, me?.tabs.join()]); // eslint-disable-line react-hooks/exhaustive-deps
-  /** Shows `t`: here when this window holds it, else in the window that does. */
-  const goTab = useCallback((t: TabId, payload?: unknown) => {
+  // Tabs stay loaded once opened (switching never reloads them or stops
+  // their work); unloading one (its menu, or after a while unused when the
+  // setting is on) frees its memory, and it loads again when shown.
+  const [loaded, setLoaded] = useState<Set<TabId>>(() => new Set());
+  /** Tabs unloaded to free memory (shown dimmed until they load again). */
+  const [dropped, setDropped] = useState<Set<TabId>>(() => new Set());
+  const lastSeen = useRef(new Map<TabId, number>());
+  useEffect(() => {
+    lastSeen.current.set(tab, Date.now());
+    setLoaded((l) => (l.has(tab) ? l : new Set(l).add(tab)));
+    setDropped((d) => {
+      if (!d.has(tab)) return d;
+      const n = new Set(d);
+      n.delete(tab);
+      return n;
+    });
+  }, [tab]);
+  // Tabs that left this window are not loaded here any more.
+  useEffect(() => {
+    setLoaded((l) => {
+      const keep = [...l].filter((t) => myTabs.includes(t));
+      return keep.length === l.size ? l : new Set(keep);
+    });
+  }, [myTabs.join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  const jobs = useJobs();
+  const busyHere = useMemo(() => busyTabs(), [jobs]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** A viewer tab in full screen: the title bar steps aside. */
+  const [fullTab, setFullTab] = useState<TabId | null>(null);
+  /** Tabs opened behind the current one, in a row: the next goes after the last (Chrome). */
+  const openerChain = useRef<{ opener: TabId; last: TabId } | null>(null);
+  /** Shows tab `t`: here when this window holds it, else in the window that does. */
+  const goTab = useCallback((t: TabId) => {
     if (myTabsRef.current.includes(t)) {
       setTab(t);
       void shell.setActive(t).catch(() => undefined);
-      return true;
+      return;
     }
-    void shell.openTab(t, payload).catch((e) => console.warn("[shell] open tab", e));
-    return false;
+    void shell.show(t).catch((e) => console.warn("[shell] show tab", e));
   }, []);
+  /**
+   * Opens a page (APP-MODEL 2.3): in a new tab next to this one, or in the
+   * tab that already has it (Settings, the Editor, a file). `here`: this tab
+   * goes there (its back button comes back).
+   */
+  const goPage = useCallback((address: string, at: Where = "tab"): Promise<TabId | undefined> => {
+    if (!lastshot.isTauri()) return Promise.resolve(undefined);
+    return shell.open(address, { at, from: tabRef.current }).catch((e) => {
+      console.warn("[shell] open", address, e);
+      return undefined;
+    });
+  }, []);
+  /** A page of this kind: the one in this window (the first), else one opens. */
+  const goKind = useCallback(
+    (kind: PageKind, address: string) => {
+      const l = layoutRef.current;
+      const mine = myTabsRef.current.find((t) => tabKind(t, l) === kind);
+      if (mine) return goTab(mine);
+      const any = kind === "home" || kind === "explorer" ? undefined : Object.keys(l.tabs).find((t) => tabKind(t, l) === kind);
+      if (any) return goTab(any);
+      void goPage(address);
+    },
+    [goTab, goPage],
+  );
+  const goHome = useCallback(() => goKind("home", HOME), [goKind]);
+  /**
+   * Where a page picked in this tab goes: Home, a folder or a viewer turn
+   * into it, like a browser tab; the pages that exist once (Editor, Studio,
+   * Audio, Settings) stay, and it opens next to them.
+   */
+  const hereOrTab = (): Where => (["home", "explorer", "viewer"].includes(tabKind(tabRef.current, layoutRef.current)) ? "here" : "tab");
+  /**
+   * Opens a clip or picture in a viewer tab of this window: the tab already
+   * showing it, else the viewer tab that is open here (like a photo viewer
+   * that follows your clicks), else a new one next to the current tab.
+   * `newTab`: always a new tab (Ctrl+click, middle-click, "Open in new tab").
+   */
+  const openViewer = useCallback(
+    async (path: string, opts?: { newTab?: boolean; newWindow?: boolean; background?: boolean; here?: boolean }) => {
+      if (!lastshot.isTauri()) return;
+      const l = layoutRef.current;
+      const here = myWindow(l)?.tabs ?? [];
+      const from = tabRef.current;
+      try {
+        if (opts?.newWindow) {
+          await shell.open(path, { at: "window", from });
+          return;
+        }
+        if (opts?.here) {
+          await shell.open(path, { at: "here", from });
+          return;
+        }
+        const reuse = !opts?.newTab ? here.find((t) => tabKind(t, l) === "viewer" && !(l.pinned ?? []).includes(t)) : undefined;
+        if (reuse) {
+          await shell.open(path, { at: "here", from: reuse });
+          return;
+        }
+        // Chrome's opener rule: several tabs opened from one tab in a row go
+        // after each other (not all at +1, in reverse).
+        const chain = openerChain.current;
+        const after = chain && chain.opener === from && here.includes(chain.last) ? chain.last : from;
+        const back = !!opts?.background;
+        const id = await shell.open(path, { at: back ? "background" : "tab", from, after });
+        openerChain.current = back ? { opener: from, last: id } : null;
+      } catch (e) {
+        console.warn("[viewer] open", e);
+      }
+    },
+    [],
+  );
   const [overlay, setOverlay] = useState<"keys" | "commands" | null>(null);
-  // Pop-out frames: the panel and how many frames are open.
+  /** The address bar: the command list opened on this text (the tab's location). */
+  const [overlayText, setOverlayText] = useState<string | null>(null);
+  /** The title bar's "?" menu. */
+  const [helpAt, setHelpAt] = useState<{ x: number; y: number } | null>(null);
+  /** The toolbar's ⋯ menu, and the empty tab strip's right-click menu. */
+  const [moreAt, setMoreAt] = useState<{ x: number; y: number } | null>(null);
+  const [stripMenuAt, setStripMenuAt] = useState<{ x: number; y: number } | null>(null);
+  /** The address bar's text field (Ctrl+L, Alt+D focus it). */
+  const addressRef = useRef<HTMLInputElement | null>(null);
+  /** Bumped to open the tab search (its key, the ⋯ menu). */
+  const [tabSearchAsk, setTabSearchAsk] = useState(0);
+  // Pinned pictures: the panel and how many frames are open.
   const [framesOpen, setFramesOpen] = useState(false);
+  const framesSeen = useRef(false);
   const [frameCount, setFrameCount] = useState(0);
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  useEffect(() => {
+    if (openerChain.current && openerChain.current.opener !== tab) openerChain.current = null;
+  }, [tab]);
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
   // Files handed to the Editor (drag & drop on its tab, "Open in Editor",
   // snips and frames): an app-wide queue that the editor on screen takes
   // once, in whichever window holds the Editor tab. Showing it focuses that
   // tab in its window (or opens it in the main window).
-  const showEditor = useCallback(() => void goTab("editor"), [goTab]);
+  const showEditor = useCallback(() => goKind("editor", "lastshot://editor"), [goKind]);
+  const pushToastRef = useRef<((tone: ToastTone, title: string, body?: string, action?: Toast["action"], more?: Toast["more"], file?: string) => void) | null>(null);
+  const shareClipRef = useRef<((clip: ClipMetadata) => Promise<void>) | null>(null);
   const sendToEditor = useCallback(
-    (paths: string[], opts?: { mode?: "open" | "add"; flushMs?: number }) => {
+    (paths: string[], opts?: { mode?: "open" | "add" | "bin"; flushMs?: number }) => {
       postToEditor(paths, opts);
+      // The media bin: the clip waits there; you stay where you are.
+      if (opts?.mode === "bin") {
+        // Off: the user is asked (turning it on opens it behind this page).
+        void shell.moduleNeed("editor").catch(() => undefined);
+        pushToastRef.current?.("ok", paths.length > 1 ? `${paths.length} clips sent to the editor` : "Sent to the editor", "It waits in the editor's media bin (In project), ready to drag onto the timeline.", { label: "Open the editor", run: showEditor });
+        return;
+      }
       showEditor();
     },
     [showEditor],
@@ -190,47 +332,102 @@ export default function App() {
   // not every window at the same time).
   useEffect(() => {
     if (!primary) return;
-    if (hasEditorRequests()) showEditor();
+    const wants = (r: { mode?: string }) => r.mode !== "bin";
+    if (hasEditorRequests(wants)) showEditor();
     return onEditorRequest(() => {
-      if (hasEditorRequests()) showEditor();
+      if (hasEditorRequests(wants)) showEditor();
     });
   }, [showEditor, primary]);
-  /** Settings section to scroll to when the Settings tab opens. */
-  const [settingsFocus, setSettingsFocus] = useState<string | null>(null);
+  // "The Editor is off. Turn it on?": requests for a module that is not
+  // loaded wait in the backend; the main window asks once per module.
+  const [moduleAsk, setModuleAsk] = useState<ModuleAskReq[]>([]);
+  useEffect(() => {
+    if (!primary || !lastshot.isTauri()) return;
+    const take = () =>
+      void shell
+        .moduleAsks()
+        .then((a) => {
+          if (!a.length) return;
+          setModuleAsk((m) => [...m, ...a]);
+          // Nobody sees the card while the window is hidden, behind a game or minimised: say it
+          // natively too. The card is still there when the window comes up.
+          if (document.visibilityState !== "visible" || !document.hasFocus()) {
+            const name = moduleInfo(a[0].module)?.name ?? a[0].module;
+            void lastshot.notify("Lastshot", `Open Lastshot to turn on ${name}.`).catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    take();
+    let off = () => undefined as void;
+    void shell.onModuleAsk(take).then((f) => (off = f));
+    return () => off();
+  }, [primary]);
+  const answerModuleAsk = async (a: "once" | "always" | "cancel") => {
+    const m = moduleAsk[0]?.module;
+    if (!m) return;
+    const mine = moduleAsk.filter((r) => r.module === m);
+    setModuleAsk((x) => x.filter((r) => r.module !== m));
+    const what = mine.length === 1 ? "The request" : `${mine.length} requests`;
+    if (a === "cancel") {
+      if (m === "editor") takeEditorRequests((r) => r.mode !== "bin");
+      pushToastRef.current?.("info", `${what} for the ${moduleInfo(m)?.name ?? m} was not sent`, "Ask again whenever you like.");
+      return;
+    }
+    try {
+      await shell.moduleTurnOn(m, a === "always");
+    } catch (e) {
+      // A failed turn-on opens nothing and keeps the request, but the card does not come
+      // straight back with the same question: Try again brings it.
+      pushToastRef.current?.("err", "Could not turn it on", `${errSentence(e)} The request is kept.`, {
+        label: "Try again",
+        run: () => setModuleAsk((x) => (x.some((r) => r.module === m) ? x : [...mine, ...x])),
+      });
+      return;
+    }
+    if (a === "always") void patchSettings({ startModules: [...new Set([...(settingsRef.current.startModules ?? []), m])] });
+    for (const r of mine) await shell.open(r.address, { at: r.at, from: r.from, after: r.after }).catch((e) => console.warn("[modules] open", e));
+  };
   const [barState, setBarState] = useState<BarState | null>(null);
   // Recording clock: backend seconds at a moment, advanced locally.
   const recClock = useRef({ seconds: 0, at: Date.now() });
   const [, setRecTick] = useState(0);
   const [disks, setDisks] = useState<DiskInfo[]>([]);
   const [activeClip, setActiveClip] = useState<ClipMetadata | null>(null);
-  const [activeFlushMs, setActiveFlushMs] = useState<number | undefined>(undefined);
+  const [, setActiveFlushMs] = useState<number | undefined>(undefined);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  // The "Saving the recording" card can be closed too (the save carries on); it comes back for the next one.
+  const [finishHidden, setFinishHidden] = useState(false);
+  const finishing = barState?.finishing != null;
+  useEffect(() => {
+    if (!finishing) setFinishHidden(false);
+  }, [finishing]);
   const [sessionSaves, setSessionSaves] = useState(0);
   const [sessionBytes, setSessionBytes] = useState(0);
   // Restore the last gallery view (filter / sort / compact) from localStorage.
   const [initialGallery] = useState(loadGalleryState);
   const [query] = useState(initialGallery.query);
-  const [gameFilter, setGameFilter] = useState<string>(initialGallery.gameFilter);
+  const [gameFilter] = useState<string>(initialGallery.gameFilter);
   const [sortKey] = useState<SortKey>(initialGallery.sortKey);
-  const [audioOnly, setAudioOnly] = useState(initialGallery.audioOnly);
-  const [favOnly, setFavOnly] = useState(initialGallery.favOnly);
+  const [audioOnly] = useState(initialGallery.audioOnly);
+  const [favOnly] = useState(initialGallery.favOnly);
   /** "all", "save" (the save folder) or an extra library folder path. */
   const [folderFilter] = useState("all");
-  const [tagFilter, setTagFilter] = useState<string | null>(initialGallery.tagFilter);
-  const [compact, setCompact] = useState(initialGallery.compact);
+  const [tagFilter] = useState<string | null>(initialGallery.tagFilter);
+  const [compact] = useState(initialGallery.compact);
   // LOAD MORE pagination: only the first N filtered clips render; the button
   // reveals more. Resets to the first page whenever the filter set changes.
   const [, setVisibleCount] = useState(GALLERY_PAGE_SIZE);
   // Multi-select (batch management): pure reducer, paths keyed by clip path.
   const [selection, dispatchSelection] = useReducer(selectionReducer, EMPTY_SELECTION);
-  const [selectMode, setSelectMode] = useState(false);
-  const [confirmDeleteSelection, setConfirmDeleteSelection] = useState(false);
-  const [tagAction, setTagAction] = useState<"add" | "remove" | null>(null);
-  const [tagInput, setTagInput] = useState("");
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [, setSelectMode] = useState(false);
+  const [, setConfirmDeleteSelection] = useState(false);
+  const [, setTagAction] = useState<"add" | "remove" | null>(null);
+  const [, setTagInput] = useState("");
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [foreground, setForeground] = useState<ForegroundGame | null>(null);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
+  const activeProfileRef = useRef<string | null>(null);
+  activeProfileRef.current = activeProfileId;
   const [ecoState, setEcoState] = useState<{
     active: boolean;
     reason: "battery" | "ram" | "off";
@@ -240,29 +437,42 @@ export default function App() {
   const [powerNow, setPowerNow] = useState<PowerState | null>(null);
   // Clips being shrunk for sharing right now: path -> progress 0..1.
   const [shareProgress, setShareProgress] = useState<Map<string, number>>(() => new Map());
-  const [clipsAdvanced, toggleClipsAdvanced] = useAdvanced("clips");
-  const [onboarding, setOnboarding] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("lastshot.onboarding.seen") !== "1";
-    } catch {
-      return false;
-    }
-  });
+  // When each shrink started, for the time-left estimate.
+  const shareStart = useRef(new Map<string, number>());
+  /** The first run's module picker (also "Choose…" on Home). */
+  const [picking, setPicking] = useState(false);
 
   const native = lastshot.isTauri();
   const toastId = useRef(0);
   const mainRef = useRef<HTMLElement | null>(null);
+  const choiceOpen = useRef(false);
+  const statsRef = useRef(stats);
+  statsRef.current = stats;
+  // A small question with a few answers (see askChoice).
+  const [choiceAsk, setChoiceAsk] = useState<{ title: string; body: string; choices: ChoiceOption[]; resolve: (v: string | null) => void } | null>(null);
+  const askChoice = useCallback(
+    (title: string, body: string, choices: ChoiceOption[]) =>
+      new Promise<string | null>((resolve) => {
+        // One question at a time: a second one (a double click) is a cancel, so
+        // no promise is ever left hanging and nothing runs twice.
+        if (choiceOpen.current) return resolve(null);
+        choiceOpen.current = true;
+        setChoiceAsk({
+          title,
+          body,
+          choices,
+          resolve: (v) => {
+            choiceOpen.current = false;
+            resolve(v);
+          },
+        });
+      }),
+    [],
+  );
+  const barStateRef = useRef(barState);
+  barStateRef.current = barState;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  // Privacy-gate hysteresis lives in a pure, unit-tested state machine
-  // (src/lib/privacyGate.ts): the desired gate flips instantly, but the engine
-  // only learns about it after PRIVACY_HYSTERESIS_MS of stability.
-  const privacyHysteresis = useRef<PrivacyGateHysteresis | null>(null);
-  if (privacyHysteresis.current === null) {
-    privacyHysteresis.current = new PrivacyGateHysteresis(PRIVACY_HYSTERESIS_MS);
-  }
-  const activeProfileIdRef = useRef(activeProfileId);
-  activeProfileIdRef.current = activeProfileId;
 
   // Gallery scroll restore: capture where the user was when the trimmer opens
   // and put it back exactly when it closes — even after a trim/split refreshed
@@ -292,6 +502,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!mainRef.current) return;
     if (activeClip && !trimmerWasOpen.current) {
       trimmerWasOpen.current = true;
       galleryScroll.current = mainRef.current?.scrollTop ?? null;
@@ -308,36 +519,112 @@ export default function App() {
     }
   }, [activeClip]);
 
-  // The quick trimmer is now the Editor tab: a clip opened anywhere (card
-  // click, after saving, Open with Lastshot) opens there as its own edit.
+  // A clip opened anywhere (card click, after saving, Open with Lastshot)
+  // opens in the clip viewer, in the main window. The editor is one click
+  // from there ("Send to editor", "Open in editor").
   useEffect(() => {
     if (!activeClip) return;
-    sendToEditor([activeClip.path], { mode: "open", flushMs: activeFlushMs });
+    void openViewer(activeClip.path);
     setActiveClip(null);
-  }, [activeClip, activeFlushMs, sendToEditor]);
+  }, [activeClip, openViewer]);
 
-  const pushToast = useCallback((tone: ToastTone, title: string, body?: string, action?: Toast["action"]) => {
+  const pushToast = useCallback((tone: ToastTone, title: string, body?: string, action?: Toast["action"], more?: Toast["more"], file?: string) => {
     const id = ++toastId.current;
-    setToasts((t) => [...t, { id, tone, title, body, action }].slice(-4));
-    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), action ? 7000 : 4200);
+    // Every notice is kept in the bell's list (SHL5), in the app's own words, whether or not its toast is ever drawn.
+    const w = toastWords({ tone, title, body });
+    recordNotice({ tone: w.tone as ToastTone, title: w.title, body: w.body, details: w.details, file });
+    setToasts((t) => capToasts(mergeToast(t, { id, tone, title, body, action, more, file })));
   }, []);
-
-  // A tab opened from another window ("Open in Editor", a Settings link).
+  const closeToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
+  // Esc closes the newest toast on screen when no dialog or popup is open and no field has the key (SH-152).
+  const toastsRef = useRef<Toast[]>([]);
+  toastsRef.current = toasts;
   useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || layerCount() > 0) return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el && (el.isContentEditable || /^(input|textarea|select)$/i.test(el.tagName))) return;
+      const shown = visibleToasts(toastsRef.current).shown;
+      if (!shown.length) return;
+      e.preventDefault();
+      closeToast(shown[shown.length - 1].id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [closeToast]);
+  /**
+   * An error toast whose fix depends on where it happened (EC1): a save offers
+   * Free up space and Pick another drive; `retry` puts Try again on it.
+   */
+  const errToast = useCallback(
+    (title: string, e: unknown, opts: { context?: ErrContext; retry?: () => void } = {}) => {
+      const { action, more } = errorToast(e, opts);
+      pushToast("err", title, errText(e), action, more);
+    },
+    [pushToast],
+  );
+  pushToastRef.current = pushToast;
+  // A fix button that could not open its page (errorFixes.ts) says so here.
+  useEffect(() => {
+    const on = (ev: Event) => {
+      const d = (ev as CustomEvent<{ tone: ToastTone; title: string; body?: string }>).detail;
+      if (d?.title) pushToast(d.tone, d.title, d.body);
+    };
+    window.addEventListener(TOAST_EVENT, on);
+    return () => window.removeEventListener(TOAST_EVENT, on);
+  }, [pushToast]);
+
+  // Tray Quit while a recording or a long replay would be lost: the same
+  // question as Settings > Quit (the tray opened this window for it).
+  const askQuitRef = useRef<() => void>(() => undefined);
+  askQuitRef.current = async () => {
+    const st = statsRef.current;
+    const others = await lastshot.quitReasons();
+    const q = quitQuestion(barStateRef.current?.recording ? barStateRef.current.recording.seconds : null, st.state === "buffering" ? st.buffered_seconds : 0, others);
+    if (!q) return void lastshot.quit();
+    void askChoice("Quit Lastshot?", q.body, [
+      ...(q.canSave ? [{ label: "Save replay, then quit", value: "save", tone: "primary" as const }] : []),
+      { label: "Quit", value: "quit", tone: q.canSave ? undefined : ("danger" as const) },
+      { label: "Cancel", value: "cancel" },
+    ]).then(async (v) => {
+      if (v === "quit") return void lastshot.quit();
+      if (v === "save") {
+        try {
+          await lastshot.saveInstantReplay(undefined, "ui");
+          void lastshot.quit();
+        } catch (e) {
+          errToast("Could not save the replay, so Lastshot did not quit", e, { context: "save" });
+        }
+      }
+    });
+  };
+  // A page that would not open (from a frame, the tray, an overlay) says why.
+  useEffect(() => {
+    const fail = (address: string, reason: string) => pushToastRef.current?.("err", `Could not open ${shownPath(pageTitle(address))}`, reason);
+    setOpenFailHandler(fail);
     let off: (() => void) | undefined;
     let alive = true;
-    void shell
-      .onOpen(({ tab: t, payload }) => {
-        setTab(t);
-        const p = (payload ?? {}) as { section?: string };
-        if (t === "settings" && p.section) setSettingsFocus(p.section);
-      })
-      .then((u) => (alive ? (off = u) : u()));
+    void onOpenFailed(fail).then((u) => (alive ? (off = u) : u()));
+    return () => {
+      alive = false;
+      off?.();
+      setOpenFailHandler(null);
+    };
+  }, []);
+  useEffect(() => {
+    if (!primary) return; // only the main window asks "Quit Lastshot?"
+    let off: (() => void) | undefined;
+    let alive = true;
+    void lastshot.onQuitAsk(() => {
+      void lastshot.takeQuitAsk(); // heard: a page started later must not ask again
+      askQuitRef.current();
+    }).then((u) => (alive ? (off = u) : u()));
+    void lastshot.takeQuitAsk().then((yes) => yes && askQuitRef.current(), () => undefined);
     return () => {
       alive = false;
       off?.();
     };
-  }, []);
+  }, [primary]);
 
   // Settings changed in any window reach every window.
   useEffect(() => {
@@ -368,24 +655,20 @@ export default function App() {
   // Window title: what this window shows (taskbar, Alt+Tab).
   useEffect(() => {
     if (primary || !me) return;
-    const title = `Lastshot – ${me.tabs.map((t) => TAB_NAMES[t]).join(", ")}`;
+    const title = `Lastshot – ${me.tabs.map((t) => tabTitle(t, layout)).join(", ")}`;
     document.title = title;
     const w = window.__TAURI__?.window?.getCurrentWindow() as unknown as { setTitle?: (t: string) => Promise<void> } | undefined;
     void w?.setTitle?.(title)?.catch(() => undefined);
-  }, [primary, me?.tabs.join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [primary, me?.tabs.map((t) => tabAddress(t, layout)).join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const refreshClips = useCallback(async () => {
-    try {
-      // Metadata only: the native probe cache makes this O(files) of stats;
-      // thumbnails are decoded lazily per visible card (see GalleryGrid).
-      const list = await lastshot.getClips(false);
-      setClips(list);
-    } catch (e) {
-      pushToast("err", "Could not read clips folder", String(e));
-    } finally {
-      setLoadingClips(false);
-    }
-  }, [pushToast]);
+  // The whole list again, from the backend's memory (no folder scan); only
+  // for a `reset` and the first open. `rescan` reads the folders.
+  const refreshClips = useCallback((rescan = false) => library.reload(rescan), []);
+  // A failed read is said once (not on every retry or focus).
+  const libError = lib.error;
+  useEffect(() => {
+    if (libError) pushToast("err", "Could not read the save folder", libError);
+  }, [libError, pushToast]);
 
   // ------------------------------------------------------------- bootstrap
   useEffect(() => {
@@ -404,6 +687,26 @@ export default function App() {
         if (cancelled) return;
         loaded = s;
         setSettings(s);
+        // The first run: nothing picked yet.
+        if (primary && s.modules == null) {
+          setPicking(true);
+          // The picker decides the start state: the hub's widgets, pins and
+          // places from an older version start over too (the shell's tabs
+          // already did). Preferences and work (projects, snip style) stay.
+          try {
+            for (const k of Object.keys(localStorage)) if (k.startsWith("lastshot.hub.")) localStorage.removeItem(k);
+          } catch {
+            /* storage blocked */
+          }
+        }
+        // This start was a Start fresh or a restore: say how it went.
+        if (primary)
+          void lastshot.freshResult().then((r) => {
+            if (!r) return;
+            const text = r.slice(r.indexOf(":") + 1);
+            const cut = text.indexOf(". ");
+            pushToast(r.startsWith("ok:") ? "ok" : "err", cut > 0 ? text.slice(0, cut + 1) : text, cut > 0 ? text.slice(cut + 2) : undefined);
+          }, () => undefined);
         setStats(st);
         setMonitors(mons);
       } catch {
@@ -414,17 +717,46 @@ export default function App() {
       try {
         const days = loaded?.autoCleanupDays ?? 0;
         if (days > 0 && primary) {
-          const deleted = await lastshot.cleanupOldClips(days);
-          if (deleted > 0) {
+          const r = await lastshot.cleanupOldClips(days).catch((e) => {
+            pushToast("err", "Could not clean up old clips", errText(e));
+            return { moved: 0, noBin: 0, failed: 0 };
+          });
+          const plural = (n: number) => `${n} clip${n === 1 ? "" : "s"}`;
+          const kept = r.noBin > 0 ? ` ${plural(r.noBin)} on a network or removable drive ${r.noBin === 1 ? "was" : "were"} kept: no Recycle Bin there.` : "";
+          if (r.failed > 0) {
+            pushToast("err", `${plural(r.failed)} could not be moved to the Recycle Bin`, `Older than ${days} days.${kept}`);
+          } else if (r.moved > 0) {
             pushToast(
               "warn",
-              `Auto-cleanup removed ${deleted} clip${deleted === 1 ? "" : "s"}`,
-              `Older than ${days} days — folder is tidy.`,
+              `${plural(r.moved)} moved to the Recycle Bin`,
+              `Older than ${days} days (Settings › Clips & storage). Starred clips always stay.${kept}`,
+              { label: "Open the Recycle Bin", run: () => void lastshot.openRecycleBin().catch(() => undefined) },
             );
+          } else if (r.noBin > 0) {
+            pushToast("warn", `${plural(r.noBin)} older than ${days} days kept`, `They are on a network or removable drive: no Recycle Bin there, and Lastshot never deletes for good.`);
+          }
+          if (r.moved > 0 && r.failed > 0) pushToast("warn", `${plural(r.moved)} moved to the Recycle Bin`, undefined, { label: "Open the Recycle Bin", run: () => void lastshot.openRecycleBin().catch(() => undefined) });
+        }
+        // Storage limit: the oldest unstarred clips go to the Recycle Bin.
+        const maxGb = loaded?.cleanupMaxGb ?? 0;
+        if (maxGb > 0 && primary) {
+          const moved = await lastshot.cleanupOverQuota(maxGb);
+          if (moved > 0) {
+            pushToast("warn", `${moved} old clip${moved === 1 ? "" : "s"} moved to the Recycle Bin`, `Your clips are kept under ${maxGb} GB (Settings › Clips & storage). Starred clips always stay.`, { label: "Open the Recycle Bin", run: () => void lastshot.openRecycleBin().catch(() => undefined) });
           }
         }
       } catch {
         /* cleanup is best-effort */
+      }
+      // A nearly full drive, said once at launch (before a recording fails on it).
+      if (primary && loaded) {
+        try {
+          const dirs = [loaded.outputDir, loaded.recordingDir].filter(Boolean) as string[];
+          const low = lowSpace(await lastshot.getDiskInfo(dirs), loaded.bitrateKbps, loaded.diskReserveMb ?? 0);
+          if (low.length) pushToast("warn", "Little space left for clips", `${low.map(lowSpaceText).join(" ")} Free some space or pick another folder in Settings › Clips & storage.`);
+        } catch {
+          /* best-effort */
+        }
       }
       await refreshClips();
 
@@ -442,7 +774,8 @@ export default function App() {
             pushToast(
               "info",
               `Lastshot v${newer} is out`,
-              "Settings → Updates → Check for updates opens the download page.",
+              "Nothing is installed by itself: the download page has the installer.",
+              { label: "Open download page", run: () => void lastshot.openReleasesPage() },
             );
           }
         } catch {
@@ -485,21 +818,34 @@ export default function App() {
     attach(
       Promise.resolve(
         lastshot.onClipSaved((payload: ClipSavedPayload) => {
-          setClips((prev) => [payload.clip, ...prev.filter((c) => c.path !== payload.clip.path)]);
+          // The list itself gets it from the live library's delta.
           setSessionSaves((n) => n + 1);
           setSessionBytes((b) => b + payload.clip.size_bytes);
           // Sound, toast and trimmer once, in the main window.
           if (!primary) return;
           if (settingsRef.current.playSaveSound) playSaveSound();
+          // The clip's own sound check names what is missing ("No mic", "PC sound gap").
+          const soundBadge = payload.clip.sound_badge;
           pushToast(
-            "ok",
-            payload.triggeredBy === "recording"
-              ? "Recording saved"
-              : `Clip saved in ${payload.flushMs.toFixed(1)} ms`,
-            `${payload.clip.file_name} · ${formatDuration(payload.clip.duration_seconds)} · ${formatBytes(
-              payload.clip.size_bytes,
-            )}`,
-            { label: "Open in editor", run: () => sendToEditor([payload.clip.path], { mode: "open", flushMs: payload.flushMs }) },
+            payload.warning ? "warn" : "ok",
+            payload.warning
+              ? `${payload.triggeredBy === "recording" ? "Recording" : "Clip"} saved: ${soundBadge ? soundBadge.toLowerCase() : "check it"}`
+              : payload.triggeredBy === "recording"
+                ? "Recording saved"
+                : payload.length
+                  ? `Saved ${payload.length}`
+                  : `Clip saved in ${payload.flushMs.toFixed(1)} ms`,
+            // A black or silent clip says so first (the clip checks itself).
+            `${payload.warning ? `${payload.warning} ` : ""}${payload.clip.file_name} · ${formatDuration(
+              payload.clip.duration_seconds,
+            )} · ${formatBytes(payload.clip.size_bytes)}`,
+            // Copy first: pasting it somewhere is what people do next.
+            { label: "Copy", run: () => void shareClipRef.current?.(payload.clip) },
+            [
+              { label: "Open", run: () => void openViewer(payload.clip.path) },
+              { label: "Show in folder", run: () => void revealPath(payload.clip.path) },
+            ],
+            payload.clip.path,
           );
           // The Rust side decides: hotkey saves while a game has focus do NOT
           // raise the deck (that would steal focus and minimise the game), so
@@ -513,7 +859,25 @@ export default function App() {
       ),
     );
     attach(
-      Promise.resolve(lastshot.onError((msg) => primary && pushToast("err", "Engine error", String(msg)))),
+      Promise.resolve(lastshot.onError((msg) => primary && pushToast("err", "Lastshot hit a problem", String(msg)))),
+    );
+    // The Audio guard changed something by itself: say what, with Undo (never silent).
+    attach(
+      lastshot.onAudioAuto<AutoChange>((c) => {
+        if (!primary || !c?.text) return;
+        pushToast(
+          "info",
+          "Lastshot changed your sound",
+          c.text,
+          c.undo
+            ? {
+                label: "Undo",
+                run: () =>
+                  void audioGuard.undo(c.id).catch((e: unknown) => pushToast("err", "Could not undo it", errSentence(e))),
+              }
+            : undefined,
+        );
+      }),
     );
     // A recording stopped by itself, an encoder fell back, a cut-off recording was repaired…
     // The same message twice within 10 s shows once.
@@ -535,14 +899,17 @@ export default function App() {
     attach(Promise.resolve(lastshot.onRecording(applyBar)));
     // Videos dropped on the window, or opened with "Open with Lastshot".
     const openFile = async (path: string) => {
-      // Pictures (a snip sent to the editor) open as an editor project.
-      if (/\.(png|jpe?g|webp|gif|bmp)$/i.test(path)) return sendToEditor([path], { mode: "open" });
+      // Saved editor projects open in the editor.
+      if (/\.lsproj$/i.test(path)) return sendToEditor([path], { mode: "open" });
+      // Videos, songs and pictures open straight in the viewer (no probe
+      // first: it shows in a moment).
+      if (VIEWABLE.test(path)) return void openViewer(path);
       try {
         const clip = await lastshot.openVideoFile(path);
         setActiveClip(clip);
         setActiveFlushMs(undefined);
       } catch (e) {
-        pushToast("err", "Could not open the video", String(e));
+        pushToast("err", "Could not open the video", errText(e));
       }
     };
     // Files opened with Lastshot: the main window's trimmer.
@@ -551,19 +918,19 @@ export default function App() {
       Promise.resolve(
         lastshot.onFilesDropped((paths) => {
           if (!primary) return;
-          if (tabRef.current === "editor") {
+          if (tabKind(tabRef.current, layoutRef.current) === "editor") {
             if (paths.length) sendToEditor(paths);
             return;
           }
           // Pictures dropped anywhere else pop out as frames.
           const pics = paths.filter((p) => PICTURE_FILE.test(p));
           if (pics.length) {
-            void popOutMany(pics, popOutPicturePath, askManyFrames, (m) => pushToast("err", "Could not pop out the picture", m));
+            void popOutMany(pics, popOutPicturePath, askManyFrames, (m) => pushToast("err", "Could not pin the picture", m));
             return;
           }
-          const video = paths.find((p) => /\.(mp4|mov|m4v)$/i.test(p));
-          if (video) void openFile(video);
-          else if (paths.length) pushToast("warn", "Not a video or picture", "Lastshot opens MP4, MOV and M4V videos, and pops out PNG, JPG, GIF, WebP and BMP pictures.");
+          const media = paths.filter((p) => VIEWABLE.test(p) || /\.lsproj$/i.test(p));
+          if (media.length) media.slice(0, 8).forEach((p, i) => (i === 0 ? void openFile(p) : void openViewer(p, { newTab: true })));
+          else if (paths.length) pushToast("info", "Not a video, song or picture", "Lastshot opens MP4, MOV, MKV and WebM videos, MP3, M4A, WAV, FLAC and OGG sound, and pops out PNG, JPG, GIF, WebP and BMP pictures.");
         }),
       ),
     );
@@ -577,13 +944,13 @@ export default function App() {
       lastshot.onSnipDone((d) => {
         if (!primary) return;
         if (d.title) {
-          pushToast("ok", d.title, d.body ?? (d.copied ? "Paste it with Ctrl+V." : ""));
+          pushToast("ok", d.title, d.body ?? (d.copied ? "Paste it with Ctrl+V." : ""), undefined, undefined, d.path || undefined);
         } else if (d.copied && d.path) {
-          pushToast("ok", "Screenshot copied", `Paste it with Ctrl+V. Also saved as ${d.path.split("\\").pop()}.`);
+          pushToast("ok", "Screenshot copied", `Paste it with Ctrl+V. Also saved as ${d.path.split("\\").pop()}.`, undefined, undefined, d.path);
         } else if (d.copied) {
           pushToast("ok", "Screenshot copied", "Paste it with Ctrl+V.");
         } else if (d.path) {
-          pushToast("ok", "Screenshot saved", shownPath(d.path));
+          pushToast("ok", "Screenshot saved", shownPath(d.path), undefined, undefined, d.path);
         }
       }),
     );
@@ -606,62 +973,86 @@ export default function App() {
       try {
         const clip = await lastshot.saveInstantReplay(maxSeconds, "ui");
         if (!native) return; // the sim already emitted clip-saved
-        setClips((prev) => [clip, ...prev.filter((c) => c.path !== clip.path)]);
         if (settingsRef.current.openTrimmerAfterSave) setActiveClip(clip);
       } catch (e) {
-        pushToast("err", "Save failed", String(e));
+        // A second press while the first save ran: that save has the moment.
+        if (errText(e).startsWith("Saved (same moment)")) pushToast("ok", "Saved", errText(e));
+        else errToast("Could not save the replay", e, { context: "save", retry: () => void handleSaveRef.current(maxSeconds) });
       } finally {
         setBusy(false);
       }
     },
-    [native, pushToast],
+    [native, pushToast, errToast],
   );
+  const handleSaveRef = useRef(handleSave);
+  handleSaveRef.current = handleSave;
 
   const handleToggle = useCallback(async () => {
     setBusy(true);
+    const armed = stats.state === "buffering" || stats.state === "flushing" || stats.state === "recovering";
     try {
-      const armed = stats.state === "buffering" || stats.state === "flushing";
       const next = armed
         ? await lastshot.stopBuffer()
         : await lastshot.startBuffer(settings.bufferSeconds, settings.targetFps);
       setStats(next);
-      pushToast(armed ? "warn" : "ok", armed ? "Instant replay off" : "Instant replay on", 
+      pushToast(armed ? "info" : "ok", armed ? "Instant replay off" : "Instant replay on", 
         armed ? "Nothing is being kept now." : `Press ${settings.hotkeySave} to save the last ${settings.bufferSeconds} s.`);
     } catch (e) {
-      pushToast("err", "Engine failed to start", String(e));
+      errToast(armed ? "Could not turn off Instant replay" : "Could not turn on Instant replay", e);
     } finally {
       setBusy(false);
     }
-  }, [stats.state, settings.bufferSeconds, settings.targetFps, pushToast]);
+  }, [stats.state, settings.bufferSeconds, settings.targetFps, pushToast, errToast]);
 
-  const startRecording = useCallback(async () => {
-    try {
-      await lastshot.startRecording();
-      const b = await lastshot.getBarState();
-      setBarState(b);
-      recClock.current = { seconds: b.recording?.seconds ?? 0, at: Date.now() };
-    } catch (e) {
-      if (!isCancelled(e)) pushToast("err", "Could not start recording", String(e));
+  /**
+   * Keeps what the user added (first run, Home): replay runs now and at every
+   * start, or stops; an added tool with a page gets a pinned tab (a restart
+   * opens the same way).
+   */
+  const applyModules = async (picked: ModuleId[]) => {
+    setPicking(false);
+    const before = addedModules(settingsRef.current);
+    const replay = picked.includes("replay");
+    await patchSettings({ modules: picked, autostartBuffer: replay });
+    const armedNow = stats.state === "buffering" || stats.state === "flushing";
+    if (replay !== armedNow && (replay || before.includes("replay"))) await handleToggle();
+    if (!lastshot.isTauri()) return;
+    const l = layoutRef.current;
+    for (const id of picked) {
+      const addr = moduleInfo(id)?.address;
+      // A page already in a tab (or added before) gets no second tab.
+      if (!addr || Object.keys(l.tabs).some((t) => tabKind(t, l) === pageOf(addr).kind)) continue;
+      const tid = await shell.open(addr, { at: "background", from: tabRef.current }).catch(() => null);
+      // Not pinned: a pinned tab shows only its icon, and the first thing the user sees must be names (like a browser's tabs).
+      void tid;
     }
-  }, [pushToast]);
+  };
+  /** One module added from Home: kept, and its page opens (replay starts). */
+  const addModule = (id: ModuleId) => {
+    const now = addedModules(settingsRef.current);
+    if (now.includes(id)) return;
+    void applyModules([...now, id]).then(() => {
+      const addr = moduleInfo(id)?.address;
+      if (addr) void goPage(addr);
+    });
+  };
 
   const cancelCountdown = useCallback(async () => {
     try {
       await lastshot.cancelRecordCountdown();
       setBarState(await lastshot.getBarState());
     } catch (e) {
-      pushToast("err", "Could not cancel the countdown", String(e));
+      pushToast("err", "Could not cancel the countdown", errText(e));
     }
   }, [pushToast]);
 
   const stopRecording = useCallback(async () => {
     setBusy(true);
     try {
-      const clip = await lastshot.stopRecording();
-      setClips((prev) => [clip, ...prev.filter((c) => c.path !== clip.path)]);
+      await lastshot.stopRecording();
       setBarState(await lastshot.getBarState());
     } catch (e) {
-      pushToast("err", "Could not save the recording", String(e));
+      errToast("Could not stop the recording", e, { context: "save" });
     } finally {
       setBusy(false);
     }
@@ -676,7 +1067,7 @@ export default function App() {
         setBarState(b);
         recClock.current = { seconds: b.recording?.seconds ?? 0, at: Date.now() };
       } catch (e) {
-        if (!isCancelled(e)) pushToast("err", "Could not start recording", String(e));
+        if (!isCancelled(e)) errToast("Could not start recording", e, { context: "save" });
       }
     },
     [pushToast],
@@ -686,7 +1077,7 @@ export default function App() {
     try {
       await lastshot.startSnip("rec");
     } catch (e) {
-      pushToast("err", "Could not open the snip bar", String(e));
+      pushToast("err", "Could not open the capture hub", errText(e));
     }
   }, [pushToast]);
 
@@ -696,7 +1087,7 @@ export default function App() {
       setBarState(await lastshot.getBarState());
       pushToast("ok", "Moment marked", `${n} so far. Marks show on the editor timeline.`);
     } catch (e) {
-      pushToast("err", "Could not mark", String(e));
+      pushToast("err", "Could not mark", errText(e));
     }
   }, [pushToast]);
 
@@ -706,7 +1097,7 @@ export default function App() {
       setBarState(await lastshot.getBarState());
       pushToast("ok", "Recording deleted");
     } catch (e) {
-      pushToast("err", "Could not delete the recording", String(e));
+      pushToast("err", "Could not delete the recording", errText(e));
     }
   }, [pushToast]);
 
@@ -718,18 +1109,14 @@ export default function App() {
         setBarState(b);
         recClock.current = { seconds: b.recording?.seconds ?? 0, at: Date.now() };
       } catch (e) {
-        pushToast("err", paused ? "Could not pause" : "Could not resume", String(e));
+        pushToast("err", paused ? "Could not pause" : "Could not resume", errText(e));
       }
     },
     [pushToast],
   );
 
-  const openSettingsAt = useCallback(
-    (section: string) => {
-      if (goTab("settings", { section })) setSettingsFocus(section);
-    },
-    [goTab],
-  );
+  /** Settings at a section (`lastshot://settings/<section>`): the tab that has Settings goes there. */
+  const openSettingsAt = useCallback((section: string) => void goPage(`lastshot://settings/${section}`), [goPage]);
 
   // Tick the recording timer on Home.
   const recordingNow = !!barState?.recording && !barState.recording.paused;
@@ -741,19 +1128,23 @@ export default function App() {
   const recordingSeconds = barState?.recording
     ? recClock.current.seconds + (recordingNow ? (Date.now() - recClock.current.at) / 1000 : 0)
     : 0;
-
-  // Scroll to the section Home linked to.
+  // The recording's size grows without a state change: ask again every 2 s
+  // while recording and the window is visible (Home showed a stale "0 B").
+  const recordingAny = !!barState?.recording;
   useEffect(() => {
-    if (tab !== "settings" || !settingsFocus) return;
-    const t = window.setTimeout(() => {
-      const el = document.getElementById(`settings-${settingsFocus}`);
-      el?.scrollIntoView({ behavior: "smooth", block: "start" });
-      el?.classList.add("ring-2", "ring-accent/60");
-      window.setTimeout(() => el?.classList.remove("ring-2", "ring-accent/60"), 1600);
-      setSettingsFocus(null);
-    }, 60);
-    return () => window.clearTimeout(t);
-  }, [tab, settingsFocus]);
+    if (!recordingAny || !native) return;
+    const t = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void lastshot
+        .getBarState()
+        .then((b) => {
+          setBarState(b);
+          recClock.current = { seconds: b.recording?.seconds ?? 0, at: Date.now() };
+        })
+        .catch(() => undefined);
+    }, 2000);
+    return () => window.clearInterval(t);
+  }, [recordingAny, native]);
 
   // Drive space for the save folder and extra folders.
   const diskKey = [settings.outputDir, ...(settings.libraryFolders ?? [])].join("|");
@@ -769,20 +1160,8 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [refreshDisks, clips.length]);
 
-  // Keep Clips current while it is on screen (files added or removed outside
-  // Lastshot, e.g. in an extra folder), and when the window comes back.
-  useEffect(() => {
-    if (tab !== "clips") return;
-    const t = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refreshClips();
-    }, 20_000);
-    const onFocus = () => void refreshClips();
-    window.addEventListener("focus", onFocus);
-    return () => {
-      window.clearInterval(t);
-      window.removeEventListener("focus", onFocus);
-    };
-  }, [tab, refreshClips]);
+  // No poll and no refresh on focus: the live library sends every change
+  // (the 20 s poll that ran only on the Clips tab is in archive/REMOVED.md).
 
 
   const saveDisk = useMemo(() => {
@@ -819,7 +1198,11 @@ export default function App() {
   }, [handleSave, handleToggle, settings.hotkeySave, settings.hotkeyToggle]);
 
   const patchSettings = useCallback(
-    async (patch: Partial<AppSettings>) => {
+    async (patch: Partial<AppSettings>): Promise<boolean> => {
+      const restarts = patchRestartsEngine(patch as Record<string, unknown>, settingsRef.current as unknown as Record<string, unknown>);
+      const wasRunning = statsRef.current.state === "buffering";
+      // A restart keeps the replay's history (the part before it is saved as
+      // its own clip), so nothing is asked first.
       try {
         // `update_settings` already applies the live buffer change to the
         // running engine, so a second `setBufferSeconds` round-trip here was
@@ -831,8 +1214,11 @@ export default function App() {
         if (patch.bufferSeconds || patch.targetFps || patch.bitrateKbps || patch.codec) {
           setActiveProfileId(null);
         }
+        if (restarts && wasRunning) pushToast("info", "Instant replay restarted", "It kept what it had.");
+        return true;
       } catch (e) {
-        pushToast("err", "Could not persist settings", String(e));
+        pushToast("err", "Could not save the settings", errText(e));
+        return false;
       }
     },
     [pushToast],
@@ -861,8 +1247,8 @@ export default function App() {
           "ok",
           profile ? `${profile.name} profile active` : "Profile applied",
           needsRestart
-            ? `Buffer ${next.bufferSeconds}s live — restart the engine for bitrate/codec/fps changes.`
-            : `Buffer ${next.bufferSeconds}s · ${next.targetFps} fps · ${(
+            ? `Length ${next.bufferSeconds} s is live. Now restart instant replay for quality changes.`
+            : `Length ${next.bufferSeconds} s · ${next.targetFps} fps · ${(
                 next.bitrateKbps / 1000
               ).toFixed(0)} Mb/s · live now`,
         );
@@ -872,11 +1258,11 @@ export default function App() {
         if (source === "auto" && profile && exe) {
           void lastshot.notify(
             `${profile.name} profile active`,
-            `${exe} — buffer ${next.bufferSeconds}s`,
+            `${exe} · replay length ${next.bufferSeconds} s`,
           );
         }
       } catch (e) {
-        pushToast("err", "Could not apply profile", String(e));
+        pushToast("err", "Could not apply profile", errText(e));
       }
     },
     [busy, foreground, pushToast],
@@ -887,10 +1273,10 @@ export default function App() {
       try {
         const next = await lastshot.saveProfile(profile);
         setSettings(next);
-        pushToast("ok", "Profile saved", `${profile.name || profile.id} · ${profile.bufferSeconds}s buffer`);
+        pushToast("ok", "Profile saved", `${profile.name || profile.id} · ${profile.bufferSeconds} s replay`);
         return true;
       } catch (e) {
-        pushToast("err", "Could not save profile", String(e));
+        pushToast("err", "Could not save profile", errText(e));
         return false;
       }
     },
@@ -899,13 +1285,32 @@ export default function App() {
 
   const deleteProfile = useCallback(
     async (profileId: string) => {
+      const name = settingsRef.current.profiles?.find((p) => p.id === profileId)?.name ?? "this profile";
+      if (!(await confirmAsk({ title: `Delete the profile "${name}"?`, body: "Your clips and other settings stay.", confirmLabel: "Delete profile", danger: true }))) return;
+      const gone = settingsRef.current.profiles?.find((p) => p.id === profileId);
+      const mapBefore = settingsRef.current.profileMap;
+      const wasActive = activeProfileRef.current === profileId;
       try {
         const next = await lastshot.deleteProfile(profileId);
         setSettings(next);
         setActiveProfileId((cur) => (cur === profileId ? null : cur));
-        pushToast("warn", "Profile deleted", profileId);
+        // Undo: the profile (and the games that pointed at it) come back.
+        pushToast("warn", `Profile "${name}" deleted`, "Your clips and other settings stay.", gone ? {
+          label: "Undo",
+          run: () => void (async () => {
+            try {
+              let back = await lastshot.saveProfile(gone);
+              if (mapBefore?.length) back = await lastshot.setProfileMap(mapBefore);
+              setSettings(back);
+              // It was the active one: it is again (the bar shows it).
+              if (wasActive) setActiveProfileId((cur) => cur ?? profileId);
+            } catch (e) {
+              pushToast("err", "Could not bring the profile back", errText(e));
+            }
+          })(),
+        } : undefined);
       } catch (e) {
-        pushToast("err", "Could not delete profile", String(e));
+        pushToast("err", "Could not delete profile", errText(e));
       }
     },
     [pushToast],
@@ -917,7 +1322,7 @@ export default function App() {
         const next = await lastshot.setProfileMap(map);
         setSettings(next);
       } catch (e) {
-        pushToast("err", "Could not save game mapping", String(e));
+        pushToast("err", "Could not save which profile this game uses", errText(e));
       }
     },
     [pushToast],
@@ -932,217 +1337,54 @@ export default function App() {
     }
   }, []);
 
-  // Foreground polling is opt-in: it only runs when a feature that actually
-  // needs it is on (auto-switch, privacy gate, auto-save on exit) or while
-  // Settings (where game profiles live) is open. With the defaults, gaming sessions do zero focus
-  // queries in the background.
-  // Other windows poll only to show the focused game in their Settings tab;
-  // the actions below run in the main window alone.
-  const needsForegroundPoll =
-    (primary && (settings.autoSwitchProfiles || settings.privacyPauseWhenUnfocused || settings.autosaveOnGameExit)) ||
-    tab === "settings";
-  const applyProfileRef = useRef(applyProfile);
-  applyProfileRef.current = applyProfile;
+  // Auto profiles, auto-save on game exit, privacy pause and ECO run in the
+  // engine (background.rs), with or without a window. The window only shows
+  // what they decided, and polls the app in front while Settings is open
+  // (the game profiles live there).
   useEffect(() => {
-    if (!needsForegroundPoll) {
-      setForeground(null);
-      return;
-    }
-    let cancelled = false;
-    let lastFocusedExe: string | null = null;
-    let focusedSince = Date.now();
-    let lastSwitchExe: string | null = null;
-    let lastApplyAt = 0;
-    let lastAutosaveAt = 0;
-
-    const tick = async () => {
-      if (cancelled) return;
-      let game: ForegroundGame | null = null;
-      try {
-        game = await lastshot.getForegroundGame();
-      } catch {
-        return;
-      }
-      if (cancelled) return;
-      // Keep the previous reference when the focus is unchanged so the 2 s
-      // poll never forces a deck re-render.
-      setForeground((prev) => {
-        if (!game && !prev) return prev;
-        if (game && prev && game.exe === prev.exe && game.title === prev.title) return prev;
-        return game;
-      });
-      if (!primary) return;
-      const exe = game?.exe ?? "";
-
-      // Auto-save when the focused app leaves (game exit). Independent of
-      // profile auto-switching. Needs 10 s of focus (no desktop flicks) and a
-      // 60 s cooldown (no clip spam). The clip is tagged with the game that
-      // just left, which is why the flush carries `lastFocusedExe`.
-      if (
-        lastFocusedExe &&
-        exe !== lastFocusedExe &&
-        settingsRef.current.autosaveOnGameExit
-      ) {
-        const now = Date.now();
-        if (now - focusedSince > 10_000 && now - lastAutosaveAt > 60_000) {
-          lastAutosaveAt = now;
-          try {
-            await lastshot.saveInstantReplay(30, "autosave", lastFocusedExe);
-            pushToast(
-              "ok",
-              "Auto-saved on game exit",
-              `${lastFocusedExe} — last 30 s saved`,
-            );
-          } catch {
-            /* buffer not armed — nothing to auto-save */
-          }
-        }
-      }
-      // Only reset focusedSince when the focused app actually changes — if we
-      // reset on every tick, `now - focusedSince` is always ≤ 2 s and the
-      // 10-second stability guard for auto-save on game exit never fires.
-      if (exe !== lastFocusedExe) {
-        lastFocusedExe = exe;
-        focusedSince = Date.now();
-      }
-
-      // Privacy mode: gate the engine only when the foreground is *positively*
-      // our own deck or the desktop, so the ring is cleared and capture pauses
-      // — clips can never contain desktop content. If the foreground query
-      // fails (elevated/anti-cheat games deny the query from a non-admin
-      // Lastshot), we keep recording: breaking Alt+C mid-match is worse than
-      // an ambiguous frame. Mirrors privacy_should_gate() on the Rust side.
-      // Runs AFTER the auto-save check so the last 30 s of a closed game are
-      // still flushed before the gate drops the history.
-      if (settingsRef.current.privacyPauseWhenUnfocused) {
-        // The desired state flips instantly, but the engine only sees it after
-        // PRIVACY_HYSTERESIS_MS of stability — a quick alt-tab or a transient
-        // detection blip never wipes the ring or spams toasts.
-        const desired = shouldGateForForeground(exe);
-        const gate = privacyHysteresis.current!.tick(true, desired);
-        if (gate !== null) {
-          try {
-            await lastshot.setPrivacyGate(gate);
-            privacyHysteresis.current!.commit(gate);
-            pushToast(
-              "info",
-              gate ? "Privacy mode paused" : "Privacy mode off",
-              gate
-                ? "No game is focused — nothing is being recorded right now."
-                : "Gameplay capture resumed.",
-            );
-          } catch {
-            // Invoke failed — keep the previous gate; the next tick retries.
-          }
-        }
-      } else {
-        // Privacy off: un-gate immediately (the machine returns `false` once
-        // if a gate was ever armed, then settles to `null`).
-        const gate = privacyHysteresis.current!.tick(false, false);
-        if (gate !== null) {
-          await lastshot.setPrivacyGate(false);
-        }
-      }
-
-      if (!settingsRef.current.autoSwitchProfiles || !exe) return;
-      if (exe === lastSwitchExe) return; // focus unchanged since last poll
-      lastSwitchExe = exe;
-      const now = Date.now();
-      if (now - lastApplyAt < 4000) return; // anti-flap cooldown
-      const { profiles, profileMap } = settingsRef.current;
-      const entry = profileMap.find((m) => m.exeName.toLowerCase() === exe);
-      const target = entry ? profiles.find((p) => p.id === entry.profileId) : null;
-      if (target) {
-        if (target.id === activeProfileIdRef.current) return;
-        lastApplyAt = now;
-        await applyProfileRef.current(target.id, "auto", exe);
-      } else if (activeProfileIdRef.current && activeProfileIdRef.current !== "default") {
-        // Unmapped game / desktop → back to the Default profile.
-        const def = profiles.find((p) => p.id === "default");
-        if (def) {
-          lastApplyAt = now;
-          await applyProfileRef.current(def.id, "auto", exe);
-        }
-      }
+    if (!native) return;
+    let off: (() => void) | undefined;
+    let alive = true;
+    const apply = (b: { activeProfileId: string | null; eco: { active: boolean; reason: "battery" | "ram" | "off" } | null }) => {
+      if (b.activeProfileId) setActiveProfileId(b.activeProfileId);
+      setEcoState((prev) => (prev && b.eco && prev.active === b.eco.active && prev.reason === b.eco.reason ? prev : b.eco));
     };
-    void tick();
-    const iv = window.setInterval(tick, 5000);
+    void lastshot.backgroundStatus().then((b) => alive && apply(b)).catch(() => undefined);
+    void lastshot.onBackground(apply).then((u) => (alive ? (off = u) : u()));
     return () => {
-      cancelled = true;
-      window.clearInterval(iv);
+      alive = false;
+      off?.();
     };
-  }, [needsForegroundPoll, pushToast, primary]);
-
-  // Adaptive capture (ECO): polled only while ECO is enabled. When it is off
-  // there is no background battery/RAM polling at all, which keeps the deck
-  // completely quiet during a match.
-  const ecoHysteresis = useRef<EcoHysteresis | null>(null);
-  if (ecoHysteresis.current === null) {
-    ecoHysteresis.current = new EcoHysteresis(ECO_HYSTERESIS_MS);
-  }
-  const ecoAppliedBuffer = useRef<number | null>(null);
+  }, [native]);
+  const settingsOpen = tabKind(tab, layout) === "settings";
   useEffect(() => {
-    // The main window drives ECO; others never touch the buffer.
-    if (!settings.adaptiveEco || !primary) {
-      if (ecoAppliedBuffer.current !== null) {
-        ecoAppliedBuffer.current = null;
-        void lastshot.setBufferSeconds(settingsRef.current.bufferSeconds);
-      }
-      setEcoState(null);
+    if (!settingsOpen) {
+      setForeground(null);
       setPowerNow(null);
       return;
     }
     let cancelled = false;
     const tick = async () => {
-      if (cancelled) return;
-      let power: PowerState;
       try {
-        power = await lastshot.getPowerState();
+        const game = await lastshot.getForegroundGame();
+        if (!cancelled) setForeground((prev) => (game && prev && game.exe === prev.exe && game.title === prev.title ? prev : game));
       } catch {
-        return; // telemetry unavailable — try again next poll
+        /* ignore */
       }
-      if (cancelled) return;
-      // Live telemetry for the Settings row (object identity preserved when the
-      // snapshot is unchanged so the panel skips re-renders on every poll).
-      setPowerNow((prev) =>
-        prev &&
-        prev.onBattery === power.onBattery &&
-        prev.batteryPercent === power.batteryPercent &&
-        prev.availableRamBytes === power.availableRamBytes &&
-        prev.totalRamBytes === power.totalRamBytes
-          ? prev
-          : power,
-      );
-      const s = settingsRef.current;
-      const decision = decideEco(power, s);
-      // Keep the object identity when nothing changed so the deck skips re-renders.
-      setEcoState((prev) =>
-        prev && prev.active === decision.active && prev.reason === decision.reason
-          ? prev
-          : { active: decision.active, reason: decision.reason },
-      );
-      const flip = ecoHysteresis.current!.tick(decision.active);
-      const target = decision.active ? decision.ecoBufferSeconds : s.bufferSeconds;
-      if (ecoAppliedBuffer.current === target) {
-        if (flip !== null) ecoHysteresis.current!.commit(flip);
-        return;
-      }
-      // Either the state just flipped, or the live buffer drifted from the ECO
-      // target (e.g. the user changed it in Settings while ECO was active) —
-      // re-assert so the chip never lies about what the engine is doing.
       try {
-        await lastshot.setBufferSeconds(target);
-        ecoAppliedBuffer.current = target;
-        if (flip !== null) ecoHysteresis.current!.commit(flip);
-        pushToast(
-          "info",
-          decision.active ? "ECO mode active" : "ECO mode off",
-          decision.active
-            ? `${decision.reason === "battery" ? "Battery low" : "Low RAM"} — buffer ${decision.ecoBufferSeconds}s live. The ${decision.ecoFps} FPS cap applies after the next engine restart.`
-            : `Full ${s.bufferSeconds}s buffer restored.`,
-        );
+        const power = await lastshot.getPowerState();
+        if (!cancelled)
+          setPowerNow((prev) =>
+            prev &&
+            prev.onBattery === power.onBattery &&
+            prev.batteryPercent === power.batteryPercent &&
+            prev.availableRamBytes === power.availableRamBytes &&
+            prev.totalRamBytes === power.totalRamBytes
+              ? prev
+              : power,
+          );
       } catch {
-        // invoke failed — the next poll retries
+        /* telemetry unavailable */
       }
     };
     void tick();
@@ -1151,7 +1393,8 @@ export default function App() {
       cancelled = true;
       window.clearInterval(iv);
     };
-  }, [settings.adaptiveEco, pushToast, primary]);
+  }, [settingsOpen]);
+
 
   const checkForUpdates = useCallback(async () => {
     if (!native) {
@@ -1191,17 +1434,17 @@ export default function App() {
 
   const chooseOutputFolder = useCallback(async () => {
     if (!native) {
-      pushToast("info", "Browser preview", "Use the native app to change the output folder.");
+      pushToast("info", "Browser preview", "Use the native app to change the save folder.");
       return;
     }
     try {
       const dir = await open({ directory: true, multiple: false, title: "Choose where Lastshot saves clips" });
       if (typeof dir === "string" && dir.length > 0) {
         await patchSettings({ outputDir: dir });
-        pushToast("ok", "Output folder changed", shownPath(dir));
+        pushToast("ok", "Save folder changed", shownPath(dir));
       }
     } catch (e) {
-      pushToast("err", "Could not change folder", String(e));
+      pushToast("err", "Could not change folder", errText(e));
     }
   }, [native, patchSettings, pushToast]);
 
@@ -1215,7 +1458,7 @@ export default function App() {
         const dir = await open({ directory: true, multiple: false, title });
         return typeof dir === "string" && dir ? dir : null;
       } catch (e) {
-        pushToast("err", "Could not pick a folder", String(e));
+        pushToast("err", "Could not pick a folder", errText(e));
         return null;
       }
     },
@@ -1240,13 +1483,13 @@ export default function App() {
         return;
       }
       if (current.some((f) => f.toLowerCase() === dir.toLowerCase())) {
-        pushToast("info", "Already added", dir);
+        pushToast("info", "Already added", shownPath(dir));
         return;
       }
       await patchSettings({ libraryFolders: [...current, dir] });
-      pushToast("ok", "Folder added", `${dir}\nIts clips now show up in Clips.`);
+      pushToast("ok", "Folder added", `${shownPath(dir)}\nIts clips now show up in Clips.`);
     } catch (e) {
-      pushToast("err", "Could not add the folder", String(e));
+      pushToast("err", "Could not add the folder", errText(e));
     }
   }, [native, patchSettings, pushToast]);
 
@@ -1281,17 +1524,31 @@ export default function App() {
     void refreshClips();
   }, [folderKey, refreshClips]);
 
+  const restarting = useRef(false);
   const restartEngine = useCallback(async () => {
-    setBusy(true);
+    // A second click while this runs (or while its question is open) does nothing.
+    if (restarting.current) return;
+    restarting.current = true;
     try {
-      await lastshot.stopBuffer();
-      const next = await lastshot.startBuffer(settings.bufferSeconds, settings.targetFps);
-      setStats(next);
-      pushToast("ok", "Engine restarted", `${next.encoder.friendly_name}`);
-    } catch (e) {
-      pushToast("err", "Restart failed", String(e));
+      setBusy(true);
+      try {
+        // The replay keeps what it holds: a save right after also saves the
+        // part from before the restart as its own clip.
+        const next = await lastshot.restartBuffer(settings.bufferSeconds, settings.targetFps);
+        setStats(next);
+        pushToast("ok", "Instant replay restarted", `${next.encoder.friendly_name}. The replay kept what it had.`);
+      } catch (e) {
+        // A screen recording runs: the restart waits for it (never cut off).
+        if (errText(e).startsWith("Applies when the recording stops")) {
+          pushToast("info", "Applies after the recording", errText(e));
+          return;
+        }
+        pushToast("err", "Could not restart instant replay", errText(e));
+      } finally {
+        setBusy(false);
+      }
     } finally {
-      setBusy(false);
+      restarting.current = false;
     }
   }, [settings.bufferSeconds, settings.targetFps, pushToast]);
 
@@ -1304,17 +1561,26 @@ export default function App() {
     setTagAction(null);
   }, []);
 
+  // The newest list for callbacks that must keep their identity.
+  const clipsRef = useRef(clips);
+  clipsRef.current = clips;
   const copyClip = useCallback(
     async (clip: ClipMetadata) => {
       try {
         await lastshot.copyClip(clip.path);
+        // Over the share limit (Discord free: 10 MB) the paste would be refused
+        // there: one quiet line, and the smaller copy one click away.
+        const over = native ? overLimitNote(clip.size_bytes, settingsRef.current.shareSizeMb) : null;
         pushToast(
           "ok",
           native ? "Video copied to clipboard" : "Path copied",
-          native ? "Paste it straight into Discord or Explorer." : clip.path,
+          native ? (over ? `${over} · paste it into Explorer, or make it fit.` : "Paste it straight into Discord or Explorer.") : clip.path,
+          over ? { label: "Make it fit", run: () => void shareClipRef.current?.(clip) } : undefined,
+          undefined,
+          native ? clip.path : undefined,
         );
       } catch (e) {
-        pushToast("err", "Clipboard failed", String(e));
+        pushToast("err", "Could not copy the video", errText(e));
       }
     },
     [native, pushToast],
@@ -1334,6 +1600,7 @@ export default function App() {
         await copyClip(clip);
         return;
       }
+      shareStart.current.set(clip.path, Date.now());
       setShareProgress((m) => new Map(m).set(clip.path, 0));
       pushToast(
         "info",
@@ -1341,19 +1608,37 @@ export default function App() {
         "Keep playing or browsing; it lands on the clipboard when done.",
       );
       try {
-        const r = await lastshot.shrinkClip(clip.path, {
-          start: whole ? undefined : range?.start,
-          end: whole ? undefined : range?.end,
-          copy: true,
-          keep: false,
+        await runJob({ label: `Shrinking to ${limitMb} MB`, detail: clip.file_name, tab: tabRef.current, cancel: () => lastshot.cancelShrink(clip.path) }, async (j) => {
+          const off = await lastshot.onShrinkProgress((e) => (e.path === clip.path ? shrinkEvent(j, e) : undefined));
+          try {
+            const r = await lastshot.shrinkClip(clip.path, {
+              start: whole ? undefined : range?.start,
+              end: whole ? undefined : range?.end,
+              copy: true,
+              keep: false,
+            });
+            if (r.copy_warning) {
+              // The file is made; only the clipboard failed. Show where it is.
+              setJobResult(j.id, `Made · ${formatBytes(r.size_bytes)} · not copied`);
+              pushToast("err", "Made the file, but it is not on the clipboard", r.copy_warning, { label: "Show", run: () => void lastshot.revealClip(r.path).catch(() => undefined) }, undefined, r.path);
+            } else {
+              setJobResult(j.id, `Copied · ${formatBytes(r.size_bytes)}`);
+              pushToast(
+                "ok",
+                "Ready to paste",
+                `${formatBytes(r.size_bytes)} · ${r.engine ? `${r.height}p${r.fps}` : "not re-encoded"} · press Ctrl+V in Discord.${r.note ? ` ${r.note}` : ""}`,
+                undefined,
+                undefined,
+                r.path,
+              );
+            }
+          } finally {
+            if (typeof off === "function") off();
+          }
         });
-        pushToast(
-          "ok",
-          "Ready to paste",
-          `${formatBytes(r.size_bytes)} · ${r.height}p${r.fps} · press Ctrl+V in Discord.`,
-        );
       } catch (e) {
-        pushToast("err", "Could not shrink the clip", String(e));
+        if (e instanceof JobCancelled) pushToast("info", "Shrink cancelled");
+        else pushToast("err", "Could not shrink the clip", errText(e));
       } finally {
         setShareProgress((m) => {
           const n = new Map(m);
@@ -1364,6 +1649,7 @@ export default function App() {
     },
     [copyClip, pushToast],
   );
+  shareClipRef.current = (c) => shareClip(c);
 
   /**
    * Re-encodes an edit (kept parts of one clip, or several clips joined, with
@@ -1378,6 +1664,7 @@ export default function App() {
       key: string,
     ) => {
       const limitMb = settingsRef.current.shareSizeMb;
+      shareStart.current.set(key, Date.now());
       setShareProgress((m) => new Map(m).set(key, 0));
       pushToast(
         "info",
@@ -1387,29 +1674,48 @@ export default function App() {
           : "Keep playing or browsing; the new clip shows up in Clips when done.",
       );
       try {
-        const r = await lastshot.exportClip({
-          segments,
-          crop,
-          mode,
-          copy: mode === "share",
-          progressKey: key,
-        });
-        if (mode === "share") {
+        const r = await runJob(
+          { label: mode === "share" ? `Shrinking to ${limitMb} MB` : "Saving the edit", detail: segments[0]?.path.split(/[\\/]/).pop(), tab: tabRef.current, cancel: () => lastshot.cancelShrink(key) },
+          async (j) => {
+            const off = await lastshot.onShrinkProgress((e) => (e.path === key ? shrinkEvent(j, e) : undefined));
+            try {
+              return await lastshot.exportClip({
+                segments,
+                crop,
+                mode,
+                copy: mode === "share",
+                progressKey: key,
+              });
+            } finally {
+              if (typeof off === "function") off();
+            }
+          },
+        );
+        if (mode === "share" && r.copy_warning) {
+          pushToast("err", "Made the file, but it is not on the clipboard", r.copy_warning, { label: "Show", run: () => void lastshot.revealClip(r.path).catch(() => undefined) }, undefined, r.path);
+        } else if (mode === "share") {
           pushToast(
             "ok",
             "Ready to paste",
-            `${formatBytes(r.size_bytes)} · ${r.height}p${r.fps} · press Ctrl+V in Discord.`,
+            `${formatBytes(r.size_bytes)} · ${r.height}p${r.fps} · press Ctrl+V in Discord.${r.note ? ` ${r.note}` : ""}`,
+            undefined,
+            undefined,
+            r.path,
           );
         } else {
           pushToast(
             "ok",
             "Saved as a new clip",
             `${r.file_name} · ${formatDuration(r.duration_seconds)} · ${r.width}×${r.height}`,
+            undefined,
+            undefined,
+            r.path,
           );
           await refreshClips();
         }
       } catch (e) {
-        pushToast("err", mode === "share" ? "Could not shrink the clip" : "Could not save the edit", String(e));
+        if (e instanceof JobCancelled) pushToast("info", "Cancelled");
+        else pushToast("err", mode === "share" ? "Could not shrink the clip" : "Could not save the edit", errText(e));
       } finally {
         setShareProgress((m) => {
           const n = new Map(m);
@@ -1422,7 +1728,7 @@ export default function App() {
   );
 
   const takeScreenshot = useCallback(() => {
-    void lastshot.startSnip().catch((e) => pushToast("err", "Screenshot failed", String(e)));
+    void lastshot.startSnip().catch((e) => pushToast("err", "Could not take the screenshot", errText(e)));
   }, [pushToast]);
 
 
@@ -1435,19 +1741,17 @@ export default function App() {
     async (clip: ClipMetadata) => {
       const next = !clip.favorite;
       // Optimistic update: the gallery feels instant, the sidecar persists.
-      setClips((prev) =>
-        prev.map((c) => (c.path === clip.path ? { ...c, favorite: next } : c)),
-      );
+      library.patch([clip.path], (c) => ({ ...c, favorite: next }));
       setActiveClip((c) => (c && c.path === clip.path ? { ...c, favorite: next } : c));
       try {
         await lastshot.setClipFavorite(clip.path, next);
         pushToast(
           "ok",
-          next ? "Added to favourites" : "Removed from favourites",
+          next ? "Added to Starred" : "Removed from Starred",
           clip.title,
         );
       } catch (e) {
-        pushToast("err", "Could not update favourite", String(e));
+        pushToast("err", "Could not star the clip", errText(e));
       }
     },
     [pushToast],
@@ -1460,33 +1764,15 @@ export default function App() {
     async (clip: ClipMetadata) => {
       try {
         await lastshot.openClip(clip.path);
-        if (!native) pushToast("info", "No external player in browser preview", clip.path);
+        if (!native) pushToast("info", "No external player in browser preview", shownPath(clip.path));
       } catch (e) {
-        pushToast("err", "Could not open clip", String(e));
+        pushToast("err", "Could not open clip", errText(e));
       }
     },
     [native, pushToast],
   );
 
 
-
-  const clearLibrary = useCallback(async () => {
-    setConfirmClear(false);
-    setBusy(true);
-    try {
-      const deleted = await lastshot.deleteAllClips();
-      await refreshClips();
-      if (activeClip) setActiveClip(null);
-      pushToast(
-        "warn",
-        deleted > 0 ? `Deleted ${deleted} clip${deleted === 1 ? "" : "s"}` : "Library is already empty",
-      );
-    } catch (e) {
-      pushToast("err", "Could not clear library", String(e));
-    } finally {
-      setBusy(false);
-    }
-  }, [activeClip, pushToast, refreshClips]);
 
   // ---------------------------------------------------------------- derived
   const armed = stats.state === "buffering" || stats.state === "flushing";
@@ -1546,39 +1832,58 @@ export default function App() {
   // ------------------------------------------------- file-manager library
   // The explorer does folders, search and sorting itself; the star / tag /
   // game / sound filters still apply.
-  const explorerClips = useMemo(() => {
-    const activeGame = gameFilter === "all" || clips.some((c) => c.game === gameFilter) ? gameFilter : "all";
-    const activeTag = tagFilter && clips.some((c) => c.tags.includes(tagFilter)) ? tagFilter : null;
-    return clips.filter(
-      (c) =>
-        (!audioOnly || c.has_audio) &&
-        (activeGame === "all" || c.game === activeGame) &&
-        (!favOnly || c.favorite) &&
-        (!activeTag || c.tags.includes(activeTag)),
-    );
-  }, [clips, audioOnly, gameFilter, favOnly, tagFilter]);
-  const [explorerNav, setExplorerNav] = useState<{ loc: ExplorerLoc; n: number } | undefined>(undefined);
-  const [explorerLoc, setExplorerLoc] = useState<ExplorerLoc | null>(null);
-  const explorerSidebarValue = useMemo(() => {
-    const save = settings.outputDir;
-    if (!explorerLoc || explorerLoc.kind === "all") return "all";
-    if (explorerLoc.kind === "recent") return "";
-    if (pathSame(explorerLoc.path, save)) return "save";
-    if (pathInside(explorerLoc.path, save)) return `dir:${explorerLoc.path}`;
-    return (settings.libraryFolders ?? []).find((f) => pathSame(f, explorerLoc.path)) ?? "";
-  }, [explorerLoc, settings.outputDir, settings.libraryFolders]);
-  const navFromSidebar = useCallback(
-    (v: string) => {
-      const loc: ExplorerLoc =
-        v === "all"
-          ? { kind: "all" }
-          : v === "save"
-            ? { kind: "folder", path: settings.outputDir }
-            : { kind: "folder", path: v.startsWith("dir:") ? v.slice(4) : v };
-      setExplorerNav((n) => ({ loc, n: (n?.n ?? 0) + 1 }));
-    },
-    [settings.outputDir],
-  );
+  // Each Clips tab goes where its address says (back, forward, the address
+  // bar, a link) and reports where it went (a step in the tab's history).
+  const explorerReqs = useRef(new Map<TabId, { loc: ExplorerLoc; n: number; address: string; at: number; acked?: boolean }>());
+  const explorerSaid = useRef(new Map<TabId, string>());
+  // Addresses the explorer reported that the layout hasn't shown yet. The
+  // layout arrives a moment later, so an older one must not read as "go
+  // back there" (that made two places ping-pong and filled the history).
+  const explorerEcho = useRef(new Map<TabId, { a: string; t: number }[]>());
+  const explorerNavFor = (id: TabId) => {
+    const address = tabAddress(id, layout);
+    const r = explorerReqs.current.get(id);
+    // Its own steps still on their way (2 s at most, so Back is never lost).
+    const echo = (explorerEcho.current.get(id) ?? []).filter((e) => Date.now() - e.t < 2000);
+    const seen = echo.findIndex((e) => e.a.toLowerCase() === address.toLowerCase());
+    explorerEcho.current.set(id, seen >= 0 ? echo.slice(seen + 1) : echo);
+    if (seen >= 0 || echo.length) return r;
+    if (r?.address === address) return r;
+    if (explorerSaid.current.get(id)?.toLowerCase() === address.toLowerCase()) return r;
+    const place = explorerPlace(address);
+    if (!place) return r;
+    const next = { loc: place as ExplorerLoc, n: (r?.n ?? 0) + 1, address, at: Date.now() };
+    explorerReqs.current.set(id, next);
+    return next;
+  };
+  const explorerMoved = useRef((id: TabId, loc: ExplorerLoc, fresh: boolean) => void [id, loc, fresh]);
+  explorerMoved.current = (id, loc, fresh) => {
+    const address = explorerAddress(loc);
+    // While the explorer is still on its way to where its address sent it
+    // (a new tab reports its start place first), its reports don't count.
+    const r = explorerReqs.current.get(id);
+    if (r && !r.acked) {
+      if (address.toLowerCase() === r.address.toLowerCase()) r.acked = true;
+      else if (Date.now() - r.at < 3000) return;
+    }
+    explorerSaid.current.set(id, address);
+    const cur = tabAddress(id, layoutRef.current);
+    if (cur.toLowerCase() === address.toLowerCase()) return;
+    // Its start place (from a bare lastshot://clips, or when it starts over
+    // in the save folder) is no step of its own.
+    const replace = !explorerPlace(cur) || (fresh && !r);
+    explorerEcho.current.set(id, [...(explorerEcho.current.get(id) ?? []), { a: address, t: Date.now() }].slice(-20));
+    void shell.navigate(id, address, replace).catch(() => explorerEcho.current.delete(id));
+  };
+  const explorerCbs = useRef(new Map<TabId, (loc: ExplorerLoc, fresh: boolean) => void>());
+  const explorerOnLocation = (id: TabId) => {
+    let f = explorerCbs.current.get(id);
+    if (!f) {
+      f = (loc: ExplorerLoc, fresh: boolean) => explorerMoved.current(id, loc, fresh);
+      explorerCbs.current.set(id, f);
+    }
+    return f;
+  };
   const setExplorerSelection = useCallback((paths: string[], anchor: string | null) => {
     dispatchSelection({ type: "set", paths, anchor });
   }, []);
@@ -1590,7 +1895,7 @@ export default function App() {
       try {
         await lastshot.revealClip(path);
       } catch (e) {
-        pushToast("err", "Could not open Explorer", String(e));
+        pushToast("err", "Could not show the file in its folder", errText(e));
       }
     },
     [pushToast],
@@ -1600,9 +1905,10 @@ export default function App() {
       if (!paths.length) return;
       try {
         await lastshot.copyClips(paths);
-        pushToast("ok", paths.length === 1 ? "Video copied" : `${paths.length} videos copied`, "Paste straight into Discord or Explorer.");
+        const total = paths.reduce((n, p) => n + (clipsRef.current.find((c) => c.path === p)?.size_bytes ?? 0), 0);
+        pushToast("ok", paths.length === 1 ? "Video copied" : `${paths.length} videos copied`, paths.length > 1 && total > 0 ? `${totalSizeNote(paths.length, total)}. Paste straight into Discord or Explorer.` : "Paste straight into Discord or Explorer.", undefined, undefined, paths[0]);
       } catch (e) {
-        pushToast("err", "Clipboard failed", String(e));
+        pushToast("err", paths.length === 1 ? "Could not copy the video" : `Could not copy ${paths.length} videos`, errText(e));
       }
     },
     [pushToast],
@@ -1612,85 +1918,38 @@ export default function App() {
   // Set form for O(1) membership tests in the virtualised grid.
   const selectedSet = useMemo(() => new Set(selection.selected), [selection.selected]);
 
-  const selectAllVisible = useCallback(() => {
-    dispatchSelection({ type: "select-all", order: filteredPathsRef.current });
-  }, []);
-
-  const clearSelection = useCallback(() => {
-    dispatchSelection({ type: "clear" });
-    setConfirmDeleteSelection(false);
-    setTagAction(null);
-  }, []);
-
-  const deleteSelected = useCallback(async () => {
-    const paths = [...selection.selected];
-    setConfirmDeleteSelection(false);
-    if (paths.length === 0) return;
-    setBusy(true);
-    try {
-      const n = await lastshot.deleteClips(paths);
-      const gone = new Set(paths);
-      setClips((prev) => prev.filter((c) => !gone.has(c.path)));
-      if (activeClipRef.current && gone.has(activeClipRef.current.path)) {
-        setActiveClip(null);
-      }
-      dispatchSelection({ type: "clear" });
-      pushToast(
-        "warn",
-        `Deleted ${n} clip${n === 1 ? "" : "s"}`,
-        n === paths.length ? undefined : `Requested ${paths.length}, removed ${n}.`,
-      );
-    } catch (e) {
-      pushToast("err", "Delete failed", String(e));
-    } finally {
-      setBusy(false);
-    }
-  }, [selection.selected, pushToast]);
-
   const setSelectedFavorite = useCallback(
-    async (favorite: boolean) => {
-      const paths = [...selection.selected];
+    async (favorite: boolean, only?: string[]) => {
+      const paths = only ?? [...selection.selected];
       if (paths.length === 0) return;
       // Optimistic: the gallery updates instantly, the sidecar persists.
-      setClips((prev) =>
-        prev.map((c) => (paths.includes(c.path) ? { ...c, favorite } : c)),
-      );
+      library.patch(paths, (c) => ({ ...c, favorite }));
       setActiveClip((c) => (c && paths.includes(c.path) ? { ...c, favorite } : c));
       try {
         const n = await lastshot.setClipsFavorite(paths, favorite);
         pushToast(
           "ok",
-          favorite ? `Added ${n} to favourites` : `Removed ${n} from favourites`,
+          favorite ? `Added ${n} to Starred` : `Removed ${n} from Starred`,
         );
       } catch (e) {
-        pushToast("err", "Could not update favourites", String(e));
+        pushToast("err", "Could not star the clips", errText(e));
       }
     },
     [selection.selected, pushToast],
   );
 
   const applyTagToSelection = useCallback(
-    async (tag: string, add: boolean) => {
+    async (tag: string, add: boolean, only?: string[]) => {
       const clean = tag.trim().slice(0, 24);
       setTagAction(null);
       setTagInput("");
       if (!clean) return;
-      const paths = [...selection.selected];
+      const paths = only ?? [...selection.selected];
       if (paths.length === 0) return;
       if (add) {
-        setClips((prev) =>
-          prev.map((c) =>
-            paths.includes(c.path) && !c.tags.includes(clean)
-              ? { ...c, tags: [...c.tags, clean].slice(0, 12) } // backend caps at MAX_TAGS
-              : c,
-          ),
-        );
+        library.patch(paths, (c) => (c.tags.includes(clean) ? c : { ...c, tags: [...c.tags, clean].slice(0, 12) })); // backend caps at MAX_TAGS
       } else {
-        setClips((prev) =>
-          prev.map((c) =>
-            paths.includes(c.path) ? { ...c, tags: c.tags.filter((t) => t !== clean) } : c,
-          ),
-        );
+        library.patch(paths, (c) => ({ ...c, tags: c.tags.filter((t) => t !== clean) }));
       }
       try {
         const n = add
@@ -1701,33 +1960,17 @@ export default function App() {
           add ? `Tagged ${n} clip${n === 1 ? "" : "s"}` : `Removed #${clean} from ${n} clips`,
         );
       } catch (e) {
-        pushToast("err", "Could not update tags", String(e));
+        pushToast("err", "Could not update tags", errText(e));
       }
     },
     [selection.selected, pushToast],
   );
 
-  const copySelectedPaths = useCallback(async () => {
-    const paths = [...selection.selected];
-    if (paths.length === 0) return;
-    try {
-      await lastshot.copyClips(paths);
-      pushToast(
-        "ok",
-        native ? "Clips copied to clipboard" : "Paths copied",
-        native
-          ? "Paste them straight into Discord or Explorer."
-          : paths.join("\n"),
-      );
-    } catch (e) {
-      pushToast("err", "Clipboard failed", String(e));
-    }
-  }, [selection.selected, native, pushToast]);
-
   /** Joins the selected clips, oldest first, into one new clip. */
-  const joinSelected = useCallback(async () => {
+  const joinSelected = useCallback(async (only?: string[]) => {
+    const pick = only ?? selection.selected;
     const chosen = clips
-      .filter((c) => selection.selected.includes(c.path))
+      .filter((c) => pick.includes(c.path))
       .sort((a, b) => a.created_unix_ms - b.created_unix_ms);
     if (chosen.length < 2) return;
     await exportEdit(
@@ -1742,6 +1985,8 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // A dialog or popup that took this Esc must not also clear the selection behind it.
+      if (e.defaultPrevented || escOwner()) return;
       if (selectionCount(selection) > 0) dispatchSelection({ type: "clear" });
       setSelectMode(false);
       setConfirmDeleteSelection(false);
@@ -1751,41 +1996,45 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [selection]);
 
-  const hiddenFilterCount =
-    (gameFilter !== "all" ? 1 : 0) + (audioOnly ? 1 : 0) + (compact ? 1 : 0) + (selectMode ? 1 : 0);
-
   const totalBytes = useMemo(
     () => clips.reduce((acc, c) => acc + c.size_bytes, 0),
     [clips],
   );
 
-  const games = useMemo(
-    () => [...new Set(clips.map((c) => c.game).filter((g): g is string => !!g))].sort(),
-    [clips],
-  );
-
-  const allTags = useMemo(
-    () => [...new Set(clips.flatMap((c) => c.tags))].sort(),
-    [clips],
-  );
-
-  // Surface audio capture failures (device busy / exclusive mode) the moment
-  // they happen — the old behaviour hid them behind a stderr log line.
-  const lastAudioError = useRef<string | null>(null);
+  // Sound the clips lose, per source: which one, why, and when it is back.
+  // A source that drops and returns within 4 s (a device flap, a Bluetooth
+  // profile switch) gets no toast at all; a lasting one gets one, with the fix
+  // button for its kind (a blocked mic offers Windows' privacy page).
+  const shownAudio = useRef<string | null>(null);
+  const audioKey = stats.audio_sources ? problemKey(stats.audio_sources) : (stats.audio_error ?? "");
+  const wantsSound = settings.captureSystemAudio || settings.captureMicrophone;
   useEffect(() => {
-    const cur = stats.audio_error ?? null;
-    if (cur === lastAudioError.current) return;
-    lastAudioError.current = cur;
-    if (cur) {
-      pushToast(
-        "warn",
-        "Audio capture unavailable",
-        `${cur} — retrying automatically. Clips save with video only until it recovers.`,
-      );
-    } else if (settings.captureSystemAudio || settings.captureMicrophone) {
-      pushToast("ok", "Audio capture recovered", "System audio is being recorded again.");
-    }
-  }, [stats.audio_error, settings.captureSystemAudio, settings.captureMicrophone, pushToast]);
+    const cur = audioKey || null;
+    const t = window.setTimeout(() => {
+      const prev = shownAudio.current;
+      if (cur === prev) return;
+      shownAudio.current = cur;
+      const st = statsRef.current;
+      if (cur) {
+        const src = st.audio_sources;
+        const lost = src
+          ? [
+              src.pc.wanted && src.pc.state === "failed" ? `PC sound: ${src.pc.note ?? "not recorded"}` : null,
+              src.mic.wanted && src.mic.state === "failed" ? `Microphone: ${src.mic.note ?? "not recorded"}` : null,
+            ].filter((x): x is string => !!x)
+          : [];
+        const raw = st.audio_error ?? cur;
+        const { ex, action } = errorToast(raw, { context: /microphone/i.test(raw) ? "microphone" : undefined });
+        const title =
+          lost.length === 2 ? "Clips have no sound right now" : lost[0]?.startsWith("PC") ? "Clips have no PC sound right now" : lost.length ? "Clips have no mic right now" : "Sound is not being recorded";
+        pushToast("warn", title, `${lost.length ? lost.join(" ") : ex.text} Until then, clips are saved without that sound and say what they missed.`, action);
+      } else if (prev && wantsSound) {
+        const back = prev.includes("pc:") && prev.includes("mic:") ? "PC sound and mic are" : prev.startsWith("mic:") ? "Your mic is" : "PC sound is";
+        pushToast("ok", "Sound is back", `${st.audio_sources ? back : "Sound is"} recorded again.`);
+      }
+    }, 4000);
+    return () => window.clearTimeout(t);
+  }, [audioKey, wantsSound, pushToast]);
 
   // Persist the gallery view whenever any filter / sort / compact option
   // changes, so reopening the app lands exactly where the user left it.
@@ -1831,7 +2080,7 @@ export default function App() {
     return isIntegratedAdapter(active?.adapter);
   }, [monitors, settings.monitorIndex]);
 
-  // Pop-out frames: count, "show the panel" (tray, a frame's bar), and
+  // Pinned pictures: count, "show the panel" (tray, a frame's bar), and
   // pictures pasted with Ctrl+V.
   useEffect(() => {
     if (!native) return;
@@ -1840,7 +2089,7 @@ export default function App() {
     const keep = (p: Promise<() => void>) => void p.then((u) => (alive ? offs.push(u) : u()));
     void popFrames.list().then((l) => alive && setFrameCount(l.length));
     keep(popFrames.onChange((l) => setFrameCount(l.length)));
-    // "Show the Pop-outs panel" (tray, a frame's bar) opens it in the main window.
+    // "Show Pinned pictures" (tray, a frame's bar) opens it in the main window.
     if (primary) keep(popFrames.onPanel(() => setFramesOpen(true)));
     const paste = (e: ClipboardEvent) => {
       const t = e.target as HTMLElement | null;
@@ -1850,25 +2099,101 @@ export default function App() {
         ?.getAsFile();
       if (!file) return;
       e.preventDefault();
-      void popOutPicture(file, "Pasted picture").catch((err) => pushToast("err", "Could not pop out the picture", String(err)));
+      void popOutPicture(file, "Pasted picture").catch((err) => pushToast("err", "Could not pin the picture", errText(err)));
     };
     window.addEventListener("paste", paste);
     // Pictures dragged in from Explorer or a browser (the window takes
     // HTML drops, so files arrive as File objects).
     const over = (e: DragEvent) => {
-      if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+      if (e.dataTransfer?.types.includes("Files")) {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      }
+    };
+    /** Opens what a drop planned: tabs for media and folders (at `slot` on the tab bar), the Editor for projects. */
+    const openPlan = async (plan: DropPlan, onBar: { slot: number; ids: string[] } | null, sure = false, separate = false) => {
+      // Several files dropped together are ONE viewer tab with them as its playlist (Shift: a tab each).
+      const together = !separate && plan.media.length > 1;
+      const tabs = [...(together ? plan.media.slice(0, 1) : plan.media), ...plan.folders];
+      // Ask first above a handful (the shell's native question box is not used): a toast with the button.
+      if (tabs.length > MANY_TABS && !sure) {
+        pushToast("info", `Open ${tabs.length} tabs?`, "That many files were dropped. Each opens in its own tab.", { label: `Open all ${tabs.length}`, run: () => void openPlan(plan, onBar, true, separate) });
+        return;
+      }
+      if (plan.projects.length) sendToEditor(plan.projects, { mode: "open" });
+      let after: TabId | null = onBar && onBar.slot > 0 ? (onBar.ids[onBar.slot - 1] ?? null) : null;
+      let first = true;
+      for (const address of tabs) {
+        try {
+          let id: TabId | null = null;
+          if (onBar || together) {
+            id = await shell.open(address, { at: first ? "tab" : "background", from: tabRef.current, after });
+            if (onBar && first && !after) await shell.moveTab(id, myLabel(), 0);
+            after = id;
+          } else if (!first || plan.folders.includes(address)) {
+            await shell.open(address, { at: first ? "tab" : "background", from: tabRef.current, after });
+          } else {
+            await openViewer(address);
+          }
+          if (together && first && id) offerQueue(id, plan.media);
+        } catch (err) {
+          pushToast("err", `Could not open ${address.split("\\").pop()}`, errText(err), { label: "Try again", run: () => void openPlan({ ...plan, media: [address], folders: [], projects: [] }, onBar, true, true) });
+        }
+        first = false;
+      }
     };
     const drop = (e: DragEvent) => {
       if (e.defaultPrevented) return; // handled by the part under the mouse
-      const files = Array.from(e.dataTransfer?.files ?? []);
-      if (!files.length) return;
+      const dt = e.dataTransfer;
+      const fileList = Array.from(dt?.files ?? []);
+      const out = draggedOut();
+      if (!fileList.length && !out.length) return;
       e.preventDefault(); // never let the window open the file itself
-      const pics = files.filter((f) => isPictureType(f.type));
-      if (!pics.length) {
-        pushToast("warn", "Not a picture", "Drop PNG, JPG, GIF, WebP or BMP pictures to pop them out. Open videos from Clips or with Open with Lastshot.");
-        return;
-      }
-      void popOutMany(pics, (f) => popOutPicture(f), askManyFrames, (m) => pushToast("err", "Could not pop out the picture", m));
+      const target = e.target as HTMLElement | null;
+      const onBarEl = !!target?.closest?.('[data-testid="titlebar"]');
+      const tabEl = target?.closest?.('[role="tab"]') as HTMLElement | null;
+      const rects = tabRects();
+      const slot = dropSlot(e.clientX, rects.rects, rects.pinned);
+      const shiftKey = e.shiftKey;
+      const resolved = readDrop(dt); // reads the files now, while the drop is live
+      void (async () => {
+        const read = await resolved;
+        let items = read.items;
+        if (!items.length && out.length) {
+          // The drag came from our own Files or a clip card: the paths it carried.
+          items = await Promise.all(out.map(async (path) => ({ path, dir: await files.listDir(path).then(() => true, () => false) })));
+        }
+        if (!items.length) {
+          // The window could not read the paths (a browser preview, an old WebView2).
+          const pics = fileList.filter((f) => isPictureType(f.type));
+          if (pics.length && !onBarEl) {
+            void popOutMany(pics, (f) => popOutPicture(f), askManyFrames, (m) => pushToast("err", "Could not pin the picture", m));
+          } else {
+            pushToast("warn", `Could not read ${fileList.length === 1 ? fileList[0].name : "the dropped files"}`, dropFailText(read.why));
+          }
+          return;
+        }
+        if (document.querySelector('[role="dialog"][aria-modal="true"]')) {
+          pushToast("info", "Close the open window first", "Then drop the files again.");
+          return;
+        }
+        const plan = planDrop(items);
+        const bad = rejectedMessage(plan.rejected, items.length);
+        // On the Editor's tab they go into the Editor; on a gap or another tab they open as tabs.
+        if (onBarEl && tabEl && tabKind(tabEl.dataset.tab ?? "", layoutRef.current) === "editor") {
+          const paths = [...plan.media, ...plan.projects];
+          if (paths.length) sendToEditor(paths);
+          if (plan.folders.length) pushToast("info", "Folders can't go into the Editor", "Drop them on a gap between tabs to open them in Files.");
+        } else if (onBarEl) {
+          await openPlan(plan, { slot, ids: rects.ids }, false, shiftKey);
+        } else {
+          // Pictures dropped on a page pop out as frames (as before); the rest open as tabs.
+          const pics = plan.media.filter((p) => PICTURE_FILE.test(p));
+          if (pics.length) void popOutMany(pics, popOutPicturePath, askManyFrames, (m) => pushToast("err", "Could not pin the picture", m));
+          await openPlan({ ...plan, media: plan.media.filter((p) => !PICTURE_FILE.test(p)) }, null, false, shiftKey);
+        }
+        if (bad) pushToast("warn", bad.title, bad.body);
+      })();
     };
     window.addEventListener("dragover", over);
     window.addEventListener("drop", drop);
@@ -1879,7 +2204,7 @@ export default function App() {
       window.removeEventListener("paste", paste);
       offs.forEach((u) => u());
     };
-  }, [native, pushToast, primary]);
+  }, [native, pushToast, primary, sendToEditor, openViewer]);
 
   // ------------------------------------------------ app-wide shortcuts
   const scaleBy = (step: number) => {
@@ -1890,7 +2215,8 @@ export default function App() {
     const next = step === 0 ? 1 : UI_SCALES[Math.max(0, Math.min(UI_SCALES.length - 1, step > 0 ? (exact ? i + 1 : i) : i - 1))];
     if (Math.abs(next - cur) < 0.001) return;
     void patchSettings({ uiScale: next });
-    pushToast("info", `Interface size ${Math.round(next * 100)}%`, step === 0 ? undefined : "Ctrl+Shift+0 goes back to 100%.");
+    const back = keyHint(APP_SCOPE, "ui-reset");
+    pushToast("info", `Interface size ${Math.round(next * 100)}%`, step === 0 ? undefined : back ? `${back} goes back to 100% (also in the ? menu).` : "The ? menu goes back to 100%.");
   };
   const tabKeys = Array.from({ length: 9 }, (_, i) => ({
     ...ak(`tab-${i + 1}`),
@@ -1902,9 +2228,323 @@ export default function App() {
       if (t) goTab(t);
     },
   }));
-  const moveErr = (e: unknown) => pushToast("err", "Could not move the tab", String(e));
+  const moveErr = (e: unknown) => pushToast("err", "Could not move the tab", errText(e));
+  const closeTab = (t: TabId) => {
+    if ((layoutRef.current.pinned ?? []).includes(t)) return; // pinned: unpin first (the menu, Delete and middle-click agree)
+    if (fullTab === t) leaveFullscreen();
+    // The window's last tab: the window goes (or hides), so a toast here would not be seen.
+    const working = busyTabs().has(t) && myTabsRef.current.length > 1;
+    void shell
+      .closeTab(t)
+      .then(() => {
+        setLoaded((l) => {
+          if (!l.has(t)) return l;
+          const n = new Set(l);
+          n.delete(t);
+          return n;
+        });
+        if (working) pushToast("info", "The job keeps running", "Its tab is closed; see the jobs button in the toolbar.", { label: "Show jobs", run: () => window.dispatchEvent(new Event("lastshot:show-jobs")) });
+      })
+      .catch((e) => {
+        // The main window's last tab is not refused: the shell closes the window (like a browser).
+        pushToast("err", "Could not close the tab", errText(e));
+      });
+  };
+  const closeOthers = (keep: TabId) => {
+    const pinnedNow = new Set(layoutRef.current.pinned ?? []);
+    for (const t of myTabsRef.current) if (t !== keep && !pinnedNow.has(t)) closeTab(t);
+  };
+  const reopenTab = () =>
+    void shell
+      .reopenClosed()
+      .then((id) => {
+        if (!id) pushToast("info", "No closed tabs to bring back");
+      })
+      .catch((e) => pushToast("err", "Could not reopen the tab", errText(e)));
+  const unloadTabs = (t: TabId, others: boolean) => {
+    const busy = busyTabs();
+    setLoaded((l) => {
+      const n = new Set(l);
+      const gone: TabId[] = [];
+      for (const x of others ? myTabsRef.current.filter((y) => y !== t) : [t])
+        if (x !== tabRef.current && !busy.has(x) && n.delete(x)) gone.push(x);
+      if (gone.length) setDropped((d) => new Set([...d, ...gone]));
+      return n;
+    });
+  };
+  /** Ctrl+Shift+PgUp / PgDn: the current tab one place left or right (pinned tabs stay among the pinned). */
+  const moveTabBy = (d: -1 | 1) => {
+    const tabs = [...myTabsRef.current];
+    const i = tabs.indexOf(tabRef.current);
+    const pinned = layoutRef.current.pinned ?? [];
+    const j = i + d;
+    if (i < 0 || j < 0 || j >= tabs.length || pinned.includes(tabs[i]) !== pinned.includes(tabs[j])) return;
+    [tabs[i], tabs[j]] = [tabs[j], tabs[i]];
+    void shell.reorder(tabs).catch(moveErr);
+  };
+  const duplicateTab = (t: TabId) => {
+    void shell.duplicate(t).catch((e) => pushToast("info", "Can't duplicate this tab", errText(e)));
+  };
+  const openFileInViewer = async () => {
+    try {
+      const picked = await open({
+        multiple: true,
+        filters: [
+          { name: "Videos, sound and pictures", extensions: ["mp4", "mov", "mkv", "webm", "m4v", "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"] },
+          { name: "All files", extensions: ["*"] },
+        ],
+      });
+      const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
+      for (const [i, f] of list.entries()) await openViewer(String(f), { newTab: i > 0 });
+    } catch (e) {
+      pushToast("err", "Could not open the file", errText(e));
+    }
+  };
+  function leaveFullscreen() {
+    setFullTab(null);
+    void window.__TAURI__?.core.invoke("shell_window_fullscreen", { on: false }).catch(() => undefined);
+  }
+  const setViewerFullscreen = (t: TabId, on: boolean) => {
+    if (!on) return leaveFullscreen();
+    setFullTab(t);
+    void window.__TAURI__?.core.invoke("shell_window_fullscreen", { on: true }).catch(() => undefined);
+  };
+  // Leaving the viewer tab leaves full screen.
+  useEffect(() => {
+    if (fullTab && fullTab !== tab) leaveFullscreen();
+  }, [tab, fullTab]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Auto-unload: tabs not looked at for N minutes (Settings > App).
+  useEffect(() => {
+    const mins = settings.tabUnloadMinutes ?? 0;
+    if (!mins) return;
+    const t = window.setInterval(() => {
+      const busy = busyTabs();
+      const cutoff = Date.now() - mins * 60_000;
+      setLoaded((l) => {
+        const drop = [...l].filter((x) => x !== tabRef.current && !busy.has(x) && (lastSeen.current.get(x) ?? 0) < cutoff);
+        if (!drop.length) return l;
+        const n = new Set(l);
+        drop.forEach((x) => n.delete(x));
+        setDropped((d) => new Set([...d, ...drop]));
+        return n;
+      });
+    }, 30_000);
+    return () => window.clearInterval(t);
+  }, [settings.tabUnloadMinutes]);
+  // ------------------------------------------------ new tab & address bar
+  /**
+   * Opens a new-tab page. Like Chrome: the + button and a middle-click on the
+   * empty strip put it at the end; Ctrl+T and "New tab to the right" put it
+   * next to the current tab.
+   */
+  const newTab = (where: "end" | "next" = "next", after?: TabId) => {
+    if (!lastshot.isTauri()) return;
+    const mine = myTabsRef.current;
+    focusAddress.current = true;
+    void shell
+      .open(HOME, { at: "tab", from: tabRef.current, after: where === "end" ? mine[mine.length - 1] : (after ?? tabRef.current) })
+      .catch(moveErr);
+  };
+  /** A new window with a new tab (Ctrl+N). */
+  const newWindow = () => {
+    if (!lastshot.isTauri()) return;
+    void shell.open(HOME, { at: "window", from: tabRef.current }).catch(moveErr);
+  };
+  // A new tab (Home) comes with the address bar ready to type in, like a browser's.
+  const focusAddress = useRef(false);
+  // A folder page draws its own address bar (path pieces, search) in the toolbar.
+  const [addressHost, setAddressHost] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!focusAddress.current || tabKind(tab, layout) !== "home") return;
+    focusAddress.current = false;
+    window.setTimeout(() => addressRef.current?.focus(), 30);
+  }, [tab, layout]);
+  /** Opens a file in the viewer; from Home, in its place. */
+  /** A viewer opened from Files in the same tab goes back there (Esc, its Back button), where you were. */
+  const backToFiles = (id: TabId): { onBack?: () => void; backLabel?: string } => {
+    const l = layoutRef.current;
+    const h = l.tabs?.[id];
+    const prev = h && h.at > 0 ? h.history[h.at - 1] : null;
+    if (!prev || pageOf(prev).kind !== "explorer" || tabKind(id, l) !== "viewer") return {};
+    return {
+      onBack: () => {
+        returnToFile(pageOf(tabAddress(id, layoutRef.current)).path ?? null);
+        void shell.go(id, -1).catch(() => undefined);
+      },
+      backLabel: "Clips",
+    };
+  };
+  // The viewer's Folder tab (Files in its side panel). One stable function per
+  // data change, so the big list does not redraw on every App render (stats
+  // ticks); the actions are read through a ref, always the latest.
+  const sideActs = useRef({ openViewer, sendToEditor, openExternalClip, revealPath, copyForDiscord, shareClip, popOutClip, toggleFavorite, refreshClips, pushToast, linkLibraryFolders, unlinkLibraryFolder, setSelectedFavorite, applyTagToSelection, joinSelected });
+  sideActs.current = { openViewer, sendToEditor, openExternalClip, revealPath, copyForDiscord, shareClip, popOutClip, toggleFavorite, refreshClips, pushToast, linkLibraryFolders, unlinkLibraryFolder, setSelectedFavorite, applyTagToSelection, joinSelected };
+  const libraryFolders = settings.libraryFolders;
+  const sideBase = useMemo(
+    () => ({
+      clips,
+      saveDir: settings.outputDir,
+      externals: libraryFolders ?? [],
+      loading: loadingClips,
+      onOpen: (c: ClipMetadata) => void sideActs.current.openViewer(c.path, { newTab: true, background: true }),
+      onEdit: (c: ClipMetadata) => sideActs.current.sendToEditor([c.path], { mode: "open" }),
+      onPlay: (c: ClipMetadata) => sideActs.current.openExternalClip(c),
+      onReveal: (p: string) => sideActs.current.revealPath(p),
+      onCopyForDiscord: (paths: string[]) => sideActs.current.copyForDiscord(paths),
+      onShare: (c: ClipMetadata) => void sideActs.current.shareClip(c),
+      onPopOut: native ? (c: ClipMetadata) => void sideActs.current.popOutClip(c).catch((e: unknown) => sideActs.current.pushToast("err", "Could not pin the clip", errText(e))) : undefined,
+      onAddToEditor: (paths: string[]) => sideActs.current.sendToEditor(paths, { mode: "add" }),
+      onToggleFavorite: (c: ClipMetadata) => sideActs.current.toggleFavorite(c),
+      // The side list's own selection: star, tag and join act on what is selected there.
+      onStarSelected: (on: boolean, paths: string[]) => void sideActs.current.setSelectedFavorite(on, paths),
+      onTagSelected: (tag: string, add: boolean, paths: string[]) => void sideActs.current.applyTagToSelection(tag, add, paths),
+      onJoinSelected: (paths: string[]) => void sideActs.current.joinSelected(paths),
+      onChanged: () => sideActs.current.refreshClips(),
+      onToast: (tone: "ok" | "err" | "warn" | "info", title: string, body?: string) => sideActs.current.pushToast(tone, title, body),
+      shareProgress,
+      onLinkFolders: native ? (dirs: string[]) => sideActs.current.linkLibraryFolders(dirs) : undefined,
+      onUnlinkFolder: (dir: string) => sideActs.current.unlinkLibraryFolder(dir),
+      disk: saveDisk,
+      onOpenPath: (path: string) => void sideActs.current.openViewer(path, { newTab: true, background: true }),
+    }),
+    [clips, settings.outputDir, libraryFolders, loadingClips, shareProgress, saveDisk, native],
+  );
+  const sideBrowser = useCallback(
+    (o: SideBrowserArgs) => (
+      <Suspense fallback={null}>
+        <SideBrowser args={o} base={sideBase} />
+      </Suspense>
+    ),
+    [sideBase],
+  );
+  const openInViewer = (path: string) => void openViewer(path, { here: tabKind(tabRef.current, layoutRef.current) === "home" });
+  const openProject = (path: string) => {
+    postToEditor([path], { mode: "open" });
+    void goPage(path, hereOrTab());
+  };
+  /** Where the current tab is (the address bar shows it). */
+  const location = tabAddress(tab, layout);
+  /** Goes where the address says: a page, a folder, a file; words search the commands. */
+  const goAddress = async (raw: string): Promise<boolean> => {
+    const a = readAddress(raw);
+    if ("text" in a) return false;
+    const address = a.open;
+    const page = pageOf(address);
+    if (page.path && page.kind === "explorer") {
+      // A folder opens in Clips, like File Explorer's address bar.
+      const isDir = await files.listDir(address).then(
+        () => true,
+        () => false,
+      );
+      if (!isDir) {
+        pushToast("warn", "Nothing to open there", `${address}\nType a folder, a video, song or picture, or a project (.lsproj).`);
+        return true;
+      }
+    }
+    if (page.kind === "editor" && page.path) postToEditor([page.path], { mode: "open" });
+    await goPage(address, hereOrTab());
+    return true;
+  };
+  const openAddress = (text?: string) => {
+    setOverlayText(text ?? location);
+    setOverlay("commands");
+  };
+  // ------------------------------------------------ back & forward (per tab)
+  // Every place a tab shows (a folder, a clip, a settings section) is a step
+  // in that tab's history, like a browser tab (kept in shell.rs: it moves
+  // with the tab and survives a restart).
+  const tabHist = layout.tabs?.[tab];
+  const histNow: TabHistory | undefined = tabHist ? { list: tabHist.history, at: tabHist.at } : undefined;
+  const travel = (dir: number) => {
+    // Back from a viewer opened in place from Files: the same as its Esc / Back button (the last file is selected there).
+    if (dir < 0) {
+      const b = backToFiles(tabRef.current);
+      if (b.onBack) return b.onBack();
+    }
+    void shell.go(tabRef.current, dir).catch(() => undefined);
+  };
+  const canBack = !!tabHist && tabHist.at > 0;
+  const canForward = !!tabHist && tabHist.at < tabHist.history.length - 1;
+  const [histMenu, setHistMenu] = useState<{ x: number; y: number; dir: -1 | 1 } | null>(null);
+  // The mouse's back and forward buttons.
+  const travelRef = useRef(travel);
+  travelRef.current = travel;
+  useEffect(() => {
+    const up = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      travelRef.current(e.button === 3 ? -1 : 1);
+    };
+    window.addEventListener("mouseup", up);
+    return () => window.removeEventListener("mouseup", up);
+  }, []);
+  /** The address bar's suggestions for what is typed. */
+  const suggest = (text: string): AddressSuggestion[] => {
+    const q = text.trim().toLowerCase();
+    if (!q) return [];
+    const out: AddressSuggestion[] = [];
+    const a = readAddress(text);
+    if ("open" in a && !/^lastshot:/i.test(a.open)) out.push({ label: a.open, hint: "Open", icon: pageOf(a.open).kind === "explorer" ? "clips" : pageOf(a.open).kind, run: () => void goAddress(text) });
+    const l = layoutRef.current;
+    const all = l.windows.flatMap((w) => w.tabs);
+    for (const pg of [{ kind: "home" as const, address: HOME, name: "Home", icon: "home" }, ...PAGES]) {
+      if (!pg.name.toLowerCase().includes(q) && !pg.address.includes(q)) continue;
+      const open = pg.kind !== "home" && pg.kind !== "explorer" && all.some((t) => tabKind(t, l) === pg.kind);
+      out.push({ label: pg.name, hint: open ? "Switch to tab" : "Open", icon: pg.icon, run: () => void goAddress(pg.address) });
+    }
+    for (const t of all) {
+      const k = tabKind(t, l);
+      if (k !== "viewer" && k !== "explorer") continue;
+      const title = tabTitle(t, l);
+      if (title.toLowerCase().includes(q) || tabAddress(t, l).toLowerCase().includes(q)) out.push({ label: title, hint: "Switch to tab", icon: tabIcon(t, l), run: () => goTab(t) });
+    }
+    for (const c of clips) {
+      if (out.length >= 7) break;
+      if (c.file_name.toLowerCase().includes(q)) out.push({ label: c.file_name, hint: c.path, icon: "viewer", run: () => openInViewer(c.path) });
+    }
+    if ("text" in a) out.push({ label: `Find a command: ${text.trim()}`, icon: "commands", run: () => openAddress(text.trim()) });
+    return out;
+  };
+
+  const goToAddress = () => {
+    if (overlay) return setOverlay(null);
+    if (tabKind(tabRef.current, layoutRef.current) === "explorer") window.dispatchEvent(new Event("lastshot:edit-address"));
+    else if (addressRef.current && fullTab !== tabRef.current) addressRef.current.focus();
+    else openAddress();
+  };
   useShortcuts(APP_SCOPE, [
     ...tabKeys,
+    { ...ak("address"), inText: true, run: goToAddress },
+    // "/" like GitHub and YouTube: only when no box has the cursor (the keys
+    // layer skips text fields unless a key says inText).
+    { ...ak("address-slash"), run: goToAddress },
+    { ...ak("tab-search"), inText: true, run: () => setTabSearchAsk((n) => n + 1) },
+    { ...ak("back"), run: () => travel(-1) },
+    { ...ak("forward"), run: () => travel(1) },
+    ...(native
+      ? [
+          { ...ak("new-tab"), inText: true, run: () => newTab("next") },
+          { ...ak("open-file"), inText: true, run: () => void openFileInViewer() },
+          { ...ak("new-window"), inText: true, run: () => newWindow() },
+          { ...ak("move-tab-left"), run: () => moveTabBy(-1) },
+          { ...ak("move-tab-right"), run: () => moveTabBy(1) },
+        ]
+      : []),
+    {
+      ...ak("close-tab"),
+      inText: true,
+      // Browser muscle memory: closes from a one-line field too, but not from
+      // a multi-line editor, where its text would be lost.
+      when: () => {
+        const el = document.activeElement as HTMLElement | null;
+        return !(el && (el.tagName === "TEXTAREA" || el.isContentEditable));
+      },
+      run: () => {
+        if ((layoutRef.current.pinned ?? []).includes(tabRef.current)) return pushToast("info", "This tab is pinned", "Unpin it to close it.");
+        closeTab(tabRef.current);
+      },
+    },
+    { ...ak("reopen-tab"), inText: true, run: () => reopenTab() },
     { ...ak("next-tab"), inText: true, run: () => goTab(cycleTab(myTabsRef.current, tabRef.current, 1)) },
     { ...ak("prev-tab"), inText: true, run: () => goTab(cycleTab(myTabsRef.current, tabRef.current, -1)) },
     ...(native
@@ -1918,9 +2558,17 @@ export default function App() {
           { ...ak("frames-panel"), run: () => setFramesOpen((o) => !o) },
         ]
       : []),
-    ...TAB_IDS.map((t) => ({ ...ak(`go-${t}`), run: () => goTab(t) })),
+    { ...ak("go-home"), run: () => goHome() },
+    ...PAGES.map((p) => ({ ...ak(`go-${p.icon}`), run: () => goKind(p.kind, p.address) })),
     { ...ak("cheat-sheet"), run: () => setOverlay((o) => (o ? null : "keys")) },
-    { ...ak("commands"), inText: true, run: () => setOverlay((o) => (o ? null : "commands")) },
+    {
+      ...ak("commands"),
+      inText: true,
+      run: () => {
+        setOverlayText(null);
+        setOverlay((o) => (o ? null : "commands"));
+      },
+    },
     { ...ak("ui-bigger"), run: () => scaleBy(1) },
     { ...ak("ui-smaller"), run: () => scaleBy(-1) },
     { ...ak("ui-reset"), run: () => scaleBy(0) },
@@ -1929,90 +2577,31 @@ export default function App() {
   // The user's keys (main.tsx keeps them current from the app too).
   useEffect(() => setShortcutOverrides(settings.shortcuts), [settings.shortcuts]);
 
-  return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-app text-ink">
-      <TitleBar armed={armed} native={native} version={APP_VERSION} onCloseWindow={primary ? undefined : () => void shell.closeWindow()} />
-
-      {/* Top Desktop Navigation Bar */}
-      <nav className="flex h-11 shrink-0 items-center justify-between border-b border-line bg-surface px-5 select-none">
-        <div className="flex h-full min-w-0 flex-1 items-center">
-          <TabStrip
-            tabs={myTabs}
-            active={tab}
-            label={myLabel()}
-            windows={layout.windows}
-            counts={{ clips: clips.length }}
-            onSelect={(t) => goTab(t)}
-            onNote={(title, body) => pushToast("info", title, body)}
-            native={native}
-          />
-        </div>
-
-        <div className="flex items-center gap-2.5 font-mono text-[11px]">
-          {native && (
-            <button
-              type="button"
-              onClick={() => setFramesOpen((o) => !o)}
-              title="Pop-out frames: see-through pictures and clips on top of other apps (paste a picture with Ctrl+V or drop one here)"
-              className={cn(
-                "flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-sans text-[12px] transition-colors",
-                framesOpen ? "border-accent/50 bg-accent/15 text-accent-fg" : "border-line bg-surface text-ink-3 hover:border-accent hover:text-ink",
-              )}
-            >
-              <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5">
-                <path d="M2 4h8v7H2zM6 2h8v7" />
-              </svg>
-              {/* Icons only on a narrow window (Interface size 125-150 % on a small window), so the tabs keep their room. */}
-              <span className="max-[860px]:hidden">Pop-outs</span>
-              {frameCount > 0 && <span className="rounded-full bg-accent/25 px-1.5 font-mono text-[10px] text-accent-fg">{frameCount}</span>}
-            </button>
-          )}
-          {foreground && (
-            <span
-              title={`Focused Game: ${foreground.title}`}
-              className="flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-ink-3"
-            >
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-              <span className="max-w-[140px] truncate">{foreground.title || foreground.exe}</span>
-            </span>
-          )}
-
-          <button
-            type="button"
-            onClick={takeScreenshot}
-            title={`Take a screenshot (${settings.hotkeySnip})`}
-            className="flex items-center gap-1.5 rounded-md border border-accent/40 bg-accent/10 px-2.5 py-1 font-sans text-[12px] font-semibold text-accent-fg transition-colors hover:bg-accent/20"
-          >
-            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5">
-              <path d="M2 5V3.5A1.5 1.5 0 0 1 3.5 2H5M11 2h1.5A1.5 1.5 0 0 1 14 3.5V5M14 11v1.5a1.5 1.5 0 0 1-1.5 1.5H11M5 14H3.5A1.5 1.5 0 0 1 2 12.5V11" />
-            </svg>
-            <span className="max-[860px]:hidden">Screenshot</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void lastshot.openOutputFolder()}
-            title={`Open ${settings.outputDir}`}
-            className="flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-ink-3 hover:border-accent hover:text-ink transition-colors"
-          >
-            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5">
-              <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5H12.5A1.5 1.5 0 0 1 14 6v6.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-8z" />
-            </svg>
-            <span className="font-sans max-[860px]:hidden">Folder</span>
-          </button>
-        </div>
-      </nav>
-
-      {/* Main View Area */}
-      <main
-        ref={mainRef}
-        className="relative z-10 flex-1 overflow-y-auto"
-        style={activeClip ? { overflowY: "hidden" } : undefined}
-      >
-        {!me && !primary ? (
-          /* A new window, before its tabs arrive. */
-          <div className="h-full" />        ) : tab === "home" ? (
+  /** One tab's content. Each open tab keeps its pane (hidden when not
+   * showing), so switching never reloads it or stops its work. */
+  const renderPane = (id: TabId): React.ReactNode => {
+    const kind = tabKind(id, layout);
+    if (kind !== "explorer") {
+      // The explorer is gone from this tab: a later one starts fresh and is sent
+      // where the address says (Back to a folder from Settings went to Recent).
+      explorerReqs.current.delete(id);
+      explorerSaid.current.delete(id);
+      explorerEcho.current.delete(id);
+    }
+    return kind === "home" ? (
           /* ================================================== HOME VIEW */
           <div className="mx-auto max-w-[1440px] p-5 space-y-5">
+            <HomeLauncher
+              layout={layout}
+              settings={settings}
+              onAdd={addModule}
+              onChoose={() => setPicking(true)}
+              active={id === tab}
+              onPage={(address) => void goPage(address, "here")}
+              onOpenFile={() => void openFileInViewer()}
+              onProject={openProject}
+              onReopen={reopenTab}
+            />
             <HomeDashboard
               stats={stats}
               settings={settings}
@@ -2024,7 +2613,7 @@ export default function App() {
               onToggleReplay={() => void handleToggle()}
               onSaveReplay={() => void handleSave()}
               onSelectDuration={(sec) => void patchSettings({ bufferSeconds: sec })}
-              onStartRecording={() => void startRecording()}
+              onPatch={(p) => void patchSettings(p)}
               onStopRecording={() => void stopRecording()}
               onPauseRecording={(p) => void pauseRecording(p)}
               onCancelCountdown={() => void cancelCountdown()}
@@ -2036,7 +2625,8 @@ export default function App() {
               onScreenshot={takeScreenshot}
               onOpenSettings={openSettingsAt}
               onControlBar={(m) => void patchSettings({ controlBar: m })}
-              onOpenClips={() => goTab("clips")}
+              onOpenClips={() => void goPage("lastshot://clips/all")}
+              onOpenAudio={() => void goPage("lastshot://audio")}
             />
 
             {/* Split Section: Recent Replays (Left) & Live Pipeline Summary (Right) */}
@@ -2045,17 +2635,17 @@ export default function App() {
               <div className="panel rounded-xl p-5 space-y-4">
                 <div className="flex items-center justify-between border-b border-line pb-3">
                   <div className="flex items-center gap-2">
-                    <h3 className="text-[13px] font-semibold text-ink">Recent Replays</h3>
+                    <h3 className="text-[13px] font-semibold text-ink">Recent clips</h3>
                     <span className="rounded-full border border-line bg-surface-2 px-2 py-0.5 font-mono text-[10px] text-ink-3">
                       {clips.length} total{sessionSaves > 0 ? ` · ${sessionSaves} this session (${formatBytes(sessionBytes)})` : ""}
                     </span>
                   </div>
                   <button
                     type="button"
-                    onClick={() => goTab("clips")}
+                    onClick={() => void goPage("lastshot://clips/all")}
                     className="text-[12px] font-semibold text-accent-fg hover:text-accent-fg transition-colors"
                   >
-                    View All Clips →
+                    All clips →
                   </button>
                 </div>
 
@@ -2086,10 +2676,18 @@ export default function App() {
                         draggable
                         onDragStart={(e) => {
                           e.preventDefault();
-                          void lastshot.startClipDrag(clip.path).catch(() => undefined);
+                          // A clip still being written would reach Discord half made.
+                          if (clip.writing) return;
+                          // Dragging one of several picked clips takes them all.
+                          const picked = selectedSet.has(clip.path) ? [...selection.selected] : clip.path;
+                          void lastshot.startClipDrag(picked).catch((err) => pushToast("err", "Could not drag", errText(err)));
                         }}
-                        title="Click to open. Drag into Discord or a folder to share the file."
-                        className="group relative cursor-pointer rounded-lg border border-line bg-surface-3 overflow-hidden hover:border-accent/60 transition-all"
+                        title={clip.writing ? "Still being saved" : "Click to open. Drag into Discord or a folder to share the file."}
+                        data-fresh={lib.fresh.has(keyOf(clip.path)) || undefined}
+                        className={cn(
+                          "group relative cursor-pointer rounded-lg border border-line bg-surface-3 overflow-hidden hover:border-accent/60 transition-all",
+                          lib.fresh.has(keyOf(clip.path)) && "lib-fresh",
+                        )}
                       >
                         <div className="aspect-video w-full bg-surface-4 relative">
                           <LazyThumbnail clip={clip} />
@@ -2102,24 +2700,52 @@ export default function App() {
                             </div>
                           )}
                           <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent pointer-events-none" />
-                          <button
-                            type="button"
-                            title="Open in editor: trim, cut, crop, draw, export"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              sendToEditor([clip.path], { mode: "open" });
-                            }}
-                            className="absolute right-2 top-1.5 z-10 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-white opacity-0 transition-opacity hover:bg-accent group-hover:opacity-100 focus:opacity-100"
-                          >
-                            Edit
-                          </button>
-                          <span className="absolute bottom-1.5 left-2 font-mono text-[10px] text-white bg-black/75 px-1.5 py-0.5 rounded border border-white/10">
-                            {formatDuration(clip.duration_seconds)}
-                          </span>
-                          {clip.has_audio && (
-                            <span className="absolute bottom-1.5 right-2 font-mono text-[9px] text-white/90 bg-black/75 px-1 py-0.5 rounded border border-white/10">
-                              Audio
+                          <div className="absolute right-2 top-1.5 z-10 flex gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                            <button
+                              type="button"
+                              title="Opens the folder with the clip selected"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void revealPath(clip.path);
+                              }}
+                              className="rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-accent"
+                            >
+                              Show in folder
+                            </button>
+                            <button
+                              type="button"
+                              title="Open in editor: trim, cut, crop, draw, export"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                sendToEditor([clip.path], { mode: "open" });
+                              }}
+                              className="rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-accent"
+                            >
+                              Edit
+                            </button>
+                          </div>
+                          {!clip.writing && (
+                            <span className="absolute bottom-1.5 left-2 font-mono text-[10px] text-white bg-black/75 px-1.5 py-0.5 rounded border border-white/10">
+                              {formatDuration(clip.duration_seconds)}
                             </span>
+                          )}
+                          {/* The clip's own sound check wins over the plain "Audio" tag: a clip that
+                              lost its mic says so on the card (and in Clips and the viewer, SoundBadge). */}
+                          {!clip.writing && clip.sound_badge ? (
+                            <span
+                              className="absolute bottom-1.5 right-2 font-mono text-[9px] text-black bg-amber-300/95 px-1 py-0.5 rounded"
+                              title={clip.sound_note ?? clip.sound_badge}
+                              data-testid="clip-sound-badge"
+                            >
+                              {clip.sound_badge}
+                            </span>
+                          ) : (
+                            clip.has_audio &&
+                            !clip.writing && (
+                              <span className="absolute bottom-1.5 right-2 font-mono text-[9px] text-white/90 bg-black/75 px-1 py-0.5 rounded border border-white/10">
+                                Audio
+                              </span>
+                            )
                           )}
                           {clip.game && (
                             <span className="absolute top-1.5 left-2 font-mono text-[9px] text-white bg-black/80 px-1.5 py-0.5 rounded border border-white/10">
@@ -2158,15 +2784,15 @@ export default function App() {
                     hint={
                       clips[0]
                         ? shareProgress.has(clips[0].path)
-                          ? `Shrinking… ${Math.round((shareProgress.get(clips[0].path) ?? 0) * 100)}%`
+                          ? <>Shrinking… {Math.round((shareProgress.get(clips[0].path) ?? 0) * 100)}%<EtaText p={shareProgress.get(clips[0].path)} id={shareStart.current.get(clips[0].path)} /></>
                           : "Makes it small enough for Discord and copies it. Then press Ctrl+V."
-                        : "Save a replay first."
+                        : "Use Save replay first."
                     }
                     disabled={!clips[0] || shareProgress.has(clips[0].path)}
                     onClick={() => clips[0] && void shareClip(clips[0])}
                   />
                   <QuickAction
-                    title="Open clips folder"
+                    title="Open save folder"
                     hint={shownPath(settings.outputDir)}
                     onClick={() => void lastshot.openOutputFolder()}
                   />
@@ -2179,7 +2805,7 @@ export default function App() {
                 {saveDisk && (
                   <button
                     type="button"
-                    onClick={() => goTab("clips")}
+                    onClick={() => goKind("explorer", "lastshot://clips")}
                     title="See which folders take the space"
                     className="mt-3 block w-full rounded-lg border border-line bg-surface-3 px-3.5 py-2.5 text-left hover:border-accent/50"
                   >
@@ -2205,402 +2831,121 @@ export default function App() {
                   </button>
                 )}
                 {(stats.last_error || stats.audio_error) && (
-                  <button
-                    type="button"
-                    onClick={() => openSettingsAt(stats.last_error ? "recording" : "audio")}
-                    className="mt-3 w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-left text-[11px] text-warn"
-                  >
-                    {stats.last_error ?? stats.audio_error} · open Settings ›
-                  </button>
+                  <Banner className="mt-3" resetOn={stats.last_error ?? stats.audio_error}>
+                    <button
+                      type="button"
+                      onClick={() => openSettingsAt(stats.last_error ? "recording" : "audio")}
+                      className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 py-2 pl-3 pr-9 text-left text-[11px] text-warn"
+                    >
+                      {errSentence(stats.last_error ?? stats.audio_error)} · open Settings ›
+                    </button>
+                  </Banner>
                 )}
               </div>
             </div>
           </div>
-        ) : tab === "clips" ? (
-          /* ================================================== CLIPS LIBRARY VIEW */
-          <div className="mx-auto grid h-full max-w-[1600px] gap-4 p-5 lg:grid-cols-[250px_minmax(0,1fr)]">
-            <div className="hidden lg:block">
-              <div className="sticky top-0">
-                <FolderSidebar
-                  clips={clips}
-                  outputDir={settings.outputDir}
-                  libraryFolders={settings.libraryFolders ?? []}
-                  disks={disks}
-                  value={explorerSidebarValue}
-                  onChange={navFromSidebar}
-                  onOpenFolder={(p) => void lastshot.openFolder(p)}
-                  onAddFolder={() => void addLibraryFolder()}
-                  onRemoveFolder={(f) =>
-                    void patchSettings({ libraryFolders: settings.libraryFolders.filter((x) => x !== f) })
-                  }
-                />
-              </div>
-            </div>
-            {/* The explorer fills what the header leaves (the page scrolls only below its minimum). */}
-            <section className="flex min-h-0 min-w-0 flex-col gap-3.5">
-              {/* Library Primary Header */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3.5">
-                <div className="flex items-center gap-2.5">
-                  <h2 className="text-[15px] font-semibold tracking-normal text-ink">
-                    Clips
-                  </h2>
-                  <span className="rounded-full border border-line bg-surface-2 px-2.5 py-0.5 font-mono text-[10px] text-ink-3">
-                    {clips.length} {clips.length === 1 ? "clip" : "clips"} · {formatBytes(totalBytes)}
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setFavOnly((v) => !v)}
-                    title="Only starred clips. Starred clips are never auto-deleted."
-                    className={cn(
-                      "rounded-lg border px-2.5 py-1.5 text-[11px] transition-colors",
-                      favOnly
-                        ? "border-amber-400/50 bg-amber-400/15 text-warn font-semibold"
-                        : "border-line bg-surface text-ink-3 hover:text-ink",
-                    )}
-                  >
-                    ★ Starred
-                  </button>
-
-                  <AdvancedButton
-                    open={clipsAdvanced}
-                    onClick={toggleClipsAdvanced}
-                    label={
-                      hiddenFilterCount > 0 && !clipsAdvanced
-                        ? `More (${hiddenFilterCount} on)`
-                        : "More"
-                    }
-                  />
-                </div>
-              </div>
-
-              {clipsAdvanced && (
-                <div className="animate-fade space-y-3 rounded-xl border border-line bg-surface-3/60 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <select
-                        value={gameFilter}
-                        onChange={(e) => setGameFilter(e.target.value)}
-                        title="Filter by game"
-                        className="rounded-lg border border-line bg-surface px-2.5 py-1 text-[11px] text-ink outline-none transition-colors hover:border-line-3 focus:border-accent"
-                      >
-                        <option value="all" className="bg-app">All games</option>
-                        {games.map((g) => (
-                          <option key={g} value={g} className="bg-app">
-                            {g}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => setAudioOnly((v) => !v)}
-                        title="Only clips with sound"
-                        className={cn(
-                          "rounded-lg border px-2.5 py-1 text-[11px] transition-colors",
-                          audioOnly
-                            ? "border-accent bg-accent/15 text-accent-fg font-semibold"
-                            : "border-line bg-surface text-ink-3 hover:text-ink",
-                        )}
-                      >
-                        With sound
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectMode((v) => !v);
-                          setTagAction(null);
-                        }}
-                        title="Select several clips (or Ctrl/Shift+click any time)"
-                        className={cn(
-                          "rounded-lg border px-2.5 py-1 text-[11px] transition-colors",
-                          selectMode || selectionCount(selection) > 0
-                            ? "border-accent bg-accent/15 text-accent-fg font-semibold"
-                            : "border-line bg-surface text-ink-3 hover:text-ink",
-                        )}
-                      >
-                        Select
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCompact((v) => !v)}
-                        title="Smaller cards, more per row"
-                        className={cn(
-                          "rounded-lg border px-2.5 py-1 text-[11px] transition-colors",
-                          compact
-                            ? "border-line-3 bg-surface-2 text-ink font-semibold"
-                            : "border-line bg-surface text-ink-3 hover:text-ink",
-                        )}
-                      >
-                        Compact
-                      </button>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void refreshClips()}
-                        className="rounded-lg border border-line bg-surface px-2.5 py-1 text-[11px] text-ink-3 hover:border-line-3 hover:text-ink transition-colors"
-                      >
-                        Rescan
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void lastshot.openOutputFolder()}
-                        className="rounded-lg border border-line bg-surface px-2.5 py-1 text-[11px] text-ink-3 hover:border-line-3 hover:text-ink transition-colors"
-                      >
-                        Open folder
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmClear(true)}
-                        disabled={clips.length === 0}
-                        title="Delete every clip in the library"
-                        className="rounded-lg border border-red-500/30 bg-surface px-2.5 py-1 text-[11px] text-danger/80 hover:border-red-400/60 hover:bg-red-500/10 hover:text-danger disabled:opacity-30 transition-colors"
-                      >
-                        Delete all
-                      </button>
-                    </div>
-                  </div>
-                  <StatsPanel clips={clips} />
-                </div>
-              )}
-
-              {/* Batch selection toolbar */}
-              {(selectMode || selectionCount(selection) > 0) && (
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/40 bg-accent-wash px-3.5 py-2">
-                  <span className="font-mono text-[11px] font-semibold text-accent-fg">
-                    {selectionCount(selection)} selected
-                  </span>
-                  <div className="h-4 w-px bg-line" />
-                  <button
-                    type="button"
-                    onClick={() => void setSelectedFavorite(true)}
-                    title="Star all selected clips"
-                    className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink hover:text-warn"
-                  >
-                    ★ Star
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void setSelectedFavorite(false)}
-                    title="Unstar all selected clips"
-                    className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink hover:text-ink"
-                  >
-                    ☆ Unstar
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTagAction(tagAction === "add" ? null : "add")}
-                    title="Add a tag to every selected clip"
-                    className={cn(
-                      "rounded border px-2 py-0.5 text-[11px] transition-colors",
-                      tagAction === "add"
-                        ? "border-accent bg-accent/20 text-accent-fg"
-                        : "border-line bg-surface-2 text-ink hover:text-ink",
-                    )}
-                  >
-                    + Tag
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTagAction(tagAction === "remove" ? null : "remove")}
-                    title="Remove a tag from every selected clip"
-                    className={cn(
-                      "rounded border px-2 py-0.5 text-[11px] transition-colors",
-                      tagAction === "remove"
-                        ? "border-accent bg-accent/20 text-accent-fg"
-                        : "border-line bg-surface-2 text-ink hover:text-ink",
-                    )}
-                  >
-                    − Tag
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void joinSelected()}
-                    disabled={selectionCount(selection) < 2 || shareProgress.has("join")}
-                    title="Joins the selected clips, oldest first, into one new clip. The originals stay."
-                    className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink hover:text-ink disabled:opacity-40"
-                  >
-                    {shareProgress.has("join")
-                      ? `Joining ${Math.round((shareProgress.get("join") ?? 0) * 100)}%`
-                      : "Join"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void copySelectedPaths()}
-                    title="Copy paths of selected clips"
-                    className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink hover:text-ink"
-                  >
-                    Copy Paths
-                  </button>
-                  <button
-                    type="button"
-                    onClick={selectAllVisible}
-                    disabled={selectionCount(selection) >= filtered.length}
-                    className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink hover:text-ink disabled:opacity-40"
-                  >
-                    Select All
-                  </button>
-
-                  {confirmDeleteSelection ? (
-                    <span className="flex items-center gap-1.5">
-                      <span className="text-[11px] text-danger">
-                        Delete {selectionCount(selection)} clip{selectionCount(selection) === 1 ? "" : "s"}?
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void deleteSelected()}
-                        className="rounded border border-red-500/70 bg-red-500/20 px-2 py-0.5 text-[11px] font-semibold text-danger hover:bg-red-500/30"
-                      >
-                        Confirm
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteSelection(false)}
-                        className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
-                      >
-                        Cancel
-                      </button>
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteSelection(true)}
-                      className="rounded border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-[11px] text-danger hover:border-red-400 hover:bg-red-500/20"
-                    >
-                      Delete
-                    </button>
-                  )}
-
-                  <div className="flex-1" />
-
-                  {tagAction && (
-                    <form
-                      className="flex items-center gap-1.5"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void applyTagToSelection(tagInput, tagAction === "add");
-                      }}
-                    >
-                      <input
-                        autoFocus
-                        value={tagInput}
-                        onChange={(e) => setTagInput(e.target.value)}
-                        placeholder={tagAction === "add" ? "tag to add…" : "tag to remove…"}
-                        className="w-32 rounded border border-line bg-app px-2 py-0.5 text-[11px] text-ink outline-none placeholder:text-ink-3 focus:border-accent"
-                      />
-                      <button
-                        type="submit"
-                        className="rounded border border-accent bg-accent px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-accent-hover"
-                      >
-                        Apply
-                      </button>
-                    </form>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={clearSelection}
-                    title="Deselect all (Esc)"
-                    className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
-                  >
-                    ✕
-                  </button>
-                </div>
-              )}
-
-              {/* Tags Filter Row */}
-              {allTags.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono text-[10px] text-ink-3">TAGS:</span>
-                  {allTags.map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => setTagFilter((cur) => (cur === t ? null : t))}
-                      className={cn(
-                        "rounded-full border px-2.5 py-0.5 font-mono text-[10px] transition-colors",
-                        tagFilter === t
-                          ? "border-accent bg-accent/20 text-accent-fg"
-                          : "border-line bg-surface text-ink-3 hover:text-ink",
-                      )}
-                    >
-                      #{t}
-                    </button>
-                  ))}
-                  {tagFilter && (
-                    <button
-                      type="button"
-                      onClick={() => setTagFilter(null)}
-                      className="rounded-full border border-line bg-surface px-2 py-0.5 font-mono text-[9px] text-ink-3 hover:text-ink"
-                    >
-                      Clear filter
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* File-manager library */}
-              <ClipsExplorer
-                clips={explorerClips}
-                saveDir={settings.outputDir}
-                externals={settings.libraryFolders ?? []}
-                loading={loadingClips}
-                selected={selectedSet}
-                onSelection={setExplorerSelection}
-                onOpen={openClip}
-                onPlay={openExternalClip}
-                onReveal={revealPath}
-                onCopyForDiscord={copyForDiscord}
-                onShare={(c) => void shareClip(c)}
-                onPopOut={native ? (c) => void popOutClip(c).catch((e) => pushToast("err", "Could not pop out the clip", String(e))) : undefined}
-                onAddToEditor={(paths) => sendToEditor(paths, { mode: "add" })}
-                onToggleFavorite={toggleFavorite}
-                onChanged={refreshClips}
-                onToast={pushToast}
-                onOrder={setExplorerOrder}
-                navRequest={explorerNav}
-                onLocation={setExplorerLoc}
-                shareProgress={shareProgress}
-                onLinkFolders={native ? linkLibraryFolders : undefined}
-                onUnlinkFolder={unlinkLibraryFolder}
-              />
-            </section>
+        ) : kind === "explorer" ? (
+          /* ================================================== CLIPS: a file explorer that fills the tab */
+          <div className="flex h-full min-h-[460px] flex-col p-3">
+            <ClipsExplorer
+              clips={clips}
+              saveDir={settings.outputDir}
+              externals={settings.libraryFolders ?? []}
+              loading={loadingClips}
+              selected={selectedSet}
+              onSelection={setExplorerSelection}
+              onOpen={(c, o) => (o?.newTab ? void openViewer(c.path, { newTab: true, background: true }) : modulePrefs.get().openInPlace ? void openViewer(c.path, { here: true }) : openClip(c))}
+              onEdit={(c) => sendToEditor([c.path], { mode: "open" })}
+              onPlay={openExternalClip}
+              onReveal={revealPath}
+              onCopyForDiscord={copyForDiscord}
+              onShare={(c) => void shareClip(c)}
+              onPopOut={native ? (c) => void popOutClip(c).catch((e) => pushToast("err", "Could not pin the clip", errText(e))) : undefined}
+              onAddToEditor={(paths) => sendToEditor(paths, { mode: "add" })}
+              onToggleFavorite={toggleFavorite}
+              onChanged={refreshClips}
+              onToast={pushToast}
+              onOrder={setExplorerOrder}
+              navRequest={explorerNavFor(id)}
+              onLocation={explorerOnLocation(id)}
+              shareProgress={shareProgress}
+              onLinkFolders={native ? linkLibraryFolders : undefined}
+              onUnlinkFolder={unlinkLibraryFolder}
+              disk={saveDisk}
+              onStarSelected={(on) => void setSelectedFavorite(on)}
+              onTagSelected={(t, add) => void applyTagToSelection(t, add)}
+              onJoinSelected={() => void joinSelected()}
+              onOpenPath={(path) => void openViewer(path, { here: modulePrefs.get().openInPlace })}
+              addressHost={id === tab ? addressHost : null}
+              onOtherAddress={(t) => {
+                // Like the toolbar's bar: the best suggestion (a page, an open tab), else the address, else search.
+                const best = suggest(t)[0];
+                if (best) best.run();
+                else void goAddress(t).then((ok) => ok || openAddress(t));
+              }}
+            />
           </div>
-        ) : tab === "editor" ? (
+        ) : kind === "editor" ? (
           /* ================================================== EDITOR */
           <div className="h-full min-h-[640px]">
             <EditorView
               clips={clips}
               onToast={pushToast}
-              onRendered={(c) => setClips((prev) => [c, ...prev.filter((x) => x.path !== c.path)])}
+              onRendered={() => void refreshClips()}
               onClipsChanged={() => void refreshClips()}
               shareLimitMb={settings.shareSizeMb}
-              active={tab === "editor"}
+              active={tab === id}
+              tabId={id}
             />
           </div>
-        ) : tab === "audio" ? (
+        ) : kind === "audio" ? (
           /* ================================================== AUDIO */
           <div className="mx-auto max-w-[1440px] p-5">
-            <AudioPanel active={tab === "audio"} onToast={pushToast} />
+            <AudioPanel active={tab === id} onToast={pushToast} />
           </div>
-        ) : tab === "studio" ? (
+        ) : kind === "studio" ? (
           /* ================================================== STUDIO */
           <div className="mx-auto max-w-[1440px] p-5">
             <StudioPanel settings={settings} monitors={monitors} bar={barState} onToast={pushToast} onPatch={(p) => void patchSettings(p)} />
           </div>
-        ) : (
+        ) : kind === "viewer" ? (
+          <ClipViewer
+            tabId={id}
+            path={pageOf(tabAddress(id, layout)).path ?? ""}
+            active={id === tab}
+            clips={clips}
+            order={() => filteredPathsRef.current}
+            fullscreen={fullTab === id}
+            onFullscreen={(on) => setViewerFullscreen(id, on)}
+            onPath={(np) => void shell.navigate(id, np, true).catch(() => undefined)}
+            onToast={pushToast}
+            onShare={(c, range) => void shareClip(c, range)}
+            onCopy={(c) => void copyClip(c)}
+            onToggleFavorite={(c) => void toggleFavorite(c)}
+            onReveal={(path) => void revealPath(path)}
+            onPopOut={native ? (c) => void popOutClip(c) : undefined}
+            onEditor={(paths, mode) => sendToEditor(paths, { mode: mode === "add" ? "bin" : mode })}
+            onChanged={() => void refreshClips()}
+            onNewWindow={native ? () => void shell.moveTab(id, "new").catch(moveErr) : undefined}
+            onClose={() => closeTab(id)}
+            {...backToFiles(id)}
+            browser={sideBrowser}
+          />
+        ) : kind === "settings" ? (
           /* ================================================== SETTINGS VIEW */
-          <div className="mx-auto max-w-[1000px] p-5">
+          <div className="mx-auto max-w-[1180px] p-5">
             <SettingsPanel
+              page={pageOf(tabAddress(id, layout)).sub ?? null}
+              row={pageOf(tabAddress(id, layout)).hash ?? null}
+              onPage={(c) => void shell.navigate(id, `lastshot://settings/${c}`).catch(() => undefined)}
               settings={settings}
               stats={stats}
               monitors={monitors}
-              version={APP_VERSION}
+              version={APP_VERSION_LABEL}
               native={native}
               power={powerNow}
               onChange={(p) => void patchSettings(p)}
+              onApply={patchSettings}
               onRestartEngine={() => void restartEngine()}
               onOpenFolder={() => void lastshot.openOutputFolder()}
               onChooseFolder={() => void chooseOutputFolder()}
@@ -2636,18 +2981,239 @@ export default function App() {
               }
             />
           </div>
+        ) : null;
+  };
+
+  return (
+    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-app text-ink">
+      {fullTab !== tab && (
+        <>
+          <TitleBar
+            onCloseWindow={primary ? undefined : () => void shell.closeWindow()}
+            onHelp={setHelpAt}
+            onEmptyMenu={setStripMenuAt}
+            onEmptyMiddle={native ? () => newTab("end") : undefined}
+            tabs={
+            <TabStrip
+              tabs={myTabs}
+              active={tab}
+              label={myLabel()}
+              layout={layout}
+              windows={layout.windows}
+              counts={{ clips: clips.length }}
+              busy={busyHere}
+              unloaded={dropped}
+              onSelect={(t) => void goTab(t)}
+              onNote={(title, body) => pushToast("info", title, body)}
+              onClose={closeTab}
+              onCloseOthers={closeOthers}
+              onReopen={reopenTab}
+              onDuplicate={duplicateTab}
+              onUnload={unloadTabs}
+              onOpenFile={() => void openFileInViewer()}
+              onNewTab={native ? () => newTab("end") : undefined}
+              onNewTabAfter={native ? (t) => newTab("next", t) : undefined}
+              onMoveBy={moveTabBy}
+              searchAsk={tabSearchAsk}
+              recording={barState?.recording ? (myTabs.find((t) => tabKind(t, layout) === "home") ?? null) : null}
+              native={native}
+            />
+            }
+          />
+          <TabToolbar
+            canBack={canBack}
+            canForward={canForward}
+            onBack={() => travel(-1)}
+            onForward={() => travel(1)}
+            onHistory={(dir, at) => setHistMenu({ ...at, dir })}
+            location={location}
+            locationKind={tabIcon(tab, layout)}
+            onGo={goAddress}
+            onSearch={(text) => openAddress(text)}
+            suggest={suggest}
+            inputRef={addressRef}
+            pageAddress={tabKind(tab, layout) === "explorer"}
+            addressHost={setAddressHost}
+            onMenu={setMoreAt}
+            onSettings={MODULE_SETTINGS[tabKind(tab, layout)] ? () => openSettingsAt(MODULE_SETTINGS[tabKind(tab, layout)]!) : undefined}
+            settingsTitle={moduleSettingsTitle(tabKind(tab, layout))}
+            tools={
+          <>
+                <button
+                  type="button"
+                  onClick={() => goHome()}
+                  title={(armed ? `Instant replay is on: ${withKey("save", settings.hotkeySave)}` : "Instant replay is off: nothing is kept. Turn it on in Home") + (foreground ? ` · in front: ${foreground.title || foreground.exe}` : "")}
+                  className={cn(
+                    "flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors",
+                    armed ? "border border-emerald-500/30 bg-emerald-500/10 text-ok hover:bg-emerald-500/15" : "border border-line text-ink-4 hover:text-ink-2",
+                  )}
+                  data-testid="titlebar-replay"
+                >
+                  <span className={cn("h-1.5 w-1.5 rounded-full", armed ? "animate-rec bg-emerald-400" : "bg-ink-5")} />
+                  <span className="max-[1100px]:hidden">{armed ? "Instant replay on" : "Instant replay off"}</span>
+                  <span className="min-[1101px]:hidden">{armed ? "On" : "Off"}</span>
+                </button>
+                {!native && <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-warn max-[1000px]:hidden">PREVIEW</span>}
+            <JobsButton onShow={(j) => j.tab && goTab(j.tab)} />
+            <NotificationsButton onOpenFile={(p) => (VIEWABLE.test(p) ? void openViewer(p) : void revealPath(p))} />
+            {native && (
+              <button
+                type="button"
+                onClick={() => setFramesOpen((o) => !o)}
+                title={withKeys("Pinned pictures: see-through pictures and clips on top of other apps (paste a picture or drop one here)", APP_SCOPE, "frames-panel")}
+                aria-label="Pinned pictures"
+                className={cn(
+                  "relative flex h-7 w-8 items-center justify-center rounded-md transition-colors",
+                  framesOpen ? "bg-accent/15 text-accent-fg" : "text-ink-3 hover:bg-surface-2 hover:text-ink",
+                )}
+              >
+                <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.5">
+                  <path d="M2 4h8v7H2zM6 2h8v7" />
+                </svg>
+                {frameCount > 0 && <span className="absolute -right-0.5 -top-0.5 rounded-full bg-accent px-1 font-mono text-[9px] leading-[14px] text-white">{frameCount}</span>}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={takeScreenshot}
+              title={`${withKey("area", settings.snipKeys?.area)} · ${withKey("hub", settings.hotkeySnip)}`}
+              aria-label={ACTIONS.area.label}
+              className="flex h-7 items-center gap-1.5 rounded-md bg-accent/12 px-2 text-[12px] font-semibold text-accent-fg transition-colors hover:bg-accent/20"
+            >
+              <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5">
+                <path d="M2 5V3.5A1.5 1.5 0 0 1 3.5 2H5M11 2h1.5A1.5 1.5 0 0 1 14 3.5V5M14 11v1.5a1.5 1.5 0 0 1-1.5 1.5H11M5 14H3.5A1.5 1.5 0 0 1 2 12.5V11" />
+              </svg>
+              <span className="max-[980px]:hidden">{ACTIONS.area.name}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void lastshot.openOutputFolder()}
+              title={`Open save folder (${shownPath(settings.outputDir)})`}
+              aria-label="Open save folder"
+              className="flex h-7 w-8 items-center justify-center rounded-md text-ink-3 transition-colors hover:bg-surface-2 hover:text-ink"
+            >
+              <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.5">
+                <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5H12.5A1.5 1.5 0 0 1 14 6v6.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12.5v-8z" />
+              </svg>
+            </button>
+          </>
+            }
+          />
+        </>
+      )}
+      {histMenu && (
+        <PopMenu
+          at={histMenu}
+          label={histMenu.dir < 0 ? "Back" : "Forward"}
+          onClose={() => setHistMenu(null)}
+          items={histAround(histNow, histMenu.dir)
+            .slice(0, 12)
+            .map((st) => ({
+              label: pageTitle(st.loc),
+              run: () => void (histNow && shell.go(tabRef.current, st.at - histNow.at).catch(() => undefined)),
+            }))}
+        />
+      )}
+      {stripMenuAt && (
+        <PopMenu
+          at={stripMenuAt}
+          label="Tabs"
+          onClose={() => setStripMenuAt(null)}
+          items={[
+            ...(native ? [{ label: "New tab", key: keyHint(APP_SCOPE, "new-tab"), run: () => newTab("end") }] : []),
+            { label: "Reopen closed tab", key: keyHint(APP_SCOPE, "reopen-tab"), run: reopenTab },
+            { label: "Search tabs", key: keyHint(APP_SCOPE, "tab-search"), run: () => setTabSearchAsk((n) => n + 1) },
+          ]}
+        />
+      )}
+      {moreAt && (
+        <PopMenu
+          at={moreAt}
+          label="More"
+          onClose={() => setMoreAt(null)}
+          items={[
+            // Tab commands (New tab, Reopen, Search tabs) live in the Tabs menu and the + button; here only what they do not have.
+            ...(native ? [{ label: "New window", key: keyHint(APP_SCOPE, "new-window"), run: newWindow }] : []),
+            ...(native && layout.windows.length > 1 ? [{ label: "Bring all windows here", run: () => void shell.gather().catch(moveErr) }] : []),
+            "-" as const,
+            { label: "Find a command", key: keyHint(APP_SCOPE, "commands"), run: () => setOverlay("commands") },
+            "-" as const,
+            // Opens at the category of the page it was opened from (APP-MODEL 2.15).
+            { label: "Settings", run: () => { const c = MODULE_SETTINGS[tabKind(tabRef.current, layoutRef.current)]; if (c) openSettingsAt(c); else goKind("settings", "lastshot://settings"); } },
+            ...(native
+              ? [
+                  "-" as const,
+                  { label: `About: Lastshot ${APP_VERSION_LABEL}`, off: true, run: () => undefined },
+                  { label: "Check for updates", run: () => void checkForUpdates() },
+                  { label: "Open log folder", run: () => void lastshot.openLogFolder().catch(() => undefined) },
+                ]
+              : []),
+            "-" as const,
+            ...(primary
+              ? [
+                  { label: "Hide to tray (Lastshot keeps running)", run: () => void lastshot.hideToTray() },
+                  { label: "Quit Lastshot", danger: true, run: () => askQuitRef.current() },
+                ]
+              : [{ label: "Close window", run: () => void shell.closeWindow() }]),
+          ]}
+        />
+      )}
+      {helpAt && (
+        <PopMenu
+          at={helpAt}
+          label="Help"
+          onClose={() => setHelpAt(null)}
+          items={[
+            { label: "Keyboard shortcuts", key: keyHint(APP_SCOPE, "cheat-sheet"), run: () => setOverlay("keys") },
+            { label: "Change shortcuts…", run: () => { const sc = ({ explorer: "clips", viewer: "viewer", editor: "editor" } as Record<string, string>)[tabKind(tabRef.current, layoutRef.current)]; openSettingsAt(sc ? `shortcuts#${sc}` : "shortcuts"); } },
+            "-",
+            { label: `Increase interface size (now ${Math.round((settings.uiScale ?? 1) * 100)}%)`, key: keyHint(APP_SCOPE, "ui-bigger"), run: () => scaleBy(1) },
+            { label: "Decrease interface size", key: keyHint(APP_SCOPE, "ui-smaller"), run: () => scaleBy(-1) },
+            { label: "Reset interface size (100%)", key: keyHint(APP_SCOPE, "ui-reset"), off: Math.abs((settings.uiScale ?? 1) - 1) < 0.001, run: () => scaleBy(0) },
+            ...(primary ? (["-", { label: "Quit Lastshot", danger: true, run: () => askQuitRef.current() }] as const) : []),
+          ]}
+        />
+      )}
+
+
+
+      {/* Main View Area */}
+      <main className="relative z-10 flex-1 overflow-hidden">
+        {!me && !primary ? (
+          /* A new window, before its tabs arrive. */
+          <div className="h-full" />
+        ) : (
+          myTabs
+            .filter((id) => id === tab || loaded.has(id))
+            .map((id) => (
+              <TabActiveContext.Provider key={id} value={id === tab}>
+                <div
+                  ref={tabKind(id, layout) === "explorer" ? (el) => void (mainRef.current = el) : undefined}
+                  className="absolute inset-0 overflow-y-auto"
+                  hidden={id !== tab}
+                  data-pane={id}
+                >
+                  <Suspense fallback={null}>{renderPane(id)}</Suspense>
+                </div>
+              </TabActiveContext.Provider>
+            ))
         )}
       </main>
 
-      {/* Toast Notifications — aria-live so screen readers announce them */}
+      {/* Toast Notifications: the one live region (the cards inside carry no role of their own). It rides up over the Viewer's bar and the editor's timeline. */}
       <div
-        role="status"
+        role="log"
         aria-live="polite"
         aria-atomic="false"
-        className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-80 flex-col gap-2"
+        data-testid="toast-stack"
+        className={cn(
+          "pointer-events-none fixed right-4 z-[60] flex w-80 flex-col gap-2 transition-[bottom] duration-200 motion-reduce:transition-none",
+          tabKind(tab, layout) === "editor" ? "bottom-64" : tabKind(tab, layout) === "viewer" ? "bottom-24" : "bottom-4",
+        )}
       >
-        {barState?.finishing != null && (
-          <div className="animate-toast pointer-events-auto flex items-center gap-3 rounded-xl border border-line-3 bg-surface-2 px-3.5 py-2.5">
+        {barState?.finishing != null && !finishHidden && (
+          <div className="animate-toast pointer-events-auto relative flex items-center gap-3 rounded-xl border border-line-3 bg-surface-2 py-2.5 pl-3.5 pr-9">
+            <CloseX corner onClick={() => setFinishHidden(true)} testid="toast-x" />
             <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-accent border-t-transparent" />
             <div className="min-w-0 flex-1">
               <div className="text-[12px] font-semibold tracking-wide text-ink">
@@ -2662,92 +3228,53 @@ export default function App() {
             </div>
           </div>
         )}
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            className={cn(
-              "animate-toast pointer-events-auto rounded-xl border px-3.5 py-2.5",
-              TONE_STYLES[t.tone],
-            )}
-          >
-            <div className="text-[12px] font-semibold tracking-wide">
-              {t.title}
-            </div>
-            {t.body && (
-              <div className="mt-1 break-words text-[11px] text-ink-3">{t.body}</div>
-            )}
-            {t.action && (
-              <button
-                type="button"
-                onClick={() => {
-                  t.action!.run();
-                  setToasts((all) => all.filter((x) => x.id !== t.id));
-                }}
-                className="mt-1.5 rounded-md bg-accent px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-accent-hover"
-              >
-                {t.action.label}
-              </button>
-            )}
-          </div>
+        {visibleToasts(toasts).shown.map((t) => (
+          <ToastCard key={t.id} toast={t} onClose={closeToast} />
         ))}
+        {visibleToasts(toasts).waiting > 0 && (
+          <div className="pointer-events-auto self-end rounded-full border border-line-3 bg-surface-2 px-2.5 py-0.5 text-[11px] text-ink-3 shadow-lg" data-testid="toast-waiting">
+            +{visibleToasts(toasts).waiting} more waiting
+          </div>
+        )}
       </div>
 
-      <FramesPanel open={framesOpen} onClose={() => setFramesOpen(false)} onToast={pushToast} />
-
-      {overlay && <ShortcutsOverlay mode={overlay} onClose={() => setOverlay(null)} onEdit={() => openSettingsAt("shortcuts")} />}
-
-      {/* Clear Library Confirmation Dialog */}
-      {confirmClear && (
-        <div className="fixed inset-0 z-[55] flex items-center justify-center p-4">
-          <div
-            className="animate-fade fixed inset-0 bg-scrim/45 backdrop-blur-sm"
-            onClick={() => setConfirmClear(false)}
-          />
-          <div className="animate-pop panel-elevated relative z-10 w-full max-w-sm rounded-xl p-5 border border-line bg-surface">
-            <div className="text-[13px] font-semibold tracking-wide text-danger">
-              Delete All Clips?
-            </div>
-            <p className="mt-2 text-[12px] leading-relaxed text-ink-3">
-              This moves all {clips.length} clip{clips.length === 1 ? "" : "s"} in your clips
-              folder to the Recycle Bin, starred ones too. You can restore them from there.
-            </p>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmClear(false)}
-                className="rounded border border-line bg-surface-2 px-3 py-1.5 text-[11px] text-ink hover:text-ink"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void clearLibrary()}
-                disabled={busy}
-                className="rounded border border-red-500/60 bg-red-500/20 px-3 py-1.5 text-[11px] font-semibold text-danger hover:bg-red-500/30 disabled:opacity-40"
-              >
-                Delete All
-              </button>
-            </div>
-          </div>
-        </div>
+      {(framesOpen || framesSeen.current) && (framesSeen.current = true) && (
+        <Suspense fallback={null}>
+          <FramesPanel open={framesOpen} onClose={() => setFramesOpen(false)} onToast={pushToast} />
+        </Suspense>
       )}
 
-      {/* First-run Onboarding Dialog */}
-      {onboarding && primary && (
-        <OnboardingOverlay
-          hotkeySave={settings.hotkeySave}
-          hotkeyToggle={settings.hotkeyToggle}
-          hotkeySnip={settings.hotkeySnip}
-          onDismiss={() => {
-            setOnboarding(false);
-            try {
-              localStorage.setItem("lastshot.onboarding.seen", "1");
-            } catch {
-              /* ignore */
-            }
+      {choiceAsk && (
+        <ChoiceDialog
+          title={choiceAsk.title}
+          body={choiceAsk.body}
+          choices={choiceAsk.choices}
+          onPick={(v) => {
+            choiceAsk.resolve(v);
+            setChoiceAsk(null);
           }}
         />
       )}
+
+      <DeleteAskHost />
+      <ConfirmHost />
+      {overlay && (
+        <ShortcutsOverlay
+          mode={overlay}
+          initial={overlay === "commands" ? (overlayText ?? undefined) : undefined}
+          onGo={overlay === "commands" ? goAddress : undefined}
+          onClose={() => {
+            setOverlay(null);
+            setOverlayText(null);
+          }}
+          onEdit={(scope) => openSettingsAt(scope ? `shortcuts#${scope}` : "shortcuts")}
+          context={({ explorer: "clips", viewer: "viewer", editor: "editor" } as Record<string, string>)[tabKind(tab, layout)]}
+        />
+      )}
+
+      {/* First run: what do you want Lastshot for? */}
+      {primary && moduleAsk[0] && <ModuleAsk module={moduleAsk[0].module} waiting={moduleAsk.filter((r) => r.module === moduleAsk[0].module).length} onAnswer={(a) => void answerModuleAsk(a)} />}
+      {picking && primary && <ModulePicker settings={settings} onDone={(m) => void applyModules(m)} />}
     </div>
   );
 }
@@ -2759,8 +3286,10 @@ function LazyThumbnail({ clip }: { clip: ClipMetadata }) {
   );
   useEffect(() => {
     setSrc(clip.thumbnail ?? getCachedThumbnail(clip.path) ?? null);
-    if (clip.thumbnail) return;
+    // A clip still being written has no picture yet; it comes when it is done.
+    if (clip.thumbnail || clip.writing) return;
     let cancelled = false;
+    const ctl = new AbortController();
     const load = () => {
       // Saving happens mid-match with the deck hidden; do not spin up the
       // video decoder until the user actually opens Lastshot.
@@ -2770,21 +3299,20 @@ function LazyThumbnail({ clip }: { clip: ClipMetadata }) {
         setSrc(cached);
         return;
       }
-      void lastshot.getClipThumbnail(clip.path, 1).then((thumb) => {
-        if (!cancelled && thumb) {
-          cacheThumbnail(clip.path, thumb);
-          setSrc(thumb);
-        }
+      void thumbFor(clip.path, { signal: ctl.signal }).then((thumb) => {
+        if (!cancelled && thumb) setSrc(thumb);
       });
     };
     load();
     document.addEventListener("visibilitychange", load);
     return () => {
       cancelled = true;
+      ctl.abort();
       document.removeEventListener("visibilitychange", load);
     };
-  }, [clip.path, clip.thumbnail]);
+  }, [clip.path, clip.thumbnail, clip.writing]);
 
+  if (clip.writing) return <SavingBadge clip={clip} />;
   if (src) {
     return <img src={src} alt={clip.title} className="h-full w-full object-cover" />;
   }
@@ -2795,92 +3323,6 @@ function LazyThumbnail({ clip }: { clip: ClipMetadata }) {
   );
 }
 
-/** First-run overlay: teaches the primary shortcuts to new users. */
-function OnboardingOverlay({
-  hotkeySave,
-  hotkeyToggle,
-  hotkeySnip,
-  onDismiss,
-}: {
-  hotkeySave: string;
-  hotkeyToggle: string;
-  hotkeySnip: string;
-  onDismiss: () => void;
-}) {
-  const steps = [
-    {
-      kbd: hotkeySave,
-      title: "Save a replay",
-      body: "Saves the last moments of your screen as an MP4, without leaving your game.",
-    },
-    {
-      kbd: hotkeySnip,
-      title: "Take a screenshot",
-      body: "Drag a box or click a window, mark it up, and it is on your clipboard.",
-    },
-    {
-      kbd: hotkeyToggle,
-      title: "Start / pause recording",
-      body: "Recording only keeps a short loop in memory. Nothing is saved until you ask.",
-    },
-    {
-      kbd: "Share",
-      title: "Send it to friends",
-      body: "“Shrink & copy” makes a clip small enough for Discord. Then just press Ctrl+V.",
-    },
-  ];
-
-  return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4">
-      <div className="animate-fade fixed inset-0 bg-scrim/45 backdrop-blur-sm" />
-      <div className="animate-pop panel-elevated relative z-10 w-full max-w-md rounded-xl p-6 border border-line-3 bg-surface">
-        <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-surface-2 text-accent-fg border border-line">
-            <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current">
-              <path d="M4 3.5v9l8-4.5-8-4.5z" />
-            </svg>
-          </div>
-          <div>
-            <div className="text-[15px] font-semibold text-ink">
-              Welcome to Lastshot
-            </div>
-            <div className="text-[12px] text-ink-3">
-              Instant replay and screenshots. Everything stays on your PC.
-            </div>
-          </div>
-        </div>
-
-        <div className="mt-5 space-y-2.5">
-          {steps.map((s, i) => (
-            <div
-              key={s.title}
-              className="flex items-start gap-3 rounded-lg border border-line bg-surface-2 p-3"
-            >
-              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-line-3 text-[11px] font-semibold text-accent-fg">
-                {i + 1}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-medium text-ink">{s.title}</div>
-                <div className="mt-0.5 text-[11px] leading-relaxed text-ink-3">{s.body}</div>
-              </div>
-              <kbd className="shrink-0 rounded border border-line-3 bg-surface px-2 py-0.5 font-mono text-[10px] font-semibold text-ink">
-                {s.kbd}
-              </kbd>
-            </div>
-          ))}
-        </div>
-
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="mt-5 w-full rounded-lg border border-accent bg-accent py-2.5 text-[13px] font-semibold text-white shadow-sm transition-colors hover:bg-accent-hover"
-        >
-          Got it
-        </button>
-      </div>
-    </div>
-  );
-}
 
 /** Small "Shrink & copy" button used on clip cards. */
 function ShareButton({
@@ -2924,7 +3366,7 @@ function QuickAction({
   onClick,
 }: {
   title: string;
-  hint?: string;
+  hint?: React.ReactNode;
   kbd?: string;
   disabled?: boolean;
   onClick: () => void;

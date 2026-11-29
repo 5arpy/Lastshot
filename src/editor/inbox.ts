@@ -6,11 +6,16 @@
  * the tray) waits for it, and a remounted editor never sees an old one again.
  */
 
+export type EditorMode = "open" | "add" | "bin";
+
 export interface EditorRequest {
   id: string;
   paths: string[];
-  /** "open": a clip becomes its own project; "add": goes onto the open one. */
-  mode?: "open" | "add";
+  /**
+   * "open": a clip becomes its own project; "add": goes onto the open one;
+   * "bin": waits in the open project's media bin (the editor stays as it is).
+   */
+  mode?: EditorMode;
   flushMs?: number;
   at: number;
 }
@@ -33,10 +38,12 @@ function read(): EditorRequest[] {
   }
 }
 
-const fresh = (r: EditorRequest) => Date.now() - r.at < MAX_AGE;
+/** Clips sent to the media bin wait a day for the editor to show. */
+const BIN_MAX_AGE = 24 * 3600_000;
+const fresh = (r: EditorRequest) => Date.now() - r.at < (r.mode === "bin" ? BIN_MAX_AGE : MAX_AGE);
 
 /** Queues a request and wakes every window's editor. */
-export function postToEditor(paths: string[], opts: { mode?: "open" | "add"; flushMs?: number } = {}): void {
+export function postToEditor(paths: string[], opts: { mode?: EditorMode; flushMs?: number } = {}): void {
   if (!paths.length) return;
   const req: EditorRequest = { id: `${Date.now().toString(36)}-${(seq += 1)}-${Math.random().toString(36).slice(2, 6)}`, paths, ...opts, at: Date.now() };
   try {
@@ -48,16 +55,22 @@ export function postToEditor(paths: string[], opts: { mode?: "open" | "add"; flu
   void window.__TAURI__?.event.emit?.(WAKE, null).catch(() => undefined);
 }
 
-export function hasEditorRequests(): boolean {
-  return local.length > 0 || read().some(fresh);
+export function hasEditorRequests(pick: (r: EditorRequest) => boolean = () => true): boolean {
+  return local.some(pick) || read().some((r) => fresh(r) && pick(r));
 }
 
-/** Takes (and clears) every waiting request, oldest first. */
-export function takeEditorRequests(): EditorRequest[] {
-  const list = [...local.splice(0), ...read()];
+/** Takes (and clears) the waiting requests `pick` wants (all by default), oldest first. */
+export function takeEditorRequests(pick: (r: EditorRequest) => boolean = () => true): EditorRequest[] {
+  const mine = local.filter(pick);
+  const keepLocal = local.filter((r) => !pick(r));
+  local.splice(0, local.length, ...keepLocal);
+  const stored = read();
+  const list = [...mine, ...stored.filter(pick)];
+  const rest = stored.filter((r) => !pick(r) && fresh(r));
   if (!list.length) return [];
   try {
-    localStorage.removeItem(KEY);
+    if (rest.length) localStorage.setItem(KEY, JSON.stringify(rest));
+    else localStorage.removeItem(KEY);
   } catch {
     /* nothing stored */
   }

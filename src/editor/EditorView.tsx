@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { recycleSafely } from "../lib/safeDelete";
+import { Dialog } from "../components/Popup";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { ImageCache, rasterize } from "../annotate/draw";
 import { type Shape, type Style, type Tool, DEFAULT_STYLE, align as alignShapes, flip as flipShape, moveBy, reorder, rotateBy } from "../annotate/shapes";
 import { TOOLS } from "../annotate/StyleControls";
 import { isTauri, lastshot } from "../lib/bridge";
+import { reportUnsaved } from "../lib/jobs";
+import { openPage } from "../lib/shell";
 import { formatBytes } from "../lib/format";
-import type { ClipMetadata, ShrinkResult } from "../lib/types";
+import EtaText from "../components/EtaText";
+import type { ClipMetadata } from "../lib/types";
 import { popOutCanvas, popOutClip } from "../popout/frames";
 import { type Marker, type Track, editPoints, end, newId, withLinked } from "../timeline/model";
 import {
@@ -35,19 +40,27 @@ import { History } from "../timeline/history";
 import TimelineView, { type ContextHit, type EditPhase, type TimelineApi } from "../timeline/TimelineView";
 import { type TlView, clampScroll, clampZoom, easeView, fitView, follow, keyZoomAnchor, parseTime, reveal, timecode, zoomAt } from "../timeline/view";
 import { cn } from "../utils/cn";
-import { editorApi } from "./api";
+import { type ExportArgs, type ExportDone, editorApi } from "./api";
+import ExportPanel from "./ExportPanel";
+import { type ExportSettings, DEFAULT_SETTINGS, decide, estimateBytes, howText, loadSettings, presets, saveSettings } from "./exportSettings";
+import { freezeFrame, hasSpeed, setSpeed, speedLabel } from "./speed";
+import { type AttrGroup, loadPick, pasteAttrs, savePick } from "./pasteAttrs";
+import PasteAttrsDialog from "./PasteAttrsDialog";
+import { JobCancelled, cancelJob, runJob, setJobResult } from "../lib/jobs";
 import { drawFrame } from "./compose";
 import Inspector, { type ClipActions } from "./Inspector";
 import { ItemContent, TrackHeader, itemTone, type FxEdit } from "./ItemContent";
-import { editorKeymap, type EditorActions } from "./keys";
-import { keyOfDefault, keyTip, toRegistry } from "./keyTables";
-import { onShortcutsChange } from "../lib/shortcuts";
+import { EDITOR_TOOL_LABELS, editorKeymap, type EditorActions } from "./keys";
+import { keyOfLabel, keyTip, toRegistry } from "./keyTables";
+import { onShortcutsChange, isTextField as isTextTarget } from "../lib/shortcuts";
+import { PAN_HINT, wheelScrubStep } from "../lib/gestures";
 import { useShortcuts } from "../lib/useShortcuts";
 import MediaBin, { DRAG_TYPE } from "./MediaBin";
 import { media } from "./media";
 import { type EditorRequest, onEditorRequest, takeEditorRequests } from "./inbox";
 import { Player } from "./player";
-import Preview, { type SafeZone } from "./Preview";
+import Preview, { type PreviewApi, type SafeZone } from "./Preview";
+import { type PView, FIT, isFit } from "./previewView";
 import {
   type EdItem,
   type EdProject,
@@ -56,11 +69,14 @@ import {
   DEFAULT_FX,
   accepts,
   audioJob,
+  exportPlan,
   exportRange,
   exportRoute,
   exportStem,
   dropTrack,
+  freeStart,
   freeTrack as findFreeTrack,
+  nextTrackNumber,
   homeKind,
   kindOf,
   mainTrack,
@@ -75,8 +91,11 @@ import {
   tracksOf,
 } from "./project";
 import pro from "lastshot-pro";
-import { baseName, isEmpty, itemFromPath, lastOpen, loadProjects, saveProjects, stillPng, urlOf, MEDIA_RE, AUDIO_RE, IMAGE_RE } from "./store";
+import { baseName, isEmpty, itemFromPath, lastOpen, loadProjects, projectFileOf, readProjectFile, recentProjectFiles, recycleProjectFile, saveProjects, stillPng, urlOf, writeProjectFile, renameProjectFile, duplicateProjectFile, MEDIA_RE, MEDIA_EXTS, AUDIO_RE, IMAGE_RE, stillSeconds, uiNum } from "./store";
+import type { ProjectFile } from "../lib/types";
 import { Btn, Ico, I, Menu, type MenuItem, Sep, usePersist } from "./ui";
+import { dirOf, exportDefaultPath } from "./exportPath";
+import { errSentence, errText } from "../lib/errors";
 
 /**
  * The editor: one window-sized place for everything that used to be split
@@ -89,11 +108,13 @@ type Tone = "ok" | "warn" | "err" | "info";
 
 export interface EditorProps {
   clips: ClipMetadata[];
-  onToast: (tone: Tone, title: string, body?: string) => void;
+  onToast: (tone: Tone, title: string, body?: string, action?: { label: string; run: () => void }, more?: { label: string; run: () => void }[], file?: string) => void;
   onRendered: (c: ClipMetadata) => void;
   /** Files in the library changed (saved, renamed, deleted). */
   onClipsChanged?: () => void;
   shareLimitMb?: number;
+  /** The tab it lives in (its exports keep it loaded and "Show" comes back to it). */
+  tabId?: string;
   /** Keys work only while the editor is showing. */
   active?: boolean;
 }
@@ -102,11 +123,12 @@ const TRACK_H: Record<string, number> = { video: 62, overlay: 30, audio: 50, spa
 /** Tracks per kind: one in the free app (plus the spare lane); a Pro build may allow more. */
 const PER_KIND = pro.editorTracksPerKind;
 const limitHint = (kind: TrackKind) =>
-  kind === "spare" ? "There is one spare track" : PER_KIND === undefined ? "One per kind in the free app, plus the spare track" : `Up to ${trackLimit(kind, PER_KIND)}`;
-const STILL = 5;
+  kind === "spare" ? "There is one spare track" : PER_KIND === undefined ? "Lite has one track of each kind, plus a spare" : `Up to ${trackLimit(kind, PER_KIND)}`;
 const SHAPE_SECONDS = 4;
+/** Row height presets (Editor defaults). */
+const ROW_SCALE: Record<string, number> = { compact: 0.75, normal: 1, tall: 1.4 };
 
-type Ask = { title: string; body?: string; ok: string; danger?: boolean; field?: string; run: (v: string) => void };
+type Ask = { title: string; body?: string; ok: string; danger?: boolean; field?: string; /** An empty field is refused with a message (the dialog stays). */ required?: boolean; run: (v: string) => void };
 
 /**
  * The open project and its undo history, kept while the editor is not on
@@ -153,10 +175,13 @@ export default function EditorView(props: EditorProps) {
   const hist = useRef(session.hist);
   const [, setHv] = useState(0);
   const gesture = useRef<{ before: EdProject; label: string } | null>(null);
+  /** Esc cancelled a drag: its remaining moves and its release change nothing. */
+  const dragCancelled = useRef(false);
 
   /** Every change goes through here: one undo step per click or per drag. */
   const apply = useCallback((next: EdProject, phase: EditPhase, label: string) => {
     const cur = pRef.current;
+    if (dragCancelled.current && (phase === "live" || phase === "end" || phase === "start")) return;
     switch (phase) {
       case "start":
         gesture.current = { before: cur, label };
@@ -190,6 +215,35 @@ export default function EditorView(props: EditorProps) {
   }, []);
   const setTl = useCallback((tl: EdProject["tl"], phase: EditPhase, label: string) => apply({ ...pRef.current, tl }, phase, label), [apply]);
 
+  // Esc cancels a drag in progress (move, trim, size, turn, draw): everything goes back.
+  useEffect(() => {
+    let down = false;
+    const dn = () => (down = true);
+    const key = (e: KeyboardEvent) => {
+      // Only while a mouse button is held (a stale gesture must never be rolled back later).
+      if (e.key !== "Escape" || !gesture.current || !down) return;
+      e.preventDefault();
+      e.stopPropagation();
+      apply(pRef.current, "cancel", "");
+      dragCancelled.current = true;
+    };
+    const up = () => {
+      down = false;
+      // The release that ends the cancelled drag (after the drag's own handlers ran).
+      if (dragCancelled.current) window.setTimeout(() => (dragCancelled.current = false), 0);
+    };
+    window.addEventListener("pointerdown", dn, true);
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    return () => {
+      window.removeEventListener("pointerdown", dn, true);
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+    };
+  }, [apply]);
+
   // ------------------------------------------------------------ saving
   const saveTimer = useRef(0);
   const warnedFull = useRef(false);
@@ -205,6 +259,65 @@ export default function EditorView(props: EditorProps) {
     }, 500);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p]);
+  // The project's file (Videos\Lastshot\Projects): a moment after the
+  // last change, and when the editor goes.
+  const fileTimer = useRef(0);
+  const fileErr = useRef(false);
+  const saveFile = useCallback(
+    (proj: EdProject) =>
+      void writeProjectFile(proj)
+        .then(() => {
+          fileErr.current = false;
+          reportUnsaved("project-file", null);
+        })
+        .catch((e) => {
+          reportUnsaved("project-file", "The project file could not be saved. Quitting loses the last edits to it.");
+          if (fileErr.current) return;
+          fileErr.current = true;
+          onToast("err", "The project file could not be saved", `${errSentence(e)} The project stays in Lastshot's list.`);
+        }),
+    [onToast],
+  );
+  useEffect(() => {
+    window.clearTimeout(fileTimer.current);
+    fileTimer.current = window.setTimeout(() => saveFile(withView(pRef.current)), 1500);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p]);
+  useEffect(() => () => saveFile(withView(pRef.current)), [saveFile]);
+  /** Ctrl+S: write the project now (autosave stays) and say so. */
+  const saveNow = async () => {
+    const cur = pRef.current;
+    window.clearTimeout(fileTimer.current);
+    saveOpen(cur);
+    if (!isTauri()) return say("Saved");
+    try {
+      await writeProjectFile(withView(cur));
+      fileErr.current = false;
+      reportUnsaved("project-file", null);
+      say("Saved");
+    } catch (e) {
+      onToast("err", "The project file could not be saved", `${errSentence(e)} The project stays in Lastshot's list.`);
+    }
+  };
+  // The app is about to quit or its window to close (the shell says so first): write the project now,
+  // so the last 1.5 s of edits are not lost to the autosave timer.
+  useEffect(() => {
+    let alive = true;
+    let off: (() => void) | undefined;
+    window.__TAURI__?.event
+      ?.listen("lastshot://flush-now", () => {
+        window.clearTimeout(fileTimer.current);
+        saveOpen(pRef.current);
+        void writeProjectFile(withView(pRef.current)).catch(() => undefined);
+      })
+      .then((u: () => void) => (alive ? (off = u) : u()))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      off?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // Save straight away when the editor goes (tab switch, window close).
   useEffect(() => {
     const flush = () => void saveOpen(pRef.current);
@@ -238,12 +351,45 @@ export default function EditorView(props: EditorProps) {
   const [quality, setQuality] = usePersist<number>("quality", 1);
   const [safe, setSafe] = usePersist<SafeZone>("safe", "off");
   const [showBin, setShowBin] = usePersist<boolean>("bin", true);
+  /** Bumped when clips arrive in the media bin: it shows "In project". */
+  const [binFocus, setBinFocus] = useState(0);
   const [showInsp, setShowInsp] = usePersist<boolean>("inspector", true);
+  // Editor defaults (settings panel, nothing selected): picture and object length, row height, track-name width.
+  const [stillSec, setStillSec] = usePersist<number>("stillSec", 5);
+  const [shapeSec, setShapeSec] = usePersist<number>("shapeSec", SHAPE_SECONDS);
+  const [rowSize, setRowSize] = usePersist<string>("rowSize", "normal");
+  const [headW, setHeadW] = usePersist<number>("headW", 176);
+  // A narrow window (small screen, 150 % scale) has room for one side panel, not two:
+  // the one opened last stays, the other waits (its button still shows it as chosen).
+  const [rootW, setRootW] = useState(1400);
+  const lastPanel = useRef<"bin" | "insp">("insp");
+  const bothFit = rootW >= 900;
+  const openBin = () => ((lastPanel.current = "bin"), setShowBin(true));
+  const openInsp = () => ((lastPanel.current = "insp"), setShowInsp(true));
+  const binOn = showBin && (bothFit || !showInsp || lastPanel.current === "bin");
+  const inspOn = showInsp && (bothFit || !showBin || lastPanel.current === "insp");
   const [showDraw, setShowDraw] = usePersist<boolean>("drawbar", false);
   const [tlHeight, setTlHeight] = usePersist<number>("tlh", 300);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
+  /** Zoom and pan of the picture (a view setting, not saved). */
+  const [pview, setPview] = useState<PView>(FIT);
+  /** The Hand tool: a plain left-drag pans the picture (Alt+drag does it with any tool). */
+  const [hand, setHand] = useState(false);
+  const previewApi = useRef<PreviewApi | null>(null);
+  const [ppct, setPpct] = useState(100);
   const [ask, setAsk] = useState<Ask | null>(null);
-  const [busy, setBusy] = useState<{ label: string; p: number | null } | null>(null);
+  const [busy, setBusy] = useState<{ label: string; p: number | null; t0?: number; pass?: number; key?: string } | null>(null);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  /** The running export's job (to stop it). */
+  const exportJob = useRef<string | null>(null);
+  /** Esc pressed once during an export (a second press stops it). */
+  const escArmed = useRef(0);
+  const [exportPanel, setExportPanel] = useState(false);
+  const [pasteAsk, setPasteAsk] = useState<{ src: EdItem; ids: string[] } | null>(null);
+  // What the Copy button makes: the edit at full quality, or a copy under
+  // the share size limit (Discord). The last one picked is remembered.
+  const [copyKind, setCopyKind] = usePersist<"full" | "discord">("copyKind", "full");
   const [ghost, setGhost] = useState<{ track: string; start: number; duration: number; label: string } | null>(null);
   const [belowHint, setBelowHint] = useState<string | null>(null);
   const [view, setViewState] = useState<TlView>(() => (session.view?.id === p.id ? session.view.v : p.view) ?? { pxPerSec: 40, scroll: 0 });
@@ -289,6 +435,7 @@ export default function EditorView(props: EditorProps) {
   followRef.current = followMode;
   const [flash, setFlash] = useState<string | null>(null);
   const flashTimer = useRef(0);
+  const timeRef = useRef<HTMLInputElement | null>(null);
   const say = (text: string) => {
     setFlash(text);
     window.clearTimeout(flashTimer.current);
@@ -392,7 +539,7 @@ export default function EditorView(props: EditorProps) {
   const addPaths = async (paths: string[], at?: { track: string | null; t: number; below: boolean; insert: boolean }) => {
     const list = paths.filter((x) => MEDIA_RE.test(x) || clipByPath(x) || x.startsWith("blob:"));
     if (!list.length) {
-      if (paths.length) onToast("warn", "Not a video, picture or sound", "The editor takes MP4, MOV, MKV, WebM, PNG, JPG, GIF, WebP, MP3, WAV, M4A and FLAC.");
+      if (paths.length) onToast("warn", "Not a video, picture or sound", `The editor takes ${MEDIA_EXTS.map((x) => x.toUpperCase()).join(", ")}.`);
       return;
     }
     const items = await loadItems(list);
@@ -402,19 +549,25 @@ export default function EditorView(props: EditorProps) {
     const placed: EdItem[] = [];
     let mode: "insert" | "overwrite" = at?.insert ? "insert" : "overwrite";
     let spared = "";
+    // Every lane busy: move on to the next gap instead of cutting, unless Overwrite mode was chosen.
+    const mayCut = (pRef.current.placeMode ?? "fit") === "overwrite";
+    let slid: number | null = null;
     for (const it0 of items) {
       const kind = homeKind(it0);
       let track: string | null = null;
       const span: [number, number] = [t, t + it0.duration];
+      let full = false;
       if (at?.below) {
         const r = freeTrack(tl, kind, ...span);
         tl = r.tl;
         track = r.track;
+        full = !!r.full;
       } else if (at) {
         // The track under the pointer; when it is busy there, a free one (at the limit: the spare lane).
         const r = dropTrack(tl, it0, at.track, ...span, { insert: at.insert, perKind: PER_KIND });
         tl = r.tl;
         track = r.track;
+        full = !!r.full && !at.insert;
         if (at.track && track && track !== at.track && kindOf(tl, track) === "spare") spared = tl.tracks.find((x) => x.id === at.track)?.name ?? "";
       } else if (kind === "video") {
         track = mainTrack(tl);
@@ -426,8 +579,16 @@ export default function EditorView(props: EditorProps) {
         const r = freeTrack(tl, kind, ...span);
         tl = r.tl;
         track = r.track;
+        full = !!r.full;
       }
       if (!track) continue;
+      if (full && !mayCut) {
+        const s0 = freeStart(tl, [{ track, off: 0, dur: it0.duration }], t);
+        if (s0 > t + 1e-6) {
+          slid ??= s0;
+          t = s0;
+        }
+      }
       const it = { ...it0, id: newId("i"), track, start: t };
       placed.push(it);
       tl = place(tl, [it], mode, { magnet: pRef.current.magnet ? mainTrack(tl) : null });
@@ -437,9 +598,57 @@ export default function EditorView(props: EditorProps) {
     // Recorded markers of a library clip become timeline markers too.
     apply({ ...pRef.current, tl }, "once", placed.length === 1 ? `Add ${placed[0].name}` : `Add ${placed.length} files`);
     setSel(new Set(placed.map((x) => x.id)));
-    if (spared) onToast("info", "Put on the spare track", `${spared} is busy there. Hold Ctrl while dropping to insert instead.`);
+    if (slid !== null) onToast("info", "No free lane there", `Added after what was there, at ${timecode(slid, fps)}. Hold Ctrl while dropping to insert.`);
+    else if (spared) onToast("info", "Put on the second lane", `${spared} is busy there. Hold Ctrl while dropping to insert instead.`);
     if (pRef.current.tl.items.length === placed.length) requestAnimationFrame(fit);
   };
+
+  // Files that moved or were deleted: flagged on the bar and in the Inspector (checked on open, on return to the tab and when the paths change).
+  const pathKey = [...new Set(p.tl.items.map((i) => i.path).filter((x): x is string => !!x && !x.startsWith("blob:") && !x.startsWith("data:")))].join("|");
+  useEffect(() => {
+    if (!isTauri() || props.active === false || !pathKey) return;
+    let off = false;
+    void editorApi
+      .allowMedia(pathKey.split("|"))
+      .then((gone) => {
+        if (off) return;
+        const g = new Set(gone);
+        setP((x) => {
+          let changed = false;
+          const items = x.tl.items.map((i) => {
+            const m = !!i.path && g.has(i.path);
+            if (m === !!i.missing) return i;
+            changed = true;
+            return { ...i, missing: m || undefined };
+          });
+          return changed ? (pRef.current = { ...x, tl: { ...x.tl, items } }) : x;
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      off = true;
+    };
+  }, [pathKey, props.active, p.id]);
+
+  /** Inspector → Find the file: every item that used the old path points at the new one (one undo step). */
+  const relink = async (it: EdItem) => {
+    if (!isTauri() || !it.path) return;
+    const old = it.path;
+    const picked = await openDialog({
+      multiple: false,
+      title: `Find ${baseName(old)}`,
+      filters: [
+        { name: "Video, picture or sound", extensions: MEDIA_EXTS },
+        { name: "All files", extensions: ["*"] },
+      ],
+    }).catch(() => null);
+    if (typeof picked !== "string" || picked === old) return;
+    await editorApi.allowMedia([picked]).catch(() => undefined);
+    const cur = pRef.current;
+    apply({ ...cur, source: cur.source === old ? picked : cur.source, tl: { ...cur.tl, items: cur.tl.items.map((i) => (i.path === old ? { ...i, path: picked, missing: undefined } : i)) } }, "once", "Find the file");
+    say("File found");
+  };
+  const removeMissing = (it: EdItem) => removeIds(pRef.current.tl.items.filter((i) => i.path === it.path).map((i) => i.id), false, "Remove from the edit");
 
   /** Opens a library clip (or video file) as its own project. */
   const openClip = async (path: string) => {
@@ -467,6 +676,7 @@ export default function EditorView(props: EditorProps) {
 
   const switchTo = (next: EdProject) => {
     const cur = pRef.current;
+    if (cur.id !== next.id) saveFile(withView(cur));
     const list = loadProjects().filter((x) => x.id !== cur.id && x.id !== next.id);
     saveProjects([{ ...next, updated: Date.now() }, ...(isEmpty(cur) && !cur.source ? [] : [{ ...withView(cur), updated: cur.updated }]), ...list]);
     hist.current.clear();
@@ -489,30 +699,109 @@ export default function EditorView(props: EditorProps) {
   // snips, frames): an app-wide queue; the editor on screen takes each once.
   const handleRequest = async (r: EditorRequest) => {
     flushMsRef.current = r.flushMs;
+    const projFile = r.paths.find((x) => /\.lsproj$/i.test(x));
+    if (projFile) return openProjectFile(projFile);
     const single = r.paths.length === 1 && !IMAGE_RE.test(r.paths[0]) && !AUDIO_RE.test(r.paths[0]);
-    const mode = r.mode ?? (single ? "open" : "add");
-    if (mode === "open" && single) await openClip(r.paths[0]);
-    else await addPaths(r.paths, { track: null, t: projectLength(pRef.current), below: false, insert: false });
+    // "Open in editor" on one clip edits that clip; everything else sent here
+    // (drops on the Editor tab, several files, Send to editor) goes to the
+    // library only. The timeline gets a file only when it is dropped on it
+    // (user, 2026-11-19 and 2026-11-20).
+    if (r.mode === "open" && single) return void (await openClip(r.paths[0]));
+    // "Open in editor" on one picture or sound: a new project with it on the timeline
+    // (an empty editor takes it as it is).
+    if (r.mode === "open" && r.paths.length === 1 && MEDIA_RE.test(r.paths[0])) {
+      if (!isEmpty(pRef.current) || pRef.current.source) {
+        const np = newProject(baseName(r.paths[0]).replace(/\.[^.]+$/, ""));
+        switchTo(np);
+      }
+      return void (await addPaths(r.paths));
+    }
+    addToBin(r.paths);
+  };
+  /** Puts files in the library (media bin) without touching the timeline. */
+  const addToBin = (paths: string[]) => {
+    const cur = pRef.current;
+    const media = paths.filter((x) => MEDIA_RE.test(x));
+    const bin = [...new Set([...(cur.bin ?? []), ...media])];
+    const added = bin.length - (cur.bin ?? []).length;
+    if (added) apply({ ...cur, bin }, "once", "Add to the library");
+    openBin();
+    setBinFocus((n) => n + 1);
+    if (added) onToast("ok", added === 1 ? "Added to the library" : `${added} files added to the library`, "Drag them onto the timeline to use them.");
+    else if (media.length) onToast("info", "Already in the library", "Drag it onto the timeline to use it.");
   };
   const handleRef = useRef(handleRequest);
   handleRef.current = handleRequest;
   useEffect(() => {
-    if (props.active === false) return;
+    // A hidden editor (its tab is loaded but not showing) still takes clips
+    // sent to its media bin; everything else waits until it shows.
+    const shown = props.active !== false;
     let chain = Promise.resolve();
     const take = () => {
-      for (const r of takeEditorRequests()) chain = chain.then(() => handleRef.current(r)).catch(() => undefined);
+      for (const r of takeEditorRequests(shown ? undefined : (x) => x.mode === "bin")) chain = chain.then(() => handleRef.current(r)).catch(() => undefined);
     };
     take();
     return onEditorRequest(take);
   }, [props.active]);
 
+  /** Opens a saved project file (.lsproj). */
+  const openProjectFile = async (path: string) => {
+    try {
+      const proj = await readProjectFile(path);
+      if (proj.id === pRef.current.id) return;
+      switchTo(proj);
+    } catch (e) {
+      onToast("err", "Could not open the project", errText(e));
+    }
+  };
+  const pickProjectFile = async () => {
+    if (!isTauri()) return;
+    const picked = await openDialog({
+      multiple: false,
+      title: "Open a project",
+      defaultPath: (await lastshot.projectDir().catch(() => "")) || undefined,
+      filters: [{ name: "Lastshot projects", extensions: ["lsproj"] }],
+    }).catch(() => null);
+    if (typeof picked === "string") await openProjectFile(picked);
+  };
+  // Recent project files for the start list (an empty editor).
+  const [recentFiles, setRecentFiles] = useState<ProjectFile[]>([]);
+  const emptyNow = isEmpty(p);
+  const [startQ, setStartQ] = useState("");
+  const refreshList = () => void recentProjectFiles().then((l) => setRecentFiles(l.slice(0, 30)));
+  const renameListed = (f: ProjectFile) =>
+    setAsk({
+      title: "Rename project",
+      ok: "Rename",
+      required: true,
+      field: f.name,
+      run: (v) => void renameProjectFile(f.path, v.trim()).then(refreshList, (e) => onToast("err", "Could not rename", errText(e))),
+    });
+  const duplicateListed = async (f: ProjectFile) => {
+    try {
+      const copy = await duplicateProjectFile(f.path);
+      refreshList();
+      onToast("ok", "Made a copy", copy.name);
+    } catch (e) {
+      onToast("err", "Could not copy the project", errText(e));
+    }
+  };
+  useEffect(() => {
+    if (!emptyNow || props.active === false) return;
+    let alive = true;
+    void recentProjectFiles().then((l) => alive && setRecentFiles(l.slice(0, 30)));
+    return () => {
+      alive = false;
+    };
+  }, [emptyNow, props.active]);
+
   const importFiles = async () => {
-    if (!isTauri()) return onToast("info", "Add files works in the installed app", "In this preview, drag clips from the Library list.");
+    if (!isTauri()) return onToast("info", "Add files works in the installed app", "In this preview, drag clips from the Clips list.");
     const picked = await openDialog({
       multiple: true,
       title: "Add to the timeline",
       filters: [
-        { name: "Videos, pictures and sound", extensions: ["mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp3", "wav", "m4a", "aac", "flac", "ogg", "wma"] },
+        { name: "Videos, pictures and sound", extensions: MEDIA_EXTS },
       ],
     }).catch(() => null);
     if (!picked) return;
@@ -542,7 +831,7 @@ export default function EditorView(props: EditorProps) {
     const tl = pRef.current.tl;
     const clip = dragPaths.current?.[0] ? clipByPath(dragPaths.current[0]) : undefined;
     const label = dragPaths.current?.length ? baseName(dragPaths.current[0]) : "Drop here";
-    const dur = clip?.duration_seconds ?? STILL;
+    const dur = clip?.duration_seconds ?? stillSeconds();
     if (h.below) {
       setGhost(null);
       const r = freeTrack(tl, kind, h.t, h.t + dur);
@@ -575,7 +864,7 @@ export default function EditorView(props: EditorProps) {
     if (!files.length) return [];
     if (isTauri()) {
       const got = await editorApi.dropPaths(files);
-      if (!got.length) onToast("warn", "Could not read the dropped files", "Use Add files (Ctrl+I) instead.");
+      if (!got.length) onToast("warn", "Could not read the dropped files", `Use Add files${kl("Add files") ? ` (${kl("Add files")})` : ""} instead.`);
       return got;
     }
     // Browser preview: play the files from memory.
@@ -599,8 +888,13 @@ export default function EditorView(props: EditorProps) {
     dragPaths.current = null;
     const paths = await pathsOf(e);
     if (!paths.length) return;
-    if (isEmpty(pRef.current) && paths.length === 1 && !IMAGE_RE.test(paths[0]) && !AUDIO_RE.test(paths[0]) && clipByPath(paths[0])) void openClip(paths[0]);
-    else void addPaths(paths);
+    const projFile = paths.find((x) => /\.lsproj$/i.test(x));
+    if (projFile) return void openProjectFile(projFile);
+    // An empty editor says "Drop clips here": they start the edit, on the timeline.
+    // Once there is something, a drop away from the timeline goes to the library only
+    // (the timeline has its own drop; user, 2026-11-19 and 2026-11-20).
+    if (isEmpty(pRef.current)) return void addPaths(paths);
+    addToBin(paths);
   };
 
   // ------------------------------------------------------------ edits
@@ -615,10 +909,10 @@ export default function EditorView(props: EditorProps) {
 
   const onFx: FxEdit = (it, patch, phase) => {
     const ids = selRef.current.has(it.id) ? [...selRef.current].filter((id) => pRef.current.tl.items.find((x) => x.id === id && sounds(x))) : [it.id];
-    if (phase === "start") return apply(pRef.current, "start", "Sound");
-    if (phase === "end") return apply(pRef.current, "end", "Sound");
+    if (phase === "start") return apply(pRef.current, "start", "Audio");
+    if (phase === "end") return apply(pRef.current, "end", "Audio");
     const tl = patchTl(pRef.current.tl, ids, (x) => ({ audio: { ...DEFAULT_FX, ...x.audio, ...patch } }));
-    apply({ ...pRef.current, tl }, "live", "Sound");
+    apply({ ...pRef.current, tl }, "live", "Audio");
   };
 
   const onPic = (id: string, patch: Partial<Picture>, phase: EditPhase, label: string) => {
@@ -637,15 +931,21 @@ export default function EditorView(props: EditorProps) {
     const cur = pRef.current;
     const t = player.time;
     const len = projectLength(cur);
-    let d = SHAPE_SECONDS;
+    let d = uiNum("shapeSec", SHAPE_SECONDS);
     if (len > 0 && t < len && len - t < d) d = Math.max(1, len - t);
     const r = freeTrack(cur.tl, "overlay", t, t + d);
     if (!r.track) return onToast("warn", "No overlay track", "Add an overlay track or unlock one.");
+    let t0 = t;
+    if (r.full && (cur.placeMode ?? "fit") !== "overwrite") {
+      // Both object lanes are busy at the playhead: start after the object there, never cut it.
+      t0 = freeStart(r.tl, [{ track: r.track, off: 0, dur: d }], t);
+      if (t0 > t + 1e-6) onToast("info", "No free lane there", `Added after the other object, at ${timecode(t0, fps)}.`);
+    }
     // On a busy track, use the free space up to the next object.
-    const next = r.tl.items.filter((i) => i.track === r.track && i.start >= t).sort((a, b) => a.start - b.start)[0];
-    if (next && next.start < t + d) d = Math.max(0.2, next.start - t);
+    const next = r.tl.items.filter((i) => i.track === r.track && i.start >= t0).sort((a, b) => a.start - b.start)[0];
+    if (next && next.start < t0 + d) d = Math.max(0.2, next.start - t0);
     const names: Record<string, string> = { text: "Text", rect: "Rectangle", ellipse: "Ellipse", arrow: "Arrow", line: "Line", pen: "Drawing", highlight: "Highlight", step: "Step", pixelate: "Pixelate", blur: "Blur", redact: "Black box", spotlight: "Spotlight", image: "Picture" };
-    const it: EdItem = { id: s.id, track: r.track, kind: "shape", name: names[s.kind] ?? s.kind, start: t, duration: d, srcIn: 0, shape: s };
+    const it: EdItem = { id: s.id, track: r.track, kind: "shape", name: names[s.kind] ?? s.kind, start: t0, duration: d, srcIn: 0, shape: s };
     apply({ ...cur, tl: place(r.tl, [it], "overwrite") }, "once", `Add ${it.name.toLowerCase()}`);
     setSel(new Set([it.id]));
   };
@@ -703,18 +1003,24 @@ export default function EditorView(props: EditorProps) {
 
   const paste = (at?: number) => {
     const cur = pRef.current;
-    if (!clipboard.current.length) return;
+    if (!clipboard.current.length) return say(`Nothing copied yet. Select a clip and copy it first${kl("Copy") ? ` (${kl("Copy")})` : ""}`);
     const at0 = at ?? player.time;
     if (clipboard.current.every((i) => i.kind === "shape")) {
       // Objects never cut into other objects: each goes on a free overlay track.
       const a = Math.min(...clipboard.current.map((i) => i.start));
       let tl = cur.tl;
       const made: string[] = [];
+      const mayCut = (cur.placeMode ?? "fit") === "overwrite";
+      let slid: number | null = null;
       for (const src of clipboard.current) {
-        const start = at0 + src.start - a;
+        let start = at0 + src.start - a;
         const f = freeTrack(tl, "overlay", start, start + src.duration);
         if (!f.track) break;
         tl = f.tl;
+        if (f.full && !mayCut) {
+          start = freeStart(tl, [{ track: f.track, off: 0, dur: src.duration }], start);
+          slid ??= start;
+        }
         const id = newId("i");
         const busy = tl.items.some((i) => i.track === f.track && i.start < start + src.duration - 1e-6 && end(i) > start + 1e-6);
         const placed = { ...src, id, start, link: undefined, track: f.track, shape: { ...src.shape!, id } };
@@ -723,18 +1029,39 @@ export default function EditorView(props: EditorProps) {
       }
       apply({ ...cur, tl }, "once", "Paste");
       setSel(new Set(made));
+      if (slid !== null) onToast("info", "No free lane there", `Pasted after the other object, at ${timecode(slid, fps)}.`);
       return;
     }
     const fallback = (i: EdItem) => firstTrack(cur.tl, i);
     const items = clipboard.current.map((i) => (i.shape ? { ...i, shape: { ...i.shape, id: "" } } : i));
-    const r = pasteItems(cur.tl, items, at0, fallback, "overwrite", editOpts());
+    // Never cut what is there (unless Overwrite mode is on): move the whole paste to where every clip fits.
+    let at1 = at0;
+    if ((cur.placeMode ?? "fit") !== "overwrite") {
+      const first = Math.min(...items.map((c) => c.start));
+      const spans = items.flatMap((c) => {
+        const tr = cur.tl.tracks.find((x) => x.id === c.track && !x.locked) ? c.track : fallback(c);
+        return tr ? [{ track: tr, off: c.start - first, dur: c.duration }] : [];
+      });
+      at1 = freeStart(cur.tl, spans, at0);
+    }
+    const r = pasteItems(cur.tl, items, at1, fallback, "overwrite", editOpts());
     // Shapes keep item id = shape id.
     const tl = { ...r.tl, items: r.tl.items.map((i) => (r.created.includes(i.id) && i.shape ? { ...i, shape: { ...i.shape, id: i.id } } : i)) };
     apply({ ...cur, tl }, "once", "Paste");
     setSel(new Set(r.created));
+    if (at1 > at0 + 1e-6) onToast("info", "No free lane there", `Pasted after what was there, at ${timecode(at1, fps)}. Overwrite mode pastes over it.`);
   };
 
+  /** Duplicate reads the selection through the clipboard slot but puts the user's Ctrl+C back afterwards. */
   const duplicate = () => {
+    const kept = clipboard.current;
+    try {
+      duplicateInner();
+    } finally {
+      clipboard.current = kept;
+    }
+  };
+  const duplicateInner = () => {
     const cur = pRef.current;
     if (!copySel()) return;
     const objs = clipboard.current.every((i) => i.kind === "shape");
@@ -782,16 +1109,23 @@ export default function EditorView(props: EditorProps) {
     const vids = tl.items.filter((i) => selRef.current.has(i.id) && i.kind === "video" && i.hasAudio);
     if (!vids.length) return onToast("info", "Select a clip with sound first");
     const made: string[] = [];
+    let noRoom = 0;
     for (const v of vids) {
       const r = freeTrack(tl, "audio", v.start, end(v));
       tl = r.tl;
       if (!r.track) continue;
+      if (r.full) {
+        noRoom++;
+        continue;
+      }
       const link = v.link ?? newId("l");
-      const a: EdItem = { id: newId("i"), track: r.track, kind: "audio", name: `${v.name} (sound)`, path: v.path, start: v.start, duration: v.duration, srcIn: v.srcIn, srcDuration: v.srcDuration, hasAudio: true, audio: { ...DEFAULT_FX, ...v.audio }, link };
+      const a: EdItem = { id: newId("i"), track: r.track, kind: "audio", name: `${v.name} (sound)`, path: v.path, start: v.start, duration: v.duration, srcIn: v.srcIn, srcDuration: v.srcDuration, hasAudio: true, audio: { ...DEFAULT_FX, ...v.audio }, link, ...(v.rate !== undefined ? { rate: v.rate } : {}) };
       tl = place(tl, [a], "overwrite");
       tl = patchTl(tl, [v.id], { hasAudio: false, link, audio: { ...DEFAULT_FX } });
       made.push(a.id);
     }
+    if (noRoom) onToast("warn", "No free sound lane there", noRoom === vids.length ? "Move or shorten the other sound first." : `${noRoom} clip${noRoom === 1 ? "" : "s"} kept their sound: the sound lanes are busy there.`);
+    if (!made.length) return;
     apply({ ...pRef.current, tl }, "once", "Detach audio");
     setSel(new Set(made));
   };
@@ -807,7 +1141,7 @@ export default function EditorView(props: EditorProps) {
     const cur = pRef.current;
     const it = cur.tl.items.find((i) => i.id === id);
     if (!it) return;
-    apply({ ...cur, tl: shiftItems(cur.tl, withLinked(cur.tl, [id]), t - it.start, "overwrite", editOpts()) }, "once", "Move");
+    apply({ ...cur, tl: shiftItems(cur.tl, withLinked(cur.tl, [id]), t - it.start, "fit", editOpts()) }, "once", "Move");
   };
   const setLength = (id: string, d: number) => {
     const cur = pRef.current;
@@ -832,6 +1166,7 @@ export default function EditorView(props: EditorProps) {
     const tl = extractRange(cur.tl, r.start, r.end, keep);
     apply({ ...cur, tl: { ...tl, inPoint: null, outPoint: null } }, "once", keep ? "Keep only the range" : "Cut out the range");
     player.seek(keep ? 0 : r.start);
+    say(keep ? `Kept ${(r.end - r.start).toFixed(1)} s` : `Cut out ${(r.end - r.start).toFixed(1)} s`);
   };
 
   // ------------------------------------------------------------ export
@@ -851,55 +1186,195 @@ export default function EditorView(props: EditorProps) {
     );
   };
 
-  const runExport = async (mode: "save" | "share") => {
+  /**
+   * - `save`: a new clip (lossless when it is a plain cut of one clip).
+   * - `copy`: the same, then onto the clipboard, ready to paste.
+   * - `share`: under the share size limit, onto the clipboard (never
+   *   re-encoded when it already fits).
+   */
+  /** What every export says when it is done: the file, its folder, and what to do with it. */
+  const exported = (title: string, path: string, extra = "") => {
+    const dir = path.replace(/[\/][^\/]+$/, "");
+    onToast("ok", title, `${baseName(path)}${extra} · ${dir}`, { label: "Open", run: () => void openPage(path) }, [
+      { label: "Show in folder", run: () => void lastshot.revealClip(path) },
+      { label: "Show in Files", run: () => void openPage(dir) },
+      { label: "Copy path", run: () => void navigator.clipboard?.writeText(path).then(() => say("Path copied"), () => say("Could not copy the path")) },
+    ], path);
+  };
+
+  /** The quick exports (buttons, menus and keys) as panel settings: the best export, to one place. */
+  const quick = (mode: "save" | "share" | "copy" | "file"): ExportSettings =>
+    mode === "share" ? { ...DEFAULT_SETTINGS, preset: "discord", targetMb: shareMb, dest: "copy" } : { ...DEFAULT_SETTINGS, dest: mode === "save" ? "clips" : mode };
+  const runExport = (mode: "save" | "share" | "copy" | "file") => doExport(quick(mode));
+
+  /** Stops the running export (the bar's x, Esc twice, or the jobs list). */
+  const stopExport = () => {
+    const key = busyRef.current?.key;
+    if (exportJob.current) cancelJob(exportJob.current);
+    else if (key) void lastshot.cancelShrink(key);
+  };
+
+  /** What the toast says about how it was made. */
+  const madeHow = (out: ExportDone, why: string | null) =>
+    out.route === "copy" ? "instant cut, the same quality" : out.route === "as-is" ? "the clip itself (it already fits)" : out.route === "shrink" ? "made smaller to fit" : `rendered${why ? ` (${why})` : ""}`;
+
+  const doExport = async (s: ExportSettings) => {
     const cur = pRef.current;
-    if (busy) return;
+    if (busyRef.current) return onToast("info", "An export is running", "Wait for it, or stop it with the x next to its bar.");
     if (!cur.tl.items.some((i) => !i.disabled)) return onToast("info", "Nothing to export yet", "Add a clip to the timeline first.");
     const r = exportRange(cur);
-    if (r.end - r.start < 0.05) return onToast("warn", "The range is empty", "Clear in and out (Alt+X) or set them again.");
-    const route = exportRoute(cur);
+    if (r.end - r.start < 0.05) return onToast("warn", "The range is empty", `Clear in and out${kl("Clear in and out") ? ` (${kl("Clear in and out")})` : ""} or set them again.`);
+    const gone = cur.tl.items.find((i) => i.missing && !i.disabled);
+    if (gone)
+      return onToast(
+        "warn",
+        "A file is missing",
+        `${gone.name} is not where the edit expects it.`,
+        { label: "Find the file", run: () => (setSel(new Set([gone.id])), openInsp()) },
+        [{ label: "Remove it from the edit", run: () => removeMissing(gone) }],
+      );
+    const d = decide(cur, s);
+    const route = exportPlan(cur).route;
     player.pause();
+    // "A file": the user picks where first (the folder is remembered).
+    let file: string | null = null;
+    if (s.dest === "file") {
+      if (!isTauri()) return onToast("info", "Exporting a file works in the installed app");
+      let dir = "";
+      try { dir = localStorage.getItem("lastshot.editor.exportDir") ?? ""; } catch { /* no storage */ }
+      file = await saveDialog({ title: "Export video", defaultPath: exportDefaultPath(dir, exportStem(cur)), filters: [{ name: "MP4 video", extensions: ["mp4"] }] }).catch(() => null);
+      if (!file) return;
+      try { localStorage.setItem("lastshot.editor.exportDir", dirOf(file)); } catch { /* no storage */ }
+    }
     const key = `editor-${Date.now()}`;
-    setBusy({ label: mode === "save" ? "Exporting…" : `Shrinking under ${shareMb} MB…`, p: null });
-    const offs: (() => void)[] = [];
-    const prog = (x: number) => setBusy((b) => (b ? { ...b, p: x } : b));
+    const share = s.dest === "copy" && !!s.targetMb;
+    const label = s.targetMb ? `Making it ${s.targetMb} MB or less` : s.dest === "copy" ? "Making the copy" : "Exporting";
+    setBusy({ label: `${label}…`, p: null, t0: Date.now(), key });
+    const prog = (x: number, pass?: number) => setBusy((b) => (b && b.key === key ? { ...b, p: x, pass: pass && pass > 1 ? pass : undefined } : b));
+    let off: () => void = () => undefined;
     try {
-      offs.push(await editorApi.onRenderProgress(prog));
-      const sp = await Promise.resolve(lastshot.onShrinkProgress((e) => (e.path === key || (route.kind === "copy" && e.path === route.path) ? prog(e.progress) : undefined)));
-      if (typeof sp === "function") offs.push(sp);
-      let res: ClipMetadata | ShrinkResult | { path: string; file_name: string; size_bytes: number };
-      if (route.kind === "copy") {
-        if (mode === "save") res = await lastshot.trimClip(route.path, route.start, route.end, false);
-        else res = await lastshot.shrinkClip(route.path, { start: route.start, end: route.end, copy: true, keep: false });
-      } else if (route.kind === "segments") {
-        res = await lastshot.exportClip({ segments: route.segments, crop: route.crop, mode, copy: mode === "share", progressKey: key });
-      } else {
-        await preloadImages(cur);
-        // Normalise needs each file's peaks: wait for them (never export at gain 1).
-        await media.whenPeaks(cur.tl.items.filter((i) => i.audio?.normalize));
-        const env = { image: (s: string) => images.get(urlOf(s)), content: outputSize(cur) };
-        const job = await renderJob(cur, {
-          range: r,
-          targetMb: mode === "share" ? shareMb : null,
-          norm: (it) => media.normGain(it),
-          still: (it) => stillPng(it),
-          raster: (s) => rasterize(s, env),
+      const out = await runJob({ label, detail: exportStem(cur), tab: props.tabId, cancel: () => lastshot.cancelShrink(key) }, async (j) => {
+        exportJob.current = j.id;
+        off = await editorApi.onExportProgress((e) => {
+          if (e.key !== key) return;
+          j.pass(e.pass);
+          j.progress(e.progress);
+          prog(e.progress, e.pass);
         });
-        res = await editorApi.render(job, mode, exportStem(cur));
-      }
-      if (mode === "save") {
-        onToast("ok", "Saved as a new clip", `${res.file_name} · ${formatBytes(res.size_bytes)}${route.kind === "copy" ? " · lossless" : ""}`);
-        if ("id" in res && "created_unix_ms" in res) props.onRendered(res as ClipMetadata);
-        props.onClipsChanged?.();
-      } else {
-        onToast("ok", "Copied, ready to paste", `${res.file_name} · ${formatBytes(res.size_bytes)}. Paste it in Discord with Ctrl+V.`);
-      }
+        const base = { key, dest: s.dest === "file" ? "file" : share ? "share" : "clips", file: file ?? undefined, name: exportStem(cur), targetMb: s.targetMb } as const;
+        let args: ExportArgs;
+        if (d.kind === "copy" && route.kind === "copy") args = { ...base, route: "copy", path: route.path, start: route.start, end: route.end };
+        else if (d.kind === "segments" && route.kind === "segments") args = { ...base, route: "segments", segments: route.segments, crop: route.crop };
+        else {
+          j.detail(`${exportStem(cur)} · getting pictures and sound ready`);
+          await preloadImages(cur);
+          // Normalise needs each file's peaks: wait for them (never export at gain 1).
+          await media.whenPeaks(cur.tl.items.filter((i) => i.audio?.normalize));
+          if (j.cancelled) throw new JobCancelled();
+          const env = { image: (x: string) => images.get(urlOf(x)), content: outputSize(cur) };
+          const job = await renderJob(d.bg ? { ...cur, bg: d.bg } : cur, {
+            range: r,
+            targetMb: null,
+            norm: (it) => media.normGain(it),
+            still: (it) => stillPng(it),
+            raster: (x) => rasterize(x, env),
+            size: d.size,
+            fps: d.fps,
+            quality: s.quality,
+          });
+          j.detail(exportStem(cur));
+          args = { ...base, route: "render", project: job };
+        }
+        if (j.cancelled) throw new JobCancelled();
+        const res = await editorApi.export(args);
+        // "Copy to paste" at full quality is a clip in Clips, also put on the clipboard.
+        if (s.dest === "copy" && !share) await lastshot.copyClip(res.path);
+        setJobResult(j.id, `${formatBytes(res.size_bytes)} · ${madeHow(res, d.why)}`);
+        return res;
+      });
+      // Made smaller to fit: say the size it came out at.
+      const smaller = out.height > 0 && out.height < d.size.h - 2 ? ` at ${out.width}×${out.height}` : "";
+      const how = madeHow(out, d.why) + smaller;
+      const note = out.note ? ` ${out.note}` : "";
+      if (out.clip) props.onRendered(out.clip);
+      if (s.dest !== "copy" || !share) props.onClipsChanged?.();
+      if (out.copy_warning) onToast("warn", "Made, but not copied", `${out.copy_warning} ${out.path}`, { label: "Show in folder", run: () => void lastshot.revealClip(out.path) }, undefined, out.path);
+      else if (s.dest === "file") exported("Exported", out.path, ` · ${formatBytes(out.size_bytes)} · ${how}${note}`);
+      else if (s.dest === "clips") exported("Saved to Clips", out.path, ` · ${formatBytes(out.size_bytes)} · ${how}${note}`);
+      else if (share && out.over) onToast("warn", "Copied, but over the limit", `${out.file_name} · ${formatBytes(out.size_bytes)} · ${how}.${note}`, undefined, undefined, out.path);
+      else if (share) onToast("ok", "Copied, ready to paste", `${out.file_name} · ${formatBytes(out.size_bytes)} · ${how}. Paste it in Discord with Ctrl+V.${note}`, undefined, undefined, out.path);
+      else onToast("ok", "Copied, ready to paste", `${out.file_name} · ${formatBytes(out.size_bytes)} · ${how}. Paste it with Ctrl+V; it is also saved in Clips.${note}`, undefined, undefined, out.path);
     } catch (e) {
-      onToast("err", mode === "save" ? "Export failed" : "Shrink failed", String(e));
+      if (e instanceof JobCancelled || /cancel+ed/i.test(String(e))) onToast("info", "Export stopped", "Nothing was saved.");
+      else onToast("err", share ? "Could not make the Discord copy" : s.dest === "copy" ? "Could not copy the edit" : "Could not export the edit", errText(e));
     } finally {
-      offs.forEach((o) => o());
+      off();
+      exportJob.current = null;
       setBusy(null);
     }
+  };
+
+  /** Opens Export… with the settings used last. */
+  const openExportPanel = () => {
+    if (busyRef.current) return onToast("info", "An export is running", "Wait for it, or stop it with the x next to its bar.");
+    player.pause();
+    setExportPanel(true);
+  };
+
+  /** The edit becomes 9:16 with the blurred background (the short-form look); undo brings it back. */
+  const makeVertical = () => {
+    const cur = pRef.current;
+    apply({ ...cur, size: { w: 1080, h: 1920 }, bg: cur.bg ?? { kind: "blur" } }, "once", "Make it vertical");
+    say("The edit is vertical (9:16) with a blurred background. Ctrl+Z undoes it.");
+  };
+
+  /** Speed of the selection (and what is linked to it); what follows moves along. */
+  const changeSpeed = (rate: number) => {
+    const ids = [...selRef.current].filter((id) => {
+      const it = pRef.current.tl.items.find((i) => i.id === id);
+      return it && hasSpeed(it);
+    });
+    if (!ids.length) return onToast("info", "Select a video or sound clip first", "Speed changes how fast the selected clip plays.");
+    const tl = setSpeed(pRef.current.tl, ids, rate);
+    apply({ ...pRef.current, tl }, "once", rate === 1 ? "Normal speed" : `Speed ${speedLabel(rate)}`);
+  };
+
+  /** The clip under the playhead that a key acts on: the selected one there, else the top picture there. */
+  const clipAtPlayhead = (): EdItem | null => {
+    const t = player.time;
+    const cur = pRef.current;
+    const under = cur.tl.items.filter((i) => i.kind === "video" && !i.disabled && t >= i.start - 1e-6 && t < end(i));
+    const picked = under.find((i) => selRef.current.has(i.id));
+    if (picked) return picked;
+    const order = pictureTracks(cur.tl).map((tr) => tr.id);
+    return under.sort((a, b) => order.indexOf(a.track) - order.indexOf(b.track))[0] ?? null;
+  };
+
+  const freezeAtPlayhead = () => {
+    const it = clipAtPlayhead();
+    if (!it) return onToast("info", "Put the playhead over a video clip", "The frame under the playhead is held for 2 seconds.");
+    const r = freezeFrame(pRef.current.tl, it.id, player.time, 2, 1 / Math.max(1, it.fps ?? fps));
+    if (!r.created) return;
+    apply({ ...pRef.current, tl: r.tl }, "once", "Freeze frame");
+    setSel(new Set([r.created]));
+    say("Freeze frame: 2 seconds. Drag its edge to make it longer or shorter.");
+  };
+
+  /** Puts the copied clip's look (picture), sound settings and speed on the selected clips. */
+  const pasteAttributes = () => {
+    const src = clipboard.current.find((i) => i.kind !== "shape") ?? null;
+    if (!src) return onToast("info", "Copy a clip first", `${kl("Copy") || "Ctrl+C"} a clip, select others, then ${kl("Paste attributes (look, sound, speed)") || "Ctrl+Shift+V"}.`);
+    const ids = [...selRef.current];
+    if (!ids.length) return onToast("info", "Select the clips to change", "Then pick which of the copied clip's settings go onto them.");
+    setPasteAsk({ src, ids });
+  };
+  const doPasteAttributes = (src: EdItem, ids: string[], pick: AttrGroup[]) => {
+    savePick(pick);
+    const cur = pRef.current;
+    const tl = pasteAttrs(cur.tl, ids, src, pick);
+    if (tl === cur.tl) return;
+    apply({ ...cur, tl }, "once", "Paste attributes");
+    say(`Pasted from ${src.name} onto ${ids.length} item${ids.length === 1 ? "" : "s"}.`);
   };
 
   const exportAudio = async () => {
@@ -908,7 +1383,9 @@ export default function EditorView(props: EditorProps) {
     const chosen = cur.tl.items.filter((i) => selRef.current.has(i.id) && sounds(i));
     const items = chosen.length ? chosen : cur.tl.items;
     const range = chosen.length ? { start: Math.min(...chosen.map((i) => i.start)), end: Math.max(...chosen.map((i) => end(i))) } : exportRange(cur);
-    await media.whenPeaks(items.filter((i) => i.audio?.normalize));
+    if (busy) return onToast("info", "An export is running", "Wait for it to finish, or stop it from the bar at the top.");
+    const norm = items.filter((i) => i.audio?.normalize);
+    if (norm.length) { setBusy({ label: "Reading sound…", p: null }); await media.whenPeaks(norm); setBusy(null); }
     const job = audioJob(cur, items.filter((i) => !i.disabled), (it) => media.normGain(it), range);
     if (!job.length) return onToast("info", "No sound to export", "The selection has no sound (or it is muted).");
     const formats = await editorApi.audioFormats().catch(() => ["wav", "m4a"]);
@@ -919,13 +1396,18 @@ export default function EditorView(props: EditorProps) {
     ];
     const dest = await saveDialog({ title: "Export audio", defaultPath: `${exportStem(cur)}_audio.wav`, filters }).catch(() => null);
     if (!dest) return;
-    setBusy({ label: "Exporting audio…", p: null });
+    const key = `editor-audio-${Date.now()}`;
+    setBusy({ label: "Exporting audio…", p: null, t0: Date.now(), key });
+    let off: () => void = () => undefined;
     try {
-      const out = await editorApi.exportAudio(job, range.end - range.start, dest);
-      onToast("ok", "Audio saved", baseName(out));
+      off = await editorApi.onExportProgress((e) => (e.key === key ? setBusy((b) => (b && b.key === key ? { ...b, p: e.progress } : b)) : undefined));
+      const out = await editorApi.exportAudio(job, range.end - range.start, dest, key);
+      exported("Audio saved", out);
     } catch (e) {
-      onToast("err", "Audio export failed", String(e));
+      if (/cancel+ed/i.test(String(e))) onToast("info", "Audio export stopped", "Nothing was written (an older file there stays).");
+      else onToast("err", "Could not export the sound", errText(e));
     } finally {
+      off();
       setBusy(null);
     }
   };
@@ -950,38 +1432,53 @@ export default function EditorView(props: EditorProps) {
         onToast("ok", "Frame copied", "Paste it with Ctrl+V.");
       } else {
         const where = await lastshot.snapshotToOutput(c.toDataURL("image/png"), `${exportStem(pRef.current)}_${timecode(player.time, fps).replace(/[:.]/g, "-")}`);
-        onToast("ok", "Frame saved", baseName(where));
+        exported("Frame saved", where);
       }
     } catch (e) {
-      onToast("err", "Could not take the frame", String(e));
+      onToast("err", "Could not take the frame", errText(e));
     }
   };
 
   // ------------------------------------------------------------ clip file actions (project opened from a clip)
+  /**
+   * The file on disk was renamed or moved: every state the project has been in (the open one and every Undo and Redo step)
+   * points at the new path, so Undo never leaves the project on a file that is not there. Not a history step itself.
+   */
+  const retarget = (old: string, np: string) => {
+    const fix = (x: EdProject): EdProject =>
+      x.source === old || x.tl.items.some((i) => i.path === old)
+        ? { ...x, source: x.source === old ? np : x.source, tl: { ...x.tl, items: x.tl.items.map((i) => (i.path === old ? { ...i, path: np } : i)) } }
+        : x;
+    hist.current.past = hist.current.past.map((st) => ({ ...st, state: fix(st.state) }));
+    hist.current.future = hist.current.future.map((st) => ({ ...st, state: fix(st.state) }));
+    setP((x) => (pRef.current = fix(x)));
+  };
   const clipActions: ClipActions | null = sourceClip
     ? {
         rename: (name) =>
           void lastshot
             .renameClip(sourceClip.path, name)
             .then((np) => {
-              apply({ ...pRef.current, source: np, name, tl: { ...pRef.current.tl, items: pRef.current.tl.items.map((i) => (i.path === sourceClip.path ? { ...i, path: np } : i)) } }, "once", "Rename");
+              retarget(sourceClip.path, np);
+              apply({ ...pRef.current, name }, "once", "Rename");
               props.onClipsChanged?.();
             })
-            .catch((e) => onToast("err", "Could not rename", String(e))),
+            .catch((e) => onToast("err", "Could not rename", errText(e))),
         favorite: () => void lastshot.setClipFavorite(sourceClip.path, !sourceClip.favorite).then(() => props.onClipsChanged?.()),
         tags: (tags) => void lastshot.setClipTags(sourceClip.path, tags).then(() => props.onClipsChanged?.()),
         reveal: () => void lastshot.revealClip(sourceClip.path),
         openExternal: () => void lastshot.openClip(sourceClip.path),
-        copyFile: () => void lastshot.copyClip(sourceClip.path).then(() => onToast("ok", "File copied", "Paste it in Discord or Explorer.")),
+        copyFile: () => void lastshot.copyClip(sourceClip.path).then(() => onToast("ok", "File copied", "Paste it in Discord or Explorer.", undefined, undefined, sourceClip.path)),
         moveToLibrary: sourceClip.folder
           ? () =>
               void lastshot
                 .moveClipToLibrary(sourceClip.path)
                 .then((np) => {
-                  apply({ ...pRef.current, source: np, tl: { ...pRef.current.tl, items: pRef.current.tl.items.map((i) => (i.path === sourceClip.path ? { ...i, path: np } : i)) } }, "once", "Move file");
+                  retarget(sourceClip.path, np);
+                  say("Moved to Clips");
                   props.onClipsChanged?.();
                 })
-                .catch((e) => onToast("err", "Could not move", String(e)))
+                .catch((e) => onToast("err", "Could not move", errText(e)))
           : undefined,
         splitFile: () => {
           const it = pRef.current.tl.items.find((i) => i.path === sourceClip.path && player.time >= i.start && player.time < end(i));
@@ -993,7 +1490,7 @@ export default function EditorView(props: EditorProps) {
               onToast("ok", "Split into two files", "Both parts are in Clips (lossless).");
               props.onClipsChanged?.();
             })
-            .catch((e) => onToast("err", "Could not split", String(e)));
+            .catch((e) => onToast("err", "Could not split", errText(e)));
         },
         // The edit goes too only when it holds nothing but this clip;
         // otherwise only the clip's pieces leave it.
@@ -1001,10 +1498,11 @@ export default function EditorView(props: EditorProps) {
           ? "Move the file to the Recycle Bin? Its pieces leave this edit; everything else stays."
           : "Move the file to the Recycle Bin? This edit (only that clip) is removed too.",
         discard: () =>
-          void lastshot
-            .deleteClip(sourceClip.path)
-            .then(() => {
-              onToast("ok", "Clip discarded", sourceClip.file_name);
+          // The one safe delete path: Recycle Bin, or "delete for good?" on a drive without one.
+          void recycleSafely([sourceClip.path])
+            .then((r) => {
+              if (r.kept.length) return;
+              onToast("ok", "Moved to the Recycle Bin", sourceClip.file_name);
               props.onClipsChanged?.();
               const cur = pRef.current;
               if (discardKeeps(cur, sourceClip.path)) {
@@ -1015,7 +1513,7 @@ export default function EditorView(props: EditorProps) {
               saveProjects(loadProjects().filter((x) => x.id !== cur.id));
               switchTo(newProject());
             })
-            .catch((e) => onToast("err", "Could not discard", String(e))),
+            .catch((e) => onToast("err", "Could not discard", errText(e))),
       }
     : null;
 
@@ -1033,7 +1531,8 @@ export default function EditorView(props: EditorProps) {
       if (k >= 0 && k < tracks.length) moves.push({ id: it.id, start: it.start, track: tracks[k].id });
     }
     if (!moves.length) return say(selRef.current.size ? `No track ${dir < 0 ? "above" : "below"} takes this` : "Select a clip first");
-    apply({ ...cur, tl: moveItems(cur.tl, moves, "overwrite", editOpts()) }, "once", dir < 0 ? "Move up a track" : "Move down a track");
+    apply({ ...cur, tl: moveItems(cur.tl, moves, "fit", editOpts()) }, "once", dir < 0 ? "Move up a track" : "Move down a track");
+    say(`Moved ${dir < 0 ? "up" : "down"} a track (it slides to a free spot; nothing is cut)`);
   };
 
   const actions: EditorActions = {
@@ -1051,6 +1550,7 @@ export default function EditorView(props: EditorProps) {
       const next = Math.sign(s) === dir ? Math.min(8, Math.abs(s) * 2) * dir : dir;
       shuttle.current = next;
       player.play(next);
+      if (Math.abs(next) > 2) say("Sound is off above 2x");
     },
     step: (n) => {
       player.pause();
@@ -1065,12 +1565,23 @@ export default function EditorView(props: EditorProps) {
     end: () => player.seek(projectLength(pRef.current)),
     loopPlay: () => {
       const r = exportRange(pRef.current);
+      say(pRef.current.tl.inPoint !== null || pRef.current.tl.outPoint !== null ? "Loop: in to out" : "Loop: the whole edit");
       player.loop = { a: r.start, b: r.end };
       player.seek(r.start);
       player.play(1);
     },
-    markIn: () => markRange(player.time, pRef.current.tl.outPoint !== null && pRef.current.tl.outPoint <= player.time ? null : pRef.current.tl.outPoint, "Mark in"),
-    markOut: () => markRange(pRef.current.tl.inPoint !== null && pRef.current.tl.inPoint >= player.time ? null : pRef.current.tl.inPoint, player.time, "Mark out"),
+    markIn: () => {
+      const o = pRef.current.tl.outPoint;
+      const drop = o !== null && o <= player.time;
+      markRange(player.time, drop ? null : o, "Mark in");
+      if (drop) say("In point set. The out point was before it, so it was cleared");
+    },
+    markOut: () => {
+      const i = pRef.current.tl.inPoint;
+      const drop = i !== null && i >= player.time;
+      markRange(drop ? null : i, player.time, "Mark out");
+      if (drop) say("Out point set. The in point was after it, so it was cleared");
+    },
     clearInOut: () => markRange(null, null, "Clear in and out"),
     split: () => split(false),
     splitAll: () => split(true),
@@ -1099,14 +1610,29 @@ export default function EditorView(props: EditorProps) {
       setHv((x) => x + 1);
       say(`Redo: ${label ?? "change"}`);
     },
-    copy: () => void copySel(),
+    copy: () => {
+      const n = copySel();
+      say(n ? `Copied ${n} ${n === 1 ? "clip" : "clips"}` : "Select a clip to copy first");
+    },
     cut: () => {
-      if (copySel()) del(false);
+      const n = copySel();
+      if (!n) return say("Select a clip to cut first");
+      del(false);
+      say(`Cut ${n} ${n === 1 ? "clip" : "clips"} (Paste puts them back)`);
     },
     paste: () => paste(),
     duplicate,
     selectAll: () => setSel(new Set(pRef.current.tl.items.map((i) => i.id))),
     deselect: () => {
+      // During an export Esc twice stops it (once only says so).
+      if (busyRef.current?.key && !crop && tool === "select" && !selRef.current.size) {
+        if (Date.now() - escArmed.current < 2000) {
+          escArmed.current = 0;
+          return stopExport();
+        }
+        escArmed.current = Date.now();
+        return say("Press Esc again to stop the export.");
+      }
       if (crop) return setCrop(null);
       if (tool !== "select") return setTool("select");
       setSel(new Set());
@@ -1120,21 +1646,37 @@ export default function EditorView(props: EditorProps) {
     toggleFollow: () => {
       const next = followMode === "off" ? "page" : followMode === "page" ? "smooth" : "off";
       setFollowMode(next);
-      say(next === "off" ? "Follow the playhead: off" : next === "page" ? "Follow the playhead: a page at a time" : "Follow the playhead: smoothly");
+      say(next === "off" ? "Follow the playhead: off" : next === "page" ? "Follow the playhead: by page" : "Follow the playhead: smooth");
     },
     nudge: (n) => {
       const ids = unlocked(withLinked(pRef.current.tl, selRef.current));
-      if (ids.length) apply({ ...pRef.current, tl: shiftItems(pRef.current.tl, ids, n / fps, "overwrite", editOpts()) }, "once", "Nudge");
+      if (!ids.length) return say(selRef.current.size ? "Those clips are locked" : "Select a clip to nudge first");
+      apply({ ...pRef.current, tl: shiftItems(pRef.current.tl, ids, n / fps, "fit", editOpts()) }, "once", "Nudge");
     },
     toggleEnable: () => {
+      if (!selItems.length) return say("Select a clip first");
       const any = selItems.some((i) => !i.disabled);
       patchSel(() => ({ disabled: any || undefined }), true, any ? "Turn off" : "Turn on", withLinked(pRef.current.tl, selRef.current));
     },
-    toggleSnap: () => setP((x) => (pRef.current = { ...x, snapping: !x.snapping })),
-    toggleMagnet: () => setP((x) => (pRef.current = { ...x, magnet: !x.magnet })),
+    toggleSnap: () => {
+      const on = !pRef.current.snapping;
+      setP((x) => (pRef.current = { ...x, snapping: !x.snapping }));
+      say(on ? "Snapping on" : "Snapping off");
+    },
+    toggleMagnet: () => {
+      const on = !pRef.current.magnet;
+      setP((x) => (pRef.current = { ...x, magnet: !x.magnet }));
+      say(on ? "Magnetic main track on: clips close up behind each other" : "Magnetic main track off");
+    },
+    cyclePlaceMode: () => {
+      const next = ({ fit: "insert", insert: "overwrite", overwrite: "fit" } as const)[pRef.current.placeMode ?? "fit"];
+      setP((x) => (pRef.current = { ...x, placeMode: next }));
+      say(`Drag mode: ${({ fit: "fit (never cuts what is there)", insert: "insert (pushes the rest along)", overwrite: "overwrite (replaces what is there)" } as const)[next]}`);
+    },
     marker: () => {
       const r = addMarker(pRef.current.tl, player.time);
       apply({ ...pRef.current, tl: r.tl }, "once", "Add marker");
+      say(`Marker added at ${timecode(player.time, fps)}`);
     },
     marker2: (dir) => {
       const t = nextPoint(pRef.current.tl.markers.map((m) => m.t).sort((a, b) => a - b), player.time, dir);
@@ -1150,11 +1692,11 @@ export default function EditorView(props: EditorProps) {
     tool: (t) => setTool(t as Tool),
     rotate: (deg) => {
       if (objectFocus() && shapeEdit((s) => rotateBy(s, deg), "Turn")) return;
-      picEdit((q) => ({ rot90: ((((q.rot90 ?? 0) + deg) % 360) + 360) % 360 as Picture["rot90"] }), "Turn");
+      if (!picEdit((q) => ({ rot90: ((((q.rot90 ?? 0) + deg) % 360) + 360) % 360 as Picture["rot90"] }), "Turn")) say("Select a picture or object first");
     },
     flip: (axis) => {
       if (objectFocus() && shapeEdit((s) => flipShape(s, axis), "Flip")) return;
-      picEdit((q) => (axis === "x" ? { flipH: !q.flipH } : { flipV: !q.flipV }), "Flip");
+      if (!picEdit((q) => (axis === "x" ? { flipH: !q.flipH } : { flipV: !q.flipV }), "Flip")) say("Select a picture or object first");
     },
     order: (dir) => {
       const ids = new Set(selShapesNow());
@@ -1163,18 +1705,53 @@ export default function EditorView(props: EditorProps) {
     },
     lock: () => {
       const ids = selShapesNow();
+      if (!ids.length) return say("Select an object first (text, box, arrow)");
       const any = pRef.current.tl.items.some((i) => ids.includes(i.id) && !i.shape?.locked);
       const tl = patchTl(pRef.current.tl, ids, (it) => ({ shape: { ...it.shape!, locked: any } }));
       apply({ ...pRef.current, tl }, "once", any ? "Lock" : "Unlock");
     },
-    opacity: (v) => void shapeEdit((s) => ({ ...s, opacity: v }), "Opacity"),
+    opacity: (v) => {
+      if (!shapeEdit((s) => ({ ...s, opacity: v }), "Opacity")) say("Select an object first to set its opacity");
+    },
     arrows: (dx, dy) => shapeEdit((s) => moveBy(s, dx, dy), "Nudge"),
     exportSave: () => void runExport("save"),
+    exportFile: () => void runExport("file"),
+    exportPanel: openExportPanel,
+    speed: () => {
+      if (!selItems.some(hasSpeed)) {
+        const it = clipAtPlayhead();
+        if (!it) return onToast("info", "Select a video or sound clip first", "Speed changes how fast the selected clip plays.");
+        setSel(new Set([it.id]));
+      }
+      openInsp();
+      // The field shows once the panel has the clip.
+      // The field shows once the panel has the clip: look for it for up to half a second.
+      let tries = 0;
+      const find = () => {
+        const f = document.querySelector('[data-testid="speed-input"]') as HTMLInputElement | null;
+        if (f) f.select();
+        else if (tries++ < 10) window.setTimeout(find, 50);
+      };
+      window.setTimeout(find, 30);
+    },
+    freeze: freezeAtPlayhead,
+    pasteAttributes,
+    saveProject: () => void saveNow(),
+    newProject: () => {
+      switchTo(newProject());
+      say("New project. The last one is in Projects, Open recent");
+    },
+    openProject: () => void pickProjectFile(),
     exportShare: () => void runExport("share"),
+    exportCopy: () => void runExport(copyKind === "discord" ? "share" : "copy"),
     snapshot: () => void snapshot("save"),
     importFiles: () => void importFiles(),
     detachAudio,
-    selectSide: (dir) => setSel(new Set(itemsFrom(pRef.current.tl, player.time, dir))),
+    selectSide: (dir) => {
+      const ids = itemsFrom(pRef.current.tl, player.time, dir);
+      setSel(new Set(ids));
+      say(`${ids.length} selected, ${dir < 0 ? "left" : "right"} of the playhead`);
+    },
     editText: () => {
       const it = pRef.current.tl.items.find((i) => selRef.current.has(i.id) && i.shape?.kind === "text");
       if (!it) return false;
@@ -1184,6 +1761,30 @@ export default function EditorView(props: EditorProps) {
     objectFocus,
     cutRange: (keep) => cutRange(keep),
     copyFrame: () => void snapshot("copy"),
+    toggleLink: () => {
+      const ids = [...selRef.current];
+      const tl = pRef.current.tl;
+      const linked = ids.some((id) => tl.items.find((i) => i.id === id)?.link);
+      if (linked) {
+        setLink(false);
+        say("Unlinked");
+      } else if (ids.length < 2) say("Select two or more clips to link them");
+      else {
+        setLink(true);
+        say(`Linked ${ids.length} clips: they move together`);
+      }
+    },
+    focusTime: () => {
+      timeRef.current?.focus();
+    },
+    crop: () => {
+      if (crop) return setCrop(null);
+      const it = cropTarget();
+      if (it) startCrop(it);
+      else onToast("info", "Nothing to crop here", "Select a clip or put the playhead over one.");
+    },
+    toggleBin: () => (lastPanel.current = "bin", setShowBin(!binOn)),
+    toggleSettings: () => (lastPanel.current = "insp", setShowInsp(!inspOn)),
   };
   const actRef = useRef(actions);
   actRef.current = actions;
@@ -1197,58 +1798,229 @@ export default function EditorView(props: EditorProps) {
   const [, setKeysVer] = useState(0);
   useEffect(() => onShortcutsChange(() => setKeysVer((n) => n + 1)), []);
   const k = (label: string, text?: string) => keyTip("editor", keymap, label, text);
-  const mk = (builtIn: string) => keyOfDefault("editor", keymap, builtIn);
+  /** The key in effect for an action label ("" when it has none). */
+  const kl = (label: string) => keyOfLabel("editor", keymap, label);
+  const copyFirst = () => `Copy a clip first${kl("Copy") ? ` (${kl("Copy")})` : ""}`;
+  /** A menu row for a keyboard action: its key comes from the registry. */
+  const mi = (label: string, run: () => void, text?: string, extra?: Partial<MenuItem>): MenuItem => ({ label: text ?? label, key: kl(label), run, ...extra });
 
   const active = props.active ?? true;
   const rootRef = useRef<HTMLDivElement | null>(null);
-  /** An app dialog (welcome card, settings sheet…) lies over the editor. */
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setRootW(el.clientWidth || 1400));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  /**
+   * An app dialog (welcome card, settings sheet…) lies over the editor.
+   * Only a real modal counts (a dialog, or a window-sized fixed layer): a
+   * small popover or a toast over the middle must not switch the keys off.
+   */
   const covered = () => {
     const el = rootRef.current;
     if (!el) return false;
     const r = el.getBoundingClientRect();
-    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-    return !!hit && !el.contains(hit);
+    for (const [fx, fy] of [[0.5, 0.5], [0.5, 0.2], [0.5, 0.85]]) {
+      const hit = document.elementFromPoint(r.left + r.width * fx, r.top + r.height * fy);
+      if (!hit || el.contains(hit)) continue;
+      for (let n: Element | null = hit; n && !n.contains(el); n = n.parentElement) {
+        if (n.matches('[role="dialog"],[role="alertdialog"],[aria-modal="true"]')) return true;
+        if (n instanceof HTMLElement && n.offsetWidth >= window.innerWidth * 0.9 && n.offsetHeight >= window.innerHeight * 0.9 && getComputedStyle(n).position === "fixed") return true;
+      }
+    }
+    return false;
   };
   useShortcuts(
     "editor",
     keymap.map((s) => ({ ...s, when: () => !covered() && (s.when ? s.when() : true) })),
-    active && !menu && !ask && !editing,
+    active && !menu && !ask && !editing && !exportPanel && !pasteAsk,
   );
 
   // ------------------------------------------------------------ menus
+  // Every keyboard action has a mouse path: the Edit menu, the right-click
+  // menus or a button (`mousePaths.test.ts` checks that none is left out).
+  const goToMenu = (): MenuItem[] => [
+    mi("Previous cut", () => actions.editPoint(-1)),
+    mi("Next cut", () => actions.editPoint(1)),
+    mi("Previous marker", () => actions.marker2(-1), undefined, { disabled: !pRef.current.tl.markers.length }),
+    mi("Next marker", () => actions.marker2(1), undefined, { disabled: !pRef.current.tl.markers.length }),
+    { sep: true, label: "" },
+    mi("Back one second", () => actions.stepSeconds(-1)),
+    mi("Forward one second", () => actions.stepSeconds(1)),
+    mi("Go to start", actions.home),
+    mi("Go to end", actions.end),
+  ];
+  const playMenu = (): MenuItem[] => [
+    mi("Play / pause", actions.togglePlay),
+    mi("Play backwards (again = faster)", () => actions.shuttle(-1)),
+    mi("Stop", () => actions.shuttle(0)),
+    mi("Play forwards (again = faster)", () => actions.shuttle(1)),
+    mi("Loop play in → out", actions.loopPlay),
+  ];
+  const selectMenu = (): MenuItem[] => [
+    mi("Select all", actions.selectAll),
+    mi("Select none", actions.deselectAll),
+    mi("Select everything left of the playhead", () => actions.selectSide(-1)),
+    mi("Select everything right of the playhead", () => actions.selectSide(1)),
+  ];
+  const nudgeMenu = (): MenuItem[] => [
+    mi("Nudge left one frame", () => actions.nudge(-1)),
+    mi("Nudge right one frame", () => actions.nudge(1)),
+    mi("Nudge left ten frames", () => actions.nudge(-10)),
+    mi("Nudge right ten frames", () => actions.nudge(10)),
+    { sep: true, label: "" },
+    mi("Move to the track above", () => actions.moveTrack(-1)),
+    mi("Move to the track below", () => actions.moveTrack(1)),
+  ];
+  /** Order and lock of overlay objects (text, drawings). */
+  const arrangeMenu = (): MenuItem[] => [
+    mi("Bring forward", () => actions.order(1)),
+    mi("Send backward", () => actions.order(-1)),
+    mi("Bring to front", () => actions.order(Infinity)),
+    mi("Send to back", () => actions.order(-Infinity)),
+    { sep: true, label: "" },
+    mi("Lock / unlock", actions.lock),
+  ];
+  /** Turn and flip: overlay objects (`shapes`) or the selected clips' picture. */
+  const turnMenu = (shapes: boolean): MenuItem[] => {
+    const turn = (deg: number) => (shapes ? arrange.rotate(deg) : picEdit((q) => ({ rot90: (((((q.rot90 ?? 0) + deg) % 360) + 360) % 360) as Picture["rot90"] }), "Turn"));
+    const flip = (axis: "x" | "y") => (shapes ? arrange.flip(axis) : picEdit((q) => (axis === "x" ? { flipH: !q.flipH } : { flipV: !q.flipV }), "Flip"));
+    return [
+      mi("Turn 90° right", () => void turn(90)),
+      mi("Turn 90° left", () => void turn(-90)),
+      mi("Flip horizontally", () => void flip("x"), "Mirror (left ↔ right)"),
+      mi("Flip vertically", () => void flip("y"), "Upside down"),
+    ];
+  };
+  /** The toolbar's Edit menu: every timeline action in one place. */
+  const editMenu = (e: React.MouseEvent) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const any = selRef.current.size > 0;
+    setMenu({
+      at: { x: r.left, y: r.bottom + 4 },
+      items: [
+        mi("Undo", actions.undo, undoL ? `Undo ${undoL.toLowerCase()}` : "Undo", { disabled: !undoL }),
+        mi("Redo", actions.redo, redoL ? `Redo ${redoL.toLowerCase()}` : "Redo", { disabled: !redoL }),
+        { sep: true, label: "" },
+        mi("Split at playhead", () => split(false)),
+        mi("Split every track", () => split(true)),
+        mi("Delete up to the playhead (ripple)", actions.trimLeft),
+        mi("Delete from the playhead (ripple)", actions.trimRight),
+        mi("Ripple delete (closes the gap)", () => del(true), undefined, { disabled: !any && !gap, hint: "Select a clip first" }),
+        { sep: true, label: "" },
+        mi("Copy", actions.copy, undefined, { disabled: !any, hint: "Select a clip first" }),
+        mi("Cut", actions.cut, undefined, { disabled: !any, hint: "Select a clip first" }),
+        mi("Paste at the playhead", () => paste(), undefined, { disabled: !clipboard.current.length, hint: copyFirst() }),
+        mi("Duplicate", duplicate, undefined, { disabled: !any, hint: "Select a clip first" }),
+        mi("Turn the clip off / on", actions.toggleEnable, undefined, { disabled: !any, hint: "Select a clip first" }),
+        mi("Detach audio", detachAudio, undefined, { disabled: !any, hint: "Select a clip first" }),
+        { label: "Move", sub: nudgeMenu(), disabled: !any, hint: "Select a clip first" },
+        { sep: true, label: "" },
+        { label: "Select", sub: selectMenu() },
+        { label: "Go to", sub: goToMenu() },
+        { label: "Play", sub: playMenu() },
+        { sep: true, label: "" },
+        mi("Cut out in → out (closes the gap)", () => cutRange(false), undefined, { disabled: !hasRange, hint: "Set in and out first (I and O)" }),
+        mi("Keep only in → out", () => cutRange(true), undefined, { disabled: !hasRange, hint: "Set in and out first (I and O)" }),
+      ],
+      minWidth: 300,
+    } as { at: { x: number; y: number }; items: MenuItem[] });
+  };
   const projectsMenu = (e: React.MouseEvent) => {
     const list = loadProjects().filter((x) => x.id !== p.id);
     setMenu({
       at: { x: e.currentTarget.getBoundingClientRect().left, y: e.currentTarget.getBoundingClientRect().bottom + 4 },
       items: [
-        { label: "New project", run: () => switchTo(newProject()) },
+        mi("New project", () => switchTo(newProject())),
+        mi("Save the project", () => void saveNow()),
         {
           label: "Open recent",
           disabled: !list.length,
           sub: list.slice(0, 16).map((x) => ({ label: `${x.name} · ${new Date(x.updated).toLocaleDateString()}`, run: () => switchTo(x) })),
         },
+        ...(isTauri() ? [mi("Open a project file", () => void pickProjectFile(), "Open a project file…", { hint: ".lsproj" })] : []),
         { sep: true, label: "" },
-        { label: "Rename project…", run: () => setAsk({ title: "Rename project", ok: "Rename", field: p.name, run: (v) => v.trim() && apply({ ...pRef.current, name: v.trim() }, "once", "Rename project") }) },
-        { label: "Duplicate project", run: () => switchTo({ ...structuredClone(pRef.current), id: newId("p"), name: `${pRef.current.name} copy`, source: null, updated: Date.now() }) },
+        { label: "Rename project…", run: () => setAsk({ title: "Rename project", ok: "Rename", required: true, field: p.name, run: (v) => v.trim() && apply({ ...pRef.current, name: v.trim() }, "once", "Rename project") }) },
+        ...(isTauri()
+          ? [
+              {
+                label: "Show the project file",
+                disabled: !projectFileOf(p.id),
+                hint: projectFileOf(p.id) ? undefined : "saved once it has something in it",
+                run: () => void lastshot.revealClip(projectFileOf(pRef.current.id)!).catch(() => undefined),
+              },
+              { label: "Open the projects folder", run: () => void lastshot.projectDir().then((d) => (d ? lastshot.openFolder(d) : undefined)).catch(() => undefined) },
+            ]
+          : []),
+        { label: "Duplicate project", run: () => {
+          switchTo({ ...structuredClone(pRef.current), id: newId("p"), name: `${pRef.current.name} copy`, source: null, updated: Date.now() });
+          onToast("ok", "Made a copy", `Now editing "${pRef.current.name}".`);
+        } },
         {
           label: "Delete project…",
           danger: true,
           run: () =>
             setAsk({
               title: `Delete "${p.name}"?`,
-              body: "The edit is removed from the list. Your clips and exported files stay.",
+              body: "The edit is removed from the list and its project file goes to the Recycle Bin. Your clips and exported files stay.",
               ok: "Delete",
               danger: true,
-              run: () => {
-                saveProjects(loadProjects().filter((x) => x.id !== pRef.current.id));
+              run: async () => {
+                // The list entry goes only after the file did (a kept file keeps its project).
+                const id = pRef.current.id;
+                const gone = await recycleProjectFile(id).catch(() => false);
+                if (!gone) return onToast("info", "The project was kept", "Its file is still in the projects folder.");
+                saveProjects(loadProjects().filter((x) => x.id !== id));
                 const rest = loadProjects();
                 pRef.current = newProject();
                 switchTo(rest[0] ?? newProject());
+                onToast("ok", "Project deleted", "Its file is in the Recycle Bin.");
               },
             }),
         },
       ],
     });
+  };
+
+  /** The Copy button's choices; the pick is remembered for the button. */
+  const copyMenu = (e: React.MouseEvent) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const lossless = exportRoute(p).kind === "copy";
+    const full = decide(p, quick("copy"));
+    // Whether the cut already fits a size (from the sources' own bitrate), before pressing.
+    const fits = (mb: number) => (sizeGuess > 0 ? (sizeGuess <= mb * 1e6 * 0.98 ? "fits as it is" : `~${formatBytes(sizeGuess)}: fitted to ${mb} MB`) : undefined);
+    // Said on the row itself (hints are only tooltips): whether it fits, before pressing.
+    const fitTag = (mb: number) => (sizeGuess > 0 ? (sizeGuess <= mb * 1e6 * 0.98 ? " · fits" : ` · from ~${formatBytes(sizeGuess)}`) : "");
+    const pick = (kind: "full" | "discord") => {
+      setCopyKind(kind);
+      void runExport(kind === "discord" ? "share" : "copy");
+    };
+    setMenu({
+      at: { x: r.right - 300, y: r.bottom + 4 },
+      items: [
+        { label: `Copy at full quality${lossless ? " (instant cut)" : ""}`, hint: copyKind === "full" ? "the Copy button" : undefined, run: () => pick("full") },
+        { label: `Copy for Discord (≤ ${shareMb} MB)${fitTag(shareMb)}`, hint: [copyKind === "discord" ? "the Copy button" : "size limit in Settings", fits(shareMb)].filter(Boolean).join(" · "), run: () => pick("discord") },
+        ...(shareMb < 50 ? [{ label: `Copy for Discord Nitro (≤ 50 MB)${fitTag(50)}`, hint: fits(50), run: () => void doExport({ ...quick("share"), targetMb: 50 }) }] : []),
+        { sep: true, label: "" },
+        { label: howText(full, null), disabled: true, run: () => undefined },
+        mi("Export… (size, quality, where)", openExportPanel, "Other sizes and sites…"),
+      ],
+      minWidth: 300,
+    } as { at: { x: number; y: number }; items: MenuItem[] });
+  };
+
+  /** The last Export… choice in a few words ("Shorts, TikTok, Reels"), or "" before the first. */
+  const lastExport = () => {
+    try {
+      if (!localStorage.getItem("lastshot.editor.export")) return "";
+    } catch {
+      return "";
+    }
+    const s = loadSettings();
+    const preset = presets(shareMb).find((x) => x.id === s.preset);
+    return preset ? preset.label : `${s.res === "project" ? "same size" : s.res}${s.targetMb ? `, ${s.targetMb} MB or less` : ""}`;
   };
 
   const exportMenu = (e: React.MouseEvent) => {
@@ -1257,12 +2029,16 @@ export default function EditorView(props: EditorProps) {
     setMenu({
       at: { x: r.right - 280, y: r.bottom + 4 },
       items: [
-        { label: route.kind === "copy" ? "Save as a new clip (lossless)" : "Save as a new clip", key: mk("Ctrl+E"), run: () => void runExport("save") },
-        { label: `Shrink under ${shareMb} MB and copy (Discord)`, key: mk("Ctrl+Shift+E"), run: () => void runExport("share") },
+        mi("Export… (size, quality, where)", openExportPanel, "Export…", { hint: "YouTube, Shorts, Discord, a size" }),
+        ...(lastExport() ? [{ label: `Export again: ${lastExport()}`, hint: "The settings used last in Export…", run: () => void doExport(loadSettings()) }] : []),
+        { label: route.kind === "copy" ? "Export video as a file… (instant cut)" : "Export video as a file…", hint: "MP4, you choose the place", run: () => void runExport("file") },
+        { label: route.kind === "copy" ? "Save to Clips (instant cut)" : "Save to Clips", key: kl("Export (save as a new clip)"), run: () => void runExport("save") },
+        { label: route.kind === "copy" ? "Copy (instant cut, also saved)" : "Copy (also saved)", run: () => void runExport("copy") },
+        { label: `Copy for Discord (≤ ${shareMb} MB)`, key: kl("Copy for Discord"), run: () => void runExport("share") },
         { sep: true, label: "" },
         { label: "Export audio as a file…", run: () => void exportAudio(), hint: "WAV, MP3 or M4A" },
-        { label: "Save the frame as a picture", key: mk("Ctrl+Shift+S"), run: () => void snapshot("save") },
-        { label: "Copy the frame", key: mk("Ctrl+Shift+C"), run: () => void snapshot("copy") },
+        mi("Save the frame as a picture", () => void snapshot("save")),
+        mi("Copy the frame as a picture", () => void snapshot("copy"), "Copy the frame"),
         ...(sourceClip ? [{ sep: true, label: "" }, { label: "Split the clip file in two at the playhead", run: () => clipActions?.splitFile() }] : []),
       ],
       minWidth: 280,
@@ -1274,42 +2050,43 @@ export default function EditorView(props: EditorProps) {
     setMenu({
       at: { x: r.left, y: r.top - 8 - 260 },
       items: [
-        { label: "Mark in", key: mk("I"), run: actions.markIn },
-        { label: "Mark out", key: mk("O"), run: actions.markOut },
+        mi("Mark in", actions.markIn),
+        mi("Mark out", actions.markOut),
         ...[5, 10, 15, 30].map((s) => ({ label: `Last ${s} seconds`, run: () => lastSeconds(s) })),
         { sep: true, label: "" },
-        { label: "Play the range in a loop", key: mk("Shift+Space"), run: actions.loopPlay },
-        { label: "Cut out the range (close the gap)", key: mk("X"), run: () => cutRange(false) },
-        { label: "Keep only the range", key: mk("Shift+X"), run: () => cutRange(true) },
-        { label: "Clear in and out", key: mk("Alt+X"), run: actions.clearInOut },
+        mi("Loop play in → out", actions.loopPlay, "Play the range in a loop"),
+        mi("Cut out in → out (closes the gap)", () => cutRange(false), "Cut out the range (close the gap)"),
+        mi("Keep only in → out", () => cutRange(true), "Keep only the range"),
+        mi("Clear in and out", actions.clearInOut),
       ],
     });
   };
 
+  const renameTrack = (tr: Track) => setAsk({ title: "Rename track", ok: "Rename", required: true, field: tr.name, run: (v) => v.trim() && apply({ ...pRef.current, tl: patchTrack(pRef.current.tl, tr.id, { name: v.trim() }) }, "once", "Rename track") });
   const trackMenu = (tr: Track, at: { x: number; y: number }) => {
     const cur = pRef.current;
     const kind = tr.kind as TrackKind;
     const count = tracksOf(cur.tl, kind).length;
     const idx = cur.tl.tracks.findIndex((t) => t.id === tr.id);
-    const add = (where: number) => apply({ ...cur, tl: addTrack(cur.tl, makeTrack(kind, count + 1), where) }, "once", "Add track");
+    const add = (where: number) => apply({ ...cur, tl: addTrack(cur.tl, makeTrack(kind, nextTrackNumber(cur.tl, kind)), where) }, "once", "Add track");
     setMenu({
       at,
       items: [
-        { label: "Rename…", run: () => setAsk({ title: "Rename track", ok: "Rename", field: tr.name, run: (v) => v.trim() && apply({ ...pRef.current, tl: patchTrack(pRef.current.tl, tr.id, { name: v.trim() }) }, "once", "Rename track") }) },
+        { label: "Rename…", run: () => renameTrack(tr) },
         ...(kind === "spare"
           ? []
           : [
               { label: `Add a ${kind} track above`, disabled: count >= trackLimit(kind, PER_KIND), run: () => add(idx), hint: count >= trackLimit(kind, PER_KIND) ? limitHint(kind) : undefined },
-              { label: `Add a ${kind} track below`, disabled: count >= trackLimit(kind, PER_KIND), run: () => add(idx + 1) },
+              { label: `Add a ${kind} track below`, disabled: count >= trackLimit(kind, PER_KIND), run: () => add(idx + 1), hint: count >= trackLimit(kind, PER_KIND) ? limitHint(kind) : undefined },
             ]),
-        { label: "Remove this track", danger: true, disabled: count <= 1, run: () => apply({ ...cur, tl: removeTrack(cur.tl, tr.id) }, "once", "Remove track") },
+        { label: "Remove this track", danger: true, disabled: count <= 1, hint: "Keep at least one track of this kind", run: () => apply({ ...cur, tl: removeTrack(cur.tl, tr.id) }, "once", "Remove track") },
         { sep: true, label: "" },
-        ...(kind !== "overlay" || true ? [{ label: tr.locked ? "Unlock" : "Lock", run: () => apply({ ...cur, tl: patchTrack(cur.tl, tr.id, { locked: !tr.locked }) }, "once", "Lock track") }] : []),
-        ...(kind !== "audio" ? [{ label: tr.hidden ? "Show" : "Hide", run: () => apply({ ...cur, tl: patchTrack(cur.tl, tr.id, { hidden: !tr.hidden }) }, "once", "Hide track") }] : []),
+        { label: "Lock", checked: !!tr.locked, run: () => apply({ ...cur, tl: patchTrack(cur.tl, tr.id, { locked: !tr.locked }) }, "once", "Lock track") },
+        ...(kind !== "audio" ? [{ label: "Hide", checked: !!tr.hidden, run: () => apply({ ...cur, tl: patchTrack(cur.tl, tr.id, { hidden: !tr.hidden }) }, "once", "Hide track") }] : []),
         ...(kind !== "overlay"
           ? [
-              { label: tr.muted ? "Unmute" : "Mute", run: () => apply({ ...cur, tl: patchTrack(cur.tl, tr.id, { muted: !tr.muted }) }, "once", "Mute track") },
-              { label: tr.solo ? "Unsolo" : "Solo", run: () => apply({ ...cur, tl: patchTrack(cur.tl, tr.id, { solo: !tr.solo }) }, "once", "Solo track") },
+              { label: "Mute", checked: !!tr.muted, run: () => apply({ ...cur, tl: patchTrack(cur.tl, tr.id, { muted: !tr.muted }) }, "once", "Mute track") },
+              { label: "Solo", checked: !!tr.solo, run: () => apply({ ...cur, tl: patchTrack(cur.tl, tr.id, { solo: !tr.solo }) }, "once", "Solo track") },
             ]
           : []),
         { label: "Close all gaps on this track", run: () => apply({ ...cur, tl: closeAllGaps(cur.tl, tr.id) }, "once", "Close gaps") },
@@ -1329,20 +2106,26 @@ export default function EditorView(props: EditorProps) {
         at,
         items: [
           { label: "Move the playhead here", run: () => player.seek(h.t) },
-          { label: "Mark in here", key: "I", run: () => markRange(h.t, b !== null && b <= h.t ? null : b, "Mark in") },
-          { label: "Mark out here", key: "O", run: () => markRange(a !== null && a >= h.t ? null : a, h.t, "Mark out") },
-          { label: "Clear in and out", key: "Alt+X", disabled: a === null && b === null, run: () => markRange(null, null, "Clear in and out") },
+          { label: "Mark in here", key: kl("Mark in"), run: () => markRange(h.t, b !== null && b <= h.t ? null : b, "Mark in") },
+          { label: "Mark out here", key: kl("Mark out"), run: () => markRange(a !== null && a >= h.t ? null : a, h.t, "Mark out") },
+          { label: "Clear in and out", key: kl("Clear in and out"), disabled: a === null && b === null, run: () => markRange(null, null, "Clear in and out") },
           { sep: true, label: "" },
-          { label: "Add a marker here", key: "M", run: () => apply({ ...cur, tl: addMarker(cur.tl, h.t).tl }, "once", "Add marker") },
+          { label: "Add a marker here", key: kl("Add a marker"), run: () => apply({ ...cur, tl: addMarker(cur.tl, h.t).tl }, "once", "Add marker") },
           ...(near
             ? [
                 { label: "Rename this marker…", run: () => setAsk({ title: "Marker name", ok: "Save", field: near.label ?? "", run: (v) => apply({ ...pRef.current, tl: patchMarker(pRef.current.tl, near.id, { label: v.trim() }) }, "once", "Name marker") }) },
                 { label: "Delete this marker", danger: true, run: () => apply({ ...cur, tl: removeMarker(cur.tl, near.id) }, "once", "Delete marker") },
               ]
             : []),
+          mi("Previous marker", () => actions.marker2(-1), undefined, { disabled: !cur.tl.markers.length }),
+          mi("Next marker", () => actions.marker2(1), undefined, { disabled: !cur.tl.markers.length }),
           { sep: true, label: "" },
-          { label: "Zoom to fit", key: "\\", run: fit },
-          { label: followMode === "off" ? "Follow the playhead: off" : followMode === "page" ? "Follow the playhead: by page" : "Follow the playhead: smooth", key: "Shift+F", run: actions.toggleFollow },
+          mi("Split every track", () => (player.seek(h.t), split(true)), "Split every track here"),
+          mi("Select everything left of the playhead", () => (player.seek(h.t), actions.selectSide(-1)), "Select everything left of here"),
+          mi("Select everything right of the playhead", () => (player.seek(h.t), actions.selectSide(1)), "Select everything right of here"),
+          { sep: true, label: "" },
+          { label: "Zoom to fit", key: kl("Zoom to fit"), run: fit },
+          { label: followMode === "off" ? "Follow the playhead: off" : followMode === "page" ? "Follow the playhead: by page" : "Follow the playhead: smooth", key: kl("Follow the playhead (off, page, smooth)"), run: actions.toggleFollow },
           {
             label: "Scroll at the edges while dragging",
             sub: [
@@ -1368,13 +2151,18 @@ export default function EditorView(props: EditorProps) {
       setMenu({
         at,
         items: [
-          { label: "Paste here", key: mk("Ctrl+V"), disabled: !clipboard.current.length, run: () => paste(h.t) },
+          { label: "Paste here", key: kl("Paste at the playhead"), disabled: !clipboard.current.length, hint: copyFirst(), run: () => paste(h.t) },
           ...(g && h.track ? [{ label: "Close this gap", run: () => apply({ ...cur, tl: closeGap(cur.tl, h.track!.id, h.t) }, "once", "Close gap") }] : []),
-          { label: "Add a marker here", key: mk("M"), run: () => apply({ ...cur, tl: addMarker(cur.tl, h.t).tl }, "once", "Add marker") },
+          { label: "Add a marker here", key: kl("Add a marker"), run: () => apply({ ...cur, tl: addMarker(cur.tl, h.t).tl }, "once", "Add marker") },
           ...(near ? [{ label: "Delete this marker", danger: true, run: () => apply({ ...cur, tl: removeMarker(cur.tl, near.id) }, "once", "Delete marker") }] : []),
           { sep: true, label: "" },
-          { label: "Add files…", key: mk("Ctrl+I"), run: () => void importFiles() },
-          ...(h.track ? [{ label: "Track", sub: [] as MenuItem[], run: () => trackMenu(h.track!, at) }] : []).map((x) => ({ label: "Track options…", run: x.run })),
+          mi("Select all", actions.selectAll),
+          mi("Select none", actions.deselectAll, undefined, { disabled: !selRef.current.size }),
+          { label: "Select", sub: selectMenu() },
+          { label: "Go to", sub: goToMenu() },
+          { sep: true, label: "" },
+          mi("Add files", () => void importFiles(), "Add files…"),
+          ...(h.track ? [{ label: "Track options…", run: () => trackMenu(h.track!, at) }] : []),
         ],
       });
       return;
@@ -1385,33 +2173,121 @@ export default function EditorView(props: EditorProps) {
     setMenu({
       at,
       items: [
-        { label: "Split at the playhead", key: mk("S"), run: () => split(false) },
-        { label: "Copy", key: mk("Ctrl+C"), run: () => void copySel() },
-        { label: "Cut", key: mk("Ctrl+X"), run: actions.cut },
-        { label: "Duplicate", key: mk("Ctrl+D"), run: duplicate },
-        { label: it.disabled ? "Turn on" : "Turn off", key: mk("D"), run: actions.toggleEnable },
+        mi("Split at playhead", () => split(false), "Split at the playhead"),
+        mi("Split every track", () => split(true)),
+        mi("Delete up to the playhead (ripple)", actions.trimLeft),
+        mi("Delete from the playhead (ripple)", actions.trimRight),
         { sep: true, label: "" },
-        ...(it.kind === "video" && it.hasAudio ? [{ label: "Detach audio", key: mk("Ctrl+Shift+D"), run: detachAudio }] : []),
-        ...(linked ? [{ label: "Unlink", run: () => setLink(false) }] : many ? [{ label: "Link (move together)", run: () => setLink(true) }] : []),
+        mi("Copy", () => void copySel()),
+        mi("Cut", actions.cut),
+        mi("Duplicate", duplicate),
+        mi("Paste at the playhead", () => paste(Math.max(player.time, it.start)), "Paste here", { disabled: !clipboard.current.length, hint: copyFirst() }),
+        mi("Turn the clip off / on", actions.toggleEnable, it.disabled ? "Turn on" : "Turn off"),
+        { label: "Move", sub: nudgeMenu() },
+        ...(it.shape ? [{ label: "Arrange", sub: arrangeMenu() }] : []),
+        ...(it.shape?.kind === "text" ? [mi("Edit the selected text", () => (player.seek(Math.max(player.time, it.start)), setEditing(it.id)), "Edit the text")] : []),
+        ...(it.shape ? [{ label: "Turn and flip", sub: turnMenu(true) }] : []),
+        { sep: true, label: "" },
+        ...(it.kind === "video" && it.hasAudio ? [mi("Detach audio", detachAudio)] : []),
+        linked
+          ? mi("Link / unlink the selected clips (they move together)", actions.toggleLink, "Unlink")
+          : mi("Link / unlink the selected clips (they move together)", actions.toggleLink, "Link (move together)", { disabled: !many, hint: "Select two or more clips" }),
         ...(sounds(it)
           ? [
-              { label: it.audio?.muted ? "Unmute" : "Mute", run: () => patchSel((x) => ({ audio: { ...DEFAULT_FX, ...x.audio, muted: !it.audio?.muted } }), true, "Mute") },
+              { label: "Mute", checked: !!it.audio?.muted, run: () => patchSel((x) => ({ audio: { ...DEFAULT_FX, ...x.audio, muted: !it.audio?.muted } }), true, "Mute") },
               { label: "Normalise loudness", checked: !!it.audio?.normalize, run: () => patchSel((x) => ({ audio: { ...DEFAULT_FX, ...x.audio, normalize: !it.audio?.normalize } }), true, "Normalise") },
               { label: "Export audio as a file…", run: () => void exportAudio() },
             ]
           : []),
         ...(it.kind === "video" || it.kind === "image"
           ? [
-              { label: "Crop…", run: () => startCrop(it) },
-              { label: "Turn 90° right", key: mk("Shift+R"), run: () => picEdit((q) => ({ rot90: (((q.rot90 ?? 0) + 90) % 360) as Picture["rot90"] }), "Turn") },
+              { label: "Crop…", key: kl("Crop the clip"), run: () => startCrop(it) },
+              { label: "Turn and flip", sub: turnMenu(false) },
               { label: "Fill the frame", checked: !!it.pic?.fill, run: () => picEdit((q) => ({ fill: !q.fill }), "Fill") },
             ]
           : []),
-        ...(it.kind === "video" && it.path ? [{ label: "Pop out the source clip", run: () => void popOutClip({ path: it.path!, title: it.name, width: it.width, height: it.height }, { t: it.srcIn + Math.max(0, player.time - it.start), playing: false, muted: true }).catch((err) => onToast("err", "Could not pop out", String(err))) }] : []),
+        ...(it.kind === "video" && it.path ? [{ label: "Pin the source clip to screen", run: () => void popOutClip({ path: it.path!, title: it.name, width: it.width, height: it.height }, { t: it.srcIn + Math.max(0, player.time - it.start), playing: false, muted: true }).catch((err) => onToast("err", "Could not pin to screen", errText(err))) }] : []),
         ...(it.path && !it.path.startsWith("blob:") ? [{ label: "Show the file in its folder", run: () => void lastshot.revealClip(it.path!) }] : []),
         { sep: true, label: "" },
-        { label: "Delete", key: mk("Del"), danger: true, run: () => del(false) },
-        { label: "Ripple delete (close the gap)", key: mk("Shift+Del"), danger: true, run: () => del(true) },
+        mi("Delete (leaves a gap)", () => del(false), "Delete", { danger: true }),
+        mi("Ripple delete (closes the gap)", () => del(true), "Ripple delete (close the gap)", { danger: true }),
+      ],
+    });
+  };
+
+  // Picking a tool puts the Hand down (like Premiere's tool row).
+  useEffect(() => {
+    if (tool !== "select") setHand(false);
+  }, [tool]);
+
+  // The Menu key / Shift+F10: the menu for the selected clip (or the picture) without the mouse.
+  const ctxKey = useRef<() => void>(() => undefined);
+  ctxKey.current = () => {
+    const id = [...selRef.current][0] ?? null;
+    const it = id ? pRef.current.tl.items.find((i) => i.id === id) : undefined;
+    // A selected clip: its menu opens at its bar on the timeline (when it is on screen), else on the picture.
+    const bar = id ? document.querySelector<HTMLElement>(`[data-item="${CSS.escape(id)}"]`)?.getBoundingClientRect() : undefined;
+    if (it && bar && bar.width > 0 && bar.right > 0 && bar.left < window.innerWidth) {
+      const x = Math.min(Math.max(bar.left + 12, bar.left), bar.right - 4);
+      return onContext({ clientX: x, clientY: bar.bottom - 6, preventDefault() {} } as unknown as React.MouseEvent, { item: it, track: pRef.current.tl.tracks.find((t) => t.id === it.track) ?? null, t: player.time, area: "lanes" });
+    }
+    const box = document.querySelector<HTMLElement>("[data-testid=editor-preview]")?.getBoundingClientRect();
+    if (!box) return;
+    onPictureContext({ clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 } as React.MouseEvent, it ? it.id : null);
+  };
+  useEffect(() => {
+    if (!active) return;
+    const key = (e: KeyboardEvent) => {
+      if (!(e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) || isTextTarget(e.target)) return;
+      e.preventDefault();
+      ctxKey.current();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [active]);
+
+  /** Right-click on the picture: a clip or object there (selected first, same menu as the timeline), else the picture's own menu. */
+  const onPictureContext = (e: React.MouseEvent, itemId: string | null) => {
+    const at = { x: e.clientX, y: e.clientY };
+    const cur = pRef.current;
+    const it = itemId ? cur.tl.items.find((i) => i.id === itemId) : undefined;
+    if (it) {
+      if (!selRef.current.has(it.id)) setSel(new Set(withLinked(cur.tl, [it.id])));
+      return onContext(e, { item: it, track: cur.tl.tracks.find((t) => t.id === it.track) ?? null, t: player.time, area: "lanes" });
+    }
+    const pct = previewApi.current?.percent() ?? 100;
+    setMenu({
+      at,
+      items: [
+        mi("Play / pause", actions.togglePlay),
+        mi("Back one frame", () => actions.step(-1)),
+        mi("Forward one frame", () => actions.step(1)),
+        { sep: true, label: "" },
+        mi("Split at playhead", () => split(false), "Split at the playhead"),
+        mi("Add a marker", actions.marker),
+        { label: "Go to", sub: goToMenu() },
+        { sep: true, label: "" },
+        {
+          label: "Picture zoom",
+          sub: [
+            { label: "Fit", checked: isFit(pview), run: () => setPview(FIT) },
+            ...[25, 50, 100, 200, 400].map((z) => ({ label: `${z}%`, checked: !isFit(pview) && pct === z, run: () => previewApi.current?.zoomTo(z) })),
+            { sep: true, label: "" },
+            { label: "Zoom in", run: () => previewApi.current?.zoomBy(1.5) },
+            { label: "Zoom out", run: () => previewApi.current?.zoomBy(1 / 1.5) },
+          ],
+        },
+        { label: `Hand (${PAN_HINT} does it too)`, checked: hand, run: () => setHand(!hand) },
+        {
+          label: "Guides on the picture",
+          sub: ([["off", "No guides"], ["title", "Title safe"], ["vertical", "Vertical (9:16) safe"]] as [SafeZone, string][]).map(([v, l]) => ({ label: l, checked: safe === v, run: () => setSafe(v) })),
+        },
+        { sep: true, label: "" },
+        mi("Copy the frame as a picture", actions.copyFrame, "Copy this frame"),
+        mi("Save the frame as a picture", actions.snapshot, "Save this frame as a picture"),
+        { label: "Pin this frame to screen", run: () => void popOutCanvas(frameCanvas(), `${cur.name} · ${timecode(player.time, fps)}`).catch((err) => onToast("err", "Could not pin to screen", errText(err))) },
+        { sep: true, label: "" },
+        mi("Select all", actions.selectAll),
       ],
     });
   };
@@ -1465,15 +2341,44 @@ export default function EditorView(props: EditorProps) {
     }
     return bytes;
   }, [p.tl.items, props.clips, range.start, range.end]);
+  // What a plain export comes out at: the sources' own bit rate for a cut, the encoder's plan for a re-encode (the same guess as the Export panel).
+  const sizeGuess = useMemo(() => {
+    const d = decide(p, DEFAULT_SETTINGS);
+    if (d.kind !== "render") return estimate;
+    const sound = p.tl.items.some((it) => !it.disabled && (it.kind === "audio" || (it.kind === "video" && it.hasAudio !== false)));
+    return estimateBytes(range.end - range.start, d.size.w, d.size.h, d.fps, DEFAULT_SETTINGS, sound);
+  }, [p, estimate, range.start, range.end]);
   const route = useMemo(() => exportRoute(p), [p]);
   const penTarget = (() => {
     if (tool !== "pen" && tool !== "highlight") return null;
     const s = selShapes.length === 1 ? selShapes[0] : null;
     return s && s.shape!.kind === tool ? s.id : null;
   })();
+  /** Undo or redo several steps at once (the history list). */
+  const stepHistory = (kind: "undo" | "redo", n: number) => {
+    let cur = pRef.current;
+    let last: string | null = null;
+    for (let i = 0; i < n; i++) {
+      last = (kind === "undo" ? hist.current.undoLabel : hist.current.redoLabel) ?? last;
+      const nx = kind === "undo" ? hist.current.undo(cur) : hist.current.redo(cur);
+      if (!nx) break;
+      cur = nx;
+    }
+    pRef.current = cur;
+    setP(cur);
+    setHv((x) => x + 1);
+    say(`${kind === "undo" ? "Undid" : "Redid"} ${n} ${n === 1 ? "step" : "steps"}${last ? `, back to before "${last}"` : ""}`);
+  };
+  const historyMenu = (kind: "undo" | "redo") => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const r = e.currentTarget.getBoundingClientRect();
+    const steps = (kind === "undo" ? hist.current.past : hist.current.future).slice().reverse().slice(0, 20);
+    if (!steps.length) return;
+    setMenu({ at: { x: r.left, y: r.bottom + 4 }, items: steps.map((s, i) => ({ label: s.label, hint: i === 0 ? undefined : undefined, run: () => stepHistory(kind, i + 1), key: i === 0 ? kl(kind === "undo" ? "Undo" : "Redo") : undefined })), minWidth: 220 } as { at: { x: number; y: number }; items: MenuItem[] });
+  };
   const undoL = hist.current.undoLabel;
   const redoL = hist.current.redoLabel;
-  const trackHeight = useCallback((t: Track) => t.height ?? TRACK_H[t.kind] ?? 48, []);
+  const trackHeight = useCallback((t: Track) => t.height ?? Math.round((TRACK_H[t.kind] ?? 48) * (ROW_SCALE[rowSize] ?? 1)), [rowSize]);
   // Row heights are a view setting: no undo step, saved with the project.
   const onTrackHeight = useCallback((t: Track, h: number) => setP((x) => (pRef.current = { ...x, tl: patchTrack(x.tl, t.id, { height: h }) })), []);
   const previewTool: Tool = tool === "blade" || tool === "slip" ? "select" : tool;
@@ -1509,11 +2414,12 @@ export default function EditorView(props: EditorProps) {
       }}
     >
       {/* ------------------------------------------------ toolbar */}
-      <div className="flex h-11 shrink-0 items-center gap-0.5 border-b border-line bg-surface px-2">
-        <Btn title={showBin ? "Hide media" : "Show media"} on={showBin} onClick={() => setShowBin(!showBin)}>
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-0.5 gap-y-1 border-b border-line bg-surface px-2 py-1">
+        <Btn title={k("Show / hide the media", binOn ? "Hide media" : "Show media")} on={showBin} onClick={actions.toggleBin}>
           <Ico d={I.media} />
         </Btn>
-        <button type="button" onClick={projectsMenu} title={`Projects: new, recent, rename, duplicate · autosaved ${new Date(p.updated).toLocaleTimeString()}`} className="ml-1 flex h-7 max-w-[220px] items-center gap-1 rounded-md px-2 text-[12px] font-semibold text-ink hover:bg-surface-4">
+        <button type="button" onClick={projectsMenu} title={`${p.name}
+Projects: new, recent, rename, duplicate · autosaved ${new Date(p.updated).toLocaleTimeString()}`} className="ml-1 flex h-7 max-w-[220px] items-center gap-1 rounded-md px-2 text-[12px] font-semibold text-ink hover:bg-surface-4">
           <span className="truncate">{p.name}</span>
           <span className="text-[9px] text-ink-4">▼</span>
         </button>
@@ -1521,8 +2427,14 @@ export default function EditorView(props: EditorProps) {
         <Btn title={undoL ? k("Undo", `Undo ${undoL.toLowerCase()}`) : "Nothing to undo"} disabled={!undoL} onClick={actions.undo}>
           <Ico d={I.undo} />
         </Btn>
+        <Btn title="Undo history: pick how far back to go (right-click Undo does the same)" disabled={!undoL} why="nothing to undo" onClick={historyMenu("undo")} onContextMenu={historyMenu("undo")} className="-ml-1 !w-4">
+          <span className="text-[8px]">▼</span>
+        </Btn>
         <Btn title={redoL ? k("Redo", `Redo ${redoL.toLowerCase()}`) : "Nothing to redo"} disabled={!redoL} onClick={actions.redo}>
           <Ico d={I.redo} />
+        </Btn>
+        <Btn title="Redo history" disabled={!redoL} why="nothing to redo" onClick={historyMenu("redo")} onContextMenu={historyMenu("redo")} className="-ml-1 !w-4">
+          <span className="text-[8px]">▼</span>
         </Btn>
         <Sep />
         <Btn title={k("Select / move tool")} on={tool === "select"} onClick={() => setTool("select")}>
@@ -1537,67 +2449,104 @@ export default function EditorView(props: EditorProps) {
         <Btn title={k("Split at playhead")} onClick={() => split(false)}>
           <Ico d={I.split} />
         </Btn>
-        <Btn title={k("Delete (leaves a gap)", "Delete (Shift+Del closes the gap)")} disabled={!sel.size && !gap} onClick={() => del(false)} tone="danger">
+        <Btn title={`${k("Delete (leaves a gap)", "Delete")} · ${k("Ripple delete (closes the gap)")}`} disabled={!sel.size && !gap} why="select a clip first" onClick={() => del(false)} tone="danger">
           <Ico d={I.trash} />
+        </Btn>
+        <Btn title="Edit menu: split every track, ripple trims, select, nudge, go to a marker, cut… Every key is listed there" onClick={editMenu} wide data-testid="editor-edit-menu">
+          Edit <span className="text-[9px] text-ink-4">▼</span>
         </Btn>
         <Sep />
         <Btn title="Draw and write on the picture: text, boxes, arrows, pen, pixelate" on={showDraw} onClick={() => setShowDraw(!showDraw)} wide>
           <Ico d={I.annotate} /> Annotate
         </Btn>
-        <Btn title="Crop the selected clip (16:9, 9:16, 1:1, 4:3, free)" on={!!crop} onClick={() => (crop ? setCrop(null) : (() => { const it = cropTarget(); if (it) startCrop(it); else onToast("info", "Nothing to crop here", "Select a clip or put the playhead over one."); })())}>
+        <Btn title={k("Crop the clip", "Crop the clip: the selected one, or the one under the playhead (16:9, 9:16, 1:1, 4:3, free)")} on={!!crop} onClick={actions.crop}>
           <Ico d={I.crop} />
         </Btn>
         <Btn title={k("Save the frame as a picture", "Snapshot: save the frame as a picture")} onClick={() => void snapshot("save")}>
           <Ico d={I.camera} />
         </Btn>
         <Btn
-          title="Pop out the frame (zoom, inspect, keep on top)"
-          onClick={() => void popOutCanvas(frameCanvas(), `${p.name} · ${timecode(player.time, fps)}`).catch((e) => onToast("err", "Could not pop out", String(e)))}
+          title="Pin the frame to screen (zoom, inspect, keep on top)"
+          onClick={() => void popOutCanvas(frameCanvas(), `${p.name} · ${timecode(player.time, fps)}`).catch((e) => onToast("err", "Could not pin to screen", errText(e)))}
         >
           <Ico d={I.popout} />
         </Btn>
         <span className="flex-1" />
         {busy && (
-          <div className="mr-2 flex items-center gap-2 text-[11px] text-ink-3">
-            <span>{busy.label}</span>
+          <div className="mr-2 flex items-center gap-2 text-[11px] text-ink-3" data-testid="editor-busy">
+            <span className="max-w-[280px] truncate" title={busy.label}>
+              {busy.label}
+              {busy.pass ? ` · try ${busy.pass}` : ""}
+              <EtaText p={busy.p} id={`${busy.t0}:${busy.pass ?? 1}`} />
+            </span>
             <span className="h-1.5 w-24 overflow-hidden rounded-full bg-surface-4">
               <span className={cn("block h-full bg-accent transition-[width]", busy.p === null && "animate-pulse")} style={{ width: `${Math.round((busy.p ?? 0.3) * 100)}%` }} />
             </span>
+            {busy.key && (
+              <button type="button" onClick={stopExport} title="Stop the export (Esc twice). Nothing half-made is kept." aria-label="Stop the export" data-testid="editor-stop-export" className="inline-flex h-5 items-center gap-1 rounded px-1 text-ink-3 hover:bg-surface-4 hover:text-ink">
+                <span aria-hidden="true">×</span>
+                <span className="text-[9.5px] text-ink-4">Esc ×2</span>
+              </button>
+            )}
           </div>
         )}
-        <span className="mr-2 hidden font-mono text-[10.5px] text-ink-4 xl:inline" title="Export length and rough size">
+        <span className={cn("mr-2 shrink-0 font-mono text-[10.5px]", range.end - range.start > 3 * 3600 ? "text-amber-300" : "text-ink-4")} title={range.end - range.start > 3 * 3600 ? "Longer than 3 hours: the export takes at most 3 hours" : "Length, and about how big a Save at the best quality comes out (Export… shows other sizes)"}>
           {timecode(range.end - range.start, fps)}
-          {estimate > 0 && ` · ~${formatBytes(route.kind === "render" ? estimate * 1.1 : estimate)}`}
+          {sizeGuess > 0 && ` · ~${formatBytes(sizeGuess)}`}
         </span>
-        <Btn title={`${k("Shrink and copy for Discord")}: makes a copy under ${shareMb} MB and puts it on the clipboard`} onClick={() => void runExport("share")} disabled={!!busy} wide>
-          <Ico d={I.discord} /> {shareMb} MB copy
+        <Btn
+          title={
+            copyKind === "discord"
+              ? `${k("Copy the edit (render and copy)")}: a copy under ${shareMb} MB on the clipboard, ready to paste in Discord`
+              : `${k("Copy the edit (render and copy)")}: the edit on the clipboard, ready to paste${route.kind === "copy" ? " (instant cut, the same quality)" : ""}; also saved in Clips`
+          }
+          tone="accent"
+          onClick={() => void runExport(copyKind === "discord" ? "share" : "copy")}
+          disabled={!!busy}
+          why="an export is running"
+          wide
+          data-testid="editor-copy"
+        >
+          <Ico d={copyKind === "discord" ? I.discord : I.copy} /> {copyKind === "discord" ? `Copy ≤ ${shareMb} MB` : "Copy"}
         </Btn>
-        <Btn title={`${k("Export (save as a new clip)")} · more in the menu`} tone="accent" onClick={exportMenu} disabled={!!busy} wide className="ml-1">
-          <Ico d={I.exportI} /> Export ▾
+        <Btn title="Copy choices: full quality, or under the size limit for Discord" onClick={copyMenu} disabled={!!busy} why="an export is running" className="-ml-0.5" data-testid="editor-copy-menu">
+          <span className="text-[9px]">▼</span>
+        </Btn>
+        <Btn title={`${k("Export (save as a new clip)")} · more in the menu`} onClick={exportMenu} disabled={!!busy} why="an export is running" wide className="ml-1" data-testid="editor-save">
+          <Ico d={I.exportI} /> Export ▼
         </Btn>
         <Sep />
-        <Btn title={showInsp ? "Hide settings" : "Show settings"} on={showInsp} onClick={() => setShowInsp(!showInsp)}>
+        <Btn title={k("Show / hide the settings", inspOn ? "Hide settings" : "Show settings")} on={showInsp} onClick={actions.toggleSettings}>
           <Ico d={I.panel} />
         </Btn>
       </div>
 
       {/* ------------------------------------------------ media | preview | inspector */}
       <div className="flex min-h-0 flex-1">
-        {showBin && (
+        {binOn && (
           <div className="w-[260px] shrink-0 border-r border-line bg-surface" onPointerDownCapture={() => (focusArea.current = "other")}>
-            <MediaBin clips={props.clips} p={p} onAdd={(paths) => void addPaths(paths)} onImport={() => void importFiles()} onDragPaths={(x) => (dragPaths.current = x)} />
+            <MediaBin
+              clips={props.clips}
+              p={p}
+              focusProject={binFocus}
+              onAdd={(paths) => void addPaths(paths)}
+              onImport={() => void importFiles()}
+              onDragPaths={(x) => (dragPaths.current = x)}
+              onRemoveFromBin={(paths) => apply({ ...pRef.current, bin: (pRef.current.bin ?? []).filter((x) => !paths.includes(x)) }, "once", "Remove from the media bin")}
+              onReveal={(path) => void lastshot.revealClip(path)}
+            />
           </div>
         )}
         <div className="relative flex min-w-0 flex-1 flex-col">
           {showDraw && (
             <div className="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line bg-surface-2 px-2">
               {TOOLS.map((t) => (
-                <Btn key={t.id} title={`${t.label}${t.key ? ` (${t.key})` : ""}`} on={tool === t.id} onClick={() => setTool(t.id)}>
+                <Btn key={t.id} title={k(EDITOR_TOOL_LABELS[t.id] ?? "", t.label)} on={tool === t.id} onClick={() => setTool(t.id)}>
                   <Ico d={t.icon} />
                 </Btn>
               ))}
               <Sep />
-              <span className="text-[10.5px] text-ink-4">Objects show for {SHAPE_SECONDS} s from the playhead; drag their ends on the Overlay track.</span>
+              <span className="text-[10.5px] text-ink-4">Objects show for {shapeSec} s from the playhead (change it in the settings panel); drag their ends on the Overlay track.</span>
               <span className="flex-1" />
               <Btn title="Close the drawing tools" onClick={() => (setShowDraw(false), setTool("select"))}>
                 <Ico d={I.close} />
@@ -1630,14 +2579,57 @@ export default function EditorView(props: EditorProps) {
               onFocus={() => (focusArea.current = "preview")}
               onToolDone={() => setTool("select")}
               penTarget={penTarget}
+              view={pview}
+              onView={setPview}
+              apiRef={previewApi}
+              onPercent={setPpct}
+              hand={hand}
+              wheelStep={() => wheelScrubStep(viewRef.current.pxPerSec, fps)}
+              onContext={onPictureContext}
               empty={
                 <div className="max-w-sm text-center text-[12px] leading-relaxed text-ink-3">
                   <div className="mb-2 text-[14px] font-semibold text-ink-2">Drop clips, pictures or music here</div>
-                  From the Library list on the left, your clips, or Explorer. Or{" "}
+                  Anywhere here, from Clips on the left, or Explorer. Or{" "}
                   <button type="button" className="font-semibold text-accent-fg hover:underline" onClick={() => void importFiles()}>
                     add files
                   </button>
                   .
+                  <div className="mt-2 text-[11px] text-ink-4">Space plays · I and O mark · S splits · Ctrl+Z undoes · F1 lists every key</div>
+                  {(recentFiles.length > 0 || isTauri()) && (
+                    <div className="mt-5 text-left" data-testid="editor-recent-projects">
+                      {recentFiles.length > 0 && <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-ink-4">Recent projects</div>}
+                      {recentFiles.length > 5 && (
+                        <input value={startQ} onChange={(e) => setStartQ(e.target.value)} placeholder="Search projects" aria-label="Search projects" className="mb-1 w-full rounded-md border border-line bg-surface-2 px-2 py-1 text-[11.5px] text-ink placeholder:text-ink-4 focus:border-accent focus:outline-none" />
+                      )}
+                      <div className="max-h-[220px] overflow-y-auto">
+                      {recentFiles
+                        .filter((f) => f.path !== projectFileOf(p.id) && f.name.toLowerCase().includes(startQ.trim().toLowerCase()))
+                        .map((f) => (
+                          <div key={f.path} className="group flex items-center gap-1 rounded-md pr-1 hover:bg-surface-3">
+                            <button type="button" onClick={() => void openProjectFile(f.path)} title={f.path} className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left">
+                              <span className="grid h-7 w-12 shrink-0 place-items-center overflow-hidden rounded bg-surface-4">
+                                {f.firstMedia ? <StartThumb path={f.firstMedia} /> : <Ico d={I.media} className="h-4 w-4 text-ink-4" />}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate text-[12px] text-ink-2">{f.name}</span>
+                              <span className="shrink-0 text-[11px] text-ink-4">{f.clips ? `${timecode(f.duration ?? 0, 30)} · ${f.clips} ${f.clips === 1 ? "clip" : "clips"}` : "empty"}</span>
+                              <span className="shrink-0 text-[11px] text-ink-4">{new Date(f.modified).toLocaleDateString()}</span>
+                            </button>
+                            <button type="button" title="Rename this project" aria-label={`Rename ${f.name}`} onClick={() => renameListed(f)} className="rounded px-1 text-[11px] text-ink-3 opacity-0 hover:text-ink focus-visible:opacity-100 group-hover:opacity-100">
+                              Rename
+                            </button>
+                            <button type="button" title="Make a copy of this project" aria-label={`Duplicate ${f.name}`} onClick={() => void duplicateListed(f)} className="rounded px-1 text-[11px] text-ink-3 opacity-0 hover:text-ink focus-visible:opacity-100 group-hover:opacity-100">
+                              Copy
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      {isTauri() && (
+                        <button type="button" onClick={() => void pickProjectFile()} className="mt-1 px-2 text-[12px] font-semibold text-accent-fg hover:underline">
+                          Open a project file…
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               }
             />
@@ -1645,11 +2637,14 @@ export default function EditorView(props: EditorProps) {
           {/* Transport */}
           <Transport
             player={player}
+            timeRef={timeRef}
+            say={say}
             playing={playing}
             fps={fps}
             length={length}
             p={p}
             k={k}
+            kl={kl}
             actions={actions}
             hasRange={hasRange}
             range={range}
@@ -1658,9 +2653,12 @@ export default function EditorView(props: EditorProps) {
             setQuality={setQuality}
             safe={safe}
             setSafe={setSafe}
+            pzoom={{ fit: isFit(pview), pct: ppct, set: (v) => (v === "fit" ? setPview(FIT) : previewApi.current?.zoomTo(v)) }}
+            hand={hand}
+            setHand={setHand}
           />
         </div>
-        {showInsp && (
+        {inspOn && (
           <div className="w-[290px] shrink-0 border-l border-line bg-surface" onPointerDownCapture={() => (focusArea.current = "other")}>
             <Inspector
               p={p}
@@ -1675,11 +2673,17 @@ export default function EditorView(props: EditorProps) {
               arrange={arrange}
               onCrop={startCrop}
               onDetachAudio={detachAudio}
+              onSpeed={changeSpeed}
+              onFreeze={freezeAtPlayhead}
+              onMakeVertical={makeVertical}
               onAudioExport={() => void exportAudio()}
+              onRelink={(it) => void relink(it)}
+              onRemoveMissing={removeMissing}
               clip={sourceClip}
               flushMs={flushMsRef.current}
               clipActions={clipActions}
               fps={fps}
+              defaults={{ stillSec, shapeSec, rowSize, setStillSec, setShapeSec, setRowSize }}
             />
           </div>
         )}
@@ -1688,7 +2692,7 @@ export default function EditorView(props: EditorProps) {
       {/* ------------------------------------------------ timeline */}
       <div className="h-1.5 shrink-0 cursor-ns-resize bg-line/40 hover:bg-accent/50" onPointerDown={resizeTl} title="Drag to resize the timeline" />
       <div className="flex shrink-0 flex-col border-t border-line bg-surface" style={{ height: tlHeight }}>
-        <div className="flex h-8 shrink-0 items-center gap-0.5 border-b border-line px-2">
+        <div className="flex h-8 shrink-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden border-b border-line px-2">
           <Btn title={k("Snapping on / off")} on={p.snapping} onClick={actions.toggleSnap}>
             <Ico d={I.snap} />
           </Btn>
@@ -1698,8 +2702,53 @@ export default function EditorView(props: EditorProps) {
           <Btn title="Ripple trims: trimming a clip moves everything after it (or hold Ctrl while trimming)" on={p.ripple} onClick={() => apply({ ...pRef.current, ripple: !p.ripple }, "once", "Ripple")}>
             <Ico d={I.ripple} />
           </Btn>
-          <Btn title={k("Add a marker")} onClick={actions.marker}>
+          <span className="mx-0.5 inline-flex overflow-hidden rounded-md border border-line" role="group" aria-label="What dragging a clip onto another does" data-testid="editor-place-mode">
+            {(
+              [
+                ["fit", "Fit", "Dragging a clip onto another slides it to the nearest free spot; nothing is cut (Ctrl+drag inserts)"],
+                ["insert", "Insert", "Dragging a clip onto another cuts it there and pushes everything after to the right (Ctrl+drag fits instead)"],
+                ["overwrite", "Overwrite", "Dragging a clip onto another replaces the part it covers (Ctrl+drag inserts)"],
+              ] as const
+            ).map(([m, label, tip]) => (
+              <button
+                key={m}
+                type="button"
+                title={`${tip} (${m === (p.placeMode ?? "fit") ? "on" : "click to use"}; ${k("Drag mode: fit, insert, overwrite", "Drag mode")} cycles through the three)`}
+                aria-label={`${label}: ${tip}`}
+                aria-pressed={m === (p.placeMode ?? "fit")}
+                data-testid={`editor-place-${m}`}
+                onClick={() => apply({ ...pRef.current, placeMode: m }, "once", `Drag mode: ${label}`)}
+                className={cn("h-7 px-1.5 text-[10.5px] font-medium transition-colors", m === (p.placeMode ?? "fit") ? "bg-accent/20 text-ink" : "text-ink-3 hover:bg-surface-2 hover:text-ink")}
+              >
+                {label}
+              </button>
+            ))}
+          </span>
+          <Btn
+            title={`${k("Add a marker")} · right-click: previous / next marker`}
+            onClick={actions.marker}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setMenu({
+                at: { x: e.clientX, y: e.clientY },
+                items: [
+                    mi("Add a marker", actions.marker),
+                    mi("Previous marker", () => actions.marker2(-1), undefined, { disabled: !pRef.current.tl.markers.length, hint: "No markers yet (M adds one)" }),
+                    mi("Next marker", () => actions.marker2(1), undefined, { disabled: !pRef.current.tl.markers.length, hint: "No markers yet (M adds one)" }),
+                  ],
+                });
+            }}
+          >
             <Ico d={I.marker} />
+          </Btn>
+          <Btn
+            title={k("Link / unlink the selected clips (they move together)", "Link the selected clips: they move together")}
+            on={selItems.some((i) => i.link)}
+            disabled={!selItems.length}
+            why="select two or more clips"
+            onClick={actions.toggleLink}
+          >
+            <Ico d={I.link} />
           </Btn>
           <Btn
             title={`${k("Follow the playhead (off, page, smooth)", followMode === "off" ? "Follow the playhead: off" : followMode === "page" ? "Follow the playhead: a page at a time" : "Follow the playhead: smoothly")}`}
@@ -1709,10 +2758,12 @@ export default function EditorView(props: EditorProps) {
             <Ico d={followMode === "smooth" ? "M2 8h9M8 5l3 3-3 3M13 3v10" : "M2 8h8M7 5l3 3-3 3M12 3v10M14 3v10"} />
           </Btn>
           <Sep />
-          <AddTrack p={p} onAdd={(kind) => apply({ ...pRef.current, tl: addTrack(pRef.current.tl, makeTrack(kind, tracksOf(pRef.current.tl, kind).length + 1), kind === "audio" ? pRef.current.tl.tracks.length : pRef.current.tl.tracks.findIndex((t) => t.kind === kind)) }, "once", "Add track")} />
+          <AddTrack p={p} onAdd={(kind) => apply({ ...pRef.current, tl: addTrack(pRef.current.tl, makeTrack(kind, nextTrackNumber(pRef.current.tl, kind)), kind === "audio" ? pRef.current.tl.tracks.length : pRef.current.tl.tracks.findIndex((t) => t.kind === kind)) }, "once", "Add track")} />
           <span className="flex-1" />
-          <span className={cn("mr-2 text-[10.5px]", flash ? "text-ink-2" : "text-ink-4")} aria-live="polite">
-            {flash ?? (sel.size ? `${sel.size} selected` : gap ? "Gap selected: Del closes it" : "")}
+          <span className="mr-2 flex min-w-0 items-center gap-2 text-[10.5px]" aria-live="polite">
+            {flash && <span className="truncate text-ink-2">{flash}</span>}
+            {/* The count stays; a message never replaces it. */}
+            <span className="shrink-0 text-ink-4">{sel.size ? `${sel.size} selected` : gap ? "Gap selected: Del closes it" : ""}</span>
           </span>
           <Btn title={k("Zoom out")} onClick={() => actions.zoom(1 / 1.5)}>
             <Ico d={I.zoomOut} />
@@ -1729,7 +2780,8 @@ export default function EditorView(props: EditorProps) {
             }}
             // Hand the keys back to the editor once the slider is let go.
             onPointerUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
-            title="Zoom (Ctrl+wheel or Z+wheel on the timeline, + and -)"
+            aria-label="Timeline zoom"
+            title={`Zoom: Ctrl+drag the ruler, Ctrl+wheel or Z+wheel on the timeline, ${kl("Zoom in") || "+"} and ${kl("Zoom out") || "-"}`}
             className="w-28 accent-[var(--color-accent)]"
           />
           <Btn title={k("Zoom in")} onClick={() => actions.zoom(1.5)}>
@@ -1762,6 +2814,7 @@ export default function EditorView(props: EditorProps) {
             edgeScroll={edgeScroll}
             tool={tool === "blade" || tool === "slip" ? tool : "select"}
             ripple={p.ripple}
+            placeMode={p.placeMode ?? "fit"}
             editOpts={editOpts}
             onEdit={setTl}
             accepts={(tr, it) => accepts(tr.kind as TrackKind, it)}
@@ -1773,6 +2826,7 @@ export default function EditorView(props: EditorProps) {
             renderHeader={(tr) => (
               <TrackHeader
                 track={tr}
+                onRename={() => renameTrack(tr as Track)}
                 canHide={tr.kind !== "audio"}
                 sound={tr.kind !== "overlay"}
                 onPatch={(patch, label) => apply({ ...pRef.current, tl: patchTrack(pRef.current.tl, tr.id, patch) }, "once", label)}
@@ -1792,7 +2846,7 @@ export default function EditorView(props: EditorProps) {
                 // Select it and show its settings.
                 setSel(new Set([it.id]));
                 setGap(null);
-                setShowInsp(true);
+                openInsp();
               }
             }}
             onGap={(g) => {
@@ -1808,13 +2862,46 @@ export default function EditorView(props: EditorProps) {
             belowHint={belowHint === null ? undefined : belowHint}
             fps={fps}
             apiRef={tlApi}
-            headerWidth={176}
+            headerWidth={headW}
+            onHeaderWidth={setHeadW}
           />
         </div>
       </div>
 
       {menu && <Menu at={menu.at} items={menu.items} onClose={() => setMenu(null)} />}
       {ask && <AskDialog ask={ask} onClose={() => setAsk(null)} />}
+      {pasteAsk && (
+        <PasteAttrsDialog
+          from={pasteAsk.src.name}
+          count={pasteAsk.ids.length}
+          initial={loadPick()}
+          onClose={() => setPasteAsk(null)}
+          onPaste={(pick) => {
+            setPasteAsk(null);
+            doPasteAttributes(pasteAsk.src, pasteAsk.ids, pick);
+          }}
+        />
+      )}
+      {exportPanel && (
+        <ExportPanel
+          p={p}
+          seconds={range.end - range.start}
+          sound={p.tl.items.some((i) => !i.disabled && (i.kind === "audio" || (i.kind === "video" && i.hasAudio)))}
+          sourceBytes={estimate}
+          shareMb={shareMb}
+          initial={loadSettings()}
+          onClose={() => setExportPanel(false)}
+          onMakeVertical={() => {
+            setExportPanel(false);
+            makeVertical();
+          }}
+          onExport={(x) => {
+            saveSettings(x);
+            setExportPanel(false);
+            void doExport(x);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1828,6 +2915,7 @@ function Transport({
   length,
   p,
   k,
+  kl,
   actions,
   hasRange,
   range,
@@ -1836,13 +2924,21 @@ function Transport({
   setQuality,
   safe,
   setSafe,
+  pzoom,
+  hand,
+  setHand,
+  timeRef,
+  say,
 }: {
+  timeRef: React.MutableRefObject<HTMLInputElement | null>;
+  say: (text: string) => void;
   player: Player;
   playing: boolean;
   fps: number;
   length: number;
   p: EdProject;
   k: (label: string, text?: string) => string;
+  kl: (label: string) => string;
   actions: EditorActions;
   hasRange: boolean;
   range: { start: number; end: number };
@@ -1851,8 +2947,12 @@ function Transport({
   setQuality: (q: number) => void;
   safe: SafeZone;
   setSafe: (s: SafeZone) => void;
+  /** The picture's zoom (Fit or a percent). */
+  pzoom: { fit: boolean; pct: number; set: (v: "fit" | number) => void };
+  hand: boolean;
+  setHand: (v: boolean) => void;
 }) {
-  const timeRef = useRef<HTMLInputElement | null>(null);
+  const cancelTime = useRef(false);
   const [typing, setTyping] = useState<string | null>(null);
   useEffect(
     () =>
@@ -1868,14 +2968,20 @@ function Transport({
       <Btn title={k("Go to start")} onClick={actions.home}>
         <Ico d="M4 3v10M13 3L6 8l7 5z" />
       </Btn>
+      <Btn title={k("Previous cut")} onClick={() => actions.editPoint(-1)}>
+        <Ico d="M12 4L8 8l4 4M6 3v10" />
+      </Btn>
       <Btn title={k("Back one frame")} onClick={() => actions.step(-1)}>
         <Ico d="M10 4L6 8l4 4" />
       </Btn>
-      <Btn title={`${k("Play / pause")} · J K L shuttle`} onClick={actions.togglePlay} tone="accent">
+      <Btn title={`${k("Play / pause")} · ${kl("Play backwards (again = faster)") ? `${kl("Play backwards (again = faster)")} back, ${kl("Stop")} stop, ${kl("Play forwards (again = faster)")} forward (again = faster)` : "more in Edit ▸ Play"}`} onClick={actions.togglePlay} tone="accent">
         <Ico d={playing ? I.pause : I.play} />
       </Btn>
       <Btn title={k("Forward one frame")} onClick={() => actions.step(1)}>
         <Ico d="M6 4l4 4-4 4" />
+      </Btn>
+      <Btn title={k("Next cut")} onClick={() => actions.editPoint(1)}>
+        <Ico d="M4 4l4 4-4 4M10 3v10" />
       </Btn>
       <Btn title={k("Go to end")} onClick={actions.end}>
         <Ico d="M12 3v10M3 3l7 5-7 5z" />
@@ -1889,24 +2995,28 @@ function Transport({
         }}
         onChange={(e) => setTyping(e.target.value)}
         onBlur={() => {
-          if (typing !== null) {
+          // Esc cancels: the typed text must not jump the playhead.
+          if (typing !== null && !cancelTime.current) {
             const t = parseTime(typing, player.time);
             if (t !== null) player.seek(t);
+            else if (typing.trim() && typing !== timecode(player.time, fps)) say("Not a time: type 1:05 or 1:05.10, or +2 / -0.5 to move");
           }
+          cancelTime.current = false;
           setTyping(null);
           if (timeRef.current) timeRef.current.value = timecode(player.time, fps);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter") (e.target as HTMLInputElement).blur();
           if (e.key === "Escape") {
+            cancelTime.current = true;
             setTyping(null);
             (e.target as HTMLInputElement).blur();
           }
         }}
-        title="Playhead. Type a time (1:05.10) or +2 / -0.5 to jump"
+        title={`Playhead. Type a time (1:05.10) or +2 / -0.5 to jump${kl("Go to a time (type it)") ? ` · ${kl("Go to a time (type it)")}` : ""}`}
         className="ml-1 w-[86px] rounded border border-transparent bg-transparent px-1 font-mono text-[12px] text-ink hover:border-line focus:border-accent focus:outline-none"
       />
-      <span className="whitespace-nowrap font-mono text-[11px] text-ink-4">/ {timecode(length, fps)}</span>
+      <span className="whitespace-nowrap font-mono text-[11px] text-ink-4" title="Length of the edit">/ {timecode(length, fps)}</span>
       <Sep />
       <Btn title={k("Mark in")} onClick={actions.markIn} wide>
         I
@@ -1917,7 +3027,7 @@ function Transport({
       <button
         type="button"
         onClick={onRangeMenu}
-        title="Range: what export and loop use. Last 5/10/15/30 s, cut out, keep only"
+        title="Range: what export and loop use. Without in and out set, the whole edit is used. Last 5/10/15/30 s, cut out, keep only"
         className={cn("h-7 whitespace-nowrap rounded-md px-2 font-mono text-[10.5px]", hasRange ? "bg-accent/15 text-accent-fg" : "text-ink-3 hover:bg-surface-4 hover:text-ink")}
       >
         {hasRange ? `${timecode(range.start, fps)} → ${timecode(range.end, fps)}` : "Range ▾"}
@@ -1926,6 +3036,24 @@ function Transport({
         <Ico d={I.loop} />
       </Btn>
       <span className="flex-1" />
+      <Btn title={`Hand: drag the picture to move around it, with no key (${PAN_HINT} does the same with any tool)`} on={hand} onClick={() => setHand(!hand)} data-testid="editor-hand">
+        <Ico d={I.hand} />
+      </Btn>
+      <select
+        value={pzoom.fit ? "fit" : "now"}
+        onChange={(e) => e.target.value !== "now" && pzoom.set(e.target.value === "fit" ? "fit" : Number(e.target.value))}
+        title={`Picture zoom. Without the wheel: Z+drag on the picture (right or down = closer); ${PAN_HINT}, the Hand button or the middle button pans`}
+        className="h-7 rounded-md border border-line bg-surface-2 px-1 text-[11px] text-ink-2"
+        data-testid="editor-zoom"
+      >
+        <option value="fit">Fit</option>
+        {!pzoom.fit && <option value="now">{pzoom.pct}%</option>}
+        {[25, 50, 100, 200, 400].map((z) => (
+          <option key={z} value={z}>
+            {z}%
+          </option>
+        ))}
+      </select>
       <select
         value={quality}
         onChange={(e) => setQuality(Number(e.target.value))}
@@ -1943,14 +3071,21 @@ function Transport({
         className="h-7 rounded-md border border-line bg-surface-2 px-1 text-[11px] text-ink-2"
       >
         <option value="off">No guides</option>
-        <option value="title">Safe areas</option>
-        <option value="vertical">Shorts / TikTok UI</option>
+        <option value="title">Title safe</option>
+        <option value="vertical">Vertical (9:16) safe</option>
       </select>
       <span className="ml-1 whitespace-nowrap font-mono text-[10px] text-ink-4">
         {outputSize(p).w}×{outputSize(p).h}
       </span>
     </div>
   );
+}
+
+/** A project's first picture on the start list (a video's frame comes from the thumbnail cache). */
+function StartThumb({ path }: { path: string }) {
+  useSyncExternalStore((l) => media.subscribe(l), () => media.version);
+  const url = IMAGE_RE.test(path) ? urlOf(path) : media.thumb(path, 1, 1, 72);
+  return url ? <img src={url} alt="" draggable={false} className="h-full w-full object-cover" /> : <Ico d={I.media} className="h-4 w-4 text-ink-4" />;
 }
 
 function AddTrack({ p, onAdd }: { p: EdProject; onAdd: (k: TrackKind) => void }) {
@@ -1965,7 +3100,7 @@ function AddTrack({ p, onAdd }: { p: EdProject; onAdd: (k: TrackKind) => void })
           setM({ x: r.left, y: r.top - 110 });
         }}
       >
-        <Ico d={I.plus} /> Track
+        <Ico d={I.plus} /> Add track
       </Btn>
       {m && (
         <Menu
@@ -1985,34 +3120,40 @@ function AddTrack({ p, onAdd }: { p: EdProject; onAdd: (k: TrackKind) => void })
 
 function AskDialog({ ask, onClose }: { ask: Ask; onClose: () => void }) {
   const [v, setV] = useState(ask.field ?? "");
+  const [empty, setEmpty] = useState(false);
   const ok = () => {
+    if (ask.required && !v.trim()) return setEmpty(true);
     onClose();
     ask.run(v);
   };
+  // The shared Dialog: focus in on open (the field, or Cancel for a plain question, never a red Yes),
+  // Tab stays inside, Esc and the x close, focus returns to the opener.
   return (
-    <div className="fixed inset-0 z-[90] grid place-items-center bg-black/40" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="w-[360px] rounded-xl border border-line-2 bg-surface p-4 shadow-2xl" onKeyDown={(e) => e.key === "Escape" && onClose()}>
-        <div className="text-[13px] font-semibold text-ink">{ask.title}</div>
-        {ask.body && <p className="mt-1 text-[12px] text-ink-3">{ask.body}</p>}
-        {ask.field !== undefined && (
-          <input
-            autoFocus
-            value={v}
-            onChange={(e) => setV(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && ok()}
-            className="mt-3 w-full rounded-md border border-line bg-surface-2 px-2 py-1.5 text-[12px] text-ink focus:border-accent focus:outline-none"
-          />
-        )}
-        <div className="mt-4 flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="rounded-md px-3 py-1.5 text-[12px] text-ink-3 hover:text-ink">
-            Cancel
-          </button>
-          <button type="button" autoFocus={ask.field === undefined} onClick={ok} className={cn("rounded-md px-3 py-1.5 text-[12px] font-semibold text-white", ask.danger ? "bg-red-600 hover:bg-red-500" : "bg-accent hover:bg-accent-hover")}>
-            {ask.ok}
-          </button>
-        </div>
+    <Dialog title={ask.title} onClose={onClose} z="z-[90]" className="w-[360px] max-w-[360px] rounded-xl p-4" testid="editor-ask">
+      {ask.body && <p className="mt-1 text-[12px] text-ink-3">{ask.body}</p>}
+      {ask.field !== undefined && (
+        <input
+          aria-label={ask.title}
+          value={v}
+          onChange={(e) => (setV(e.target.value), setEmpty(false))}
+          onKeyDown={(e) => e.key === "Enter" && ok()}
+          className="mt-3 w-full rounded-md border border-line bg-surface-2 px-2 py-1.5 text-[12px] text-ink focus:border-accent focus:outline-none"
+        />
+      )}
+      {empty && (
+        <p role="alert" className="mt-1 text-[11px] text-danger">
+          The name can't be empty.
+        </p>
+      )}
+      <div className="mt-4 flex justify-end gap-2">
+        <button type="button" onClick={onClose} data-autofocus={ask.field === undefined && ask.danger ? "" : undefined} className="rounded-md px-3 py-1.5 text-[12px] text-ink-3 outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent">
+          Cancel
+        </button>
+        <button type="button" onClick={ok} data-autofocus={ask.field === undefined && !ask.danger ? "" : undefined} className={cn("rounded-md px-3 py-1.5 text-[12px] font-semibold text-white outline-none focus-visible:ring-2 focus-visible:ring-accent-fg", ask.danger ? "bg-red-600 hover:bg-red-500" : "bg-accent hover:bg-accent-hover")}>
+          {ask.ok}
+        </button>
       </div>
-    </div>
+    </Dialog>
   );
 }
 

@@ -36,30 +36,6 @@ export interface Layer {
   cropBottom?: number;
 }
 
-/** A scene: what to record plus its layers, switched with one click. */
-export interface Scene {
-  id: string;
-  name: string;
-  /** null = keep whatever is being recorded. */
-  source: import("./types").CaptureSource | null;
-  layers: Layer[];
-}
-export interface Scenes {
-  active: string | null;
-  scenes: Scene[];
-}
-
-/** "Scene 1", "Scene 2", ... the first free one. */
-export function nextSceneName(scenes: readonly Scene[]): string {
-  const taken = new Set(scenes.map((s) => s.name.trim().toLowerCase()));
-  for (let i = 1; ; i++) if (!taken.has(`scene ${i}`)) return `Scene ${i}`;
-}
-
-/** The scene from what Studio has now. */
-export function sceneFrom(name: string, source: Scene["source"], layers: Layer[]): Scene {
-  return { id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, name, source, layers };
-}
-
 export const LAYERS_KEY = "lastshot.studio.layers";
 
 export function loadLayers(): Layer[] {
@@ -94,7 +70,7 @@ export function newLayer(kind: LayerKind, extra: Partial<Layer> = {}): Layer {
     aspect: 9 / 16,
     opacity: 1,
   };
-  if (kind === "text") Object.assign(base, { text: "Your text", fontSize: 0.05, color: "#ffffff", box: true, x: 0.03, y: 0.85 });
+  if (kind === "text") Object.assign(base, { text: "", fontSize: 0.05, color: "#ffffff", box: true, x: 0.03, y: 0.85 });
   if (kind === "clock" || kind === "timer")
     Object.assign(base, { fontSize: 0.035, color: "#ffffff", box: true, x: kind === "clock" ? 0.86 : 0.03, y: 0.03 });
   if (kind === "webcam") Object.assign(base, { x: 0.76, y: 0.68, w: 0.21, aspect: 9 / 16, shape: "rounded", border: true, mirror: true });

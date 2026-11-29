@@ -13,6 +13,7 @@
 //! its hot path free of per-sample allocations (buffers are reused).
 
 pub mod codec;
+pub mod faststart;
 pub mod mkv;
 pub mod mp4;
 pub mod remux;

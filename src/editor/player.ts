@@ -1,3 +1,4 @@
+import { scrubSeek } from "../lib/scrub";
 /**
  * Preview playback: a clock, a small pool of <video>/<audio> elements (one
  * per item under or just ahead of the playhead, so cuts do not stall), and
@@ -7,9 +8,9 @@
  * sound stay together without drifting). Time listeners are called every
  * frame without React re-rendering the editor.
  */
-import { end } from "../timeline/model";
+import { end, rateOf } from "../timeline/model";
 import { endRoom } from "../timeline/view";
-import { type EdItem, type EdProject, effectiveAudio, kindOf, pictureTracks } from "./project";
+import { type EdItem, type EdProject, effectiveAudio, kindOf, pictureTracks, preroll } from "./project";
 import { media } from "./media";
 
 interface Entry {
@@ -124,8 +125,9 @@ export class Player {
     // A playing video nudges the clock (it is what the eye follows).
     if (this.rate === 1) {
       const lead = this.leader(t);
-      if (lead) {
-        const vt = lead.item.start + (lead.el.currentTime - lead.item.srcIn);
+      const r = lead ? rateOf(lead.item) : 0;
+      if (lead && r > 0) {
+        const vt = lead.item.start + (lead.el.currentTime - lead.item.srcIn) / r;
         if (Math.abs(vt - t) < 0.12) t = t + (vt - t) * 0.2;
       }
     }
@@ -152,7 +154,7 @@ export class Player {
     for (const trId of order) {
       for (const e of this.pool.values()) {
         const it = e.item;
-        if (it.track === trId && it.kind === "video" && t >= it.start && t < end(it) && !e.el.paused && e.el.readyState >= 3) return e;
+        if (it.track === trId && it.kind === "video" && rateOf(it) > 0 && t >= it.start && t < end(it) && !e.el.paused && e.el.readyState >= 3) return e;
       }
     }
     return null;
@@ -244,8 +246,10 @@ export class Player {
       const hiddenPic = (k === "video" || k === "spare") && tl.tracks.find((x) => x.id === it.track)?.hidden;
       const sounds = !!effectiveAudio(tl, it);
       if (hiddenPic && !sounds) continue;
-      const inside = t >= it.start - 0.001 && t < end(it);
-      const soon = this.playing && this.rate > 0 && it.start > t && it.start - t < PRELOAD;
+      // A picture dissolving in plays a little before its start.
+      const lead = it.kind === "video" ? preroll(it) : 0;
+      const inside = t >= it.start - lead - 0.001 && t < end(it);
+      const soon = this.playing && this.rate > 0 && it.start - lead > t && it.start - lead - t < PRELOAD;
       if (inside || soon) wanted.set(it.id, it);
     }
     const now = performance.now();
@@ -264,12 +268,17 @@ export class Player {
       }
       e.item = it;
       e.lastUse = now;
-      const inside = t >= it.start - 0.001 && t < end(it);
-      const want = it.srcIn + Math.max(0, t - it.start);
+      const lead = it.kind === "video" ? preroll(it) : 0;
+      const inside = t >= it.start - lead - 0.001 && t < end(it);
+      // Clip speed: source seconds per timeline second (0 holds the first frame).
+      const r = rateOf(it);
+      // Before the start (a dissolve's lead-in) it holds the in-point, like the render: never footage the cut left out.
+      const at = (x: number) => Math.max(0, it.srcIn + Math.max(0, x - it.start) * r);
+      const want = at(t);
       const el = e.el;
       const fx = effectiveAudio(tl, it, media.normGain(it));
-      // Sound level now (fades are drawn from the item's own edges).
-      let g = fx ? fx.volume : 0;
+      // Sound level now (fades are drawn from the item's own edges; none before the start or on a held frame).
+      let g = fx && r > 0 && t >= it.start ? fx.volume : 0;
       if (fx) {
         const off = t - it.start;
         if (fx.fadeIn > 0 && off < fx.fadeIn) g *= Math.max(0, off / fx.fadeIn);
@@ -287,24 +296,29 @@ export class Player {
       if (!inside) {
         // Ready the next piece at its first frame.
         if (!el.paused) el.pause();
-        if (Math.abs(el.currentTime - it.srcIn) > 0.05 && el.readyState >= 1) el.currentTime = it.srcIn;
+        const first = at(it.start - lead);
+        if (Math.abs(el.currentTime - first) > 0.05 && el.readyState >= 1) el.currentTime = first;
         continue;
       }
-      const forward = this.playing && this.rate > 0;
+      const forward = this.playing && this.rate > 0 && r > 0 && t >= it.start;
       if (forward) {
-        if (Math.abs(el.playbackRate - this.rate) > 0.01) el.playbackRate = this.rate;
-        el.muted = this.rate > 2;
+        const pr = Math.max(0.0625, Math.min(16, this.rate * r));
+        if (Math.abs(el.playbackRate - pr) > 0.01) el.playbackRate = pr;
+        // The pitch stays unless the clip is set to follow the speed.
+        const keep = !fx?.pitch;
+        if ((el as HTMLMediaElement & { preservesPitch?: boolean }).preservesPitch !== keep) (el as HTMLMediaElement & { preservesPitch?: boolean }).preservesPitch = keep;
+        el.muted = pr > 4;
         if (el.paused) {
           el.currentTime = want;
           void el.play().catch(() => undefined);
-        } else if (Math.abs(el.currentTime - want) > 0.3) {
+        } else if (Math.abs(el.currentTime - want) > 0.3 * Math.max(1, pr)) {
           el.currentTime = want;
         }
       } else {
         if (!el.paused) el.pause();
         el.muted = false;
         const tol = hard ? 1 / 240 : 1 / 60;
-        if (Math.abs(el.currentTime - want) > tol && el.readyState >= 1) el.currentTime = want;
+        if (Math.abs(el.currentTime - want) > tol && el.readyState >= 1) scrubSeek(el, want);
       }
     }
     // Let go of elements nobody needs; keep a few spare for scrubbing back.

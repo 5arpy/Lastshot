@@ -3,13 +3,30 @@
  * preview, the PNGs sent to the video render, and the screenshot export, so
  * what you see is what you get.
  */
-import { IS_LINE, type Pt, type Shape, TEXT_PAD, centre, drawnBounds, fontOf } from "./shapes";
+import { IS_LINE, type Pt, type Shape, TEXT_PAD, calloutGeom, calloutInk, centre, drawnBounds, fontOf, stepLabel } from "./shapes";
 
 export interface DrawEnv {
   /** Loaded picture for an image shape (null while loading). */
   image?: (src: string) => CanvasImageSource | null;
   /** Size of the whole picture (a spotlight covers all of it). */
   content?: { w: number; h: number };
+}
+
+/** An open chevron head (two strokes). */
+function openHead(g: CanvasRenderingContext2D, from: Pt, to: Pt, size: number) {
+  const a = Math.atan2(to[1] - from[1], to[0] - from[0]);
+  g.beginPath();
+  g.moveTo(to[0] - size * Math.cos(a - Math.PI / 6), to[1] - size * Math.sin(a - Math.PI / 6));
+  g.lineTo(to[0], to[1]);
+  g.lineTo(to[0] - size * Math.cos(a + Math.PI / 6), to[1] - size * Math.sin(a + Math.PI / 6));
+  g.stroke();
+}
+
+/** A round dot at the end. */
+function dotHead(g: CanvasRenderingContext2D, _from: Pt, to: Pt, size: number, width: number) {
+  g.beginPath();
+  g.arc(to[0], to[1], Math.max(width * 1.2, size * 0.32), 0, Math.PI * 2);
+  g.fill();
 }
 
 function arrowHead(g: CanvasRenderingContext2D, from: Pt, to: Pt, size: number) {
@@ -103,7 +120,8 @@ export function drawShape(g: CanvasRenderingContext2D, s: Shape, env: DrawEnv = 
     const [a, b] = s.pts;
     const head = Math.max(10, s.width * 3.5);
     const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-    const back = s.kind === "arrow" ? Math.min(head * 0.6, len / 2) : 0;
+    const hk = s.head ?? "filled";
+    const back = s.kind === "arrow" && hk === "filled" ? Math.min(head * 0.6, len / 2) : 0;
     const ux = (b[0] - a[0]) / len;
     const uy = (b[1] - a[1]) / len;
     g.beginPath();
@@ -112,8 +130,9 @@ export function drawShape(g: CanvasRenderingContext2D, s: Shape, env: DrawEnv = 
     g.stroke();
     g.setLineDash([]);
     if (s.kind === "arrow") {
-      arrowHead(g, a, b, head);
-      if (s.double) arrowHead(g, b, a, head);
+      const tip = hk === "open" ? openHead : hk === "dot" ? dotHead : arrowHead;
+      tip(g, a, b, head, s.width);
+      if (s.double) tip(g, b, a, head, s.width);
     }
     g.restore();
     return;
@@ -202,7 +221,9 @@ export function drawShape(g: CanvasRenderingContext2D, s: Shape, env: DrawEnv = 
       g.font = `700 ${Math.round(r * 1.1)}px "Segoe UI", sans-serif`;
       g.textAlign = "center";
       g.textBaseline = "middle";
-      g.fillText(String(s.n ?? 1), cx, cy + r * 0.06);
+      const lab = stepLabel(s.n ?? 1, s.fmt);
+      g.font = `700 ${Math.round(r * (lab.length > 2 ? 0.8 : lab.length > 1 ? 0.95 : 1.1))}px "Segoe UI", sans-serif`;
+      g.fillText(lab, cx, cy + r * 0.06);
       break;
     }
     case "image": {
@@ -216,6 +237,35 @@ export function drawShape(g: CanvasRenderingContext2D, s: Shape, env: DrawEnv = 
       }
       break;
     }
+    case "callout": {
+      const geo = calloutGeom(s);
+      const fill = s.fill ?? "#ffffff";
+      g.beginPath();
+      g.roundRect(s.x, s.y, s.w, s.h, geo.radius);
+      if (geo.tail) {
+        g.moveTo(geo.tail.a[0], geo.tail.a[1]);
+        g.lineTo(geo.tail.tip[0], geo.tail.tip[1]);
+        g.lineTo(geo.tail.b[0], geo.tail.b[1]);
+        g.closePath();
+      }
+      g.fillStyle = fill;
+      g.fill();
+      if (s.width > 0) g.stroke();
+      if (geo.tail && s.width > 0) {
+        // Hide the seam where the tail meets the box so it reads as one outline.
+        g.save();
+        g.strokeStyle = fill;
+        g.lineWidth = s.width + 1;
+        g.setLineDash([]);
+        g.beginPath();
+        g.moveTo(geo.tail.a[0], geo.tail.a[1]);
+        g.lineTo(geo.tail.b[0], geo.tail.b[1]);
+        g.stroke();
+        g.restore();
+      }
+      drawLines(g, { ...s, outline: null, shadow: false, color: calloutInk(s) });
+      break;
+    }
     case "text": {
       const size = s.size ?? 64;
       const pad = size * TEXT_PAD;
@@ -225,33 +275,7 @@ export function drawShape(g: CanvasRenderingContext2D, s: Shape, env: DrawEnv = 
         g.roundRect(s.x, s.y, s.w, s.h, pad);
         g.fill();
       }
-      g.font = fontOf(s);
-      g.textBaseline = "top";
-      const align = s.align ?? "left";
-      g.textAlign = align;
-      const tx = align === "left" ? s.x + pad : align === "right" ? s.x + s.w - pad : cx;
-      const lines = (s.text ?? "").split("\n");
-      const lh = size * 1.2;
-      if (s.shadow) {
-        g.shadowColor = "rgba(0,0,0,0.6)";
-        g.shadowBlur = size * 0.12;
-        g.shadowOffsetY = size * 0.04;
-      }
-      lines.forEach((l, i) => {
-        const y = s.y + pad + i * lh + size * 0.08;
-        if (s.outline) {
-          g.save();
-          g.strokeStyle = s.outline;
-          g.lineWidth = Math.max(1, size * 0.12);
-          g.lineJoin = "round";
-          g.setLineDash([]);
-          g.strokeText(l, tx, y);
-          g.restore();
-          g.shadowColor = "transparent";
-        }
-        g.fillStyle = s.color;
-        g.fillText(l, tx, y);
-      });
+      drawLines(g, s);
       break;
     }
   }
@@ -297,4 +321,38 @@ export class ImageCache {
     img.src = src;
     return null;
   };
+}
+
+/** The lines of a text or callout shape in its box (the caller has set the turn). */
+function drawLines(g: CanvasRenderingContext2D, s: Shape) {
+  const size = s.size ?? 64;
+  const pad = size * TEXT_PAD;
+  const cx = s.x + s.w / 2;
+  g.font = fontOf(s);
+  g.textBaseline = "top";
+  const align = s.align ?? "left";
+  g.textAlign = align;
+  const tx = align === "left" ? s.x + pad : align === "right" ? s.x + s.w - pad : cx;
+  const lines = (s.text ?? "").split("\n");
+  const lh = size * 1.2;
+  if (s.shadow) {
+    g.shadowColor = "rgba(0,0,0,0.6)";
+    g.shadowBlur = size * 0.12;
+    g.shadowOffsetY = size * 0.04;
+  }
+  lines.forEach((l, i) => {
+    const y = s.y + pad + i * lh + size * 0.08;
+    if (s.outline) {
+      g.save();
+      g.strokeStyle = s.outline;
+      g.lineWidth = Math.max(1, size * 0.12);
+      g.lineJoin = "round";
+      g.setLineDash([]);
+      g.strokeText(l, tx, y);
+      g.restore();
+      g.shadowColor = "transparent";
+    }
+    g.fillStyle = s.color;
+    g.fillText(l, tx, y);
+  });
 }

@@ -84,7 +84,9 @@ pub fn snip_area(monitors: &[MonRect], scope: &str, cursor: (i32, i32), chosen: 
     if scope == "cursor" {
         return Some(one(monitors[home]));
     }
-    if scope.starts_with("monitor:") {
+    // "auto": the screen a full-screen game is on (`chosen`), else the
+    // mouse's.
+    if scope.starts_with("monitor:") || scope == "auto" {
         return Some(one(chosen.unwrap_or(monitors[home])));
     }
     let area = monitors.iter().skip(1).fold(monitors[0], |a, m| a.union(m));
@@ -104,6 +106,33 @@ pub fn record_crop(region: MonRect, monitor: MonRect) -> Result<Option<[f32; 4]>
     }
     let (mw, mh) = (monitor.w as f32, monitor.h as f32);
     Ok(Some([(r.x - monitor.x) as f32 / mw, (r.y - monitor.y) as f32 / mh, r.w as f32 / mw, r.h as f32 / mh]))
+}
+
+/// Where an area recording goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordPlan {
+    /// Which of the screens it is on.
+    pub screen: usize,
+    /// The recorded pixels on the desktop: inside that screen, even sized.
+    pub area: MonRect,
+    /// The area is the whole screen.
+    pub whole: bool,
+}
+
+/// Places a recording of `region` (desktop pixels) on one of `screens`.
+/// None when the box is not inside one screen (a recording covers one).
+/// Video needs even sizes: an odd side loses its last pixel.
+pub fn record_plan(region: MonRect, screens: &[MonRect]) -> Option<RecordPlan> {
+    if region.w <= 0 || region.h <= 0 {
+        return None;
+    }
+    let screen = screens.iter().position(|m| m.w > 0 && m.h > 0 && region.inside(m, 2))?;
+    let m = screens[screen];
+    let r = region.intersect(&m)?;
+    let whole = r.w >= m.w - 2 && r.h >= m.h - 2;
+    let r = if whole { m } else { r };
+    let area = MonRect::new(r.x, r.y, (r.w & !1).max(2), (r.h & !1).max(2));
+    Some(RecordPlan { screen, area, whole })
 }
 
 // ---------------------------------------------------------------- test screen
@@ -196,6 +225,16 @@ mod tests {
     }
 
     #[test]
+    fn auto_takes_the_games_screen_else_the_mouses() {
+        // A full-screen game on the right screen, the mouse on the left one.
+        let g = snip_area(&[L, R], "auto", (100, 100), Some(R)).unwrap();
+        assert_eq!(g, SnipArea { area: R, monitors: vec![MonRect::new(0, 0, 1280, 1024)], home: 0 });
+        // No game: the mouse's screen only, never all of them.
+        assert_eq!(snip_area(&[L, R], "auto", (2500, 0), None).unwrap().area, R);
+        assert_eq!(snip_area(&[L, R], "auto", (100, 100), None).unwrap().area, L);
+    }
+
+    #[test]
     fn monitors_left_of_and_above_the_primary() {
         // Negative coordinates: the area starts at the top-left-most corner.
         let left = MonRect::new(-2560, -360, 2560, 1440);
@@ -215,6 +254,19 @@ mod tests {
         assert_eq!(record_crop(MonRect::new(100, 100, 400, 300), R), Err(()));
         // A pixel or two over the edge is still this screen.
         assert_eq!(record_crop(MonRect::new(1919, -200, 1282, 1024), R), Ok(None));
+    }
+
+    #[test]
+    fn a_recording_is_placed_on_the_screen_it_is_drawn_on() {
+        // On the second screen, odd sized: it stays there and gets even.
+        let p = record_plan(MonRect::new(2240, 56, 641, 513), &[L, R]).unwrap();
+        assert_eq!(p, RecordPlan { screen: 1, area: MonRect::new(2240, 56, 640, 512), whole: false });
+        // A pixel or two over the edge is still this screen, and the whole of it.
+        let p = record_plan(MonRect::new(-1, -1, 1922, 1081), &[L, R]).unwrap();
+        assert_eq!(p, RecordPlan { screen: 0, area: L, whole: true });
+        // Across the seam: no.
+        assert_eq!(record_plan(MonRect::new(1800, 0, 400, 300), &[L, R]), None);
+        assert_eq!(record_plan(MonRect::new(10, 10, 0, 5), &[L]), None);
     }
 
     #[test]

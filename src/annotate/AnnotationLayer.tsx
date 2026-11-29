@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
+  calloutInk,
   type Handle,
   IS_LINE,
   NO_ROTATE,
@@ -23,6 +24,7 @@ import {
   TEXT_PAD,
   fontOf,
   bounds,
+  DEFAULT_TAIL,
 } from "./shapes";
 
 /**
@@ -69,6 +71,18 @@ interface Props {
   /** Called after a shape is made with a one-shot tool (text). */
   onToolDone?: () => void;
   className?: string;
+  /** Right-click on an object: the host shows its menu (nothing is done for empty space; the event bubbles on). */
+  onContext?: (e: React.MouseEvent, id: string) => void;
+  /** Filled with a test "is a handle of the selected object under this pointer?" (so Alt+press on a handle can resize from the centre instead of panning). */
+  handleProbe?: React.MutableRefObject<((e: { clientX: number; clientY: number }) => boolean) | null>;
+  /** A double-click on no object (the editor's picture: fit ↔ 100 %). */
+  onEmptyDoubleClick?: (e: React.MouseEvent) => void;
+  /** The pointer over empty space with the select tool (the snip makes it "move": a drag there moves the area). */
+  emptyCursor?: string;
+  /** Esc during a move / resize / turn / box-select put the objects back: the host drops the half-made undo step. */
+  onRevert?: () => void;
+  /** The key in effect for an action label ("Lock / unlock"), from the host's shortcut registry. */
+  keyFor?: (label: string) => string;
 }
 
 type Drag =
@@ -90,6 +104,7 @@ const HANDLE_CURSOR: Record<string, string> = {
   w: "ew-resize",
   p0: "move",
   p1: "move",
+  tail: "crosshair",
   rot: "grab",
 };
 
@@ -101,6 +116,25 @@ export default function AnnotationLayer(p: Props) {
   const [guides, setGuides] = useState<{ x: number[]; y: number[] }>({ x: [], y: [] });
   const [cursor, setCursor] = useState<string>("default");
   const { scale, ox, oy } = p.view;
+  // Esc while a button is held cancels that drag (Photoshop, Figma, Explorer): what it changed goes back, nothing is added to Undo.
+  const pRef = useRef(p);
+  pRef.current = p;
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      const d = drag.current;
+      if (e.key !== "Escape" || !d) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      drag.current = null;
+      setGuides({ x: [], y: [] });
+      setMarquee(null);
+      setDraft(null);
+      if (d.kind === "move" || d.kind === "resize" || d.kind === "rotate") pRef.current.onRevert?.();
+      else if (d.kind === "marquee") pRef.current.onSelect(d.before);
+    };
+    window.addEventListener("keydown", k, true);
+    return () => window.removeEventListener("keydown", k, true);
+  }, []);
   const tol = 6 / Math.max(scale, 1e-3);
 
   const toContent = (e: { clientX: number; clientY: number }): Pt => {
@@ -124,6 +158,7 @@ export default function AnnotationLayer(p: Props) {
     for (const h of handlePoints(single, 26 / scale)) if (Math.hypot(h.p[0] - pt[0], h.p[1] - pt[1]) <= 8 / scale) return h.h;
     return null;
   };
+  if (p.handleProbe) p.handleProbe.current = (e) => !!single && !!handleAt(toContent(e));
 
   /** Snaps a moving group's box to the frame and other objects. */
   const snapMove = (orig: Shape[], dx: number, dy: number, off: boolean): { dx: number; dy: number } => {
@@ -186,26 +221,39 @@ export default function AnnotationLayer(p: Props) {
           if (!e.shiftKey && !e.ctrlKey) p.onSelect([]);
         }
       }
-    } else if (tool === "text") {
+    } else if (tool === "emoji") {
+      // A sticker: a text shape in the emoji font, placed by one click (the picker sets which).
+      const size = Math.max(48, p.style.size);
+      const s0: Shape = { id: shapeId(), kind: "text", x: pt[0], y: pt[1], w: 10, h: 10, rot: 0, color: "#ffffff", fill: null, width: 0, opacity: 1, text: firstGlyph(p.style.emoji), size, bold: false, italic: false, align: "center", outline: null, shadow: false, font: "emoji" };
+      const m = measureText(s0);
+      const s = { ...s0, x: pt[0] - m.w / 2, y: pt[1] - m.h / 2, w: m.w, h: m.h };
+      p.onCreate(s);
+      p.onSelect([s.id]);
+      e.preventDefault();
+      return;
+    } else if (tool === "text" || tool === "callout") {
+      const callout = tool === "callout";
       const s0: Shape = {
         id: shapeId(),
-        kind: "text",
+        kind: callout ? "callout" : "text",
         x: pt[0],
         y: pt[1],
         w: 10,
         h: 10,
         rot: 0,
         color: p.style.color,
-        fill: p.style.fill,
-        width: 0,
+        fill: callout ? (p.style.fill ?? "#ffffff") : p.style.fill,
+        width: callout ? Math.min(p.style.width, 6) : 0,
         opacity: p.style.opacity,
         text: "",
-        size: p.style.size,
-        bold: p.style.bold,
+        size: callout ? Math.min(p.style.size, 40) : p.style.size,
+        bold: callout ? false : p.style.bold,
         italic: p.style.italic,
-        align: p.style.align,
-        outline: p.style.outline,
-        shadow: p.style.shadow,
+        font: p.style.font || undefined,
+        align: callout ? "center" : p.style.align,
+        outline: callout ? null : p.style.outline,
+        shadow: callout ? false : p.style.shadow,
+        ...(callout ? { tail: DEFAULT_TAIL } : {}),
       };
       const m = measureText({ ...s0, text: "M" });
       const s = { ...s0, y: pt[1] - m.h / 2, w: m.w, h: m.h };
@@ -221,7 +269,7 @@ export default function AnnotationLayer(p: Props) {
     } else {
       const s: Shape = {
         id: shapeId(),
-        kind: tool,
+        kind: tool as Shape["kind"],
         x: pt[0],
         y: pt[1],
         w: 0,
@@ -233,6 +281,8 @@ export default function AnnotationLayer(p: Props) {
         opacity: tool === "blur" || tool === "pixelate" ? 1 : p.style.opacity,
         dash: p.style.dash,
         n: p.nextStep,
+        ...(tool === "step" ? { fmt: p.style.stepFmt } : {}),
+        ...(tool === "arrow" ? { head: p.style.head, double: p.style.double } : {}),
         pts: IS_LINE(tool) ? [pt, pt] : undefined,
         ...(tool === "spotlight" ? { opacity: 0.6, fill: null, width: 0 } : {}),
       };
@@ -258,7 +308,7 @@ export default function AnnotationLayer(p: Props) {
         return;
       }
       const h = handleAt(pt);
-      setCursor(h ? HANDLE_CURSOR[h] : topHit(pt) ? "move" : "default");
+      setCursor(h ? HANDLE_CURSOR[h] : topHit(pt) ? "move" : (p.emptyCursor ?? "default"));
       return;
     }
     if (d.kind === "create") {
@@ -365,10 +415,10 @@ export default function AnnotationLayer(p: Props) {
 
   const dbl = (e: React.MouseEvent) => {
     const s = topHit(toContent(e));
-    if (s?.kind === "text" && !s.locked) {
+    if ((s?.kind === "text" || s?.kind === "callout") && !s.locked && s.font !== "emoji") {
       p.onSelect([s.id]);
       p.setEditing(s.id);
-    }
+    } else if (!s) p.onEmptyDoubleClick?.(e);
   };
 
   const editing = p.editing ? byId.get(p.editing) : null;
@@ -383,6 +433,13 @@ export default function AnnotationLayer(p: Props) {
       onPointerUp={up}
       onPointerCancel={up}
       onDoubleClick={dbl}
+      onContextMenu={(e) => {
+        if (!p.onContext) return;
+        const s = topHit(toContent(e));
+        if (!s) return;
+        e.preventDefault();
+        p.onContext(e, s.id);
+      }}
     >
       <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
         {draft && <DraftOutline s={draft} sx={sx} sy={sy} />}
@@ -419,7 +476,7 @@ export default function AnnotationLayer(p: Props) {
           })()}
         {sel.length === 1 && sel[0].locked && (
           <text x={sx(bounds(corners(sel[0])).x)} y={sy(bounds(corners(sel[0])).y) - 6} fill="#c8ccd6" fontSize={11}>
-            Locked (Ctrl+Shift+L)
+            {`Locked${p.keyFor?.("Lock / unlock") ? ` (${p.keyFor("Lock / unlock")})` : ""}`}
           </text>
         )}
         {marquee && (
@@ -440,7 +497,7 @@ export default function AnnotationLayer(p: Props) {
           <line key={`gy${y}`} y1={sy(y)} y2={sy(y)} x1={sx(0)} x2={sx(p.content.w)} stroke="#ff4fd8" strokeWidth={1} />
         ))}
       </svg>
-      {editing && editing.kind === "text" && (
+      {editing && (editing.kind === "text" || editing.kind === "callout") && (
         <TextEditor
           s={editing}
           view={p.view}
@@ -535,13 +592,25 @@ function TextEditor({ s, view, onText, onDone }: { s: Shape; view: LayerView; on
         font: fontOf({ ...s, size }),
         lineHeight: 1.2,
         padding: `${pad + size * 0.08}px ${pad}px ${pad}px`,
-        color: s.color,
-        caretColor: s.color === "#111111" ? "#000" : "#fff",
+        color: s.kind === "callout" ? calloutInk(s) : s.color,
+        caretColor: (s.kind === "callout" ? calloutInk(s) : s.color) === "#111111" ? "#000" : "#fff",
         textAlign: s.align ?? "left",
         whiteSpace: "pre",
-        WebkitTextStroke: s.outline ? `${Math.max(0.5, size * 0.06)}px ${s.outline}` : undefined,
+        WebkitTextStroke: s.kind === "text" && s.outline ? `${Math.max(0.5, size * 0.06)}px ${s.outline}` : undefined,
         paintOrder: "stroke fill",
       }}
     />
   );
+}
+
+/** One sticker: the first whole glyph of a remembered value (an old or hand-edited entry cannot make a huge one). */
+function firstGlyph(v: unknown): string {
+  if (typeof v !== "string" || !v) return "👍";
+  try {
+    const Seg = (Intl as unknown as { Segmenter?: new (l?: string, o?: { granularity: string }) => { segment(s: string): Iterable<{ segment: string }> } }).Segmenter;
+    const first = Seg ? [...new Seg(undefined, { granularity: "grapheme" }).segment(v)][0] : undefined;
+    return first?.segment || [...v][0] || "👍";
+  } catch {
+    return [...v][0] || "👍";
+  }
 }

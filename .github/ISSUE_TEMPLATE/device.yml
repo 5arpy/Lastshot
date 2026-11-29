@@ -1,0 +1,75 @@
+name: Device or hardware report
+description: How Lastshot works with a capture card, GPU, monitor, audio device, controller or other hardware.
+labels: ["device"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports like this help us support more hardware, so they're welcome even when everything works. One device per report, please.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of device
+      options:
+        - Capture card
+        - Graphics card (GPU)
+        - Monitor or display
+        - Audio device (headset, microphone, speakers, interface)
+        - Controller
+        - Webcam
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Device name and model
+      placeholder: "Elgato HD60 X"
+    validations:
+      required: true
+  - type: input
+    id: connection
+    attributes:
+      label: How it's connected
+      description: USB (which version), HDMI, DisplayPort, PCIe, Bluetooth, a wireless dongle, built into a laptop...
+      placeholder: "USB 3.0, HDMI in from a console"
+    validations:
+      required: false
+  - type: textarea
+    id: works
+    attributes:
+      label: What works
+    validations:
+      required: false
+  - type: textarea
+    id: broken
+    attributes:
+      label: What doesn't work
+      description: Write "Everything works" if nothing is wrong.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Lastshot version
+      description: Settings › App shows it.
+      placeholder: "1.9.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Win+R, type `winver` and press Enter.
+      placeholder: "Windows 11 24H2 (build 26100)"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Extra details (optional)
+      description: |
+        Anything that pins the device down: driver or firmware version, resolution and refresh rate, sample rate, its name in Device Manager or Sound settings, or a `dxdiag` report (Save All Information). Please remove anything private first.
+      render: text
+    validations:
+      required: false

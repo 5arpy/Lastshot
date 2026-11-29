@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { Banner } from "./Popup";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { dbToPos, toDb } from "../lib/audio";
 import {
   DEFAULT_ROWS,
   EVT_GUARD,
   KIND_LABELS,
   currentDefault,
-  deviceName,
   filterLog,
   guard,
   move,
@@ -24,9 +23,15 @@ import {
   type LogFilter,
   type Policy,
   type SnapshotMeta,
+  type AutoChange,
 } from "../lib/devices";
 import { cn } from "../utils/cn";
 import PresetOrCustom from "./PresetOrCustom";
+import LoadState from "./LoadState";
+import QuickSound from "./QuickSound";
+import AppsList from "./AppsList";
+import SoundKeysTab from "./SoundKeysTab";
+import { errSentence, errText } from "../lib/errors";
 
 /**
  * Audio → Devices: Lastshot in place of Windows' sound settings. Default
@@ -35,19 +40,24 @@ import PresetOrCustom from "./PresetOrCustom";
  * auto-duck, a mic shortcut, snapshots ("scenes") and a history.
  */
 
-type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string) => void;
+type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string, action?: { label: string; run: () => void }) => void;
 
 export default function DevicesSection({ live, onToast }: { live: boolean; onToast: Toast }) {
   const [view, setView] = useState<GuardView | null>(null);
   const [apps, setApps] = useState<AppView[]>([]);
   const [levels, setLevels] = useState({ output: 0, mic: 0 });
-  const [tab, setTab] = useState<"devices" | "apps" | "snapshots" | "history">("devices");
+  const [tab, setTab] = useState<"apps" | "devices" | "keys" | "snapshots" | "history">("apps");
 
+  // Consecutive failed reads of the guard: the last good reading stays on screen,
+  // but from the second failure on the page says so (and with no reading yet,
+  // says it instead of an endless Loading).
+  const [fails, setFails] = useState(0);
   const refresh = useCallback(async () => {
     try {
       setView(await guard.status());
+      setFails(0);
     } catch {
-      /* stays */
+      setFails((n) => n + 1);
     }
   }, []);
 
@@ -88,12 +98,12 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
     return () => window.clearInterval(t);
   }, [live, tab]);
 
-  const saveSettings = async (s: GuardSettings, ok?: string) => {
+  const saveSettings = async (s: Partial<GuardSettings>, ok?: string) => {
     try {
-      setView(await guard.setSettings(s));
+      setView(await guard.patchSettings(s));
       if (ok) onToast("ok", ok);
     } catch (e) {
-      onToast("err", "Not saved", String(e));
+      onToast("err", "Could not save the change", errText(e));
       void refresh();
     }
   };
@@ -102,75 +112,42 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
     return (
       <section className="panel rounded-xl p-5">
         <Head />
-        <p className="text-[12px] text-ink-4">Loading…</p>
+        <LoadState className="items-start !py-2 text-left" failed={fails > 0 ? "Could not read your devices." : undefined} onRetry={() => void refresh()} />
       </section>
     );
   }
-  const s = view.settings;
 
   return (
     <section className="panel rounded-xl p-5" data-testid="devices">
       <Head />
-      {/* Guard bar */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-2 text-[12px]" data-testid="guard-status">
-          <span
-            className={cn(
-              "h-2 w-2 shrink-0 rounded-full",
-              view.status.tone === "ok" && "bg-emerald-400",
-              view.status.tone === "warn" && "bg-amber-400",
-              view.status.tone === "err" && "bg-red-500",
-              view.status.tone === "info" && "bg-ink-5/60",
-            )}
-          />
-          <span className={cn(view.status.tone === "err" ? "text-red-400" : "text-ink-2")}>{view.status.text}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={s.policy}
-            title="What Lastshot does when Windows or another app changes one of your settings"
-            onChange={(e) => void saveSettings({ ...s, policy: e.target.value as Policy })}
-            className="rounded-md border border-line bg-surface-2 px-2 py-1 text-[12px] text-ink"
-          >
-            {(["ask", "restore", "accept"] as Policy[]).map((p) => (
-              <option key={p} value={p}>
-                {policyLabel(p)}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            onClick={() => void saveSettings({ ...s, enabled: !s.enabled }, s.enabled ? "Guard off" : "Guard on")}
-            className={cn(
-              "rounded-md px-3.5 py-1.5 text-[12px] font-semibold",
-              s.enabled ? "border border-line bg-surface-2 text-ink-2 hover:text-ink" : "bg-accent text-white hover:bg-accent-hover",
-            )}
-          >
-            {s.enabled ? "Turn guard off" : "Turn guard on"}
+      <QuickSound view={view} levels={levels} onView={setView} onToast={onToast} onKeys={() => setTab("keys")} />
+      {fails >= 2 && (
+        <p role="status" className="mb-2 text-[12px] text-warn" data-testid="devices-stale">
+          Could not refresh your devices. This is the last reading.{" "}
+          <button type="button" className="underline hover:text-ink" onClick={() => void refresh()}>
+            Try again
           </button>
-        </div>
-      </div>
-      <div className="mb-3 flex flex-wrap gap-4 text-[12px] text-ink-3">
-        <Check label="Small notification when Lastshot puts something back" on={s.notifyRestores} onChange={(v) => void saveSettings({ ...s, notifyRestores: v })} />
-        <Check
-          label="Strict: mute an app while it plays or records on the wrong device"
-          on={s.strict}
-          onChange={(v) => void saveSettings({ ...s, strict: v })}
-        />
-      </div>
+        </p>
+      )}
 
       {view.pending.length > 0 && (
         <div className="mb-3 space-y-2" data-testid="guard-pending">
           {view.pending.map((p) => (
-            <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px]">
-              <span className="text-ink-2">{p.text}</span>
+            <Banner key={p.id} resetOn={p.id}><div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 py-2 pl-3 pr-9 text-[12px]">
+              <span className="text-ink-2">
+                {p.text}
+                {/* Questions wait for an answer: nothing is decided for you, however long it takes. */}
+                <span className="ml-2 text-[11px] text-ink-4">
+                  {p.asked ? `Asked ${timeLabel(p.asked)} · ` : ""}nothing changes until you answer
+                </span>
+              </span>
               <span className="flex gap-1.5">
                 {(
                   [
-                    ["restore", "Restore mine"],
-                    ["keep", "Keep new"],
-                    ["alwaysRestore", "Always restore"],
-                    ["alwaysKeep", "Always keep"],
+                    ["restore", p.restore ?? "Use mine"],
+                    ["keep", p.keep ?? "Keep new"],
+                    ["alwaysRestore", p.alwaysRestore ?? "Always use mine"],
+                    ["alwaysKeep", p.alwaysKeep ?? "Always keep new"],
                   ] as const
                 ).map(([c, label]) => (
                   <button
@@ -180,7 +157,7 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
                       guard
                         .answer(p.id, c)
                         .then(setView)
-                        .catch((e) => onToast("err", "Could not do that", String(e)))
+                        .catch((e) => onToast("err", "Could not do that", errText(e)))
                     }
                     className={cn(
                       "rounded px-2 py-0.5 font-semibold",
@@ -191,16 +168,19 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
                   </button>
                 ))}
               </span>
-            </div>
+            </div></Banner>
           ))}
         </div>
       )}
 
+      <AutoChanges view={view} onView={setView} onToast={onToast} onChanged={refresh} />
+
       <div className="mb-3 flex gap-1 border-b border-line">
         {(
           [
+            ["apps", "Apps and volume"],
             ["devices", "Default devices"],
-            ["apps", "Apps"],
+            ["keys", "Keys"],
             ["snapshots", "Snapshots"],
             ["history", "History"],
           ] as const
@@ -219,19 +199,35 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
         ))}
       </div>
 
-      {tab === "devices" && <DefaultsTab view={view} levels={levels} onView={setView} onSave={saveSettings} onToast={onToast} />}
-      {tab === "apps" && <AppsTab view={view} apps={apps} onView={setView} onToast={onToast} />}
+      {tab === "devices" && (
+        <>
+          <GuardBar view={view} saveSettings={saveSettings} refresh={refresh} onToast={onToast} />
+          <DefaultsTab view={view} onView={setView} onSave={saveSettings} onToast={onToast} />
+        </>
+      )}
+      {tab === "keys" && <SoundKeysTab view={view} onSave={saveSettings} apps={apps} />}
+      {tab === "apps" && <AppsList view={view} apps={apps} onView={setView} onToast={onToast} live={live} onSave={saveSettings} />}
       {tab === "snapshots" && <SnapshotsTab live={live} onToast={onToast} onChanged={refresh} />}
       {tab === "history" && <HistoryTab live={live} onToast={onToast} />}
 
-      <p className="mt-4 border-t border-line pt-3 text-[11px] leading-relaxed text-ink-4">
+      {view.routing && !view.routing.available && (
+        <p role="status" className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-ink-2" data-testid="routing-off">
+          Per-app devices don't work on this PC: {view.routing.reason} Each app follows the Windows default instead.
+        </p>
+      )}
+      <details className="mt-4 border-t border-line pt-3 text-[11px] leading-relaxed text-ink-4">
+        <summary className="cursor-pointer select-none font-semibold text-ink-3">How the guard works</summary>
+        <p className="mt-1.5">
         Lastshot can change Windows' defaults and each app's devices from outside. Apps that pick a device in their own
         settings (Discord's own device list, OBS sources) can't be changed from outside: set those to "Default" in the app,
         and the guard keeps the default steady so they land on the right device (strict mode mutes them while they play on
         the wrong one). Some older apps only switch when they next start a sound; the guard still fixes their setting at
-        once. Windows has no public API for these
-        switches; if a Windows update breaks them, the line above says so.
+        once.{" "}
+        {view.routing?.available
+          ? `Per-app devices work on this PC${view.routing.windowsBuild ? ` (Windows build ${view.routing.windowsBuild})` : ""}.`
+          : ""}
       </p>
+      </details>
     </section>
   );
 }
@@ -239,9 +235,9 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
 function Head() {
   return (
     <div className="mb-3 border-b border-line pb-3">
-      <h3 className="text-[14px] font-semibold text-ink">Devices</h3>
+      <h3 className="text-[14px] font-semibold text-ink">Sound</h3>
       <p className="mt-0.5 max-w-[760px] text-[12px] text-ink-3">
-        Your default speakers and microphone, each app's devices and volume, and a guard that stops Windows from quietly
+        Where your sound plays and what your microphone is, each app's volume and output, keys for both, and a guard that stops Windows from quietly
         changing them when a device is plugged in, after sleep or a driver update.
       </p>
     </div>
@@ -257,90 +253,34 @@ function Check({ label, on, onChange }: { label: string; on: boolean; onChange: 
   );
 }
 
-function Bar({ level, width = "w-24" }: { level: number; width?: string }) {
-  const pos = dbToPos(toDb(level));
-  return (
-    <span className={cn("relative h-1.5 overflow-hidden rounded-full bg-surface-4", width)} aria-hidden="true">
-      <span
-        className="absolute inset-y-0 left-0 rounded-full"
-        style={{
-          width: `${pos * 100}%`,
-          background: "linear-gradient(to right, #10b981 0%, #10b981 70%, #f59e0b 83%, #ef4444 100%)",
-          backgroundSize: `${pos > 0 ? 100 / pos : 100}% 100%`,
-          transition: "width 90ms linear",
-        }}
-      />
-    </span>
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Default devices
 // ---------------------------------------------------------------------------
 
 function DefaultsTab({
   view,
-  levels,
   onView,
   onSave,
   onToast,
 }: {
   view: GuardView;
-  levels: { output: number; mic: number };
   onView: (v: GuardView) => void;
-  onSave: (s: GuardSettings, ok?: string) => Promise<void>;
+  onSave: (s: Partial<GuardSettings>, ok?: string) => Promise<void>;
   onToast: Toast;
 }) {
   const s = view.settings;
   const cables = new Set(view.cableIds);
-  const [hotkey, setHotkey] = useState(s.micMuteHotkey);
-  useEffect(() => setHotkey(s.micMuteHotkey), [s.micMuteHotkey]);
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-4 rounded-lg border border-line bg-surface-3 px-3 py-2 text-[12px] text-ink-3">
-        <span className="flex items-center gap-2">
-          Output <Bar level={levels.output} />
-        </span>
-        <span className="flex items-center gap-2">
-          Microphone <Bar level={view.micMuted ? 0 : levels.mic} />
-        </span>
-        {view.micMuted !== null && (
-          <button
-            type="button"
-            aria-pressed={view.micMuted}
-            onClick={() =>
-              guard
-                .micMute(!view.micMuted)
-                .then(() => guard.status().then(onView))
-                .catch((e) => onToast("err", "Could not change the mic", String(e)))
-            }
-            className={cn(
-              "rounded-md px-2 py-0.5 text-[11px] font-semibold",
-              view.micMuted ? "bg-red-600 text-white" : "border border-line bg-surface-2 text-ink-3 hover:text-ink",
-            )}
-          >
-            {view.micMuted ? "Mic muted" : "Mute mic"}
-          </button>
-        )}
-        <label className="ml-auto flex items-center gap-2" title="A shortcut that mutes and unmutes your default microphone from anywhere.">
-          Mic shortcut
-          <input
-            value={hotkey}
-            placeholder="e.g. Ctrl+Alt+M"
-            onChange={(e) => setHotkey(e.target.value)}
-            onBlur={() => hotkey !== s.micMuteHotkey && void onSave({ ...s, micMuteHotkey: hotkey.trim() }, hotkey.trim() ? `Mic shortcut: ${hotkey.trim()}` : "Mic shortcut removed")}
-            className="w-[130px] rounded border border-line bg-surface-2 px-1.5 py-0.5 text-[12px] text-ink"
-          />
-        </label>
-      </div>
+      <p className="text-[11px] text-ink-4">The current device, its volume, the mute for all apps and the keys are at the top of this page. Here: what Windows should fall back to.</p>
 
       {DEFAULT_ROWS.map((row) => {
         const list = row.flow === 0 ? view.render : view.capture;
         const cur = currentDefault(view, row.flow, row.comm);
         const order = preferredOrder(s, row.flow, row.comm);
         const winner = pickConnected(order, list);
-        const setOrder = (o: typeof order) => void onSave(withOrder(s, row.flow, row.comm, o));
+        const setOrder = (o: typeof order) => void onSave({ defaults: withOrder(s, row.flow, row.comm, o).defaults });
         return (
           <div key={`${row.flow}${row.comm}`} className="rounded-lg border border-line bg-surface-3 p-3" data-testid={`default-${row.flow}-${row.comm ? "comm" : "main"}`}>
             <div className="flex flex-wrap items-center gap-3">
@@ -353,7 +293,7 @@ function DefaultsTab({
                   guard
                     .setDefault(row.flow, row.comm, e.target.value)
                     .then(onView)
-                    .catch((err) => onToast("err", "Could not change the default", String(err)))
+                    .catch((err) => onToast("err", "Could not change the default", errText(err)))
                 }
                 className="max-w-[320px] rounded-md border border-line bg-surface-2 px-2 py-1 text-[12px] text-ink"
               >
@@ -417,9 +357,9 @@ function DefaultsTab({
   );
 }
 
-function DuckBox({ s, onSave }: { s: GuardSettings; onSave: (s: GuardSettings, ok?: string) => Promise<void> }) {
+function DuckBox({ s, onSave }: { s: GuardSettings; onSave: (s: Partial<GuardSettings>, ok?: string) => Promise<void> }) {
   const d = s.duck;
-  const set = (p: Partial<typeof d>) => void onSave({ ...s, duck: { ...d, ...p } });
+  const set = (p: Partial<typeof d>) => void onSave({ duck: { ...d, ...p } });
   return (
     <div className="rounded-lg border border-line bg-surface-3 p-3 text-[12px] text-ink-3">
       <Check label="Auto-duck: lower other apps while your microphone is in use" on={d.enabled} onChange={(v) => set({ enabled: v })} />
@@ -460,152 +400,6 @@ function DuckBox({ s, onSave }: { s: GuardSettings; onSave: (s: GuardSettings, o
 }
 
 // ---------------------------------------------------------------------------
-// Apps
-// ---------------------------------------------------------------------------
-
-function AppsTab({
-  view,
-  apps,
-  onView,
-  onToast,
-}: {
-  view: GuardView;
-  apps: AppView[];
-  onView: (v: GuardView) => void;
-  onToast: Toast;
-}) {
-  const [vol, setVol] = useState<Record<string, number>>({});
-  const timers = useRef<Record<string, number>>({});
-  const anySolo = apps.some((a) => a.solo);
-  if (apps.length === 0) return <p className="py-3 text-[12px] text-ink-4">No app has sound open right now. Apps show up here once they play or record.</p>;
-  const err = (title: string) => (e: unknown) => onToast("err", title, String(e));
-  return (
-    <div className="divide-y divide-line">
-      {apps.map((a) => {
-        const v = vol[a.exe] ?? a.volume;
-        const name = a.exe.replace(/\.exe$/i, "");
-        const policy = a.pref?.policy ?? "";
-        return (
-          <div key={a.exe} className="flex flex-wrap items-center gap-x-4 gap-y-1.5 py-2.5" data-testid={`app-${a.exe}`}>
-            <div className="flex w-[160px] min-w-0 items-center gap-2">
-              <span className={cn("h-2 w-2 shrink-0 rounded-full", a.playing || a.recording ? "bg-emerald-400" : "bg-ink-5/50")} />
-              <span className="truncate text-[13px] font-medium text-ink" title={a.exe}>
-                {name}
-              </span>
-            </div>
-            <Bar level={a.mute ? 0 : a.peak} width="w-20" />
-            <span className="flex items-center gap-1.5">
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={Math.round(v * 100)}
-                onChange={(e) => {
-                  const x = Number(e.target.value) / 100;
-                  setVol((m) => ({ ...m, [a.exe]: x }));
-                  window.clearTimeout(timers.current[a.exe]);
-                  timers.current[a.exe] = window.setTimeout(() => {
-                    guard.setAppVolume(a.exe, x, null, true).catch(err("Volume not changed"));
-                    setVol((m) => {
-                      const { [a.exe]: _drop, ...rest } = m;
-                      return rest;
-                    });
-                  }, 120);
-                }}
-                className="w-[100px]"
-                title="Remembered for next time"
-              />
-              <span className="w-[34px] font-mono text-[11px] text-ink-3">{Math.round(v * 100)}%</span>
-            </span>
-            <button
-              type="button"
-              aria-pressed={a.mute}
-              onClick={() => guard.setAppVolume(a.exe, null, !a.mute, true).catch(err("Mute not changed"))}
-              className={cn("rounded-md px-2 py-0.5 text-[11px] font-semibold", a.mute ? "bg-red-600 text-white" : "border border-line bg-surface-2 text-ink-3 hover:text-ink")}
-            >
-              {a.mute ? "Muted" : "Mute"}
-            </button>
-            <button
-              type="button"
-              aria-pressed={a.solo}
-              title="Hear only this app; click again to undo"
-              onClick={() => guard.solo(a.solo ? null : a.exe).catch(err("Solo didn't work"))}
-              className={cn(
-                "rounded-md px-2 py-0.5 text-[11px] font-semibold",
-                a.solo ? "bg-amber-500 text-white" : "border border-line bg-surface-2 text-ink-3 hover:text-ink",
-                anySolo && !a.solo && "opacity-60",
-              )}
-            >
-              Solo
-            </button>
-            <label className="flex items-center gap-1.5 text-[12px] text-ink-3" title="Which microphone this app records">
-              Mic
-              <select
-                value={a.input?.id ?? ""}
-                onChange={(e) => {
-                  const d = view.capture.find((x) => x.id === e.target.value);
-                  guard
-                    .setAppInput(a.exe, d ? { id: d.id, name: d.name } : null)
-                    .then(() => onToast("ok", `${name} now records ${d?.name ?? "Windows' default microphone"}`))
-                    .catch(err("Could not change the app's microphone"));
-                }}
-                className="max-w-[200px] rounded-md border border-line bg-surface-2 px-1.5 py-0.5 text-[12px] text-ink"
-              >
-                <option value="">Default</option>
-                {view.capture.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <span className="text-[11px] text-ink-4">
-              {a.outputNow && <>plays on {deviceName(a.outputNow, view.render)}</>}
-              {a.outputNow && a.inputNow && " · "}
-              {a.inputNow && <>records {deviceName(a.inputNow, view.capture)}</>}
-            </span>
-            <span className="ml-auto flex items-center gap-2 text-[11px] text-ink-3">
-              <select
-                value={policy}
-                title="When Windows moves this app"
-                onChange={(e) =>
-                  guard
-                    .setAppOptions(a.exe, (e.target.value || null) as Policy | null, a.pref?.noDuck ?? false)
-                    .then(onView)
-                    .catch(err("Not saved"))
-                }
-                className="rounded border border-line bg-surface-2 px-1.5 py-0.5 text-[11px] text-ink-3"
-              >
-                <option value="">If moved: as set above</option>
-                <option value="ask">If moved: ask me</option>
-                <option value="restore">If moved: move it back</option>
-                <option value="accept">If moved: let it be</option>
-              </select>
-              {view.settings.duck.enabled && (
-                <Check
-                  label="Never lower"
-                  on={a.pref?.noDuck ?? false}
-                  onChange={(nd) =>
-                    guard
-                      .setAppOptions(a.exe, a.pref?.policy ?? null, nd)
-                      .then(onView)
-                      .catch(err("Not saved"))
-                  }
-                />
-              )}
-            </span>
-          </div>
-        );
-      })}
-      <p className="pt-2 text-[11px] text-ink-4">
-        Outputs (“Send to”) are in the Apps section below. Volume and mute are remembered per app (by its .exe name) and
-        set again when it starts.
-      </p>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Snapshots
 // ---------------------------------------------------------------------------
 
@@ -628,7 +422,7 @@ function SnapshotsTab({ live, onToast, onChanged }: { live: boolean; onToast: To
 
   const scenes = list.filter((x) => x.name);
   const autos = list.filter((x) => !x.name);
-  const err = (t: string) => (e: unknown) => onToast("err", t, String(e));
+  const err = (t: string) => (e: unknown) => onToast("err", t, errText(e));
 
   const row = (m: SnapshotMeta) => (
     <div key={m.id} className="py-1.5">
@@ -665,7 +459,19 @@ function SnapshotsTab({ live, onToast, onChanged }: { live: boolean; onToast: To
         )}
         <button
           type="button"
-          onClick={() => guard.remove(m.id).then(load).catch(err("Not deleted"))}
+          onClick={() =>
+            guard
+              .remove(m.id)
+              .then(() => {
+                void load();
+                // In the bin for 30 days: Undo brings it back.
+                onToast("ok", "Snapshot deleted", m.name ?? m.reason, {
+                  label: "Undo",
+                  run: () => void guard.undelete(m.id).then(load).catch(err("Could not bring it back")),
+                });
+              })
+              .catch(err("Not deleted"))
+          }
           className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-4 hover:text-ink"
         >
           Delete
@@ -697,7 +503,7 @@ function SnapshotsTab({ live, onToast, onChanged }: { live: boolean; onToast: To
                     onChanged();
                   })
                   .catch((e) => {
-                    onToast("warn", "Restored in part", String(e));
+                    onToast("warn", "Restored in part", errText(e));
                     void load();
                     onChanged();
                   })
@@ -814,7 +620,7 @@ function HistoryTab({ live, onToast }: { live: boolean; onToast: Toast }) {
           type="button"
           onClick={async () => {
             const p = await save({ defaultPath: "lastshot-audio-log.jsonl", filters: [{ name: "Log", extensions: ["jsonl", "txt"] }] });
-            if (p) guard.exportLog(p).then((n) => onToast("ok", `Exported ${n} entries`)).catch((e) => onToast("err", "Not exported", String(e)));
+            if (p) guard.exportLog(p).then((n) => onToast("ok", `Exported ${n} entries`)).catch((e) => onToast("err", "Could not export the log", errText(e)));
           }}
           className="ml-auto rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
         >
@@ -843,5 +649,203 @@ function HistoryTab({ live, onToast }: { live: boolean; onToast: Toast }) {
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * Everything the guard or a remembered rule changed by itself in this run,
+ * newest first, each with Undo; and "Back to how it was" (the newest
+ * automatic snapshot, previewed before it is restored).
+ */
+function AutoChanges({
+  view,
+  onView,
+  onToast,
+  onChanged,
+}: {
+  view: GuardView;
+  onView: (v: GuardView) => void;
+  onToast: Toast;
+  onChanged: () => void;
+}) {
+  const [all, setAll] = useState(false);
+  const [back, setBack] = useState<Change[] | null>(null);
+  const list: AutoChange[] = view.changes ?? [];
+  const snap = view.latestAuto ?? null;
+  if (list.length === 0 && !snap) return null;
+  const shown = all ? list : list.slice(0, 3);
+  const undo = (c: AutoChange) =>
+    guard
+      .undo(c.id)
+      .then((v) => {
+        onView(v);
+        onToast("ok", "Undone", c.text);
+      })
+      .catch((e) => onToast("err", "Could not undo it", errSentence(e)));
+  return (
+    <div className="mb-3 rounded-lg border border-line bg-surface-2 px-3 py-2" data-testid="auto-changes">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[12px] font-semibold text-ink-2">
+          {list.length > 0 ? "Changed by Lastshot" : "No automatic changes yet"}
+          <span className="ml-2 text-[11px] font-normal text-ink-4">every automatic change, with Undo</span>
+        </span>
+        {snap && (
+          <button
+            type="button"
+            data-testid="back-to-before"
+            title={`Restore the setup saved ${timeLabel(snap.time)}: ${snap.reason}`}
+            onClick={() =>
+              back
+                ? setBack(null)
+                : guard
+                    .preview(snap.id)
+                    .then(setBack)
+                    .catch((e) => onToast("err", "Could not read it", errSentence(e)))
+            }
+            className="rounded border border-line bg-surface-3 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
+          >
+            {back ? "Close" : "Back to how it was…"}
+          </button>
+        )}
+      </div>
+      {back && snap && (
+        <div className="mt-1.5 rounded border border-line bg-surface-3 p-2 text-[11px]">
+          <p className="text-ink-3">
+            The setup from {timeLabel(snap.time)} ({snap.reason}).
+          </p>
+          {back.length === 0 ? (
+            <p className="text-ink-4">Nothing would change: this is how things are now.</p>
+          ) : (
+            <>
+              <ul className="mt-1 space-y-0.5">
+                {back.map((c, i) => (
+                  <li key={i} className="text-ink-3">
+                    <span className="text-ink-2">{c.what}:</span> {c.from} → <span className="text-ink-2">{c.to}</span>
+                  </li>
+                ))}
+              </ul>
+              <button
+                type="button"
+                className="mt-2 rounded bg-accent px-2.5 py-0.5 font-semibold text-white"
+                onClick={() =>
+                  guard
+                    .restore(snap.id)
+                    .then((ch) => {
+                      onToast("ok", "Back to how it was", `${ch.length} change(s). Today's setup was saved first, so this can be undone in Snapshots.`);
+                      setBack(null);
+                      onChanged();
+                    })
+                    .catch((e) => {
+                      onToast("warn", "Restored in part", errSentence(e));
+                      onChanged();
+                    })
+                }
+              >
+                Restore
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {shown.length > 0 && (
+        <ul className="mt-1.5 space-y-1">
+          {shown.map((c) => (
+            <li key={c.id} className="flex items-center gap-2 text-[11px]">
+              <span className="w-14 shrink-0 text-ink-4">{timeLabel(c.time)}</span>
+              <span className={cn("min-w-0 flex-1", c.undone ? "text-ink-4 line-through" : "text-ink-3")}>{c.text}</span>
+              {c.undone ? (
+                <span className="shrink-0 text-ink-4">Undone</span>
+              ) : (
+                c.undo && (
+                  <button
+                    type="button"
+                    onClick={() => void undo(c)}
+                    className="shrink-0 rounded border border-line bg-surface-3 px-2 py-0.5 font-semibold text-ink-2 hover:text-ink"
+                  >
+                    Undo
+                  </button>
+                )
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {list.length > 3 && (
+        <button type="button" onClick={() => setAll(!all)} className="mt-1 text-[11px] text-ink-4 underline hover:text-ink">
+          {all ? "Show fewer" : `Show all ${list.length}`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** The guard's status, policy and on/off switch (Default devices tab). */
+function GuardBar({ view, saveSettings, refresh, onToast }: { view: GuardView; saveSettings: (s: Partial<GuardSettings>, ok?: string) => Promise<void>; refresh: () => Promise<void> | void; onToast: Toast }) {
+  const s = view.settings;
+  return (
+    <>
+        {/* Guard bar */}
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2 text-[12px]" data-testid="guard-status">
+            <span
+              className={cn(
+                "h-2 w-2 shrink-0 rounded-full",
+                view.status.tone === "ok" && "bg-emerald-400",
+                view.status.tone === "warn" && "bg-amber-400",
+                view.status.tone === "err" && "bg-red-500",
+                view.status.tone === "info" && "bg-ink-5/60",
+              )}
+            />
+            <span className={cn(view.status.tone === "err" ? "text-red-400" : "text-ink-2")}>{view.status.text}</span>
+            {view.solo && (
+              <button
+                type="button"
+                data-testid="solo-off"
+                onClick={() =>
+                  guard
+                    .solo(null)
+                    .then(() => refresh())
+                    .catch((e) => onToast("err", "Could not turn solo off", errSentence(e)))
+                }
+                className="shrink-0 rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] font-semibold text-ink-2 hover:text-ink"
+              >
+                Turn solo off
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={s.policy}
+              title="What Lastshot does when Windows or another app changes one of your settings"
+              onChange={(e) => void saveSettings({ policy: e.target.value as Policy })}
+              className="rounded-md border border-line bg-surface-2 px-2 py-1 text-[12px] text-ink"
+            >
+              {(["ask", "restore", "accept"] as Policy[]).map((p) => (
+                <option key={p} value={p}>
+                  {policyLabel(p)}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void saveSettings({ enabled: !s.enabled }, s.enabled ? "Guard off" : "Guard on")}
+              className={cn(
+                "rounded-md px-3.5 py-1.5 text-[12px] font-semibold",
+                s.enabled ? "border border-line bg-surface-2 text-ink-2 hover:text-ink" : "bg-accent text-white hover:bg-accent-hover",
+              )}
+            >
+              {s.enabled ? "Turn guard off" : "Turn guard on"}
+            </button>
+          </div>
+        </div>
+        <div className="mb-3 flex flex-wrap gap-4 text-[12px] text-ink-3">
+          <Check label="Small notification when Lastshot puts something back" on={s.notifyRestores} onChange={(v) => void saveSettings({ notifyRestores: v })} />
+          <Check
+            label="Strict: mute an app while it plays or records on the wrong device"
+            on={s.strict}
+            onChange={(v) => void saveSettings({ strict: v })}
+          />
+        </div>
+    </>
   );
 }

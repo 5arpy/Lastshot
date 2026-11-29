@@ -4,6 +4,8 @@
   /* Theme tokens. The light values are Lastshot's original palette; the soft
      dark palette below overrides them unless html[data-theme="light"]. */
   --color-app: #e9ecef;
+  /* The title bar with the tabs (a step darker than the app, like a browser). */
+  --color-chrome: #dde1e6;
   --color-surface: #f8f9fa;
   --color-surface-2: #eceff2;
   --color-surface-3: #f1f3f5;
@@ -15,11 +17,11 @@
   --color-ink: #0f172a;
   --color-ink-2: #334155;
   --color-ink-3: #475569;
-  --color-ink-4: #64748b;
+  --color-ink-4: #586780;
   --color-ink-5: #94a3b8;
   --color-accent: #2563eb;
   --color-accent-hover: #1d4ed8;
-  --color-accent-fg: #2563eb;
+  --color-accent-fg: #2058e0;
   --color-accent-wash: #e7eef9;
   --color-scrim: #0f172a;
   --color-ok: #047857;
@@ -63,6 +65,7 @@
 :root:not([data-theme="light"]) {
   color-scheme: dark;
   --color-app: #15161b;
+  --color-chrome: #0e0f13;
   --color-surface: #1c1e25;
   --color-surface-2: #23262f;
   --color-surface-3: #20222a;
@@ -74,7 +77,7 @@
   --color-ink: #e4e6ee;
   --color-ink-2: #c9cdd8;
   --color-ink-3: #a0a6b6;
-  --color-ink-4: #808799;
+  --color-ink-4: #8e95a6;
   --color-ink-5: #646b7d;
   --color-accent: #5d72db;
   --color-accent-hover: #6b80e4;
@@ -111,6 +114,18 @@
 
   ::selection {
     background: color-mix(in oklab, var(--color-accent) 30%, transparent);
+    color: var(--color-ink);
+  }
+
+  /* Settings: anything scrolled into view (a section from a link, a row)
+     lands below the sticky search box, not under it. */
+  main:has([data-testid="settings-search"]) {
+    scroll-padding-top: 64px;
+  }
+
+  /* Settings search: the words found. */
+  ::highlight(settings-hit) {
+    background: color-mix(in oklab, #f5c518 45%, transparent);
     color: var(--color-ink);
   }
 
@@ -161,17 +176,44 @@
 }
 
 @layer utilities {
+  /* NOT -webkit-app-region: drag. WebView2 turns such areas into the window's
+     caption, so a real file drag dropped on the empty part of the tab bar never
+     reaches the page (user, 2026-11-20: it only worked on a tab). The title bar
+     moves the window with startDragging() on pointer-down instead (TitleBar.tsx). */
   .drag-region {
-    -webkit-app-region: drag;
+    cursor: default;
   }
   .no-drag {
     -webkit-app-region: no-drag;
+  }
+  /* The active tab: the toolbar's colour, joined to it, with Chrome's
+     curved feet into the toolbar on both sides. */
+  .tab-on::before,
+  .tab-on::after {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    width: 8px;
+    height: 8px;
+    pointer-events: none;
+  }
+  .tab-on::before {
+    left: -8px;
+    background: radial-gradient(circle at 0 0, transparent 7.5px, var(--color-surface) 8px);
+  }
+  .tab-on::after {
+    right: -8px;
+    background: radial-gradient(circle at 100% 0, transparent 7.5px, var(--color-surface) 8px);
   }
 
   /* Accessible focus indicators across keyboard navigation */
   :focus-visible {
     outline: 2px solid var(--color-accent) !important;
     outline-offset: 1px !important;
+  }
+  /* The explorer window itself takes the keys; the items inside show the focus, not a ring round everything. */
+  .explorer-root:focus-visible {
+    outline: none !important;
   }
 
   @keyframes pulse-rec {
@@ -206,6 +248,57 @@
     animation: pop-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 
+  /* A clip that just arrived in a list (live library): a soft accent glow
+     that fades out by itself (3 s). Outline, so the layout never moves. */
+  @keyframes lib-fresh {
+    0% {
+      outline-color: rgb(124 140 255 / 0.95);
+      box-shadow: 0 0 0 4px rgb(124 140 255 / 0.28);
+    }
+    70% {
+      outline-color: rgb(124 140 255 / 0.6);
+      box-shadow: 0 0 0 2px rgb(124 140 255 / 0.12);
+    }
+    100% {
+      outline-color: rgb(124 140 255 / 0);
+      box-shadow: 0 0 0 0 rgb(124 140 255 / 0);
+    }
+  }
+  .lib-fresh {
+    outline: 2px solid rgb(124 140 255 / 0);
+    outline-offset: -1px;
+    animation: lib-fresh 3s ease-out both;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .lib-fresh {
+      animation: none;
+      outline-color: rgb(124 140 255 / 0.8);
+    }
+  }
+
+  /* A long name in a Files+View list: on hover or focus it glides to its end
+     and back, so the date and time at the end of a clip name can be read.
+     With reduced motion it simply shows the end. */
+  @keyframes fv-marquee {
+    0%,
+    12% {
+      transform: translateX(0);
+    }
+    88%,
+    100% {
+      transform: translateX(var(--fv-shift, 0px));
+    }
+  }
+  .fv-marquee {
+    animation: fv-marquee var(--fv-dur, 3s) ease-in-out 0.35s infinite alternate;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .fv-marquee {
+      animation: none;
+      transform: translateX(var(--fv-shift, 0px));
+    }
+  }
+
   @keyframes fade-in {
     from {
       opacity: 0;
@@ -230,6 +323,19 @@
   }
   .animate-toast {
     animation: slide-in-right 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  /* Reduced motion (Windows animations off): nothing loops or slides in. A
+     spinner stays as a static ring, the REC dot as a steady dot. */
+  @media (prefers-reduced-motion: reduce) {
+    .animate-pop,
+    .animate-toast,
+    .animate-fade,
+    .animate-rec,
+    .animate-pulse,
+    .animate-spin {
+      animation: none !important;
+    }
   }
 
   /* Range input - clean modern desktop slider */
@@ -276,3 +382,44 @@
     background: var(--range-thumb-hover);
   }
 }
+
+/* Settings search: while a query is typed, the matching rows (the real
+   controls) become one flat list, best first (the panel sets each row's
+   `order`); sections lose their frames, weak matches sit behind a button. */
+.settings-flat [data-settings-section]:not(.hidden) {
+  display: contents;
+}
+.settings-flat [data-settings-section]:not(.hidden) > div:first-child,
+.settings-flat [data-setting-keep] {
+  display: none;
+}
+.settings-flat [data-settings-section] > div:not(:first-child):not(.hidden),
+.settings-flat [data-settings-section] div:not([data-setting-row]):not(.hidden):has([data-setting-row]) {
+  display: contents;
+}
+.settings-flat [data-settings-section] > div:not(:first-child) :where(div, p, h3, h4, ul, section):not([data-setting-row]):not(:has([data-setting-row])):not([data-setting-row] *) {
+  display: none;
+}
+.settings-flat > :not(section):not([data-keep-flat]):not([data-setting-row]) {
+  display: none;
+}
+.settings-flat [data-setting-row] {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  padding: 10px 16px;
+}
+.settings-flat [data-nohit] {
+  display: none;
+}
+.settings-flat:not([data-show-weak]) [data-weak] {
+  display: none;
+}
+.settings-flat [data-setting-row][data-active] {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent);
+}
+
+/* Settings: the "Changed" filter shows only rows (and sections) that differ from the default. */
+[data-changed-only] [data-setting-row]:not([data-changed]) { display: none; }
+[data-changed-only] section[data-settings-section]:not(:has([data-changed])) { display: none; }

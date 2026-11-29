@@ -51,7 +51,7 @@ export default class ErrorBoundary extends Component<Props, State> {
         <div className="panel-elevated w-full max-w-lg rounded-xl border border-line-2 bg-surface p-6">
           <div className="text-[15px] font-semibold">Lastshot hit an unexpected error</div>
           <p className="mt-2 text-[12px] leading-relaxed text-ink-3">
-            The recording buffer keeps running in the background — nothing was lost.
+            Instant replay keeps running in the background: nothing was lost.
             Reload the window to get the interface back.
           </p>
 

@@ -158,7 +158,7 @@ function ProfileEditor({
 
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
         <label className="flex items-center gap-1.5 font-mono text-[11px] text-ink-3">
-          Buffer
+          Length
           <select
             name="profile-buffer"
             value={bufferSeconds}
@@ -190,7 +190,7 @@ function ProfileEditor({
         </label>
 
         <label className="flex items-center gap-1.5 font-mono text-[11px] text-ink-3">
-          Codec
+          Video format
           <select
             name="profile-codec"
             value={codec}
@@ -259,7 +259,7 @@ function MapRow({
       <input
         value={entry.exeName}
         onChange={(e) => onChange(index, { ...entry, exeName: e.target.value })}
-        placeholder="executable.exe (e.g. valorant.exe)"
+        placeholder="program.exe (e.g. valorant.exe)"
         className="flex-1 rounded border border-line bg-app px-2 py-1 font-mono text-[11px] text-ink outline-none placeholder:text-ink-3 focus:border-accent"
       />
       <select
@@ -322,7 +322,7 @@ export default function ProfilesPanel({
           Game Profiles
         </h3>
         <p className="text-[11px] text-ink-3 mt-0.5">
-          Tune buffer duration, FPS, and bitrate presets per game with automatic switching
+          Tune replay length, FPS and bitrate per game with automatic switching
         </p>
       </div>
 
@@ -405,7 +405,7 @@ export default function ProfilesPanel({
           Game Detection Mappings
         </div>
         <p className="mt-1 text-[11px] leading-relaxed text-ink-3">
-          Map an executable file name (e.g. <span className="font-mono text-ink">valorant.exe</span>) to
+          Match a program's file name (e.g. <span className="font-mono text-ink">valorant.exe</span>) to
           a profile preset.
         </p>
 

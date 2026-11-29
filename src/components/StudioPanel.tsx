@@ -2,13 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { assetUrl, isTauri, lastshot } from "../lib/bridge";
 import type { AppSettings, BarState, CameraInfo, MonitorInfo, ScreenShot, WindowMethod } from "../lib/types";
-import { type Layer, type LayerKind, type Scene, type Scenes, loadLayers, newLayer, nextSceneName, restack, saveLayers, sceneFrom } from "../lib/studio";
+import { type Layer, type LayerKind, loadLayers, newLayer, restack, saveLayers } from "../lib/studio";
+import pro from "lastshot-pro";
 import { LayerView, useRecordingSeconds } from "./StudioLayers";
 import { clockTime } from "./ControlBar";
 import { cn } from "../utils/cn";
+import { useTabActive } from "../lib/tabActive";
+import { MeterBar, useSoundLevels } from "./ClipSoundCard";
 import SourcePicker, { sourceLabel } from "./SourcePicker";
 import AppAudioPicker from "./AppAudioPicker";
 import PresetOrCustom from "./PresetOrCustom";
+import { errSentence, errText } from "../lib/errors";
 
 /**
  * Studio: recording with layers on top, OBS-style. Pictures, text, a webcam,
@@ -34,6 +38,10 @@ const KINDS: { kind: LayerKind; label: string; hint: string }[] = [
 ];
 
 export default function StudioPanel({ settings, monitors, bar, onToast, onPatch }: Props) {
+  // Tabs stay loaded in the background: the preview only polls while shown.
+  const tabOn = useTabActive();
+  const tabOnRef = useRef(tabOn);
+  tabOnRef.current = tabOn;
   const [layers, setLayers] = useState<Layer[]>(loadLayers);
   const [selected, setSelected] = useState<string | null>(null);
   const [shot, setShot] = useState<ScreenShot | null>(null);
@@ -41,15 +49,18 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
   const [live, setLive] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [picking, setPicking] = useState(false);
-  const [scenes, setScenes] = useState<Scenes>({ active: null, scenes: [] });
-  const [renamingScene, setRenamingScene] = useState<string | null>(null);
   const secs = useRecordingSeconds();
   const previewRef = useRef<HTMLDivElement | null>(null);
+
+  // The engine draws the layers into the video; a failed save is said, not swallowed
+  // (the change stays in the list, it just is not in the recording yet).
+  const pushLayers = (next: Layer[]) =>
+    void lastshot.setStudioLayers(next).catch((e) => onToast("err", "Could not save the layers", `Your change is still here, but the recording will not use it until it saves. Change it again to retry. ${errSentence(e)}`));
 
   const update = (next: Layer[]) => {
     setLayers(next);
     saveLayers(next);
-    void lastshot.setStudioLayers(next).catch(() => undefined);
+    pushLayers(next);
   };
 
   // The engine draws the layers into the video. Bring over layers kept only
@@ -70,49 +81,6 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Scenes: what to record + layers, one click to switch.
-  useEffect(() => {
-    void lastshot
-      .getScenes<Scenes>()
-      .then(setScenes)
-      .catch(() => undefined);
-  }, []);
-  const storeScenes = (next: Scenes) => {
-    setScenes(next);
-    void lastshot
-      .saveScenes(next)
-      .then(setScenes)
-      .catch((e) => onToast("err", "Could not save scenes", String(e)));
-  };
-  const addScene = () => {
-    const sc = sceneFrom(nextSceneName(scenes.scenes), settings.captureSource ?? { kind: "display" }, layers);
-    storeScenes({ active: sc.id, scenes: [...scenes.scenes, sc] });
-  };
-  const switchTo = async (sc: Scene) => {
-    try {
-      const note = await lastshot.switchScene(sc.id);
-      setLayers(sc.layers);
-      saveLayers(sc.layers);
-      setScenes((s) => ({ ...s, active: sc.id }));
-      if (sc.source && !note) onPatch({ captureSource: sc.source });
-      if (note) onToast("warn", `Switched to ${sc.name}, same source`, note);
-    } catch (e) {
-      onToast("err", "Could not switch scene", String(e));
-    }
-  };
-  // Edits go into the active scene too.
-  const activeScene = scenes.scenes.find((s) => s.id === scenes.active) ?? null;
-  useEffect(() => {
-    if (!activeScene) return;
-    const src = settings.captureSource ?? { kind: "display" as const };
-    if (JSON.stringify(activeScene.layers) === JSON.stringify(layers) && JSON.stringify(activeScene.source) === JSON.stringify(src)) return;
-    const t = window.setTimeout(() => {
-      storeScenes({ ...scenes, scenes: scenes.scenes.map((s) => (s.id === activeScene.id ? { ...s, layers, source: src } : s)) });
-    }, 600);
-    return () => window.clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layers, settings.captureSource, activeScene?.id]);
-
   // Live preview from the engine (what is being encoded), ~8 times a second
   // while Studio is on screen. Falls back to a still picture of the screen.
   useEffect(() => {
@@ -121,7 +89,7 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
     let misses = 0;
     const tick = async () => {
       if (!alive) return;
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && tabOnRef.current) {
         try {
           const f = await lastshot.getPreviewFrame();
           if (f && f.seq !== lastSeq && canvasRef.current) {
@@ -154,7 +122,7 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
     try {
       setShot(await lastshot.screenSnapshot());
     } catch (e) {
-      onToast("err", "Could not take a picture of the screen", String(e));
+      onToast("err", "Could not take a picture of the screen", errText(e));
     }
   };
   useEffect(() => {
@@ -229,7 +197,7 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       saveLayers(latest);
-      void lastshot.setStudioLayers(latest).catch(() => undefined);
+      pushLayers(latest);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -261,7 +229,7 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
             <button type="button" onClick={() => void lastshot.pauseRecording(!rec.paused)} className="rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-[12px] hover:border-line-3">
               {rec.paused ? "Resume" : "Pause"}
             </button>
-            <button type="button" onClick={() => void lastshot.stopRecording().catch((e) => onToast("err", "Could not save", String(e)))} className="rounded-lg bg-red-500 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-red-600">
+            <button type="button" onClick={() => void lastshot.stopRecording().catch((e) => onToast("err", "Could not stop the recording", `It may still be running: check the time on the bar. ${errSentence(e)}`))} className="rounded-lg bg-red-500 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-red-600">
               Stop &amp; save
             </button>
           </div>
@@ -269,71 +237,35 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void lastshot.startRecording().catch((e) => onToast("err", "Could not start recording", String(e)))}
-              className="flex items-center gap-2 rounded-lg bg-red-500 px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-red-600"
+              onClick={() => void lastshot.startRecording().catch((e) => onToast("err", "Could not start recording", errText(e)))}
+              className="flex items-center gap-2 rounded-lg border border-line-3 bg-surface-2 px-3.5 py-1.5 text-[12px] font-semibold text-ink hover:border-accent/60 hover:bg-accent-subtle"
             >
-              <span className="h-2 w-2 rounded-full bg-white" /> Record {sourceLabel(settings.captureSource)}
+              <span className="h-2 w-2 rounded-full bg-red-500" /> Record {sourceLabel(settings.captureSource)}
             </button>
-            <button type="button" onClick={() => void lastshot.startSnip("rec")} className="rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-1.5 text-[12px] font-semibold text-danger hover:bg-red-500/20">
+            <button type="button" onClick={() => void lastshot.startSnip("rec")} className="rounded-lg border border-line-3 bg-surface-2 px-3 py-1.5 text-[12px] font-semibold text-ink hover:border-accent/60 hover:bg-accent-subtle">
               Record area
             </button>
           </div>
         )}
       </div>
 
-      {/* Scenes */}
-      <div className="panel flex flex-wrap items-center gap-1.5 rounded-xl px-3 py-2" data-testid="scenes">
-        <span className="mr-1 text-[12px] font-semibold text-ink" title="A scene is what to record plus its layers. Click one to switch; changes you make go into the scene that is on.">
-          Scenes
-        </span>
-        {scenes.scenes.length === 0 && <span className="text-[11px] text-ink-3">Save what you have now as a scene to switch between setups in one click.</span>}
-        {scenes.scenes.map((sc) =>
-          renamingScene === sc.id ? (
-            <input
-              key={sc.id}
-              autoFocus
-              defaultValue={sc.name}
-              onFocus={(e) => e.currentTarget.select()}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") e.currentTarget.blur();
-                if (e.key === "Escape") setRenamingScene(null);
-              }}
-              onBlur={(e) => {
-                const name = e.currentTarget.value.trim();
-                setRenamingScene(null);
-                if (name && name !== sc.name) storeScenes({ ...scenes, scenes: scenes.scenes.map((s) => (s.id === sc.id ? { ...s, name } : s)) });
-              }}
-              className="w-28 rounded-md border border-accent bg-app px-2 py-1 text-[11px] text-ink outline-none"
-            />
-          ) : (
-            <span key={sc.id} className="group relative">
-              <button
-                type="button"
-                onClick={() => void switchTo(sc)}
-                onDoubleClick={() => setRenamingScene(sc.id)}
-                title={`${sc.name}: ${sourceLabel(sc.source ?? settings.captureSource)}, ${sc.layers.length} layer${sc.layers.length === 1 ? "" : "s"}. Double-click to rename.`}
-                className={cn(
-                  "rounded-md border px-2.5 py-1 text-[11px] font-semibold",
-                  scenes.active === sc.id ? "border-accent bg-accent/15 text-accent-fg" : "border-line bg-surface text-ink-2 hover:border-line-3",
-                )}
-              >
-                {sc.name}
-              </button>
-              <button
-                type="button"
-                title={`Remove ${sc.name}`}
-                onClick={() => storeScenes({ active: scenes.active === sc.id ? null : scenes.active, scenes: scenes.scenes.filter((s) => s.id !== sc.id) })}
-                className="absolute -right-1.5 -top-1.5 hidden h-4 w-4 place-items-center rounded-full bg-surface-4 text-[9px] text-ink-3 hover:text-danger group-hover:grid"
-              >
-                ✕
-              </button>
-            </span>
-          ),
-        )}
-        <button type="button" onClick={addScene} className="rounded-md border border-dashed border-line px-2.5 py-1 text-[11px] text-ink-3 hover:border-accent hover:text-ink">
-          + Scene
-        </button>
-      </div>
+      {/* Scenes: Lastshot Pro (the free build says so in one line) */}
+      {pro.StudioScenes ? (
+        <pro.StudioScenes
+          layers={layers}
+          captureSource={settings.captureSource}
+          onLayers={(next) => {
+            setLayers(next);
+            saveLayers(next);
+          }}
+          onSource={(captureSource) => onPatch({ captureSource })}
+          onToast={onToast}
+        />
+      ) : (
+        <p className="px-1 text-[11px] text-ink-4" data-testid="scenes-pro" title="Save what to record plus its layers as a scene, and switch between setups in one click.">
+          Scenes are not in Lite.
+        </p>
+      )}
 
       <div className="grid gap-4 xl:grid-cols-[230px_minmax(0,1fr)_270px]">
         {/* Layers */}
@@ -364,7 +296,7 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
                 >
                   {l.visible ? "◉" : "○"}
                 </button>
-                <span className="min-w-0 flex-1 truncate text-ink">{l.kind === "text" ? `“${l.text}”` : l.name}</span>
+                <span className="min-w-0 flex-1 truncate text-ink">{l.kind === "text" ? (l.text?.trim() ? `“${l.text}”` : "Text (empty)") : l.name}</span>
                 <button type="button" title="Bring forward" onClick={(e) => (e.stopPropagation(), update(restack(layers, l.id, 1)))} className="px-0.5 text-ink-3 hover:text-ink">▲</button>
                 <button type="button" title="Send back" onClick={(e) => (e.stopPropagation(), update(restack(layers, l.id, -1)))} className="px-0.5 text-ink-3 hover:text-ink">▼</button>
                 <button type="button" title="Remove" onClick={(e) => (e.stopPropagation(), update(layers.filter((x) => x.id !== l.id)))} className="px-0.5 text-ink-3 hover:text-danger">✕</button>
@@ -413,7 +345,11 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
                 }}
               >
                 <div style={{ opacity: layersInLive ? 0 : 1 }} className={cn(layersInLive && "outline outline-1 outline-white/40")}>
-                  <LayerView layer={l} recordingSeconds={secs} noCamera />
+                  {l.kind === "text" && !l.text?.trim() ? (
+                    <span className="inline-block rounded border border-dashed border-white/60 px-2 py-0.5 text-[11px] text-white/70">Empty text</span>
+                  ) : (
+                    <LayerView layer={l} recordingSeconds={secs} noCamera />
+                  )}
                 </div>
                 {selected === l.id && (
                   <span onPointerDown={drag(l, "size")} title="Drag to resize" className="absolute -bottom-1.5 -right-1.5 h-3 w-3 cursor-nwse-resize rounded-sm border border-black/40 bg-white" />
@@ -435,7 +371,7 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
               </select>
             </label>
             <span className="text-[11px] text-ink-3">
-              The recorder draws the layers into the video (replays, recordings and window captures). They are not shown on your screen.
+              Lastshot draws the layers into the video (replays, recordings and window captures). They are not shown on your screen.
             </span>
           </div>
         </div>
@@ -452,6 +388,8 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
                   <textarea
                     value={sel.text}
                     rows={2}
+                    autoFocus={!sel.text}
+                    placeholder="Type the text to show (empty text is not recorded)"
                     onChange={(e) => patchLayer(sel.id, { text: e.target.value })}
                     className="w-full rounded-md border border-line bg-surface-2 px-2 py-1 text-ink outline-none focus:border-accent"
                   />
@@ -460,7 +398,7 @@ export default function StudioPanel({ settings, monitors, bar, onToast, onPatch 
                   <>
                     <Slider label="Text size" value={(sel.fontSize ?? 0.05) * 100} min={1} max={25} step={0.5} suffix="% of height" onChange={(v) => patchLayer(sel.id, { fontSize: v / 100 })} />
                     <div className="flex items-center gap-2">
-                      <input type="color" value={sel.color ?? "#ffffff"} onChange={(e) => patchLayer(sel.id, { color: e.target.value })} />
+                      <input type="color" aria-label="Text colour" title="Text colour" value={sel.color ?? "#ffffff"} onChange={(e) => patchLayer(sel.id, { color: e.target.value })} />
                       <label className="flex items-center gap-1.5">
                         <input type="checkbox" checked={!!sel.box} onChange={(e) => patchLayer(sel.id, { box: e.target.checked })} /> Dark box behind
                       </label>
@@ -669,44 +607,14 @@ function Slider({ label, value, min, max, step, suffix, onChange }: { label: str
   );
 }
 
-/** Live sound meters (what goes into the recording), while Studio is open. */
+/** Live sound meters (each source, and the mix the recording holds), while Studio is open. */
 function SoundMeters({ game, mic }: { game: boolean; mic: boolean }) {
-  const [lv, setLv] = useState({ gameDb: -100, micDb: -100 });
-  useEffect(() => {
-    let alive = true;
-    const shown = { gameDb: -100, micDb: -100 };
-    const t = window.setInterval(() => {
-      void lastshot
-        .getAudioLevels()
-        .then((l) => {
-          if (!alive) return;
-          // Rise at once, fall smoothly.
-          shown.gameDb = Math.max(l.gameDb, shown.gameDb - 3);
-          shown.micDb = Math.max(l.micDb, shown.micDb - 3);
-          setLv({ ...shown });
-        })
-        .catch(() => undefined);
-    }, 100);
-    return () => {
-      alive = false;
-      window.clearInterval(t);
-    };
-  }, []);
-  const bar = (label: string, d: number, id: string) => {
-    const pct = Math.max(0, Math.min(100, ((d + 60) / 60) * 100));
-    return (
-      <div className="flex items-center gap-2" data-testid={id} data-db={Math.round(d)} title={d <= -99 ? "Silent" : `${Math.round(d)} dB`}>
-        <span className="w-16 shrink-0 text-[11px] text-ink-3">{label}</span>
-        <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-surface-4">
-          <div className={cn("absolute inset-y-0 left-0 rounded-full", d > -3 ? "bg-danger" : d > -12 ? "bg-warn" : "bg-accent")} style={{ width: `${pct}%` }} />
-        </div>
-      </div>
-    );
-  };
+  const lv = useSoundLevels(true);
   return (
     <div className="space-y-1">
-      {game && bar("PC sound", lv.gameDb, "meter-game")}
-      {mic && bar("Microphone", lv.micDb, "meter-mic")}
+      {game && <MeterBar label="PC sound" db={lv.gameDb} id="meter-game" />}
+      {mic && <MeterBar label="Microphone" db={lv.micDb} id="meter-mic" />}
+      {(game || mic) && <MeterBar label="In the clip" db={lv.clipDb} id="meter-clip" />}
     </div>
   );
 }

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { assetUrl, lastshot } from "../lib/bridge";
 import { type Layer, LAYERS_KEY, loadLayers } from "../lib/studio";
 import { clockTime } from "./ControlBar";
+import { explainError } from "../lib/errors";
+import { openWindowsPage } from "../lib/errorFixes";
 
 /**
  * One layer, sized in container units so the same code draws the small
@@ -34,7 +36,7 @@ export function LayerView({
     whiteSpace: "pre" as const,
     display: "inline-block",
   };
-  if (l.kind === "text") return <div style={textStyle}>{l.text}</div>;
+  if (l.kind === "text") return l.text?.trim() ? <div style={textStyle}>{l.text}</div> : null;
   if (l.kind === "clock") return <Clock style={textStyle} />;
   if (l.kind === "timer")
     return (
@@ -74,7 +76,9 @@ function Clock({ style }: { style: React.CSSProperties }) {
 
 function Webcam({ layer, style }: { layer: Layer; style: React.CSSProperties }) {
   const ref = useRef<HTMLVideoElement | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // The app's camera words (lib/errors.ts) and whether Windows' privacy page is the fix.
+  const [error, setError] = useState<{ text: string; privacy: boolean } | null>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let stream: MediaStream | null = null;
     let alive = true;
@@ -92,7 +96,8 @@ function Webcam({ layer, style }: { layer: Layer; style: React.CSSProperties }) 
         setError(null);
         if (ref.current) ref.current.srcObject = s;
       } catch (e) {
-        setError(String(e).includes("NotFound") ? "No webcam found" : "Webcam not available");
+        const ex = explainError(e instanceof Error ? `${e.name}: ${e.message}` : e, { context: "camera" });
+        setError({ text: ex.kind === "other" ? "The camera did not start. Try again, or pick another in the layer's settings." : ex.text, privacy: ex.fixes.includes("camera-privacy") });
       }
     };
     void start();
@@ -100,11 +105,34 @@ function Webcam({ layer, style }: { layer: Layer; style: React.CSSProperties }) 
       alive = false;
       stream?.getTracks().forEach((t) => t.stop());
     };
-  }, [layer.deviceId]);
+  }, [layer.deviceId, attempt]);
   return (
     <div style={{ ...style, background: "#111" }}>
       {error ? (
-        <div style={{ display: "grid", placeItems: "center", height: "100%", color: "#bbb", fontSize: "1.6cqh", fontFamily: "sans-serif" }}>{error}</div>
+        <div style={{ display: "grid", placeItems: "center", alignContent: "center", gap: "0.8cqh", height: "100%", padding: "1cqh", textAlign: "center", color: "#e5e7eb", fontSize: "1.8cqh", fontFamily: "sans-serif" }}>
+          <span>{error.text}</span>
+          <span style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: "0.6cqh" }}>
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setAttempt((n) => n + 1);
+            }}
+            style={{ pointerEvents: "auto", cursor: "pointer", border: "1px solid rgba(255,255,255,0.35)", background: "rgba(255,255,255,0.1)", color: "inherit", borderRadius: "0.6cqh", padding: "0.4cqh 1.4cqh", fontSize: "inherit" }}
+          >
+            Try again
+          </button>
+          {error.privacy && (
+            <button
+              type="button"
+              onClick={() => void openWindowsPage("camera").catch(() => undefined)}
+              style={{ pointerEvents: "auto", cursor: "pointer", border: "1px solid rgba(255,255,255,0.35)", background: "transparent", color: "inherit", borderRadius: "0.6cqh", padding: "0.4cqh 1.4cqh", fontSize: "inherit" }}
+            >
+              Open camera privacy
+            </button>
+          )}
+          </span>
+        </div>
       ) : (
         <video
           ref={ref}

@@ -1,0 +1,46 @@
+name: Feature idea
+description: Suggest something new, or a better way to do something Lastshot already does.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. The better we understand the problem behind it, the better the result, so start with that.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way today?
+      placeholder: "When I save a replay, I always have to ..."
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How would you like it to work? Sketches and screenshots are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives, or an app that does it today
+      description: A workaround you use now, or how another app (OBS, ShareX, ShadowPlay, Premiere...) handles it.
+    validations:
+      required: false
+  - type: textarea
+    id: who
+    attributes:
+      label: Who does it help?
+      description: For example people saving game clips, people recording tutorials, or people who edit a lot.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you post
+      options:
+        - label: I searched the existing issues and this hasn't been suggested yet.
+          required: true
+        - label: I'd like to build this myself (see CONTRIBUTING.md).
+          required: false

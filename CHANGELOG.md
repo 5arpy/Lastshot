@@ -6,6 +6,14 @@ All notable changes to **Lastshot** (and, before 1.7.1, to **ClipFlow**, which L
 
 ### Added
 
+- **Area recordings are cut live.** Recording an area (Alt+S › Record, or *Area* on the control bar) now encodes just that area from the first frame, on the graphics card. Stop is instant: there is no "cutting to the area" wait any more, the file is smaller and sharper, and starting takes a fraction of a second. Instant replay keeps the whole screen meanwhile, and nothing in Settings changes behind your back.
+- **Record an area on any screen.** The area (or a whole screen) no longer has to be on the screen chosen for instant replay.
+- **A frame and a bar at the area.** A thin frame shows what is being recorded (red, amber while paused; from the countdown on) and the control bar sits right under it: time, Stop, Pause, mic, Draw, Screenshot, Mark, Delete. Neither is ever in a recording.
+- **Screenshot while recording an area:** the camera on the bar saves and copies the area as it is now, without an overlay.
+- **"Saved" on the bar.** After Stop the bar shows the new recording for a few seconds with *Copy* (paste it in a chat), *Open* and *Show in folder*; drag its name to drag the file out.
+- **The Alt+S hub.** Press Alt+S again (or Tab, or *Hub*) over the frozen screen: screenshot, record an area or this screen, save replay, draw, copy text, pick a colour, pin a picture; the newest clips with search, *Copy* and *Pin*; quick settings; Home, Clips, Editor and Settings; and *Only the control bar*. Esc closes it.
+- **Quick settings** next to the status on Home and in the hub: *Quality* (Small / Balanced / Max, sized for your screen and shown as Mbit/s and MB per minute), frames a second, how much instant replay keeps, which sounds are recorded, and the screen. Each takes typed values and has *Advanced…*.
+- **Sound and countdown on the record bar:** choose PC sound, microphone and a countdown right where you start an area recording.
 - **Record one window or app.** Home's *Record screen* has *Full screen* and *Window / app*; Studio has *What to record*. Pick any open window from a searchable list. Lastshot records just that window (Windows Graphics Capture, no yellow border on Windows 11), even when it is covered by other windows, and finds the app again if its window is re-created. Instant replay follows the same choice.
 - **Mouse pointer in recordings.** Full-screen recordings and replays now show the mouse pointer (drawn on the GPU at no measurable cost; the text cursor gets an outline so it shows on any background). Turn it off with *Mouse pointer* in Studio or Settings › Instant replay. Window recordings follow the same setting.
 - **Audio tab: a simple remote for Voicemeeter.** If you have Voicemeeter, Banana or Potato, the new *Audio* tab shows every input and output as a channel with a fader, a live meter, mute and its name (click to rename). Light up A1–A5 / B1–B3 on an input to send it there; short hints say what each one is (A = speakers and headsets, B1 = what Discord can use as a mic). Lastshot only uses Voicemeeter's free remote: your mixing still runs in Voicemeeter, also with Lastshot closed. If Voicemeeter isn't running, a *Start it* button starts it.
@@ -18,7 +26,8 @@ All notable changes to **Lastshot** (and, before 1.7.1, to **ClipFlow**, which L
 - **Clips named after the game** (`Roblox 2026-11-16 20-15-03.mp4`), in **a folder per game** (on by default; Settings › *Sort clips into a folder per game*).
 - **Clips works like File Explorer:** game folders, path bar, back / forward, *All clips*, *Recent*, grid or details view, search. Select several clips, make folders, rename (F2), move, drag onto a folder, cut / copy / paste, *Show in File Explorer*, *Copy for Discord*. It updates by itself when files change in Explorer.
 - **Always on, in the tray.** With *Launch at startup*, Lastshot starts in the tray with instant replay on and no window. It restarts itself after a crash (up to three times in a row) and after a Windows update restart.
-- **Scenes in Studio:** save a source plus its layers and switch with one click. **Crop** pictures and the webcam.
+- **Crop** pictures and the webcam in Studio.
+- **Studio scenes (Lastshot Pro):** save a source plus its layers and switch with one click. Not in the free build, which keeps Studio layers.
 - **Portable mode:** an empty file named `portable` next to `lastshot.exe` keeps all settings in a `Lastshot data` folder beside it.
 - **Sound meters** in Studio, and **Clean up my voice** (off by default): less background noise, steadier level, no clipping.
 - **Audio → Devices:** default playback and recording devices with a fallback order; per app: microphone, volume, mute, solo and a meter.
@@ -29,6 +38,8 @@ All notable changes to **Lastshot** (and, before 1.7.1, to **ClipFlow**, which L
 
 ### Changed
 
+- **Draw on screen: the toolbar is never in a capture.** It now has a small window of its own, left out of recordings, replays and screenshots, while the drawing itself is in them. With mouse mode on, clicks go to your apps everywhere except on the toolbar.
+- **Stop while drawing.** The control bar stays above Draw on screen (it used to end up under it), and the Draw toolbar shows the recording's time with *Stop* and *Pause*. Esc only leaves drawing; it never stops a recording.
 - **Deleting clips moves them to the Recycle Bin**, so they can be restored. Automatic cleanup of old clips still frees the space for good.
 - **The control bar's *Draw* opens Draw on screen**, the same pen, shapes, text and keys as from the snip bar, over the recorded screen (the drawings are in the recording; press *Draw* again or Esc to close it). The bar's own small drawing tools are gone.
 - **Shortcuts for *Mark a moment* and *Mute the mic in the recording*** (Settings › Shortcuts; none until you set one, Backspace takes one off again). The control bar's tooltips show them, like Pause.

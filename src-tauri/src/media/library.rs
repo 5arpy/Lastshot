@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::recorder::{RecorderError, RResult, HNS_PER_SECOND};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipMetadata {
     pub id: String,
     pub path: String,
@@ -45,6 +45,18 @@ pub struct ClipMetadata {
     /// Moments marked while recording (sidecar `clip_meta.json`), seconds.
     #[serde(default)]
     pub markers: Vec<f32>,
+    /// Still being written (a recording in progress, or another app that has
+    /// it open for writing): its length and picture are not known yet. The
+    /// live library feed sends it again when the file is done.
+    #[serde(default)]
+    pub writing: bool,
+    /// What the clip's own check found about its sound, kept with the clip
+    /// (sidecar `clip_meta.json`): a few words for the card ("No mic",
+    /// "Mic gap") and the sentence behind them. None = as the user wanted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,14 +91,30 @@ fn scan_library_impl(
     with_thumbnails: bool,
     cache_path: &Path,
 ) -> RResult<Vec<ClipMetadata>> {
+    let mut cache = ProbeCache::load_from(cache_path);
+    let (clips, dirty) = scan_library_with(save_dir, extra, with_thumbnails, &mut cache)?;
+    if dirty {
+        cache.save_to(cache_path);
+    }
+    Ok(clips)
+}
+
+/// The library scan with a probe cache the caller keeps (the live library
+/// feed holds it in memory). Returns the clips (newest first) and whether the
+/// cache changed.
+pub(crate) fn scan_library_with(
+    save_dir: &Path,
+    extra: &[std::path::PathBuf],
+    with_thumbnails: bool,
+    cache: &mut ProbeCache,
+) -> RResult<(Vec<ClipMetadata>, bool)> {
     if !save_dir.exists() {
         std::fs::create_dir_all(save_dir)?;
     }
-    let mut cache = ProbeCache::load_from(cache_path);
     let mut clips = Vec::new();
     let mut dirty = false;
     let mut seen = std::collections::HashSet::new();
-    scan_into(save_dir, save_dir, 0, with_thumbnails, &mut clips, &mut cache, &mut seen, &mut dirty)?;
+    scan_into(save_dir, save_dir, 0, with_thumbnails, &mut clips, cache, &mut seen, &mut dirty)?;
     let mut listed: std::collections::HashSet<String> =
         clips.iter().map(|c| c.path.to_lowercase()).collect();
     for root in extra {
@@ -95,7 +123,7 @@ fn scan_library_impl(
         }
         let mut found = Vec::new();
         if let Err(e) =
-            scan_into(root, root, 0, with_thumbnails, &mut found, &mut cache, &mut seen, &mut dirty)
+            scan_into(root, root, 0, with_thumbnails, &mut found, cache, &mut seen, &mut dirty)
         {
             log::warn!("[lastshot] could not scan {}: {e}", root.display());
             continue;
@@ -117,11 +145,8 @@ fn scan_library_impl(
     if cache.entries.len() != before {
         dirty = true;
     }
-    if dirty {
-        cache.save_to(cache_path);
-    }
     clips.sort_by(|a, b| b.created_unix_ms.cmp(&a.created_unix_ms));
-    Ok(clips)
+    Ok((clips, dirty))
 }
 
 /// Shared scan core with an injectable cache file path: `scan_directory` uses
@@ -155,9 +180,77 @@ fn scan_directory_impl(
     Ok(clips)
 }
 
-/// Recursive scan (max depth 2: per-game folders). `game` is derived from the
-/// folder name relative to the output root, so clips saved by the per-game
+/// How many folder levels under a library root hold clips: the root, its
+/// per-game folders and what a recording name template can add ({game}/{year}/{month}/{day}). The Folders list (`library_dirs`) shows the
+/// same depth, so a folder that is listed never hides its clips from All
+/// clips, Recent, Starred and Home.
+pub const SCAN_DEPTH: u32 = 5;
+
+/// File kinds the library lists as clips.
+pub fn is_clip_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "mov"))
+        .unwrap_or(false)
+}
+
+/// Files our own recorder or exporter has open right now. A copy, drag or
+/// share of one of them waits ("still being saved"), whatever the folder
+/// watcher has noticed yet; nothing else ever blocks a clip.
+static OWN_OUTPUTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn own_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// Held while one of our writers has its file open (released on drop, also on
+/// an error return or a panic).
+pub struct OwnOutput(String);
+
+impl OwnOutput {
+    pub fn new(path: &Path) -> Self {
+        let k = own_key(path);
+        OWN_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).push(k.clone());
+        OwnOutput(k)
+    }
+}
+
+impl Drop for OwnOutput {
+    fn drop(&mut self) {
+        let mut v = OWN_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = v.iter().position(|x| *x == self.0) {
+            v.swap_remove(i);
+        }
+    }
+}
+
+/// Our own recorder or exporter has this file open.
+pub fn is_own_output(path: &Path) -> bool {
+    let k = own_key(path);
+    OWN_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| *x == k)
+}
+
+/// Whether another program (or our recorder) has `path` open for writing,
+/// so it is still being made. Cheap: one open that only shares reading.
+#[cfg(windows)]
+pub fn being_written(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path) {
+        Ok(_) => false,
+        Err(e) => e.raw_os_error() == Some(32),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn being_written(_path: &Path) -> bool {
+    false
+}
+
+/// Recursive scan (`SCAN_DEPTH` levels). `game` is derived from the folder
+/// name relative to the output root, so clips saved by the per-game
 /// organisation keep their tag across restarts without any sidecar files.
+#[allow(clippy::too_many_arguments)]
 fn scan_into(
     root: &Path,
     dir: &Path,
@@ -173,97 +266,116 @@ fn scan_into(
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else { continue };
         if file_type.is_dir() {
-            if depth < 2 {
-                scan_into(root, &path, depth + 1, with_thumbnails, out, cache, seen, dirty)?;
+            if depth < SCAN_DEPTH {
+                // A folder that cannot be read (no permission) skips only itself.
+                let _ = scan_into(root, &path, depth + 1, with_thumbnails, out, cache, seen, dirty);
             }
             continue;
         }
-        if !file_type.is_file() {
-            continue;
-        }
-
-        let is_video = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "mov"))
-            .unwrap_or(false);
-        if !is_video {
+        if !file_type.is_file() || !is_clip_file(&path) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let created_unix_ms = meta
-            .created()
-            .or_else(|_| meta.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        // An output a running share or export has reserved is not a clip yet.
+        if super::shrink::is_pending_output(&path) {
+            continue;
+        }
+        seen.insert(path.to_string_lossy().to_string());
+        let mut clip = clip_entry(root, &path, &meta, cache, dirty, None);
+        if with_thumbnails && !clip.writing {
+            clip.thumbnail = extract_thumbnail(&path, (clip.duration_seconds * 0.25).clamp(0.2, 8.0)).ok();
+        }
+        out.push(clip);
+    }
+    Ok(())
+}
 
-        let file_name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        // Probe cache hit (size + mtime unchanged) skips the MF open entirely.
-        let key = path.to_string_lossy().to_string();
-        seen.insert(key.clone());
-        let mod_ms = modified_ms(&meta);
-        let size = meta.len();
-        let probe = match cache.entries.get(&key) {
-            Some(c) if c.size_bytes == size && c.modified_ms == mod_ms && mod_ms != 0 => {
-                c.probe.clone()
-            }
-            _ => {
-                let p = probe(&path).unwrap_or_default();
-                cache.entries.insert(
-                    key.clone(),
-                    CachedProbe {
-                        size_bytes: size,
-                        modified_ms: mod_ms,
-                        probe: p.clone(),
-                    },
-                );
+/// One clip's library entry from its file: the probe comes from the cache
+/// when the size and time are unchanged, from `known` (a clip we just wrote),
+/// or from a fresh probe. A file still being written is not probed (its
+/// length is unknown until it is done) and is marked `writing`.
+pub(crate) fn clip_entry(
+    root: &Path,
+    path: &Path,
+    meta: &std::fs::Metadata,
+    cache: &mut ProbeCache,
+    dirty: &mut bool,
+    known: Option<&ProbeResult>,
+) -> ClipMetadata {
+    let created_unix_ms = meta
+        .created()
+        .or_else(|_| meta.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let file_name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let key = path.to_string_lossy().to_string();
+    let mod_ms = modified_ms(meta);
+    let size = meta.len();
+    let mut writing = false;
+    let probe = match cache.entries.get(&key) {
+        Some(c) if c.size_bytes == size && c.modified_ms == mod_ms && mod_ms != 0 => c.probe.clone(),
+        _ => {
+            if let Some(p) = known.filter(|p| p.duration_seconds > 0.0) {
+                cache.entries.insert(key.clone(), CachedProbe { size_bytes: size, modified_ms: mod_ms, probe: p.clone() });
+                *dirty = true;
+                p.clone()
+            } else if being_written(path) {
+                // Never cache the half-written file's zero length.
+                writing = true;
+                ProbeResult::default()
+            } else {
+                let p = probe(path).unwrap_or_default();
+                cache.entries.insert(key.clone(), CachedProbe { size_bytes: size, modified_ms: mod_ms, probe: p.clone() });
                 *dirty = true;
                 p
             }
-        };
-        let thumbnail = if with_thumbnails {
-            extract_thumbnail(&path, (probe.duration_seconds * 0.25).clamp(0.2, 8.0)).ok()
-        } else {
-            None
-        };
-
-        // Per-game tag = the folder name relative to the output root, else
-        // the app in the file name (`Roblox 2026-11-16 20-15-03.mp4`).
-        let game = path
-            .parent()
-            .and_then(|p| p.strip_prefix(root).ok())
-            .filter(|rel| !rel.as_os_str().is_empty())
-            .map(|rel| rel.to_string_lossy().to_string())
-            .or_else(|| crate::appname::parse_file_name(&file_name).app.filter(|a| a != "Desktop"));
-        let id_key = key.clone();
-
-        out.push(ClipMetadata {
-            id: format!("{:x}", fnv1a(id_key.as_bytes()) ^ created_unix_ms as u64),
-            path: path.to_string_lossy().to_string(),
-            title: pretty_title(&file_name),
-            file_name,
-            duration_seconds: probe.duration_seconds,
-            size_bytes: meta.len(),
-            created_unix_ms,
-            width: probe.width,
-            height: probe.height,
-            fps: probe.fps,
-            has_audio: probe.has_audio,
-            game,
-            thumbnail,
-            favorite: false,
-            tags: Vec::new(),
-            folder: None,
-            markers: Vec::new(),
-        });
+        }
+    };
+    ClipMetadata {
+        id: format!("{:x}", fnv1a(key.as_bytes()) ^ created_unix_ms as u64),
+        path: key,
+        title: pretty_title(&file_name),
+        game: game_for(root, path, &file_name),
+        file_name,
+        duration_seconds: probe.duration_seconds,
+        size_bytes: size,
+        created_unix_ms,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        has_audio: probe.has_audio,
+        thumbnail: None,
+        favorite: false,
+        tags: Vec::new(),
+        folder: None,
+        markers: Vec::new(),
+        writing,
+        sound_badge: None,
+        sound_note: None,
     }
-    Ok(())
+}
+
+/// Per-game tag = the folder name relative to the library root, else the
+/// app in the file name (`Roblox 2026-11-16 20-15-03.mp4`).
+fn game_for(root: &Path, path: &Path, file_name: &str) -> Option<String> {
+    path.parent()
+        .and_then(|p| p.strip_prefix(root).ok())
+        .and_then(game_in_rel)
+        .or_else(|| crate::appname::parse_file_name(file_name).app.filter(|a| a != "Desktop"))
+}
+
+/// A folder named like a date or a time (`2026-11-17`, `2026`, `11`, `20-15-03`).
+fn date_like(name: &str) -> bool {
+    name.chars().any(|c| c.is_ascii_digit()) && name.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | ' '))
+}
+
+/// The one game rule: of the folders between the library root and a clip, the
+/// first one that is not a date is the game (`Roblox6-11-17` and
+/// `2026-11-17\Roblox` are both Roblox); none when there are no such folders.
+pub fn game_in_rel(rel: &Path) -> Option<String> {
+    rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).find(|c| !c.is_empty() && !date_like(c))
 }
 
 pub fn delete_clip(path: &Path) -> RResult<()> {
@@ -314,18 +426,43 @@ pub struct ProbeResult {
 // next to `clip_meta.json`, never inside the user's clips folder.
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CachedProbe {
+pub(crate) struct CachedProbe {
     size_bytes: u64,
     modified_ms: i64,
     probe: ProbeResult,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct ProbeCache {
+pub(crate) struct ProbeCache {
     entries: std::collections::HashMap<String, CachedProbe>,
 }
 
 impl ProbeCache {
+    /// The cache file in AppData.
+    pub(crate) fn load() -> Self {
+        Self::load_from(&Self::path())
+    }
+
+    pub(crate) fn save(&self) {
+        self.save_to(&Self::path())
+    }
+
+    /// Forgets one file (it was deleted or renamed away).
+    pub(crate) fn forget(&mut self, path: &str) -> bool {
+        self.entries.remove(path).is_some()
+    }
+
+    /// A file was renamed or moved: its probe goes with it (same bytes).
+    pub(crate) fn rename(&mut self, from: &str, to: &str) -> bool {
+        match self.entries.remove(from) {
+            Some(e) => {
+                self.entries.insert(to.to_string(), e);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn path() -> PathBuf {
         crate::paths::app_file("probe_cache.json")
     }
@@ -773,14 +910,10 @@ mod imp {
         Err(RecorderError::Other("frame extraction requires Windows".into()))
     }
 
-    pub(super) fn trim(source: &Path, dest: &Path, start: f32, end: f32) -> RResult<(f32, f32)> {
-        let bytes = std::fs::read(source)?;
-        let probe = probe(source)?;
-        let total = probe.duration_seconds.max(0.001);
-        let a = ((start / total).clamp(0.0, 1.0) * bytes.len() as f32) as usize;
-        let b = ((end / total).clamp(0.0, 1.0) * bytes.len() as f32) as usize;
-        std::fs::write(dest, &bytes[a.min(bytes.len())..b.min(bytes.len()).max(a.min(bytes.len()))])?;
-        Ok(((end - start).max(0.0), start))
+    /// Cutting a byte fraction of an MP4 gives a file that does not play, so the
+    /// simulation build refuses instead of writing a broken clip.
+    pub(super) fn trim(_source: &Path, _dest: &Path, _start: f32, _end: f32) -> RResult<(f32, f32)> {
+        Err(RecorderError::Other("Trimming a clip requires Windows".into()))
     }
 }
 
@@ -1039,5 +1172,20 @@ mod tests {
         let cache = ProbeCache::load_from(&cp);
         assert_eq!(cache.entries.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod game_rule_tests {
+    use super::*;
+
+    #[test]
+    fn the_game_is_the_first_folder_that_is_not_a_date() {
+        assert_eq!(game_in_rel(Path::new("Roblox")).as_deref(), Some("Roblox"));
+        assert_eq!(game_in_rel(Path::new("Roblox/2026-11-17")).as_deref(), Some("Roblox"));
+        assert_eq!(game_in_rel(Path::new("2026-11-17/Roblox")).as_deref(), Some("Roblox"));
+        assert_eq!(game_in_rel(Path::new("Valorant/2026/11/17")).as_deref(), Some("Valorant"));
+        assert_eq!(game_in_rel(Path::new("2026-11-17")), None);
+        assert_eq!(game_in_rel(Path::new("")), None);
     }
 }

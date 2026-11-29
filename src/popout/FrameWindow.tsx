@@ -12,8 +12,10 @@
  * - Click-through: clicks reach the app below. It says how to get back when
  *   it turns on, keeps a small marker, and holding Ctrl+Alt over the frame
  *   makes it clickable again with "Turn off click-through" in its strip.
- *   The Pop-outs panel, the tray and the shortcut also turn it off.
+ *   The Pinned pictures, the tray and the shortcut also turn it off.
  */
+import { CloseX, StatusPill, usePopupLayer } from "../components/Popup";
+import { scrubSeek } from "../lib/scrub";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import pro from "lastshot-pro";
 import Viewer, { DEFAULT_SETTINGS, type ViewerApi, type ViewerSettings } from "../viewer/Viewer";
@@ -21,12 +23,20 @@ import { Btn, Icon } from "../viewer/ui";
 import { actualView, fitView, flipScreenH, flipScreenV, zoomAt, type Size, type View } from "../viewer/math";
 import { naturalSize } from "../viewer/render";
 import { assetUrl } from "../lib/bridge";
+import { dblHandler, useMediaDoubleClick } from "../lib/dblclick";
 import { useShortcuts } from "../lib/useShortcuts";
 import { fk } from "./frameKeys";
+import { keyHint } from "../lib/shortcuts";
 import NumberField from "../components/NumberField";
 import { cn } from "../utils/cn";
 import {
   badgesOf,
+  BAR_KEY,
+  barDetached,
+  saveBarDetached,
+  hintAlways,
+  saveHintAlways,
+  takeHint,
   closeFrame,
   DEFAULT_LOOK,
   frames,
@@ -46,15 +56,23 @@ import {
 } from "./frames";
 import { dragRect, snapRect, snapTargets, type Edge, type R } from "./snap";
 import LookRows from "./LookRows";
+import LiveBody from "./LiveBody";
+import { focusFirstRow, useMenuKeys } from "../lib/menuKeys";
+import LoadState from "../components/LoadState";
+import ErrorCard from "../components/ErrorCard";
+import { saveCanvasAs } from "../lib/snipSave";
+import { errSentence } from "../lib/errors";
 import { postToEditor } from "../editor/inbox";
+import { openPage } from "../lib/shell";
+import { clock as plainClock, clockMs } from "../lib/timefmt";
 
 const SNAP_PX = 10;
 /** How long the strip stays after the mouse left the frame. */
 const HIDE_MS = 900;
 /** The strip's own row (CSS px); the tool row adds to it. */
 export const STRIP_H = 30;
-/** How long the "click-through is on" hint stays. */
-const HINT_MS = 7000;
+/** How long the "click-through is on" hint stays (it fades at the end; an x closes it at once). */
+const HINT_MS = 3500;
 const TOOLS_KEY = "lastshot.frame.tools";
 
 export const FI = {
@@ -78,6 +96,8 @@ export interface Ask {
   text: string;
   yes: string;
   onYes: () => void;
+  /** A destructive ask: Cancel has the focus, so Enter backs out. Otherwise the action does (Enter confirms). */
+  danger?: boolean;
 }
 
 const readTools = () => {
@@ -88,16 +108,15 @@ const readTools = () => {
   }
 };
 
-const fmtTime = (t: number) => {
-  if (!Number.isFinite(t) || t < 0) return "0:00";
-  const m = Math.floor(t / 60);
-  const s = Math.floor(t % 60);
-  return `${m}:${String(s).padStart(2, "0")}`;
-};
+export const fmtTime = (t: number, ms = false) => (ms ? clockMs(t) : plainClock(t));
 
 export default function FrameWindow({ id }: { id: string }) {
   const [frame, setFrame] = useState<Frame | null>(null);
   const [gone, setGone] = useState(false);
+  // The frame list could not be read (or is slow): said in the window, never a blank one.
+  const [listFailed, setListFailed] = useState(false);
+  const [listTry, setListTry] = useState(0);
+  const [showLoad, setShowLoad] = useState(false);
   const [status, setStatus] = useState("");
   const [ask, setAsk] = useState<Ask | null>(null);
   const statusTimer = useRef(0);
@@ -125,10 +144,10 @@ export default function FrameWindow({ id }: { id: string }) {
       if (!files.length) return;
       e.preventDefault();
       const pics = files.filter((f) => isPictureType(f.type));
-      if (!pics.length) return say("Only pictures (PNG, JPG, GIF, WebP, BMP) pop out as frames");
+      if (!pics.length) return say("Only pictures (PNG, JPG, GIF, WebP, BMP) can be pinned to screen");
       const open = () => void popOutMany(pics, (f) => popOutPicture(f), () => true, say);
       if (pics.length > MANY_FRAMES)
-        setAsk({ text: `Pop out ${pics.length} pictures? Each opens a frame of its own.`, yes: `Open ${pics.length}`, onYes: open });
+        setAsk({ text: `Pin ${pics.length} pictures to screen? Each stays on top of other apps.`, yes: `Open ${pics.length}`, onYes: open });
       else open();
     };
     window.addEventListener("dragover", over);
@@ -142,12 +161,16 @@ export default function FrameWindow({ id }: { id: string }) {
   useEffect(() => {
     let off: (() => void) | undefined;
     let alive = true;
-    void frames.list().then((l) => {
-      if (!alive) return;
-      const f = l.find((x) => x.id === id) ?? null;
-      setFrame(f);
-      if (!f) setGone(true);
-    });
+    setListFailed(false);
+    void frames
+      .list()
+      .then((l) => {
+        if (!alive) return;
+        const f = l.find((x) => x.id === id) ?? null;
+        setFrame(f);
+        if (!f) setGone(true);
+      })
+      .catch(() => alive && setListFailed(true));
     void frames
       .onChange((l) => {
         // Change events carry no views: only update a frame that has loaded
@@ -163,14 +186,46 @@ export default function FrameWindow({ id }: { id: string }) {
       alive = false;
       off?.();
     };
-  }, [id]);
+  }, [id, listTry]);
+
+  // The spinner shows only if loading is not instant (a flash of dark panel on every open would be worse).
+  useEffect(() => {
+    if (frame) return;
+    const t = window.setTimeout(() => setShowLoad(true), 400);
+    return () => window.clearTimeout(t);
+  }, [frame]);
 
   useEffect(() => {
     if (frame) document.title = `${frame.title} – Lastshot`;
   }, [frame?.title]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (gone) return <div className="grid h-screen place-items-center bg-black/70 text-[12px] text-white/70">This frame is closed.</div>;
-  if (!frame) return null;
+  if (gone)
+    return (
+      <div className="grid h-screen place-items-center bg-black/70 text-white/80" data-testid="frame-gone">
+        <div className="flex flex-col items-center gap-2 text-[12px]">
+          This frame is closed.
+          <button
+            type="button"
+            className="rounded-md border border-white/30 px-2.5 py-1 hover:bg-white/10"
+            onClick={() => {
+              const w = window.__TAURI__?.window?.getCurrentWindow() as unknown as { close?: () => Promise<void> } | undefined;
+              if (w?.close) void w.close();
+              else window.close();
+            }}
+          >
+            Close this window
+          </button>
+        </div>
+      </div>
+    );
+  if (!frame) {
+    if (!listFailed && !showLoad) return null;
+    return (
+      <div className="grid h-screen place-items-center bg-black/70 text-white">
+        <LoadState failed={listFailed ? "Could not load this frame." : undefined} onRetry={() => setListTry((n) => n + 1)} />
+      </div>
+    );
+  }
   return (
     <>
       <FrameChrome
@@ -187,17 +242,27 @@ export default function FrameWindow({ id }: { id: string }) {
 }
 
 function AskBox({ ask, onDone }: { ask: Ask; onDone: () => void }) {
+  // The shared popup layer: focus goes to Cancel (the safe choice), Tab stays inside, Esc cancels,
+  // Enter follows whatever has focus, and focus returns to where it was. Capture phase, so the
+  // frame's own keys never see the Esc or Tab meant for the question.
+  const panel = useRef<HTMLDivElement | null>(null);
+  usePopupLayer(onDone, panel, true, { modal: true, focusIn: true, capture: true });
+  // While the question is open no key but Tab and Esc reaches the frame's own handlers
+  // (Space, Enter and the arrows would nudge, play or close the frame behind it); the focused
+  // button still runs on Enter or Space through the browser's own click.
   useEffect(() => {
-    const k = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" && e.key !== "Enter") return;
-      e.preventDefault();
+    const swallow = (e: KeyboardEvent) => {
+      if (e.key === "Tab" || e.key === "Escape") return;
       e.stopPropagation();
-      onDone();
-      if (e.key === "Enter") ask.onYes();
+      if (!panel.current?.contains(e.target as Node)) e.preventDefault();
     };
-    window.addEventListener("keydown", k, true);
-    return () => window.removeEventListener("keydown", k, true);
-  }, [ask, onDone]);
+    window.addEventListener("keydown", swallow, true);
+    window.addEventListener("keyup", swallow, true);
+    return () => {
+      window.removeEventListener("keydown", swallow, true);
+      window.removeEventListener("keyup", swallow, true);
+    };
+  }, []);
   return (
     <div
       className="absolute inset-0 z-[80] grid place-items-center bg-black/55 p-3"
@@ -205,16 +270,18 @@ function AskBox({ ask, onDone }: { ask: Ask; onDone: () => void }) {
       onPointerDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >
-      <div className="max-w-[340px] rounded-lg border border-white/15 bg-[#14161c] p-3 text-[12px] text-white/85 shadow-2xl">
-        <p className="leading-relaxed">{ask.text}</p>
+      <div ref={panel} tabIndex={-1} data-kind="dialog" data-popup-layer="" className="relative max-w-[340px] rounded-lg border border-white/15 bg-[#14161c] p-3 text-[12px] text-white/85 shadow-2xl outline-none" role="dialog" aria-modal="true" aria-label="Confirm">
+        <CloseX corner onClick={onDone} className="text-white/70" />
+        <p className="pr-6 leading-relaxed">{ask.text}</p>
         <div className="mt-3 flex justify-end gap-1.5">
-          <button type="button" className="rounded px-2.5 py-1 text-white/70 hover:bg-white/10 hover:text-white" onClick={onDone}>
+          <button type="button" data-autofocus={ask.danger ? "" : undefined} className="rounded px-2.5 py-1 text-white/70 outline-none hover:bg-white/10 hover:text-white focus-visible:ring-2 focus-visible:ring-white/60" onClick={onDone}>
             Cancel
           </button>
           <button
             type="button"
             data-testid="frame-ask-yes"
-            className="rounded bg-red-500/80 px-2.5 py-1 font-semibold text-white hover:bg-red-500"
+            data-autofocus={ask.danger ? undefined : ""}
+            className="rounded bg-red-500/80 px-2.5 py-1 font-semibold text-white outline-none hover:bg-red-500 focus-visible:ring-2 focus-visible:ring-white/60"
             onClick={() => {
               onDone();
               ask.onYes();
@@ -257,7 +324,7 @@ function FrameChrome({
   // Picture and clip frames never take the keyboard focus (the app you trace
   // in keeps it); a board does once clicked, so only boards have keys.
   const takesKeys = frame.kind === "board";
-  // The click-through shortcut, as set in the Pop-outs panel.
+  // The click-through shortcut, as set in Pinned pictures.
   const [hotkey, setHotkey] = useState("");
   const loadHotkey = useCallback(() => void frames.getHotkey().then(setHotkey, () => undefined), []);
   useEffect(loadHotkey, [loadHotkey]);
@@ -307,6 +374,25 @@ function FrameChrome({
     document.documentElement.addEventListener("mouseleave", leave);
     return () => document.documentElement.removeEventListener("mouseleave", leave);
   }, [leave]);
+
+  // The controls attached under the frame (default) or in their own small window.
+  const [detached, setDetachedState] = useState(barDetached);
+  const setDetached = useCallback((on: boolean) => {
+    saveBarDetached(on);
+    setDetachedState(on);
+  }, []);
+  useEffect(() => {
+    // Another window (Pinned pictures, another frame) changed the choice.
+    const onStore = (e: StorageEvent) => {
+      if (e.key === BAR_KEY) setDetachedState(barDetached());
+    };
+    window.addEventListener("storage", onStore);
+    return () => window.removeEventListener("storage", onStore);
+  }, []);
+  useEffect(() => {
+    if (!inApp()) return;
+    void frames.bar(id, detached).catch(() => undefined);
+  }, [detached, id]);
 
   const [peek, setPeek] = useState(false);
   useEffect(() => {
@@ -363,7 +449,7 @@ function FrameChrome({
 
   // The strip shows while the mouse is over the frame (and it can be used).
   const usable = !frame.clickThrough || peek;
-  const want = !full && usable && (hover || peek || dragging || !!menu);
+  const want = !full && !detached && usable && (hover || peek || dragging || !!menu);
   const asked = useRef(-1);
   useEffect(() => {
     const h = want ? stripH : 0;
@@ -377,13 +463,14 @@ function FrameChrome({
     (p: FramePatch) => {
       if (p.opacity !== undefined) markOpacity();
       setFrame({ ...frame, ...p });
-      void frames.update(id, p).catch((e) => say(String(e)));
+      void frames.update(id, p).catch((e) => say(errSentence(e)));
     },
     [frame, id, markOpacity, say, setFrame],
   );
 
   // "Click-through is on": how to get back, said each time it turns on.
   const [hintOn, setHintOn] = useState(false);
+  const [hintFade, setHintFade] = useState(false);
   const wasThrough = useRef(frame.clickThrough);
   useEffect(() => {
     const was = wasThrough.current;
@@ -391,23 +478,32 @@ function FrameChrome({
     if (!frame.clickThrough) return setHintOn(false);
     if (was) return;
     loadHotkey();
+    // Only the first time ever (or every time, if the user asked): the frame sits over other apps.
+    if (!takeHint()) return;
+    setHintFade(false);
     setHintOn(true);
+    const fade = window.setTimeout(() => setHintFade(true), HINT_MS - 700);
     const t = window.setTimeout(() => setHintOn(false), HINT_MS);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(fade);
+      window.clearTimeout(t);
+    };
   }, [frame.clickThrough, loadHotkey]);
 
+  const dblFull = useMediaDoubleClick() === "fullscreen";
   const toggleFull = useCallback(() => {
     void frames.fullscreen(id).then(setFull);
   }, [id]);
   // A frame holding things (a board's pictures) asks first; what it owned
-  // goes to "Recently closed" in the Pop-outs panel for 7 days.
+  // goes to "Recently closed" in Pinned pictures for 7 days.
   const items = frame.items ?? 0;
   const askClose = useCallback(() => {
     const what = items ? ` with its ${items} picture${items === 1 ? "" : "s"}` : "";
     setAsk({
-      text: `Close “${frame.title}”${what}? You can reopen it for 7 days from Recently closed in Lastshot's Pop-outs panel.`,
+      text: `Close “${frame.title}”${what}? You can reopen it for 7 days from Recently closed in Lastshot's Pinned pictures.`,
       yes: "Close",
-      onYes: () => void closeFrame(id, true).catch((e) => say(String(e))),
+      danger: true,
+      onYes: () => void closeFrame(id, true).catch((e) => say(errSentence(e))),
     });
   }, [frame.title, id, items, say, setAsk]);
   const close = useCallback(() => {
@@ -415,7 +511,7 @@ function FrameChrome({
       .then((closed) => {
         if (!closed) askClose();
       })
-      .catch((e) => say(String(e)));
+      .catch((e) => say(errSentence(e)));
   }, [askClose, id, say]);
   useEffect(() => {
     let off: (() => void) | undefined;
@@ -533,12 +629,36 @@ function FrameChrome({
   const [vt, setVt] = useState({ t: 0, d: 0, playing: false, muted: true });
   useEffect(() => {
     if (!video) return;
-    const sync = () => setVt({ t: video.currentTime, d: video.duration || 0, playing: !video.paused, muted: video.muted });
+    const sync = () => {
+      const s = { t: video.currentTime, d: video.duration || 0, playing: !video.paused, muted: video.muted };
+      setVt(s);
+      if (inApp()) void frames.sendState({ id, ...s }).catch(() => undefined);
+    };
     const evs = ["timeupdate", "play", "pause", "loadedmetadata", "volumechange", "seeked"];
     evs.forEach((e) => video.addEventListener(e, sync));
     sync();
     return () => evs.forEach((e) => video.removeEventListener(e, sync));
-  }, [video]);
+  }, [video, id]);
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let alive = true;
+    void frames
+      .onControl(id, (c) => {
+        if (c.op === "detach") return setDetached(true);
+        if (c.op === "attach") return setDetached(false);
+        if (!video) return;
+        if (c.op === "playPause") {
+          if (video.paused) void video.play().catch(() => undefined);
+          else video.pause();
+        } else if (c.op === "mute") video.muted = !video.muted;
+        else if (c.op === "seek") scrubSeek(video, c.t);
+      })
+      .then((u) => (alive ? (off = u) : u()));
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, [id, video, setDetached]);
   const playPause = () => {
     if (!video) return;
     if (video.paused) void video.play().catch(() => undefined);
@@ -548,7 +668,7 @@ function FrameChrome({
   // ---------------------------------------------------------------- keys (boards) and wheel
   // Only frames that take the keyboard (boards) have keys; for picture and
   // clip frames everything is on the strip, the right-click menu and the
-  // Pop-outs panel.
+  // Pinned pictures.
   const setOpacityBy = (d: number) => patch({ opacity: Math.min(1, Math.max(0.05, Math.round((frame.opacity + d) * 100) / 100)) });
   useShortcuts(
     "frame",
@@ -564,11 +684,13 @@ function FrameChrome({
       { ...fk("through"), run: () => patch({ clickThrough: true }) },
       { ...fk("opacity-down"), run: () => setOpacityBy(-0.1) },
       { ...fk("opacity-up"), run: () => setOpacityBy(0.1) },
+      { ...fk("bar"), run: () => setDetached(!detached) },
       { ...fk("menu"), run: () => setMenu({ x: 12, y: 12 }) },
     ],
     takesKeys,
   );
-  const k = (key: string) => (takesKeys ? ` (${key})` : "");
+  /** " (T)": a frame key in effect, only for frames that take the keyboard (boards). */
+  const k = (id: string) => (takesKeys && keyHint("frame", id) ? ` (${keyHint("frame", id)})` : "");
 
   const opacityRef = useRef(frame.opacity);
   opacityRef.current = frame.opacity;
@@ -589,7 +711,8 @@ function FrameChrome({
     return () => el.removeEventListener("wheel", wheel, { capture: true });
   }, [patch, say]);
 
-  const Body = frame.kind === "board" || frame.kind === "live" ? pro.FrameBody : null;
+  // A live view of a screen part is free (LiveBody); boards are Lastshot Pro.
+  const Body = frame.kind === "board" ? pro.FrameBody : null;
 
   // ---------------------------------------------------------------- layout
   // The content keeps its size and place while the window grows around it:
@@ -631,12 +754,14 @@ function FrameChrome({
               tools={tools}
               toolTarget={toolTarget}
             />
+          ) : frame.kind === "live" ? (
+            <LiveBody frame={frame} say={say} />
           ) : Body ? (
             <Suspense fallback={null}>
               <Body frame={frame} status={say} />
             </Suspense>
           ) : (
-            <div className="grid h-full place-items-center bg-black/70 p-4 text-center text-[12px] text-white/75">This frame needs Lastshot Pro.</div>
+            <div className="grid h-full place-items-center bg-black/70 p-4 text-center text-[12px] text-white/75" data-testid="frame-not-in-lite"><div className="flex flex-col items-center gap-2"><span>This kind of frame is not in Lite.</span><button type="button" className="rounded border border-white/30 px-2 py-0.5 text-[11px] text-white hover:bg-white/10" onClick={close}>Close frame</button></div></div>
           )}
           {/* Outline and edge shade, so the picture does not blend into the screen behind it. */}
           {!full && lookCss(frame.look).boxShadow && (
@@ -662,23 +787,50 @@ function FrameChrome({
         )}
         {hintOn && frame.clickThrough && !peek && (
           <div
-            className="pointer-events-none absolute inset-x-2 bottom-2 z-40 rounded-md bg-black/80 px-2.5 py-1.5 text-[11px] leading-snug text-white shadow-lg"
+            className={cn(
+              "absolute right-1 top-8 z-40 flex max-w-[260px] items-start gap-1.5 rounded-md bg-black/80 py-1.5 pl-2.5 pr-1 text-[11px] leading-snug text-white shadow-lg transition-opacity duration-700",
+              hintFade ? "pointer-events-none opacity-0" : "opacity-100",
+            )}
             data-testid="frame-through-hint"
           >
-            <b>Click-through is on:</b> clicks reach the app below. To use this frame again, hold <b>Ctrl+Alt</b> over it
-            {hotkey ? (
-              <>
-                , press <b>{hotkey}</b>
-              </>
-            ) : null}
-            , or use Lastshot's tray › <b>Frames: turn off click-through</b>.
+            <span className="pointer-events-none min-w-0 flex-1">
+              <b>Click-through is on.</b> Hold <b>Ctrl+Alt</b> over the frame to use it
+              {hotkey ? (
+                <>
+                  , or press <b>{hotkey}</b>
+                </>
+              ) : null}
+              .
+            </span>
+            <button
+              type="button"
+              className="shrink-0 rounded px-1.5 text-[13px] leading-none text-white/80 hover:bg-white/15 hover:text-white"
+              title="Close this hint"
+              aria-label="Close this hint"
+              data-testid="frame-through-hint-x"
+              onClick={() => setHintOn(false)}
+            >
+              ×
+            </button>
+            <button
+              type="button"
+              className="shrink-0 rounded px-1 text-[10px] text-white/60 underline hover:text-white"
+              title="Never show this hint again (Pinned picture menu › Remind me when click-through turns on brings it back)"
+              data-testid="frame-through-hint-never"
+              onClick={() => {
+                saveHintAlways(false);
+                setHintOn(false);
+              }}
+            >
+              Never
+            </button>
           </div>
         )}
 
         {status && (
-          <div className="pointer-events-none absolute left-1/2 top-2 z-50 max-w-[90%] -translate-x-1/2 rounded-md bg-black/75 px-2.5 py-1 text-center text-[11px] text-white">
+          <StatusPill onClose={() => say("")} className="absolute left-1/2 top-2 z-50 max-w-[90%] -translate-x-1/2 text-center text-[11px]">
             {status}
-          </div>
+          </StatusPill>
         )}
 
         {/* Resize edges and corners of the content (not in full screen or click-through). */}
@@ -696,11 +848,12 @@ function FrameChrome({
         )}
       </div>
 
-      {/* The strip: outside the content (the window grows to show it). */}
+      {/* The strip: outside the content (the window grows to show it). Detached: it is its own window (FrameBar). */}
       <div
         ref={stripRef}
         className={cn(
           "absolute inset-x-0 z-50 flex flex-col bg-[#14161c] text-white",
+          detached && "hidden",
           stripAbove ? "border-b border-white/10" : "border-t border-white/10",
         )}
         style={stripStyle}
@@ -727,8 +880,8 @@ function FrameChrome({
             onPointerUp={endDrag}
             onPointerCancel={endDrag}
             onLostPointerCapture={endDrag}
-            onDoubleClick={toggleFull}
-            title="Drag to move (snaps to screen edges and other frames; hold Alt to stop snapping). Double-click: full screen. Right-click: everything."
+            onDoubleClick={dblFull ? toggleFull : undefined}
+            title={`Drag to move (snaps to screen edges and other frames; hold Alt to stop snapping).${dblFull ? " Double-click: full screen." : ""} Right-click: everything.`}
             className="flex h-full min-w-[24px] flex-1 cursor-move items-center gap-1.5 px-1"
             data-testid="frame-grip"
           >
@@ -748,7 +901,7 @@ function FrameChrome({
                   step={0.01}
                   value={Math.min(vt.t, vt.d || 0)}
                   onChange={(e) => {
-                    video.currentTime = Number(e.target.value);
+                    scrubSeek(video, Number(e.target.value));
                   }}
                   className="h-1 w-20 shrink accent-[#7d8ff0]"
                   aria-label="Position"
@@ -801,12 +954,23 @@ function FrameChrome({
                   <span className="-ml-1 font-mono text-[10px] text-white/60">%</span>
                 </>
               ) : (
-                // Picture and clip frames never take the keyboard: presets are in the menu, exact values in the Pop-outs panel.
-                <span className="w-8 text-right font-mono text-[10px] text-white/70" title="Right-click for presets; type an exact value in Lastshot's Pop-outs panel">
+                // Picture and clip frames never take the keyboard: presets are in the menu, exact values in Pinned pictures.
+                <span className="w-8 text-right font-mono text-[10px] text-white/70" title="Right-click for presets; type an exact value in Lastshot's Pinned pictures">
                   {Math.round(frame.opacity * 100)}%
                 </span>
               )}
             </label>
+          )}
+          {frame.kind === "image" && winW >= 260 && (
+            <Btn
+              title="Copy the picture (Save picture as… is in the menu)"
+              onClick={() => {
+                const a = mediaRef.current.api;
+                if (a) void a.copyFrame().then(() => say("Copied the picture"), (e) => say(errSentence(e)));
+              }}
+            >
+              <Icon d="M5.5 5.5h7v8h-7zM3.5 10.5v-8h7" />
+            </Btn>
           )}
           {media && (
             <Btn title={tools ? "Hide the view tools" : "View tools: zoom, turn, mirror, grid, colour, compare…"} on={tools} onClick={() => setTools(!tools)}>
@@ -814,7 +978,7 @@ function FrameChrome({
             </Btn>
           )}
           {winW >= 200 && (
-            <Btn title={`Always on top${k("T")}`} on={frame.onTop} onClick={() => patch({ onTop: !frame.onTop })}>
+            <Btn title={`Always on top${k("on-top")}`} on={frame.onTop} onClick={() => patch({ onTop: !frame.onTop })}>
               <Icon d={FI.pin} />
             </Btn>
           )}
@@ -822,7 +986,7 @@ function FrameChrome({
             title={
               frame.clickThrough
                 ? "Click-through is on: turn it off"
-                : `Click-through${k("X")}: clicks go to the app below. To get the frame back, hold Ctrl+Alt over it${hotkey ? `, press ${hotkey}` : ""}, or use the tray or the Pop-outs panel.`
+                : `Click-through${k("through")}: clicks go to the app below. To get the frame back, hold Ctrl+Alt over it${hotkey ? `, press ${hotkey}` : ""}, or use the tray or Pinned pictures.`
             }
             on={frame.clickThrough}
             onClick={() => patch({ clickThrough: !frame.clickThrough })}
@@ -830,7 +994,7 @@ function FrameChrome({
             <Icon d={FI.through} />
           </Btn>
           {winW >= 240 && (
-            <Btn title={full ? `Leave full screen (double-click the strip${takesKeys ? " or Esc" : ""})` : `Full screen${k("F")}, or double-click`} on={full} onClick={toggleFull}>
+            <Btn title={full ? `Leave full screen${k("full")}${takesKeys ? " or Esc" : ""}` : `Full screen${k("full")}`} on={full} onClick={toggleFull}>
               <Icon d={FI.full} />
             </Btn>
           )}
@@ -844,17 +1008,22 @@ function FrameChrome({
           >
             <Icon d={FI.more} />
           </Btn>
+          {winW >= 220 && (
+            <Btn title={`Controls in their own small window (move them anywhere; Pinned pictures in Lastshot controls them too)${k("bar")}`} onClick={() => setDetached(true)}>
+              <Icon d="M9 2h5v5M14 2L8 8M7 3H3v10h10V9" />
+            </Btn>
+          )}
           {frame.kind === "video" && winW >= 200 && (
             <Btn title="Open in the editor (trim, cut, crop, draw, export)" onClick={() => void openInEditor(frame.src)}>
               <Icon d="M2 14l2.5-.5 8-8-2-2-8 8zM9.5 4.5l2 2" />
             </Btn>
           )}
           {winW >= 280 && (
-            <Btn title="Hide (bring it back from the Pop-outs panel or the tray)" onClick={() => patch({ hidden: true })}>
+            <Btn title="Hide (bring it back from Pinned pictures or the tray)" onClick={() => patch({ hidden: true })}>
               <Icon d={FI.hide} />
             </Btn>
           )}
-          <Btn title={`Close${k("Ctrl+W")}`} onClick={close} className="hover:bg-red-500/70">
+          <Btn title={`Close${k("close")}`} onClick={close} className="hover:bg-red-500/70">
             <Icon d={FI.close} />
           </Btn>
         </div>
@@ -871,11 +1040,14 @@ function FrameChrome({
           tools={tools}
           hotkey={hotkey}
           media={media ? mediaRef.current : null}
+          say={say}
           video={video}
           patch={patch}
           setTools={setTools}
           toggleFull={toggleFull}
           close={close}
+          detached={detached}
+          setDetached={setDetached}
         />
       )}
     </div>
@@ -891,11 +1063,14 @@ function FrameMenu({
   tools,
   hotkey,
   media,
+  say,
   video,
   patch,
   setTools,
   toggleFull,
   close,
+  detached,
+  setDetached,
 }: {
   at: { x: number; y: number };
   onClose: () => void;
@@ -904,11 +1079,14 @@ function FrameMenu({
   tools: boolean;
   hotkey: string;
   media: MediaHandle | null;
+  say: (m: string) => void;
   video: HTMLVideoElement | null;
   patch: (p: FramePatch) => void;
   setTools: (on: boolean) => void;
   toggleFull: () => void;
   close: () => void;
+  detached: boolean;
+  setDetached: (on: boolean) => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState(at);
@@ -920,24 +1098,19 @@ function FrameMenu({
     const r = el.getBoundingClientRect();
     setPos({ x: Math.max(4, Math.min(at.x, window.innerWidth - r.width - 4)), y: Math.max(4, Math.min(at.y, window.innerHeight - r.height - 4)) });
   }, [at, page]);
+  // Esc, the focus return and the arrow keys: the same layer and menu keys as every other menu.
+  usePopupLayer(onClose, ref, true, { capture: true });
+  const menuKeys = useMenuKeys(ref, onClose, undefined, false);
+  useEffect(() => focusFirstRow(ref.current), [page]);
   useEffect(() => {
     const down = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     };
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
     const blur = () => onClose();
     window.addEventListener("pointerdown", down, true);
-    window.addEventListener("keydown", key, true);
     window.addEventListener("blur", blur);
     return () => {
       window.removeEventListener("pointerdown", down, true);
-      window.removeEventListener("keydown", key, true);
       window.removeEventListener("blur", blur);
     };
   }, [onClose]);
@@ -952,8 +1125,8 @@ function FrameMenu({
         run();
       }}
       className={cn(
-        "flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11.5px]",
-        opts.danger ? "text-red-300 hover:bg-red-500/25" : "text-white/85 hover:bg-white/10",
+        "flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11.5px] outline-none",
+        opts.danger ? "text-red-300 hover:bg-red-500/25 focus-visible:bg-red-500/25" : "text-white/85 hover:bg-white/10 focus-visible:bg-white/15",
       )}
     >
       <span className="w-3 text-center text-[10px] text-[#9fb0ff]">{opts.on ? "✓" : ""}</span>
@@ -971,7 +1144,7 @@ function FrameMenu({
       role="menuitem"
       data-testid={testid}
       onClick={() => setPage(to)}
-      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11.5px] text-white/85 hover:bg-white/10"
+      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11.5px] text-white/85 outline-none hover:bg-white/10 focus-visible:bg-white/15"
     >
       <span className="w-3" />
       <span className="flex-1">{label}</span>
@@ -1006,7 +1179,9 @@ function FrameMenu({
     <div
       ref={ref}
       data-frame-menu
+      data-popup-layer=""
       role="menu"
+      onKeyDown={menuKeys}
       className="absolute z-[70] max-h-[calc(100vh-8px)] w-[230px] overflow-y-auto rounded-lg border border-white/15 bg-[#1c1e25] p-1 shadow-2xl"
       style={{ left: pos.x, top: pos.y }}
       onPointerDown={(e) => e.stopPropagation()}
@@ -1018,8 +1193,9 @@ function FrameMenu({
         <>
           <button
             type="button"
+            role="menuitem"
             onClick={() => setPage("main")}
-            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11.5px] text-white/60 hover:bg-white/10"
+            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11.5px] text-white/60 outline-none hover:bg-white/10 focus-visible:bg-white/15"
             data-testid="frame-menu-back"
           >
             <span className="w-3 text-center text-[10px]">‹</span>
@@ -1046,7 +1222,7 @@ function FrameMenu({
                 typed
               />
               {item("Edge shadow", () => patch({ look: { ...DEFAULT_LOOK, ...(frame.look ?? {}), shadow: !frame.look?.shadow } }), { on: !!frame.look?.shadow, testid: "frame-menu-shadow" })}
-              {item("Use this look for new pop-outs", () => void frames.setDefaultLook({ ...DEFAULT_LOOK, ...(frame.look ?? {}) }).catch(() => undefined), { testid: "frame-menu-look-default" })}
+              {item("Use this look for new pinned pictures", () => void frames.setDefaultLook({ ...DEFAULT_LOOK, ...(frame.look ?? {}) }).catch(() => undefined), { testid: "frame-menu-look-default" })}
             </>
           )}
         </>
@@ -1077,7 +1253,19 @@ function FrameMenu({
               {more("View", "view", "frame-menu-view")}
               {sep("view")}
               {item("Copy picture", () => void a.copyFrame())}
-              {item("Save picture as PNG", () => void a.saveFrame())}
+              {item("Save picture to Screenshots", () => void a.saveFrame(), { testid: "frame-menu-save" })}
+              {item(
+                "Save picture as…",
+                () => {
+                  const c = a.frame();
+                  if (!c) return say("Nothing to save yet");
+                  void saveCanvasAs(c, { stem: frame.title || "Picture", title: "Save picture as" }).then(
+                    (p) => p && say(`Saved ${p.split(/[\\/]/).pop()}`),
+                    (e) => say(errSentence(e)),
+                  );
+                },
+                { testid: "frame-menu-save-as" },
+              )}
               {sep("pic")}
             </>
           )}
@@ -1102,9 +1290,17 @@ function FrameMenu({
           {item("Always on top", () => patch({ onTop: !frame.onTop }), { on: frame.onTop })}
           {!frame.clickThrough && item("Click-through", () => patch({ clickThrough: true }), { hint: hotkey || undefined, testid: "frame-menu-through" })}
           {item(full ? "Leave full screen" : "Full screen", toggleFull, { on: full, hint: "double-click" })}
+          {item(detached ? "Controls attached to the frame" : "Controls in their own window", () => {
+            setDetached(!detached);
+            onClose();
+          }, { on: detached, testid: "frame-menu-detach" })}
+          {item("Remind me when click-through turns on", () => {
+            saveHintAlways(!hintAlways());
+            onClose();
+          }, { on: hintAlways(), testid: "frame-menu-hint" })}
           {!a && media && item("View tools in the strip", () => setTools(!tools), { on: tools, testid: "frame-menu-tools" })}
           {sep("frame")}
-          {item("Pop-outs panel in Lastshot", () => void frames.showPanel())}
+          {item("Pinned pictures in Lastshot", () => void frames.showPanel())}
           {item("Hide", () => patch({ hidden: true }))}
           {item("Close", close, { danger: true })}
         </>
@@ -1135,6 +1331,7 @@ function MediaBody({
   const [settings, setSettings] = useState<ViewerSettings>({ ...DEFAULT_SETTINGS, ...(saved.s ?? {}) });
   const [source, setSource] = useState<HTMLImageElement | HTMLVideoElement | null>(null);
   const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const state = useRef<FrameViewState>({ ...saved, s: settings });
   const saveTimer = useRef(0);
   const dirty = useRef(false);
@@ -1169,7 +1366,7 @@ function MediaBody({
   }, [saveNow]);
   const url = useMemo(() => assetUrl(frame.src) || frame.src, [frame.src]);
 
-  // The Pop-outs panel in the main window and the menu drive the view (a
+  // The Pinned pictures in the main window and the menu drive the view (a
   // click-through frame cannot be clicked).
   const api = useRef<ViewerApi | null>(null);
   const settingsRef = useRef(settings);
@@ -1224,13 +1421,13 @@ function MediaBody({
     img.crossOrigin = "anonymous";
     img.decoding = "async";
     img.onload = () => setSource(img);
-    img.onerror = () => setError("This picture could not be loaded (was the file moved?).");
+    img.onerror = () => setError("This picture could not be opened. Was it moved or deleted, or is it a format Lastshot cannot show?");
     img.src = url;
     return () => {
       img.onload = null;
       img.onerror = null;
     };
-  }, [frame.kind, url]);
+  }, [frame.kind, url, attempt]);
 
   const videoRef = useCallback(
     (v: HTMLVideoElement | null) => {
@@ -1254,6 +1451,7 @@ function MediaBody({
     [save, saved, handle, onVideo],
   );
 
+  const dbl = useMediaDoubleClick();
   const toggle = useCallback(() => {
     const v = source instanceof HTMLVideoElement ? source : null;
     if (!v) return;
@@ -1267,7 +1465,23 @@ function MediaBody({
   // its turn and flips.
   const initialFitted = saved.v ? (saved.fit ?? !saved.st) : undefined;
 
-  if (error) return <div className="grid h-full place-items-center bg-black/70 p-4 text-center text-[12px] text-white/75">{error}</div>;
+  if (error)
+    return (
+      <div className="grid h-full place-items-center-safe overflow-y-auto bg-black/70 p-2" data-testid="frame-error">
+        <ErrorCard
+          tone="dark"
+          compact
+          title={`Could not ${frame.kind === "video" ? "play" : "open"} ${frame.title}`}
+          text={error}
+          details={/^[a-z]:[\\/]|^\\\\/i.test(frame.src) ? frame.src : undefined}
+          onRetry={() => {
+            setError("");
+            setAttempt((n) => n + 1);
+          }}
+          actions={[{ label: "Close", run: () => void closeFrame(frame.id, true).catch((e) => say(errSentence(e))), testid: "frame-error-close" }]}
+        />
+      </div>
+    );
   return (
     <>
       {frame.kind === "video" && (
@@ -1277,7 +1491,7 @@ function MediaBody({
           crossOrigin="anonymous"
           playsInline
           preload="auto"
-          onError={() => setError("This clip could not be played (was the file moved?).")}
+          onError={() => setError("This clip could not be played. Was it moved or deleted, or is it a format Lastshot cannot play?")}
           className="pointer-events-none absolute left-0 top-0 h-px w-px opacity-0"
         />
       )}
@@ -1308,7 +1522,7 @@ function MediaBody({
           save({ s });
         }}
         onTap={frame.kind === "video" ? toggle : undefined}
-        onDoubleClick={onFullscreen}
+        onDoubleClick={dblHandler(dbl, onFullscreen, toggle)}
         onStatus={say}
       />
     </>
@@ -1318,5 +1532,5 @@ function MediaBody({
 /** Hands a clip to the editor (the app-wide queue) and shows the Editor tab in its window. */
 async function openInEditor(path: string) {
   postToEditor([path], { mode: "open" });
-  await window.__TAURI__?.core.invoke("shell_open_tab", { tab: "editor", payload: null }).catch(() => undefined);
+  await openPage("lastshot://editor");
 }

@@ -439,8 +439,11 @@ export function frameCanvas(src: CanvasImageSource, natural: Size, crop: Rect | 
   out.width = Math.max(1, Math.round(c.w));
   out.height = Math.max(1, Math.round(c.h));
   const g = out.getContext("2d")!;
-  if (crop) g.drawImage(src, crop.x, crop.y, crop.w, crop.h, 0, 0, c.w, c.h);
-  else g.drawImage(src, 0, 0, natural.w, natural.h);
+  // A prepared picture can be smaller than the clip: the crop is in the clip's px.
+  const sw = (src as { width?: number }).width;
+  const k = !(src instanceof HTMLVideoElement) && sw && natural.w > 0 && Math.abs(sw - natural.w) > 1 ? sw / natural.w : 1;
+  if (crop) g.drawImage(src, crop.x * k, crop.y * k, crop.w * k, crop.h * k, 0, 0, c.w, c.h);
+  else g.drawImage(src, 0, 0, natural.w * k, natural.h * k, 0, 0, natural.w, natural.h);
   return out;
 }
 

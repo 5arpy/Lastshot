@@ -317,7 +317,8 @@ describe("view", () => {
   });
 
   it("timecodes and typed times", () => {
-    expect(timecode(61.5, 60)).toBe("1:01.30");
+    expect(timecode(61.5, 60)).toBe("1:01.500");
+    expect(parseTime(timecode(61.5), 0)).toBeCloseTo(61.5, 6);
     expect(parseTime("1:30", 0)).toBe(90);
     expect(parseTime("+5", 10)).toBe(15);
     expect(parseTime("-20", 10)).toBe(0);

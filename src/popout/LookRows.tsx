@@ -1,7 +1,7 @@
 /**
  * A pop-out's look: background behind the picture, outline (width and
  * colour) and, in the panel, the edge shadow. Used by a frame's right-click
- * menu and by the Pop-outs panel in the main window.
+ * menu and by Pinned pictures in the main window.
  *
  * Typed colours need a window that takes the keyboard: the panel and board
  * frames do; picture and clip frames never take the focus (the app you work
@@ -71,7 +71,7 @@ export default function LookRows({
       <button
         key={label}
         type="button"
-        title={`${label}: type any #rrggbb in Lastshot's Pop-outs panel (this frame never takes the keyboard)`}
+        title={`${label}: type any #rrggbb in Lastshot's Pinned pictures (this frame never takes the keyboard)`}
         data-testid={testid}
         onClick={onTypeElsewhere}
         className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-white/70 hover:bg-white/20"

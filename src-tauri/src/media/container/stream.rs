@@ -74,6 +74,9 @@ pub struct StreamWriter {
     audio_frames: u64,
     /// End of the newest video frame, file time in 100 ns.
     end_hns: i64,
+    /// How many samples a plain file will hold (a replay knows): the room
+    /// kept for its index.
+    expect_samples: Option<u64>,
 }
 
 /// Video ticks per second: exact frame steps for whole frame rates.
@@ -89,7 +92,14 @@ impl StreamWriter {
     /// Nothing is created on disk until the first key frame.
     pub fn new(path: &Path, format: Format, mode: Mode, info: StreamInfo) -> Self {
         let vts = video_timescale(info.fps_num, info.fps_den);
-        Self { path: path.to_path_buf(), format, mode, info, vts, out: None, video_frames: 0, audio_frames: 0, end_hns: 0 }
+        Self { path: path.to_path_buf(), format, mode, info, vts, out: None, video_frames: 0, audio_frames: 0, end_hns: 0, expect_samples: None }
+    }
+
+    /// The number of samples (video and sound) that will be written, when
+    /// known up front: the file keeps room for its index and needs no copy at
+    /// the end.
+    pub fn expect_samples(&mut self, n: u64) {
+        self.expect_samples = Some(n);
     }
 
     /// The file exists (a key frame arrived).
@@ -163,7 +173,7 @@ impl StreamWriter {
             tracks.push(TrackConfig::aac(rate, channels, bitrate));
         }
         self.out = Some(match self.format {
-            Format::Mp4 => Out::Mp4(Mp4Writer::create(&self.path, self.mode, tracks)?),
+            Format::Mp4 => Out::Mp4(Mp4Writer::create_with(&self.path, self.mode, tracks, self.expect_samples.map(super::mp4::moov_reserve_for))?),
             Format::Mkv => Out::Mkv(MkvWriter::create(&self.path, tracks)?),
         });
         Ok(())
@@ -213,21 +223,19 @@ impl StreamWriter {
 }
 
 /// A write error in plain words (what the user sees when a recording stops).
+/// A fragment ("The drive is full"): the caller adds what happened next. The
+/// kinds are the app-wide ones (`crate::errors`).
 pub fn describe_write_error(e: &io::Error) -> String {
-    match e.raw_os_error() {
-        // ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL
-        Some(112) | Some(39) => return "The disk is full".into(),
-        // not ready, no longer exists, not connected, file invalid (volume
-        // gone), device hardware error, network name gone
-        Some(21) | Some(55) | Some(1167) | Some(1006) | Some(483) | Some(64) | Some(59) => {
-            return "The drive was removed or stopped responding".into()
-        }
-        _ => {}
+    use crate::errors::{kind_of_io, Kind};
+    match kind_of_io(e) {
+        Kind::DiskFull => "The drive is full".into(),
+        Kind::DriveGone => "The drive was removed or stopped answering".into(),
+        Kind::ShareOffline => "The network folder stopped answering".into(),
+        Kind::InUse => "Another program is using the file (antivirus or search indexing)".into(),
+        Kind::ReadOnly | Kind::AccessDenied => "The save folder is read-only or blocked (access denied)".into(),
+        Kind::TimedOut => "The drive did not answer in time".into(),
+        _ => format!("The file could not be written ({e})"),
     }
-    if e.kind() == io::ErrorKind::StorageFull {
-        return "The disk is full".into();
-    }
-    format!("The file could not be written ({e})")
 }
 
 #[cfg(test)]
@@ -263,6 +271,31 @@ mod tests {
                 w.write_audio(&SILENT_AAC_STEREO, (a * 1024 * 10_000_000) / 48_000 - audio_lead_hns, 213_333).unwrap();
                 a += 1;
             }
+        }
+    }
+
+    /// A replay save (plain mode, the sample count known up front): the index
+    /// goes in front of the media with no copy, the file is exactly as long as
+    /// what was written, and ffmpeg decodes every frame.
+    #[test]
+    fn a_replay_save_is_moov_first_without_a_copy() {
+        let p = tmp("stream-replay.mp4");
+        let mut w = StreamWriter::new(&p, Format::Mp4, Mode::Plain, info(true));
+        w.expect_samples(180 + 150);
+        feed(&mut w, 3, 0, 0);
+        let done = w.finish().unwrap().unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), done.bytes);
+        assert!(!crate::media::container::faststart::faststart(&p).unwrap(), "nothing left to move: no copy was needed");
+        let bytes = std::fs::read(&p).unwrap();
+        let at = |t: &[u8; 4]| bytes.windows(4).position(|w| w == t).unwrap();
+        assert!(at(b"moov") < at(b"mdat"), "moov must come first");
+        assert_eq!(mp4::read(&p).unwrap().video().unwrap().samples.len(), 180);
+        if let Some(pr) = testdata::probe(&p) {
+            assert_eq!(pr.packets("h264"), Some(180), "{pr:?}");
+            assert!(pr.stderr.trim().is_empty(), "{}", pr.stderr);
+        }
+        if let Some(e) = testdata::decode_errors(&p) {
+            assert!(e.trim().is_empty(), "{e}");
         }
     }
 
@@ -332,8 +365,11 @@ mod tests {
 
     #[test]
     fn write_errors_read_plainly() {
-        assert_eq!(describe_write_error(&io::Error::from_raw_os_error(112)), "The disk is full");
-        assert_eq!(describe_write_error(&io::Error::from_raw_os_error(21)), "The drive was removed or stopped responding");
+        assert_eq!(describe_write_error(&io::Error::from_raw_os_error(112)), "The drive is full");
+        assert_eq!(describe_write_error(&io::Error::from_raw_os_error(21)), "The drive was removed or stopped answering");
+        assert!(describe_write_error(&io::Error::from_raw_os_error(32)).starts_with("Another program is using the file"));
+        assert_eq!(describe_write_error(&io::Error::from_raw_os_error(53)), "The network folder stopped answering");
+        assert!(describe_write_error(&io::Error::from_raw_os_error(19)).contains("read-only"));
         assert!(describe_write_error(&io::Error::new(io::ErrorKind::Other, "x")).starts_with("The file could not"));
     }
 }

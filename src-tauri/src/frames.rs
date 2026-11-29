@@ -1,4 +1,4 @@
-//! Pop-out frames: a picture, a clip frame, a playing clip, a reference board
+//! Pinned pictures: a picture, a clip frame, a playing clip, a reference board
 //! or a live view in a borderless window of its own, to keep on top of
 //! another app (trace in a drawing app, pose in Blender, watch a tutorial).
 //!
@@ -9,18 +9,18 @@
 //!   `%APPDATA%\Lastshot\frames\` (a frame's own folder of pictures in
 //!   `frames\<id>\`).
 //! - Closing never loses those files: a frame that owns files goes to
-//!   `frames\trash\` for 7 days and can be reopened from the Pop-outs panel
+//!   `frames\trash\` for 7 days and can be reopened from Pinned pictures
 //!   ("Recently closed"). A frame holding things the user put in it (a board's
 //!   pictures) asks before it closes.
 //! - "Click-through" makes Windows send every mouse click to the app below
 //!   (WS_EX_TRANSPARENT | WS_EX_LAYERED via Tauri). The frame can then only be
-//!   reached from Lastshot: the Pop-outs panel, the tray menu and a global
+//!   reached from Lastshot: Pinned pictures, the tray menu and a global
 //!   shortcut that flips click-through for every frame.
 //!   Ways back are many and named when it turns on: hold Ctrl+Alt over the
 //!   frame for half a second ("peek": it takes clicks again until the mouse
 //!   leaves, polled with GetCursorPos / GetAsyncKeyState only while a
 //!   click-through frame is on screen; no hooks), the tray's "Frames: turn
-//!   off click-through", the Pop-outs panel and the shortcut.
+//!   off click-through", Pinned pictures and the shortcut.
 //! - A frame's stored rectangle is its *content* (the picture). Its tools
 //!   ("chrome") grow the window outside that rectangle while the mouse is
 //!   over it: below the content, or above near a screen's bottom edge.
@@ -42,9 +42,9 @@ use crate::commands::AppState;
 pub const LABEL_PREFIX: &str = "frame-";
 /// Every window hears the full frame list whenever it changes.
 pub const EVT_FRAMES: &str = "lastshot://frames";
-/// Asks the main window to open its Pop-outs panel.
+/// Asks the main window to open its Pinned pictures.
 pub const EVT_PANEL: &str = "lastshot://frames-panel";
-/// A note for the Pop-outs panel (e.g. "boards with pictures were kept open").
+/// A note for Pinned pictures (e.g. "boards with pictures were kept open").
 pub const EVT_NOTICE: &str = "lastshot://frames-notice";
 /// Sent to one frame window: the user asked to close it (Alt+F4) and it holds
 /// things, so the frame asks first.
@@ -106,7 +106,7 @@ pub struct Frame {
     /// its page reports them; None = never reported (then the files in the
     /// frame's own folder count). A frame holding things asks before closing.
     pub items: Option<u32>,
-    /// Short flags about the view that the Pop-outs panel shows ("gray",
+    /// Short flags about the view that Pinned pictures shows ("gray",
     /// "grid", "flipH", …), set by the frame's page. The view itself is not
     /// sent to every window.
     pub badges: Vec<String>,
@@ -188,7 +188,7 @@ impl Default for Frame {
 pub struct FramesFile {
     pub hotkey: String,
     pub frames: Vec<Frame>,
-    /// What new frames start with ("Use for new pop-outs" in a frame's menu).
+    /// What new frames start with ("Use for new pinned pictures" in a frame's menu).
     pub look: FrameLook,
 }
 
@@ -419,13 +419,15 @@ pub fn pictures_dir() -> PathBuf {
 }
 
 fn load() -> FramesFile {
-    std::fs::read_to_string(file_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    crate::paths::load_state(&file_path(), |s| serde_json::from_str(s).ok()).unwrap_or_default()
 }
 
-fn save_now() {
+/// For the "frames could not be saved" notice (the store has no window to ask).
+static NOTICE_APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// Saves the frames now. False when it failed: the changes stay marked as
+/// unsaved, so the retry in `save_soon` and the save at quit try again.
+fn save_now() -> bool {
     // One writer at a time: the delayed save and `flush` at quit share the
     // temporary file, and the newest snapshot must be the last one written.
     static SAVING: Mutex<()> = Mutex::new(());
@@ -435,19 +437,25 @@ fn save_now() {
         s.dirty = false;
         s.file.clone()
     };
-    let path = file_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("json.tmp");
-    match serde_json::to_vec_pretty(&snapshot) {
-        Ok(bytes) => {
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+    let saved = match serde_json::to_vec_pretty(&snapshot) {
+        Ok(bytes) => match crate::paths::save_state(&file_path(), &bytes) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("[frames] could not save: {e}");
+                false
             }
+        },
+        Err(e) => {
+            log::warn!("[frames] could not save: {e}");
+            false
         }
-        Err(e) => log::warn!("[frames] could not save: {e}"),
+    };
+    if !saved {
+        // The write is cleared before it is made (a change during the write
+        // must still trigger a save); a failed one has to put the mark back.
+        store().lock().dirty = true;
     }
+    saved
 }
 
 /// Saves within about a second, coalescing bursts (moving, resizing).
@@ -461,7 +469,28 @@ fn save_soon() {
     if start {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(800));
-            save_now();
+            // Only one retry loop at a time (a second save while one is failing
+            // would start another loop and a second notice).
+            static RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if RETRYING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            // A failed save (disk full, folder locked) is retried every 5 s,
+            // then every 30 s, and said once after the third failure.
+            let mut fails = 0u32;
+            while !save_now() {
+                fails += 1;
+                if fails == 3 {
+                    if let Some(app) = NOTICE_APP.get() {
+                        crate::toast::show(app, "Frames not saved", "Lastshot could not save your pinned pictures. It keeps trying; check that the disk has room.");
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(if fails < 3 { 5 } else { 30 }));
+                if !store().lock().dirty {
+                    break; // saved by someone else meanwhile (the save at quit)
+                }
+            }
+            RETRYING.store(false, std::sync::atomic::Ordering::SeqCst);
         });
     }
 }
@@ -469,7 +498,7 @@ fn save_soon() {
 /// Saves pending changes now (Lastshot is quitting).
 pub fn flush() {
     if STORE.get().is_some_and(|s| s.lock().dirty) {
-        save_now();
+        let _ = save_now();
     }
 }
 
@@ -511,7 +540,17 @@ fn window(app: &AppHandle, id: &str) -> Option<WebviewWindow> {
 /// time; going through tao also keeps its idea of "visible" right (a raw
 /// ShowWindow would be undone by tao's next style change).
 fn show_quietly(win: &WebviewWindow) {
+    // Shown without the activation first (a game in front would minimise
+    // on losing it); tao's show after it only notes the window is visible
+    // (ShowWindow on a visible window changes nothing).
+    #[cfg(windows)]
+    if let Ok(h) = win.hwnd() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+        let _ = unsafe { ShowWindow(HWND(h.0 as _), SW_SHOWNOACTIVATE) };
+    }
     let _ = win.show();
+    crate::webmem::set_low(win, false);
 }
 
 /// The tools strip a frame shows outside its content (physical px).
@@ -632,6 +671,66 @@ pub fn frame_chrome(app: AppHandle, id: String, height: f64) -> Result<String, S
     }
     tell_content(&app, &id);
     Ok(next.side().into())
+}
+
+/// Window label of a frame's detached control bar (not `frame-`: no frame logic applies to it).
+pub const BAR_PREFIX: &str = "framebar-";
+
+fn bar_window(app: &AppHandle, id: &str) -> Option<WebviewWindow> {
+    app.get_webview_window(&format!("{BAR_PREFIX}{id}"))
+}
+
+/// Closes a frame's detached bar, if it has one.
+fn close_bar(app: &AppHandle, id: &str) {
+    if let Some(w) = bar_window(app, id) {
+        let _ = w.destroy();
+    }
+}
+
+/// Shows (`on`) or closes the frame's control bar as its own small window,
+/// under the frame (above it when there is no room). The bar never takes the
+/// keyboard, and it is not an Alt+Tab or taskbar entry, like the frame.
+#[tauri::command]
+pub fn frame_bar(app: AppHandle, id: String, on: bool) -> Result<(), String> {
+    if !on {
+        close_bar(&app, &id);
+        return Ok(());
+    }
+    if bar_window(&app, &id).is_some() {
+        return Ok(());
+    }
+    let f = get(&id).ok_or("That frame is closed")?;
+    let label = format!("{BAR_PREFIX}{id}");
+    let win = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::default())
+        .title("Lastshot frame controls")
+        .decorations(false)
+        .shadow(true)
+        .resizable(false)
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .focusable(false)
+        .focused(false)
+        .visible(false)
+        .drag_and_drop(false)
+        .inner_size(420.0, 36.0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    crate::recording::hide_from_alt_tab(&win);
+    crate::frame_quiet::install(&win);
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let (bw, bh) = (((420.0 * scale) as u32).min(f.w.max(300)), (36.0 * scale) as u32);
+    let (bw, bh) = (bw.max((300.0 * scale) as u32), bh);
+    let below = f.y + f.h as i32 + 6;
+    let room = screens(&app)
+        .iter()
+        .any(|&(sx, sy, sw, sh)| f.x >= sx - 1 && f.x < sx + sw as i32 && below + bh as i32 <= sy + sh as i32);
+    let y = if room || crate::startup::test_offscreen() { below } else { (f.y - bh as i32 - 6).max(0) };
+    place(&win, f.x, y, bw, bh);
+    if !f.hidden && over_its_app(&f) {
+        show_quietly(&win);
+    }
+    start_follow(&app);
+    Ok(())
 }
 
 /// Moves and sizes in one step, without activating or changing the z-order.
@@ -823,14 +922,7 @@ fn keep_picture(id: &str, bytes: &[u8]) -> Result<PathBuf, String> {
 /// Writes `<path>.tmp`, then renames it over `path`: a crash or a full disk
 /// never leaves a cut-off file under the real name.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let r = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
+    crate::paths::write_atomic(path, bytes)
 }
 
 fn has_ext(p: &Path, exts: &[&str]) -> bool {
@@ -893,9 +985,10 @@ pub struct OpenFrame {
 #[tauri::command]
 pub async fn frame_open(app: AppHandle, req: OpenFrame) -> Result<Frame, String> {
     let kind = match req.kind.as_str() {
-        "image" | "video" => req.kind.clone(),
-        // Reference boards and live views are Lastshot Pro (src/pro_board.rs).
-        "board" | "live" if cfg!(feature = "pro-board") => req.kind.clone(),
+        // A live view of a screen part is free (src/live_view.rs); reference
+        // boards are Lastshot Pro (src/pro_board.rs).
+        "image" | "video" | "live" => req.kind.clone(),
+        "board" if cfg!(feature = "pro-board") => req.kind.clone(),
         k => return Err(format!("Unknown frame kind: {k}")),
     };
     let id = new_id();
@@ -1065,6 +1158,7 @@ fn update(app: &AppHandle, id: &str, patch: &FramePatch) -> Result<(Frame, bool)
         if shown {
             if f.hidden || !over_its_app(&f) {
                 let _ = win.hide();
+                crate::webmem::set_low(&win, true);
             } else {
                 show_quietly(&win);
             }
@@ -1165,6 +1259,7 @@ pub async fn frame_close(app: AppHandle, id: String, force: Option<bool>) -> Res
 }
 
 async fn close_now(app: &AppHandle, id: &str) {
+    close_bar(app, id);
     if let Some(w) = window(app, id) {
         let _ = w.destroy();
     }
@@ -1216,7 +1311,7 @@ fn put_away(app: &AppHandle, f: Frame) {
         log::warn!("[frames] could not move {} to the trash: {e}", f.id);
     }
     purge_in(&root, now);
-    // The Pop-outs panel's "Recently closed" list changed.
+    // The Pinned pictures' "Recently closed" list changed.
     announce(app);
 }
 
@@ -1269,7 +1364,7 @@ struct ClosedRecord {
     moved: Vec<Moved>,
 }
 
-/// A closed frame that can be reopened (the Pop-outs panel's list).
+/// A closed frame that can be reopened (Pinned pictures' list).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClosedFrame {
@@ -1654,7 +1749,7 @@ fn file_picture_size(path: &str) -> Option<(u32, u32)> {
     picture_size(&buf)
 }
 
-/// Asks the main window to show its Pop-outs panel.
+/// Asks the main window to show its Pinned pictures.
 #[tauri::command]
 pub fn frame_show_panel(app: AppHandle) {
     show_panel(&app);
@@ -1713,8 +1808,30 @@ static FULLSCREEN: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 
 /// The monitor a window of another app in front fills in real full screen,
 /// if it does.
-#[cfg(windows)]
 fn fullscreen_front() -> Option<(i32, i32, i32, i32)> {
+    fullscreen_app().map(|(m, _)| m)
+}
+
+/// Windows says a Direct3D app holds a display in exclusive full screen
+/// (QUNS_RUNNING_D3D_FULL_SCREEN). Nothing can be drawn over it, and desktop
+/// duplication of that display fails until it lets go.
+#[cfg(windows)]
+pub(crate) fn d3d_exclusive() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+    unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn d3d_exclusive() -> bool {
+    false
+}
+
+/// Another app (a game) fills a monitor in full screen: that monitor (left,
+/// top, right, bottom) and whether it is exclusive full screen (Direct3D
+/// owns the display: taking the focus makes the game leave it, which blanks
+/// the screens while the display mode changes back).
+#[cfg(windows)]
+pub(crate) fn fullscreen_app() -> Option<((i32, i32, i32, i32), bool)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
     use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
@@ -1747,12 +1864,135 @@ fn fullscreen_front() -> Option<(i32, i32, i32, i32)> {
             zoomed: IsZoomed(h).as_bool(),
             rect: (r.left, r.top, r.right, r.bottom),
         };
-        is_full_screen(&win, m, d3d).then_some(m)
+        is_full_screen(&win, m, d3d).then_some((m, d3d))
     }
 }
 
 #[cfg(not(windows))]
-fn fullscreen_front() -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn fullscreen_app() -> Option<((i32, i32, i32, i32), bool)> {
+    None
+}
+
+/// How the app in front fills its screen. Any kind means: nothing of ours
+/// may take the focus or the activation from it (a game in full screen
+/// minimises, or leaves full screen, the moment it loses the activation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullKind {
+    /// Direct3D owns the display (QUNS_RUNNING_D3D_FULL_SCREEN).
+    Exclusive,
+    /// A borderless window (no caption, no sizing frame) over its whole screen.
+    Borderless,
+    /// Any other window over its whole screen (a flip-model game, a
+    /// caption-less maximised one); a normal maximised app does not count.
+    Covers,
+    /// Windows says a full-screen app or a presentation runs (QUNS_BUSY,
+    /// QUNS_PRESENTATION_MODE).
+    Busy,
+}
+
+impl FullKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            FullKind::Exclusive => "exclusive",
+            FullKind::Borderless => "borderless",
+            FullKind::Covers => "window over the screen",
+            FullKind::Busy => "Windows busy mode",
+        }
+    }
+}
+
+/// The window in front, for the focus rule and the log.
+#[derive(Debug, Clone)]
+pub struct Front {
+    pub hwnd: isize,
+    /// Its monitor (left, top, right, bottom).
+    pub monitor: (i32, i32, i32, i32),
+    /// None: it does not fill its screen.
+    pub kind: Option<FullKind>,
+    /// "valorant-win64-shipping.exe [UnrealWindow]".
+    pub what: String,
+}
+
+/// Whether a window in front counts as full screen for the focus rule:
+/// wider than [`is_full_screen`] (any window over its whole screen), but a
+/// normal maximised app (caption, maximised) stays an ordinary window.
+pub fn full_kind(w: &TopWindow, monitor: (i32, i32, i32, i32), d3d_exclusive: bool, busy: bool) -> Option<FullKind> {
+    // Windows' "a Direct3D app has the screen" is system-wide: it names the
+    // window in front only when that is not a normal app on the desktop (a
+    // browser in front while a game runs exclusive on another screen).
+    // Only the window that holds its screen can be the game: it covers it
+    // (and is not a normal maximised app), or it is not visible at all (a
+    // game's hidden main window). A frameless app in front (Discord, VS
+    // Code) while a game has another screen is not it.
+    let visible = w.style & WS_VISIBLE != 0;
+    let maximised_app = w.zoomed && w.style & WS_CAPTION == WS_CAPTION;
+    let holds_screen = !visible || (covers(w.rect, monitor) && !maximised_app);
+    if d3d_exclusive && holds_screen {
+        return Some(FullKind::Exclusive);
+    }
+    if is_full_screen(w, monitor, false) {
+        return Some(FullKind::Borderless);
+    }
+    let normal_maximised = w.zoomed && w.style & WS_CAPTION == WS_CAPTION;
+    if covers(w.rect, monitor) && !normal_maximised {
+        return Some(FullKind::Covers);
+    }
+    // Windows' own "a full-screen app runs" is system-wide: it counts only
+    // for a window with no caption (a game's own odd-sized surface), never
+    // for a normal app in front while a video fills another screen.
+    (busy && w.style & WS_CAPTION != WS_CAPTION).then_some(FullKind::Busy)
+}
+
+/// The window in front (None: it is one of ours, or the desktop / shell).
+#[cfg(windows)]
+pub(crate) fn front() -> Option<Front> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, GWL_STYLE};
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(h, &mut cls).max(0) as usize;
+        let class = String::from_utf16_lossy(&cls[..n]);
+        if is_shell_class(&class) {
+            return None;
+        }
+        let exe = crate::foreground::exe_of_pid(pid).unwrap_or_default();
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok()?;
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        let m = mi.rcMonitor;
+        let m = (m.left, m.top, m.right, m.bottom);
+        let state = SHQueryUserNotificationState().ok();
+        let d3d = state == Some(QUNS_RUNNING_D3D_FULL_SCREEN);
+        let busy = state == Some(QUNS_BUSY) || state == Some(QUNS_PRESENTATION_MODE);
+        let win = TopWindow {
+            style: GetWindowLongW(h, GWL_STYLE) as u32,
+            zoomed: IsZoomed(h).as_bool(),
+            rect: (r.left, r.top, r.right, r.bottom),
+        };
+        // The raw "who has the screen" state, for the log (QUNS: 1 not
+        // present, 2 busy, 3 D3D full screen, 4 presentation, 5 accepts...).
+        let raw = state.map_or(-1, |s| s.0);
+        Some(Front { hwnd: h.0 as isize, monitor: m, kind: full_kind(&win, m, d3d, busy), what: format!("{exe} [{class}], QUNS {raw}") })
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn front() -> Option<Front> {
     None
 }
 
@@ -1788,6 +2028,7 @@ pub struct TopWindow {
 
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
 
 /// Real full screen only: Windows reports a Direct3D exclusive full-screen
 /// app, or a borderless window (no caption, no sizing frame, not maximised)
@@ -1814,17 +2055,15 @@ pub fn may_show(f: &Frame, front: Option<&str>, fullscreen: Option<(i32, i32, i3
     may_show_at(&f.show_over, (f.x, f.y, f.w, f.h), front, fullscreen)
 }
 
-/// With a list, the list decides (a chosen app in front, even full screen,
-/// keeps the frame; any other app hides it). Without one, the frame shows
-/// over every app except a full-screen one on its monitor.
+/// A full-screen game always wins: nothing of ours shows over it (a topmost
+/// window over it knocks it out of independent flip), whatever the list says.
+/// Otherwise, with a list, the list decides (any app but a chosen one hides the
+/// frame); without one the frame shows over every app.
 fn may_show_at(show_over: &[String], (x, y, w, h): (i32, i32, u32, u32), front: Option<&str>, fullscreen: Option<(i32, i32, i32, i32)>) -> bool {
-    if !show_over.is_empty() {
-        return front_matches(show_over, front);
+    if live_blocked((x, y, w, h), fullscreen) {
+        return false;
     }
-    let Some(m) = fullscreen else { return true };
-    let (l, t, r, b) = (x, y, x + w as i32, y + h as i32);
-    // Hidden when it overlaps the full-screen monitor.
-    !(l < m.2 && r > m.0 && t < m.3 && b > m.1)
+    front_matches(show_over, front)
 }
 
 /// True when the app in front is one this frame follows, or Lastshot itself
@@ -1856,6 +2095,17 @@ fn over_its_app(f: &Frame) -> bool {
     let front = FRONT.lock().clone();
     let fs = *FULLSCREEN.lock();
     may_show(f, front.as_deref(), fs)
+}
+
+/// Whether a frame at this rectangle overlaps the monitor a full-screen app fills.
+pub fn live_blocked((x, y, w, h): (i32, i32, u32, u32), fullscreen: Option<(i32, i32, i32, i32)>) -> bool {
+    let Some(m) = fullscreen else { return false };
+    x < m.2 && x + (w as i32) > m.0 && y < m.3 && y + (h as i32) > m.1
+}
+
+/// A full-screen app is up (the follow thread's last look).
+pub fn game_in_front() -> bool {
+    FULLSCREEN.lock().is_some()
 }
 
 /// What the follow loop needs of a frame: id, hidden, show over, rectangle.
@@ -1918,6 +2168,16 @@ fn start_follow(app: &AppHandle) {
                             show_quietly(&w2);
                         } else {
                             let _ = w2.hide();
+                        }
+                    });
+                }
+                // A detached control bar is only there while its frame is.
+                if let Some(bar) = bar_window(&app, &id) {
+                    let _ = app.run_on_main_thread(move || {
+                        if want {
+                            show_quietly(&bar);
+                        } else {
+                            let _ = bar.hide();
                         }
                     });
                 }
@@ -2042,13 +2302,20 @@ fn start_peek_watch(app: &AppHandle) {
         let mut st = PeekState::default();
         loop {
             // Visible click-through frames (their windows, which have no tools).
-            let through: Vec<(String, (i32, i32, u32, u32))> = store()
-                .lock()
-                .file
-                .frames
-                .iter()
-                .filter(|f| f.click_through && !f.hidden)
-                .map(|f| (f.id.clone(), window_rect((f.x, f.y, f.w, f.h), chrome_of(&f.id))))
+            // The store is read and let go before the windows are asked:
+            // `is_visible` waits for the main thread, and the main thread takes
+            // the store when a frame moves or resizes (a lock held across it froze
+            // the app when a frame resized while another was click-through).
+            let listed: Vec<(String, (i32, i32, u32, u32))> = {
+                let st = store().lock();
+                st.file.frames.iter().filter(|f| f.click_through && !f.hidden).map(|f| (f.id.clone(), (f.x, f.y, f.w, f.h))).collect()
+            };
+            let through: Vec<(String, (i32, i32, u32, u32))> = listed
+                .into_iter()
+                .map(|(id, r)| {
+                    let w = window_rect(r, chrome_of(&id));
+                    (id, w)
+                })
                 .filter(|(id, _)| window(&app, id).is_some_and(|w| w.is_visible().unwrap_or(false)))
                 .collect();
             if through.is_empty() && st.peek.is_none() {
@@ -2103,7 +2370,7 @@ fn start_peek_watch(app: &AppHandle) {
 }
 
 // ---------------------------------------------------------------------------
-// Tray: "Frames: turn off click-through" while any frame is click-through
+// Tray: "Turn off click-through" while any frame is click-through
 // ---------------------------------------------------------------------------
 
 type TrayMenu = tauri::menu::Menu<tauri::Wry>;
@@ -2115,9 +2382,9 @@ fn tray_slot() -> &'static Mutex<Option<(TrayMenu, TrayItem, bool)>> {
 }
 
 /// Gives the tray's top menu to frames: while any frame is click-through it
-/// starts with "Frames: turn off click-through".
+/// starts with "Turn off click-through".
 pub fn tray_attach(app: &AppHandle, menu: &TrayMenu) -> tauri::Result<()> {
-    let item = tauri::menu::MenuItem::with_id(app, "frames:through-off", "Frames: turn off click-through", true, None::<&str>)?;
+    let item = tauri::menu::MenuItem::with_id(app, "frames:through-off", "Turn off click-through", true, None::<&str>)?;
     *tray_slot().lock() = Some((menu.clone(), item, false));
     refresh_tray(app, all().iter().any(|f| f.click_through));
     Ok(())
@@ -2148,6 +2415,7 @@ fn refresh_tray(app: &AppHandle, any_through: bool) {
 /// Called once from `setup`: lets the webview load frame pictures, registers
 /// the click-through shortcut and reopens the frames that were open.
 pub fn init(app: &AppHandle) {
+    let _ = NOTICE_APP.set(app.clone());
     let _ = std::fs::create_dir_all(pictures_dir());
     let _ = app.asset_protocol_scope().allow_directory(pictures_dir(), true);
     // Closed frames older than 7 days leave the trash.
@@ -2243,6 +2511,7 @@ pub fn on_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 let _ = window.emit_to(window.label(), EVT_ASK_CLOSE, ());
                 return;
             }
+            close_bar(app, &id);
             if let Some(f) = forget(app, &id) {
                 let app = app.clone();
                 std::thread::spawn(move || put_away(&app, f));
@@ -2263,11 +2532,11 @@ pub fn tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::W
         true,
         None::<&str>,
     )?;
-    let hide = MenuItem::with_id(app, "frames:hide", "Show / hide all frames", true, None::<&str>)?;
-    let clip = MenuItem::with_id(app, "frames:clipboard", "Pop out the clipboard picture", true, None::<&str>)?;
-    let panel = MenuItem::with_id(app, "frames:panel", "Pop-outs panel…", true, None::<&str>)?;
-    let close = MenuItem::with_id(app, "frames:close", "Close all frames", true, None::<&str>)?;
-    let sub = Submenu::with_id_and_items(app, "frames", "Pop-out frames", true, &[&through, &hide, &clip, &panel, &close])?;
+    let hide = MenuItem::with_id(app, "frames:hide", "Show or hide all pinned pictures", true, None::<&str>)?;
+    let clip = MenuItem::with_id(app, "frames:clipboard", "Pin the clipboard picture to screen", true, None::<&str>)?;
+    let panel = MenuItem::with_id(app, "frames:panel", "Pinned pictures…", true, None::<&str>)?;
+    let close = MenuItem::with_id(app, "frames:close", "Close all pinned pictures", true, None::<&str>)?;
+    let sub = Submenu::with_id_and_items(app, "frames", "Pinned pictures", true, &[&through, &hide, &clip, &panel, &close])?;
     #[cfg(feature = "pro-board")]
     crate::pro_board::tray_items(app, &sub)?;
     Ok(sub)
@@ -2288,7 +2557,7 @@ pub fn on_tray(app: &AppHandle, id: &str) -> bool {
         }
         "frames:close" => {
             // No window to ask in: frames holding things (boards with
-            // pictures) stay open, and the Pop-outs panel says so.
+            // pictures) stay open, and Pinned pictures says so.
             tauri::async_runtime::spawn(async move {
                 let r = frame_close_all(h.clone(), Some(false)).await;
                 if r.kept > 0 {
@@ -2324,7 +2593,7 @@ pub fn on_tray(app: &AppHandle, id: &str) -> bool {
 #[cfg(all(windows, not(feature = "headless-sim")))]
 mod clipboard {
     use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW};
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, RegisterClipboardFormatW};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
 
@@ -2344,9 +2613,38 @@ mod clipboard {
         Some(v)
     }
 
+    /// The picture files (png, jpg, bmp, gif, webp, up to 64 MB) among the
+    /// files on the clipboard; the clipboard must be open. Only the paths are
+    /// taken here: the files are read after the clipboard is closed again, so
+    /// a slow or offline share never holds the whole system's clipboard.
+    unsafe fn hdrop_pictures() -> Vec<std::path::PathBuf> {
+        use windows::Win32::System::Ole::CF_HDROP;
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let mut found = Vec::new();
+        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+            return found;
+        }
+        let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) else { return found };
+        let drop = HDROP(h.0);
+        let n = DragQueryFileW(drop, u32::MAX, None);
+        for i in 0..n {
+            let len = DragQueryFileW(drop, i, None) as usize;
+            let mut buf = vec![0u16; len + 1];
+            let got = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+            let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..got.min(buf.len())]));
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp") {
+                continue;
+            }
+            found.push(path);
+        }
+        found
+    }
+
     pub fn read_picture() -> Result<Vec<u8>, String> {
         unsafe {
-            OpenClipboard(None).map_err(|e| format!("The clipboard is busy: {e}"))?;
+            crate::commands::clipboard::open_with_retry().map_err(|e| format!("The clipboard is busy: {e}"))?;
+            let mut files = Vec::new();
             let r = (|| {
                 let png = RegisterClipboardFormatW(windows::core::w!("PNG"));
                 if png != 0 {
@@ -2359,9 +2657,20 @@ mod clipboard {
                         return Ok(super::dib_to_bmp(&dib));
                     }
                 }
+                // A picture file copied in Explorer (a list of files, not pixels).
+                files = hdrop_pictures();
                 Err("There is no picture on the clipboard.".to_string())
             })();
             let _ = CloseClipboard();
+            if r.is_err() {
+                for f in files {
+                    if std::fs::metadata(&f).map(|m| m.len() <= 64 * 1024 * 1024).unwrap_or(false) {
+                        if let Ok(b) = std::fs::read(&f) {
+                            return Ok(b);
+                        }
+                    }
+                }
+            }
             r
         }
     }
@@ -2626,15 +2935,22 @@ mod tests {
         // On the other monitor: stays.
         let right = Frame { x: 2000, ..f.clone() };
         assert!(may_show(&right, Some("game.exe"), Some(mon)));
-        // Asked to show over that app (alone or among others): stays.
+        // Even when asked to show over that app: the full-screen game wins.
         let over = Frame { show_over: apps(&["game.exe"]), ..f.clone() };
-        assert!(may_show(&over, Some("game.exe"), Some(mon)));
+        assert!(!may_show(&over, Some("game.exe"), Some(mon)));
         let several = Frame { show_over: apps(&["blender.exe", "game.exe"]), ..f.clone() };
-        assert!(may_show(&several, Some("game.exe"), Some(mon)));
+        assert!(!may_show(&several, Some("game.exe"), Some(mon)));
+        // The list still works for apps that are not full screen.
+        assert!(may_show(&several, Some("blender.exe"), None));
+        assert!(!may_show(&several, Some("other.exe"), None));
         // Another full-screen app that is not on the list: hidden.
         assert!(!may_show(&several, Some("other.exe"), Some(mon)));
         // Lastshot in front: the frames stay.
         assert!(may_show(&several, Some("lastshot.exe"), None));
+        // A live view is different: the game wins even when it is on the list.
+        assert!(live_blocked((100, 100, 300, 200), Some(mon)));
+        assert!(!live_blocked((2000, 100, 300, 200), Some(mon)));
+        assert!(!live_blocked((100, 100, 300, 200), None));
         assert!(covers((-8, -8, 1928, 1088), mon));
         assert!(!covers((0, 0, 1920, 1040), mon), "a maximised window leaves the taskbar");
     }
@@ -2657,6 +2973,43 @@ mod tests {
         // A normal window with a caption as big as the screen is not full screen.
         let big = TopWindow { style: WS_OVERLAPPEDWINDOW | WS_VISIBLE, zoomed: false, rect: mon };
         assert!(!is_full_screen(&big, mon, false));
+    }
+
+    #[test]
+    fn the_focus_rule_counts_every_window_over_its_screen() {
+        let mon = (0, 0, 1920, 1080);
+        // Valorant-style borderless / flip-model full screen.
+        let borderless = TopWindow { style: WS_POPUP | WS_VISIBLE, zoomed: false, rect: mon };
+        assert_eq!(full_kind(&borderless, mon, false, false), Some(FullKind::Borderless));
+        // A game window with a caption pushed over the whole screen.
+        let captioned = TopWindow { style: WS_OVERLAPPEDWINDOW | WS_VISIBLE, zoomed: false, rect: (-8, -31, 1928, 1088) };
+        assert_eq!(full_kind(&captioned, mon, false, false), Some(FullKind::Covers));
+        // Maximised without a caption (some games' "windowed full screen").
+        let zoomed_popup = TopWindow { style: WS_POPUP | WS_VISIBLE, zoomed: true, rect: mon };
+        assert_eq!(full_kind(&zoomed_popup, mon, false, false), Some(FullKind::Covers));
+        // Exclusive, whatever the window says.
+        let tiny = TopWindow { style: WS_OVERLAPPEDWINDOW, zoomed: false, rect: (0, 0, 1, 1) };
+        assert_eq!(full_kind(&tiny, mon, true, false), Some(FullKind::Exclusive));
+        assert_eq!(full_kind(&borderless, mon, true, false), Some(FullKind::Exclusive));
+        // ...but not a normal app in front while a game has another screen.
+        let browser = TopWindow { style: WS_OVERLAPPEDWINDOW | WS_VISIBLE, zoomed: false, rect: (100, 100, 1200, 900) };
+        assert_eq!(full_kind(&browser, mon, true, false), None);
+        let maxed = TopWindow { style: WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE, zoomed: true, rect: (-8, -8, 1928, 1088) };
+        assert_eq!(full_kind(&maxed, mon, true, false), None);
+        // ...nor a frameless app that does not fill its screen (Discord, VS Code).
+        let frameless = TopWindow { style: WS_POPUP | WS_VISIBLE, zoomed: false, rect: (200, 100, 1400, 900) };
+        assert_eq!(full_kind(&frameless, mon, true, false), None);
+        // Windows' own "a full-screen app runs".
+        let surface = TopWindow { style: WS_POPUP | WS_VISIBLE, zoomed: false, rect: (0, 0, 1280, 720) };
+        assert_eq!(full_kind(&surface, mon, false, true), Some(FullKind::Busy));
+        // ...but never for a normal app in front of it (Notepad, a video on the other screen).
+        assert_eq!(full_kind(&tiny, mon, false, true), None);
+        // A normal maximised app (Blender, a browser) stays an ordinary window.
+        let blender = TopWindow { style: WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE, zoomed: true, rect: (-8, -8, 1928, 1088) };
+        assert_eq!(full_kind(&blender, mon, false, false), None);
+        // A window that does not fill its screen.
+        let small = TopWindow { rect: (100, 100, 900, 700), ..borderless };
+        assert_eq!(full_kind(&small, mon, false, false), None);
     }
 
     #[test]

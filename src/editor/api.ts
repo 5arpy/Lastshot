@@ -36,14 +36,53 @@ export interface Peaks {
   data: number[];
 }
 
+/** One export from the editor (see `editor_export` in src-tauri/src/editor.rs). */
+export interface ExportArgs {
+  key: string;
+  route: "copy" | "segments" | "render";
+  path?: string;
+  start?: number;
+  end?: number;
+  segments?: { path: string; start: number; end: number | null }[];
+  crop?: { x: number; y: number; w: number; h: number } | null;
+  project?: RenderJob;
+  targetMb?: number | null;
+  /** clips: a new clip in Clips; share: the temp share folder + clipboard; file: exactly `file`. */
+  dest: "clips" | "share" | "file";
+  file?: string;
+  name?: string;
+}
+
+export interface ExportDone extends ShrinkResult {
+  /** copy: cut, no re-encode; shrink: the cut did not fit and was re-encoded; as-is: the file itself. */
+  route: "copy" | "segments" | "render" | "shrink" | "as-is";
+  note?: string;
+  copy_warning?: string;
+  /** It came out bigger than the size limit (after a second, smaller try). */
+  over?: boolean;
+  clip?: ClipMetadata;
+}
+
+export interface ExportProgress {
+  key: string;
+  progress: number;
+  pass: number;
+}
+
 export const editorApi = {
   mediaInfo: (path: string) => invoke<MediaInfo>("media_info", { path }),
-  allowMedia: (paths: string[]) => (isTauri() ? invoke<void>("allow_media", { paths }) : Promise.resolve()),
+  /** Lets the window play these files; gives back the ones that no longer exist. */
+  allowMedia: (paths: string[]) => (isTauri() ? invoke<string[]>("allow_media", { paths }) : Promise.resolve([] as string[])),
   peaks: (path: string) => invoke<Peaks>("audio_peaks", { path }),
   thumbs: (path: string, times: number[], height: number) => invoke<string[]>("video_thumbs", { path, times, height }),
   render: (project: RenderJob, mode: "save" | "share", name: string) =>
     invoke<ClipMetadata | ShrinkResult>("render_project", { project, mode, name }),
-  exportAudio: (items: RenderAudio[], duration: number, dest: string) => invoke<string>("export_audio", { items, duration, dest }),
+  exportAudio: (items: RenderAudio[], duration: number, dest: string, key?: string) => invoke<string>("export_audio", { items, duration, dest, key }),
+  export: (args: ExportArgs) => invoke<ExportDone>("editor_export", { args }),
+  onExportProgress(h: (e: ExportProgress) => void): Promise<Unlisten> {
+    if (!isTauri()) return Promise.resolve(() => undefined);
+    return T().event.listen<ExportProgress>("lastshot://editor-export", (e) => h(e.payload));
+  },
   audioFormats: () => invoke<string[]>("audio_formats"),
   onRenderProgress(h: (p: number) => void): Promise<Unlisten> {
     if (!isTauri()) return Promise.resolve(() => undefined);

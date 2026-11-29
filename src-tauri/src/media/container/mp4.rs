@@ -9,7 +9,12 @@
 //! reads, with no copy and no extra disk space. The order of those steps keeps
 //! the file playable if the PC dies half way (see [`finalize_in_place`]).
 //!
-//! **Plain mode** (replays, remuxes): `ftyp`, one big `mdat`, `moov` at the end.
+//! **Plain mode** (replays, remuxes): `ftyp`, a `free` box that keeps room for
+//! the index, one big `mdat`.
+//!
+//! Both modes then run [`super::faststart`]: the finished file is rewritten
+//! with `moov` first (to a part file, then renamed) when it is under about
+//! 768 MB, so every saved clip previews and uploads from the first byte.
 //!
 //! The reader understands regular, fragmented and half-finished files and
 //! files cut off at any byte; [`super::remux`] uses it to repair and remux.
@@ -602,11 +607,16 @@ pub struct Finished {
 /// writes go straight to the file.
 pub struct Mp4Writer {
     file: File,
+    path: std::path::PathBuf,
+    _own: crate::media::library::OwnOutput,
     mode: Mode,
     tracks: Vec<WTrack>,
     pos: u64,
     /// Hybrid: the index-free `moov`. Plain: the `mdat` header.
     head_pos: u64,
+    /// The `free` box kept for the finished `moov` (start, length), so
+    /// finishing writes the index in place instead of copying the file.
+    reserve: (u64, u64),
     moofs: Vec<u64>,
     seq: u32,
     head: Vec<u8>,
@@ -625,6 +635,14 @@ pub struct Mp4Writer {
 
 impl Mp4Writer {
     pub fn create(path: &Path, mode: Mode, tracks: Vec<TrackConfig>) -> io::Result<Self> {
+        Self::create_with(path, mode, tracks, None)
+    }
+
+    /// `reserve`: bytes kept after the head for the finished `moov` (`None`:
+    /// 256 KB for plain files, 1 MB for hybrid ones, about 10 minutes; a small
+    /// file gives the unused room back afterwards, see [`super::faststart::compact`]). A file
+    /// whose index outgrows it still finishes, with the index at the end.
+    pub fn create_with(path: &Path, mode: Mode, tracks: Vec<TrackConfig>, reserve: Option<u64>) -> io::Result<Self> {
         if tracks.is_empty() {
             return Err(bad("an MP4 needs at least one track"));
         }
@@ -636,13 +654,24 @@ impl Mp4Writer {
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
         let mut b = Vec::with_capacity(2048);
         ftyp(&mut b);
-        let head_pos = b.len() as u64;
+        let mut head_pos = b.len() as u64;
+        let want = reserve.unwrap_or(if mode == Mode::Hybrid { 1 << 20 } else { 256 << 10 }).max(16);
+        let reserve_pos;
         match mode {
             Mode::Hybrid => {
                 let list: Vec<MoovTrack> = tracks.iter().map(|cfg| MoovTrack { cfg, table: None }).collect();
                 b.extend_from_slice(&build_moov(&list));
+                reserve_pos = b.len() as u64;
+                b.u32(want as u32);
+                b.extend_from_slice(b"free");
+                b.zeros(want as usize - 8);
             }
             Mode::Plain => {
+                reserve_pos = b.len() as u64;
+                b.u32(want as u32);
+                b.extend_from_slice(b"free");
+                b.zeros(want as usize - 8);
+                head_pos = b.len() as u64;
                 b.u32(1);
                 b.extend_from_slice(b"mdat");
                 b.u64(16);
@@ -664,10 +693,13 @@ impl Mp4Writer {
             .collect();
         Ok(Self {
             file,
+            path: path.to_path_buf(),
+            _own: crate::media::library::OwnOutput::new(path),
             mode,
             tracks,
             pos,
             head_pos,
+            reserve: (reserve_pos, want),
             moofs: Vec::new(),
             seq: 1,
             head: Vec::with_capacity(4096),
@@ -911,19 +943,103 @@ impl Mp4Writer {
             return Ok(info);
         }
         let moov = build_moov(&list);
+        let mut in_place = false;
         match self.mode {
             Mode::Hybrid => {
-                finalize_in_place(&mut self.file, self.pos, &moov, &self.moofs, Some(self.head_pos))?;
+                in_place = finalize_into_reserve(&mut self.file, self.pos, &moov, &self.moofs, Some(self.head_pos), self.reserve)?;
+                if !in_place {
+                    finalize_in_place(&mut self.file, self.pos, &moov, &self.moofs, Some(self.head_pos))?;
+                }
             }
             Mode::Plain => {
                 self.file.seek(SeekFrom::Start(self.head_pos + 8))?;
                 self.file.write_all(&(self.pos - self.head_pos).to_be_bytes())?;
-                self.file.seek(SeekFrom::Start(self.pos))?;
-                self.file.write_all(&moov)?;
+                if put_moov_in_reserve(&mut self.file, &moov, self.reserve)? {
+                    in_place = true;
+                } else {
+                    self.file.seek(SeekFrom::Start(self.pos))?;
+                    self.file.write_all(&moov)?;
+                }
             }
         }
-        Ok(Finished { bytes: self.pos + moov.len() as u64, ..info })
+        let bytes = if in_place { self.pos } else { self.pos + moov.len() as u64 };
+        let (path, failed) = (std::mem::take(&mut self.path), self.failed);
+        drop(self.file);
+        drop(self._own);
+        // The index outgrew its reserve (a very long recording): move it to
+        // the front later, on a background thread, only where that is safe
+        // (fixed drive, room to spare). "Saved" never waits for it.
+        if !in_place && !failed {
+            super::faststart::faststart_background(&path);
+        } else if in_place && !failed && self.mode == Mode::Hybrid && bytes <= super::faststart::COMPACT_MAX_BYTES && self.reserve.1.saturating_sub(moov.len() as u64) > super::faststart::SLACK_MIN {
+            // A short recording: the room kept for the index would be dead
+            // weight (a 6.5 MB clip must stay under Discord's 10 MB).
+            super::faststart::compact_background(&path);
+        }
+        Ok(Finished { bytes, ..info })
     }
+}
+
+/// A finished clip that may still have its `moov` last: the background copy
+/// looks, and does nothing when it is already in front.
+pub(crate) fn faststart_hint(path: &Path) {
+    super::faststart::faststart_background(path);
+}
+
+/// Room to keep for the `moov` of a file of `samples` samples: the sample
+/// tables take 4 to 20 bytes a sample, plus the track setup.
+pub fn moov_reserve_for(samples: u64) -> u64 {
+    16 * 1024 + samples * 24
+}
+
+/// Writes `moov` into the reserved `free` box: the body first, the header
+/// last, so a cut in between still reads as free space. Returns `false` when
+/// it does not fit (or would leave a gap too small for a box header).
+fn put_moov_in_reserve(file: &mut File, moov: &[u8], reserve: (u64, u64)) -> io::Result<bool> {
+    let (pos, len) = reserve;
+    let m = moov.len() as u64;
+    if len == 0 || m > len || (len != m && len - m < 8) {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(pos + 8))?;
+    file.write_all(&moov[8..])?;
+    if len > m {
+        file.seek(SeekFrom::Start(pos + m))?;
+        file.write_all(&((len - m) as u32).to_be_bytes())?;
+        file.write_all(b"free")?;
+    }
+    file.sync_data()?;
+    file.seek(SeekFrom::Start(pos))?;
+    file.write_all(&moov[..8])?;
+    file.sync_data()?;
+    Ok(true)
+}
+
+/// [`finalize_in_place`] with the index written into the reserved space in
+/// front of the media instead of appended: no new bytes, no copy afterwards.
+/// The order keeps the file playable at every step (see there).
+pub(crate) fn finalize_into_reserve(
+    file: &mut File,
+    end: u64,
+    moov: &[u8],
+    moofs: &[u64],
+    frag_moov: Option<u64>,
+    reserve: (u64, u64),
+) -> io::Result<bool> {
+    file.set_len(end)?;
+    if !put_moov_in_reserve(file, moov, reserve)? {
+        return Ok(false);
+    }
+    for &m in moofs {
+        file.seek(SeekFrom::Start(m + 4))?;
+        file.write_all(b"free")?;
+    }
+    if let Some(p) = frag_moov {
+        file.seek(SeekFrom::Start(p + 4))?;
+        file.write_all(b"free")?;
+    }
+    file.sync_data()?;
+    Ok(true)
 }
 
 /// Turns a fragmented file (ours) into a normal MP4, in place:
@@ -1630,12 +1746,16 @@ pub(crate) mod tests {
     /// Writes `secs` of 64x48 30 fps video (+ AAC) and returns the writer
     /// unfinished.
     pub(crate) fn write_av(path: &Path, mode: Mode, secs: u32, audio: bool) -> Mp4Writer {
+        write_av_with(path, mode, secs, audio, Some(16 << 10))
+    }
+
+    pub(crate) fn write_av_with(path: &Path, mode: Mode, secs: u32, audio: bool, reserve: Option<u64>) -> Mp4Writer {
         let s = H264Stream::new(64, 48);
         let mut tracks = vec![TrackConfig::video(CodecId::H264, 30_000, 64, 48, codec::video_config(CodecId::H264, &s.header(), &[]).unwrap())];
         if audio {
             tracks.push(TrackConfig::aac(48_000, 2, 192_000));
         }
-        let mut w = Mp4Writer::create(path, mode, tracks).unwrap();
+        let mut w = Mp4Writer::create_with(path, mode, tracks, reserve).unwrap();
         let mut a = 0i64;
         for i in 0..secs * 30 {
             let (au, key) = s.frame(i, 30);
@@ -1823,9 +1943,11 @@ pub(crate) mod tests {
             TrackConfig::video(CodecId::H264, 30_000, 64, 48, codec::video_config(CodecId::H264, &s.header(), &[]).unwrap()),
             TrackConfig::aac(48_000, 2, 192_000),
         ];
-        let mut w = Mp4Writer::create(&p, Mode::Hybrid, tracks).unwrap();
-        // Two fragments fit (each has one or two 4.6 KB key frames).
-        w.fail_after = Some(20_000);
+        let mut w = Mp4Writer::create_with(&p, Mode::Hybrid, tracks, Some(4096)).unwrap();
+        // Two fragments fit (each has one or two 4.6 KB key frames). The room
+        // kept for the index is already on the disk, so it finishes even when
+        // the disk is full.
+        w.fail_after = Some(24_000);
         let mut err = None;
         let mut a = 0i64;
         'outer: for i in 0..30 * 10u32 {

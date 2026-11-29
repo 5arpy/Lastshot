@@ -1,10 +1,12 @@
 import { memo, useEffect, useRef, useSyncExternalStore } from "react";
 import type { ItemGeom } from "../timeline/TimelineView";
-import type { Track } from "../timeline/model";
+import { rateOf, type Track } from "../timeline/model";
 import { cn } from "../utils/cn";
 import { media } from "./media";
+import { urlOf } from "./store";
 import { DEFAULT_FX, type AudioFx, type EdItem } from "./project";
 import { Ico, I } from "./ui";
+import { editorTip } from "./keyTables";
 
 /**
  * What a timeline bar shows: filmstrip pictures, the waveform, the volume
@@ -33,8 +35,10 @@ function Waveform({ it, g, height, vol }: { it: EdItem; g: ItemGeom; height: num
     if (!peaks) return;
     x.fillStyle = "rgba(255,255,255,0.55)";
     const mid = height / 2;
-    const src0 = it.srcIn + (g.t0 - it.start);
-    const secPerPx = 1 / g.pxPerSec;
+    // At another speed a timeline pixel covers more (or less) of the file.
+    const r = rateOf(it);
+    const src0 = it.srcIn + (g.t0 - it.start) * r;
+    const secPerPx = r / g.pxPerSec;
     for (let px = 0; px < w; px++) {
       const a = Math.floor((src0 + px * secPerPx) * peaks.rate);
       const b = Math.max(a + 1, Math.floor((src0 + (px + 1) * secPerPx) * peaks.rate));
@@ -43,7 +47,7 @@ function Waveform({ it, g, height, vol }: { it: EdItem; g: ItemGeom; height: num
       const amp = Math.min(1, (m / 255) * vol) * mid;
       if (amp > 0.3) x.fillRect(px, mid - amp, 1, amp * 2);
     }
-  }, [it.path, it.srcIn, it.start, g.t0, g.w, g.pxPerSec, height, vol, ver]);
+  }, [it.path, it.srcIn, it.start, it.rate, g.t0, g.w, g.pxPerSec, height, vol, ver]);
   return <canvas ref={ref} className="pointer-events-none absolute left-0" style={{ width: g.w, height, bottom: 0 }} />;
 }
 
@@ -53,7 +57,8 @@ function Filmstrip({ it, g, height }: { it: EdItem; g: ItemGeom; height: number 
   const tw = Math.round((height * (it.width || 16)) / (it.height || 9));
   const n = Math.min(40, Math.ceil(g.w / tw) + 1);
   // Cache-friendly step: a power of two in seconds.
-  const raw = tw / g.pxPerSec;
+  const r = rateOf(it);
+  const raw = Math.max(0.25, (tw / g.pxPerSec) * r);
   const step = Math.pow(2, Math.round(Math.log2(Math.max(0.25, raw))));
   const firstSlot = Math.floor((g.t0 - it.start) * g.pxPerSec / tw);
   const pics = [];
@@ -61,7 +66,7 @@ function Filmstrip({ it, g, height }: { it: EdItem; g: ItemGeom; height: number 
     const slot = firstSlot + k;
     const x = slot * tw - (g.t0 - it.start) * g.pxPerSec;
     if (x > g.w) break;
-    const srcT = Math.min((it.srcDuration ?? 1e9) - 0.05, it.srcIn + (slot * tw) / g.pxPerSec);
+    const srcT = Math.min((it.srcDuration ?? 1e9) - 0.05, it.srcIn + ((slot * tw) / g.pxPerSec) * r);
     const url = media.thumb(it.path, Math.max(0, srcT), step, 72);
     pics.push(url ? <img key={slot} src={url} alt="" draggable={false} className="absolute top-0 object-cover" style={{ left: x, width: tw, height }} /> : null);
   }
@@ -133,16 +138,16 @@ function FadeAndVolume({ it, g, fx, onFx, top, height }: { it: EdItem; g: ItemGe
       />
       {g.hasStart && (
         <span
-          className="absolute z-[2] h-2.5 w-2.5 cursor-ew-resize rounded-full border border-black/50 bg-white/90 hover:scale-125"
-          style={{ left: startX + fi - 5, top: top - 1 }}
+          className="absolute z-[2] h-3 w-3 cursor-ew-resize rounded-full border border-black/50 bg-white/90 hover:scale-125"
+          style={{ left: startX + fi - 6, top: top - 2 }}
           title={`Fade in ${fx.fadeIn.toFixed(2)} s (drag)`}
           onPointerDown={dragFade("in")}
         />
       )}
       {g.hasEnd && (
         <span
-          className="absolute z-[2] h-2.5 w-2.5 cursor-ew-resize rounded-full border border-black/50 bg-white/90 hover:scale-125"
-          style={{ left: endX - fo - 5, top: top - 1 }}
+          className="absolute z-[2] h-3 w-3 cursor-ew-resize rounded-full border border-black/50 bg-white/90 hover:scale-125"
+          style={{ left: endX - fo - 6, top: top - 2 }}
           title={`Fade out ${fx.fadeOut.toFixed(2)} s (drag)`}
           onPointerDown={dragFade("out")}
         />
@@ -167,10 +172,11 @@ const SHAPE_LABEL: Record<string, string> = {
 };
 
 export const ItemContent = memo(function ItemContent({ it, g, selected, onFx }: { it: EdItem; g: ItemGeom; selected: boolean; onFx: FxEdit }) {
+  useMediaVersion();
   const fx = { ...DEFAULT_FX, ...it.audio };
   const sound = it.kind === "audio" || (it.kind === "video" && it.hasAudio);
   const label =
-    it.kind === "shape" ? (it.shape?.kind === "text" ? `T  ${it.shape.text || "Text"}` : SHAPE_LABEL[it.shape?.kind ?? ""] ?? it.name) : it.name;
+    it.kind === "shape" ? (it.shape?.kind === "text" ? `T ${it.shape.text || "Text"}` : SHAPE_LABEL[it.shape?.kind ?? ""] ?? it.name) : it.name;
   const nameLeft = Math.max(0, (it.start - g.t0) * g.pxPerSec) + 4;
   if (it.kind === "shape") {
     return (
@@ -185,7 +191,7 @@ export const ItemContent = memo(function ItemContent({ it, g, selected, onFx }: 
   return (
     <>
       {it.kind === "video" && <Filmstrip it={it} g={g} height={filmH} />}
-      {it.kind === "image" && it.path && <div className="pointer-events-none absolute inset-0 opacity-60" style={{ backgroundImage: `url("${encodeURI(it.path.startsWith("data:") ? it.path : "")}")` }} />}
+      {it.kind === "image" && it.path && <div className="pointer-events-none absolute inset-0 opacity-60" style={{ backgroundImage: `url("${urlOf(it.path).replace(/"/g, "%22")}")` }} />}
       {sound && <Waveform it={it} g={g} height={waveH} vol={fx.muted ? 0.15 : fx.volume} />}
       {sound && g.w > 24 && <FadeAndVolume it={it} g={g} fx={fx} onFx={onFx} top={it.kind === "audio" ? 12 : filmH} height={waveH} />}
       <div
@@ -193,15 +199,24 @@ export const ItemContent = memo(function ItemContent({ it, g, selected, onFx }: 
         style={{ left: nameLeft - 4 }}
       >
         {it.missing && <span className="text-danger">Missing ·</span>}
+        {!it.missing && it.path && it.kind === "video" && media.noThumbsFor(it.path) && <span className="opacity-80">No preview ·</span>}
+        {!it.missing && it.path && sound && media.noPeaks(it.path) && <span className="opacity-80">No waveform ·</span>}
         {it.kind === "audio" && <Ico d={I.music} className="h-3 w-3" />}
         {sound && fx.muted && <Ico d={I.mute} className="h-3 w-3" />}
         {it.disabled && <span>Off ·</span>}
+        {it.kind === "video" && rateOf(it) !== 1 && (
+          <span className="rounded bg-amber-400/90 px-1 font-mono text-[9.5px] text-black" title={rateOf(it) === 0 ? "A held frame (freeze)" : editorTip("Clip speed", "Change the speed")}>
+            {rateOf(it) === 0 ? "Freeze" : `${+rateOf(it).toFixed(2)}x`}
+          </span>
+        )}
         <span className="truncate">{label}</span>
         {selected && sound && !fx.muted && fx.volume !== 1 && <span className="font-mono opacity-80">{Math.round(fx.volume * 100)}%</span>}
       </div>
       {(it.srcMarkers ?? []).map((m, k) => {
-        const x = (it.start + (m - it.srcIn) - g.t0) * g.pxPerSec;
-        if (x < 0 || x > g.w || m < it.srcIn || m > it.srcIn + it.duration) return null;
+        const r = rateOf(it);
+        if (r === 0 || m < it.srcIn || m > it.srcIn + it.duration * r) return null;
+        const x = (it.start + (m - it.srcIn) / r - g.t0) * g.pxPerSec;
+        if (x < 0 || x > g.w) return null;
         return <span key={k} className="pointer-events-none absolute bottom-0 top-0 w-px bg-sky-300/80" style={{ left: x }} title="Marked while recording" />;
       })}
     </>
@@ -224,10 +239,13 @@ export function TrackHeader({
   track,
   onPatch,
   onMenu,
+  onRename,
   canHide,
   sound,
 }: {
   track: Track;
+  /** Double-click the name. */
+  onRename?: () => void;
   onPatch: (p: Partial<Track>, label: string) => void;
   onMenu: (e: React.MouseEvent) => void;
   canHide: boolean;
@@ -237,6 +255,8 @@ export function TrackHeader({
     <button
       type="button"
       title={title}
+      aria-label={title}
+      aria-pressed={on}
       onClick={run}
       className={cn("grid h-5 min-w-5 place-items-center rounded px-0.5 text-[10px] font-bold", on ? "bg-accent/25 text-accent-fg" : "text-ink-4 hover:bg-surface-4 hover:text-ink")}
     >
@@ -246,14 +266,14 @@ export function TrackHeader({
   return (
     <div className="flex h-full flex-col justify-center gap-0.5 px-2" onContextMenu={onMenu}>
       <div className="flex items-center gap-1">
-        <span className={cn("min-w-0 flex-1 truncate text-[11px] font-semibold", track.kind === "video" ? "text-sky-300" : track.kind === "audio" ? "text-emerald-300" : track.kind === "spare" ? "text-violet-300" : "text-amber-300")} title={track.name}>
+        <span className={cn("min-w-0 flex-1 truncate text-[11px] font-semibold", track.kind === "video" ? "text-sky-300" : track.kind === "audio" ? "text-emerald-300" : track.kind === "spare" ? "text-violet-300" : "text-amber-300")} title={onRename ? `${track.name} (double-click to rename)` : track.name} onDoubleClick={onRename}>
           {track.name}
         </span>
         {canHide && btn(!!track.hidden, track.hidden ? "Show this track" : "Hide this track", track.hidden ? I.eyeOff : I.eye, () => onPatch({ hidden: !track.hidden }, track.hidden ? "Show track" : "Hide track"))}
         {sound && btn(!!track.muted, track.muted ? "Unmute" : "Mute", I.mute, () => onPatch({ muted: !track.muted }, "Mute track"), "M")}
         {sound && btn(!!track.solo, track.solo ? "Unsolo" : "Solo (hear only this)", I.speaker, () => onPatch({ solo: !track.solo }, "Solo track"), "S")}
         {btn(!!track.locked, track.locked ? "Unlock" : "Lock (no edits)", track.locked ? I.lock : I.unlock, () => onPatch({ locked: !track.locked }, track.locked ? "Unlock track" : "Lock track"))}
-        <button type="button" title="Track menu" onClick={onMenu} className="grid h-5 w-4 place-items-center rounded text-ink-4 hover:bg-surface-4 hover:text-ink">
+        <button type="button" title="Track menu" aria-label="Track menu" onClick={onMenu} className="grid h-5 w-5 place-items-center rounded text-ink-4 hover:bg-surface-4 hover:text-ink">
           <Ico d={I.more} className="h-3.5 w-3.5" />
         </button>
       </div>

@@ -4,22 +4,34 @@
 //! Tauri v2 application setup: tray icon, global shortcuts, the stats
 //! heartbeat and the IPC surface.
 
+pub mod actions;
 pub mod appname;
+mod area_frame;
+mod countdown_overlay;
 mod browser_keys;
 pub mod audio_guard;
+pub mod background;
+pub mod bg_work;
+pub mod busy;
 pub mod audio_routing;
 // Lastshot Pro: virtual audio cables (the `pro-cables` feature).
 #[cfg(feature = "pro-cables")]
 pub mod cables;
+pub mod cli;
 pub mod clipmeta;
 pub mod files;
+pub mod fresh;
+pub mod fs_thumb;
 pub mod commands;
 pub mod editor;
 pub mod editor_media;
+pub mod errors;
 pub mod explorer_fs;
+pub mod focus;
 pub mod foreground;
 pub mod frames;
 mod frame_quiet;
+pub mod hub_input;
 pub mod hotkey_guard;
 #[cfg(feature = "pro-board")]
 pub mod pro_board;
@@ -27,28 +39,44 @@ pub mod pro_board;
 // `init`, `handles`, `invoke_handler` and `shutdown`. Not in the free build.
 #[cfg(feature = "pro")]
 mod pro;
+pub mod guard;
 pub mod hotkeys;
+pub mod keytable;
+pub mod library_feed;
+pub mod live_view;
 pub mod library_ops;
+pub mod logs;
+pub mod perf;
 pub mod media;
 pub mod paths;
 pub mod power;
 pub mod recording;
-pub mod scenes;
 pub mod settings;
 pub mod shell;
 pub mod share;
+mod save_as;
 pub mod snip;
 mod ocr;
+mod screen_probe;
+mod snip_scroll;
 pub mod snip_geo;
 pub mod present;
+pub mod projects;
 pub mod startup;
+pub mod viewer_io;
+mod media_facts;
+mod file_id;
 pub mod studio;
+pub mod tray_recent;
+pub mod tray_sound;
+pub mod toast;
+mod webmem;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
@@ -60,13 +88,14 @@ pub fn run() {
     if startup::run_watchdog_if_asked() {
         return;
     }
+    // Start fresh / restore (`--reset`, `--restore`): before anything opens
+    // Lastshot's folders. The start then goes on as usual.
+    fresh::run_if_asked();
     // Portable mode keeps the window's browser data next to the exe too.
     paths::apply_portable_env();
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,lastshot=debug"),
-    )
-    .format_timestamp_millis()
-    .init();
+    // One log file per start, the newest 10 kept (Settings › App › Log).
+    logs::init();
+    fresh::log_result();
 
     let mut builder = tauri::Builder::default();
     // Automated tests set LASTSHOT_TEST_INSTANCE so a test copy runs on its
@@ -83,10 +112,27 @@ pub fn run() {
             if argv.iter().any(|a| a == startup::ARG_AUTOSTART) {
                 return;
             }
-            if let Some(path) = files::video_arg(&argv) {
-                files::request_open(app, path);
+            // `Lastshot.exe --reset` while Lastshot runs: it starts itself
+            // again to do it (its folders are in use until it quits).
+            if fresh::asked(&argv) {
+                if let Err(e) = fresh::hand_over(app, &argv) {
+                    log::warn!("[lastshot] {e}");
+                }
+                return;
             }
-            startup::show_main(app);
+            if let Some(address) = files::address_arg(&argv) {
+                files::request_open(app, address);
+                return;
+            }
+            // `Lastshot.exe --save-replay` (Stream Deck, scripts): act, and
+            // don't pop the window up unless asked to.
+            let flags = cli::parse(&argv);
+            for a in &flags.actions {
+                cli::run(app, *a);
+            }
+            if !flags.quiet_start() {
+                startup::show_main(app);
+            }
         }));
     }
     builder
@@ -102,8 +148,9 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
+                // Never inline: the plugin holds its lock while this runs.
                 .with_handler(|app, shortcut, event| {
-                    hotkeys::on_shortcut(app, shortcut, event.state());
+                    hotkeys::dispatch(app, shortcut, event.state());
                 })
                 .build(),
         )
@@ -119,21 +166,43 @@ pub fn run() {
         })
         .setup(|app| {
             let handle = app.handle().clone();
-            // Started by Windows: stay in the tray. The window (WebView) is
-            // made when opened, or hidden now when a feature needs it.
-            {
-                let need_bg = startup::window_needed_in_background(&handle.state::<AppState>().settings.read());
-                if !startup::is_autostart() {
-                    startup::ensure_main(&handle, true);
-                } else if need_bg {
-                    startup::ensure_main(&handle, false);
-                }
+            // Started by Windows (or quietly by a flag): only the tray. The
+            // window (WebView) is made when it is opened.
+            if !startup::is_autostart() && !cli::own().quiet_start() {
+                startup::ensure_main(&handle, true);
             }
+            // Game-aware work that needs no window (auto profiles, auto-save
+            // on exit, privacy pause, ECO), and the jobs a closing window
+            // must wait for.
+            background::sync(&handle);
+            startup::watch_jobs(&handle);
             startup::register_restart();
+            startup::record_start();
+            clipmeta::announce(&handle);
+            guard::start(&handle);
             startup::spawn_watchdog();
 
             // Old "Shrink & copy" files from previous sessions.
             std::thread::spawn(paths::cleanup_share_temp);
+            // Empty outputs a crash left (own name pattern only): to the Recycle Bin.
+            {
+                let dirs = vec![handle.state::<commands::AppState>().output_dir(), paths::share_temp_dir()];
+                let own = vec![handle.state::<commands::AppState>().output_dir(), handle.state::<commands::AppState>().settings.read().screenshots_dir()];
+                // Its own thread, with a time cap: an offline share in one of the
+                // folders must not hold up the sweeps below.
+                std::thread::spawn(move || {
+                    paths::sweep_own_temporaries(&own, std::time::Duration::from_secs(20));
+                });
+                std::thread::spawn(move || {
+                    media::shrink::clean_stale_reservations(&dirs);
+                    // Editor exports to a chosen file a crash cut short (listed part files only).
+                    editor::sweep_parts(&editor::parts_list(), &|p| {
+                        library_ops::recycle_each(p);
+                    });
+                });
+            }
+            // Scrolling screenshot rows left in %TEMP% by a crash.
+            std::thread::spawn(snip_scroll::sweep_temp);
 
             if std::env::var("LASTSHOT_TEST_INSTANCE").as_deref() == Ok("1") {
                 /* no tray in test instances */
@@ -155,8 +224,19 @@ pub fn run() {
             #[cfg(feature = "pro")]
             pro::init(&handle);
 
-            if let Some(path) = files::video_arg(&std::env::args().collect::<Vec<_>>()) {
-                files::request_open(&handle, path);
+            if let Some(address) = files::address_arg(&std::env::args().collect::<Vec<_>>()) {
+                files::request_open(&handle, address);
+            }
+            // Started with flags (`--screenshot`): act once the app is up.
+            let flags = cli::own();
+            if !flags.actions.is_empty() {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    for a in flags.actions {
+                        cli::run(&h, a);
+                    }
+                });
             }
 
             let (save_key, toggle_key, snip_key, record_key, autostart, cfg) = {
@@ -194,6 +274,10 @@ pub fn run() {
                 } else if !want && is_on {
                     let _ = autostart.disable();
                 }
+                // The Task Scheduler backup (at sign-in and on unlock).
+                std::thread::spawn(move || {
+                    startup::sync_task(want);
+                });
             }
 
             recording::sync_bar(&handle);
@@ -201,12 +285,34 @@ pub fn run() {
             recording::recover_unfinished(&handle);
             studio::init(&handle);
             appname::start_tracker();
-            library_ops::start_watch(&handle);
+            // The live library: our saves and file actions, plus a folder
+            // watch, sent to every window as deltas.
+            library_feed::start(&handle);
 
-            // Pop-out frames: reopen the ones that were open, own shortcut.
+            // Pinned pictures: reopen the ones that were open, own shortcut.
             frames::init(&handle);
+            // A portable copy on a read-only folder keeps its data in %APPDATA%: say so once.
+            if let Some(note) = paths::portable_notice() {
+                log::warn!("[lastshot] {note}");
+                toast::show(&handle, "Portable folder is read-only", &note);
+                // Also inside the app (a Windows toast can be hidden by Focus Assist);
+                // after the window has had time to load.
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                    recording::notice(&h, note, "warning");
+                });
+            }
             // The extra screenshot hotkeys (none unless the user set them).
             snip::init_hotkeys(&handle);
+            hotkeys::init_save_keys(&handle);
+            for note in settings::Settings::take_load_notes() {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                    recording::notice(&h, note, "warning");
+                });
+            }
 
             if std::env::var("LASTSHOT_TEST_INSTANCE").as_deref() == Ok("1") {
                 /* no global shortcuts in test instances */
@@ -229,6 +335,10 @@ pub fn run() {
                 }
             }
             startup::mark("hotkeys");
+            // The capture layer, hidden and loaded, so its shortcut only shows it.
+            snip::prewarm(&handle);
+            // Never leave the foreground on a window nobody can see (focus.rs).
+            focus::watch(&handle);
 
             // Pinned window: honour the saved always-on-top preference.
             if let Some(w) = handle.get_webview_window("main") {
@@ -274,6 +384,7 @@ pub fn run() {
             // Arm the buffer immediately so the very first Alt+C already has
             // history behind it.
             if autostart {
+                guard::want_replay(true);
                 let h = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = h.state::<AppState>();
@@ -297,6 +408,9 @@ pub fn run() {
                     }
                 });
             }
+
+            // Opt-in numbers (LASTSHOT_PERF_LOG=1): returns at once when off.
+            perf::start(&handle);
 
             // Stats heartbeat: 1 Hz is enough for the deck's gauges and halves
             // the IPC / JSON / React work. While the deck is hidden (the normal
@@ -332,31 +446,60 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                // A window made again under this name needs the drop bridge again.
+                explorer_fs::forget_drop_label(window.label());
+                busy::forget_window(window.label());
+                save_as::forget_window(window.label());
+            }
             shell::on_event(window, event);
             frames::on_event(window, event);
+            // Minimized windows keep less memory (webmem.rs).
+            webmem::on_event(window, event);
+            // The quick bar closes when the focus goes elsewhere (snip.rs).
+            if window.label() == snip::SNIP_LABEL && matches!(event, tauri::WindowEvent::Focused(false)) {
+                snip::on_focus_lost(window.app_handle());
+            }
+            // No window may sit in the invisible system-menu mode after an
+            // Alt press (Alt+Tab would need two presses): see focus.rs. Every
+            // window sends events from its start (size, focus); setting the
+            // guard again is free.
+            focus::guard_alt(window);
+            if let WindowEvent::Moved(pos) = event {
+                if window.label() == recording::BAR_LABEL {
+                    recording::on_bar_moved(window.app_handle(), pos.x, pos.y);
+                }
+                if window.label() == snip::SNIP_LABEL {
+                    snip::on_moved(window.app_handle(), pos.x, pos.y);
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == snip::SNIP_LABEL
-                    || window.label() == present::PRESENT_LABEL
+                // The capture layer stays for the next open: a close (Alt+F4)
+                // is a cancel.
+                if window.label() == snip::SNIP_LABEL {
+                    api.prevent_close();
+                    snip::on_close_requested(window.app_handle());
+                    return;
+                }
+                if window.label() == present::PRESENT_LABEL
+                    || window.label() == present::DRAW_BAR_LABEL
                     || window.label() == recording::BAR_LABEL
                     || window.label() == studio::SCENE_LABEL {
                     return;
                 }
-                let minimize = window
-                    .app_handle()
-                    .try_state::<AppState>()
-                    .map(|s| s.settings.read().minimize_to_tray)
-                    .unwrap_or(true);
-                if minimize && window.label() == "main" {
-                    // Closing the window must never kill the buffer.
+                // Closing the main window never stops the engine: it goes to
+                // the tray (closed for real, or hidden; startup.rs).
+                if window.label() == shell::MAIN && startup::on_main_close(window) {
                     api.prevent_close();
-                    let _ = window.hide();
                 }
             }
         })
         .invoke_handler(invoke_handler(tauri::generate_handler![
             commands::start_replay_buffer,
+            commands::restart_replay_buffer,
             commands::stop_replay_buffer,
             commands::get_engine_stats,
+            commands::recorder_counters,
             commands::set_buffer_seconds,
             commands::save_instant_replay,
             commands::get_recorded_clips,
@@ -375,10 +518,12 @@ pub fn run() {
             commands::save_png_snapshot,
             commands::copy_clip_to_clipboard,
             commands::reveal_clip_in_folder,
+            commands::export_file_to,
             commands::open_output_folder,
             commands::open_clip_external,
             commands::get_settings,
             commands::update_settings,
+            commands::preview_audio_volumes,
             commands::get_monitors,
             commands::get_audio_input_devices,
             commands::get_foreground_game,
@@ -388,16 +533,23 @@ pub fn run() {
             commands::set_profile_map,
             commands::apply_profile,
             commands::cleanup_old_clips,
+            commands::take_quit_ask,
+            busy::quit_reasons,
+            busy::set_window_work,
+            commands::preview_old_clips,
+            commands::open_recycle_bin,
             commands::set_clip_favorite,
             commands::set_clip_tags,
             commands::set_privacy_gate,
             commands::get_power_state,
             commands::open_releases_page,
             commands::hide_main_window,
+            background::background_status,
             commands::quit_app,
             commands::simulate_device_loss,
             share::shrink_clip,
             share::export_clip,
+            share::cancel_shrink,
             recording::start_recording,
             recording::toggle_pause_recording,
             recording::cancel_record_countdown,
@@ -411,11 +563,15 @@ pub fn run() {
             recording::set_mic_muted,
             recording::show_main_window,
             recording::discard_recording,
+            recording::cancel_area_crop,
             recording::add_marker,
             recording::hide_bar,
             recording::show_bar,
             recording::set_bar_compact,
             recording::set_drawing,
+            recording::snap_recording,
+            recording::keep_saved_card,
+            recording::dismiss_saved_card,
             files::get_disk_info,
             files::move_clip_to_library,
             files::open_video_file,
@@ -423,12 +579,41 @@ pub fn run() {
             share::start_clip_drag,
             snip::start_snip,
             snip::snip_get_capture,
+            snip::snip_picture,
+            snip::snip_ready,
+            snip::snip_shown,
+            snip::snip_cleared,
+            snip::snip_expand,
+            snip::snip_live,
+            snip::snip_live_cursor,
+            snip::snip_live_areas,
+            snip::snip_clip,
+            hotkeys::hub_key_note,
+            snip::snip_timings,
             snip::snip_finish,
+            save_as::save_image_as,
+            save_as::save_dialog_open,
+            save_as::save_as_default,
             snip::snip_record,
             editor::media_info,
             editor::allow_media,
+            viewer_io::viewer_read_text,
+            viewer_io::viewer_write_text,
+            viewer_io::viewer_real_ts,
+            viewer_io::viewer_video_index,
+            viewer_io::viewer_read_span,
+            viewer_io::viewer_free_memory,
+            media_facts::media_facts,
+            file_id::file_ids,
             editor::render_project,
+            editor::editor_export,
+            projects::project_dir,
+            projects::project_list,
+            projects::project_write,
+            projects::project_read,
+            projects::project_recycle,
             editor_media::audio_peaks,
+            editor_media::audio_peaks_cancel,
             editor_media::video_thumbs,
             editor_media::export_audio,
             editor_media::audio_formats,
@@ -441,13 +626,18 @@ pub fn run() {
             studio::get_studio_layers,
             studio::list_cameras,
             studio::get_preview_frame,
+            library_feed::get_library,
+            library_feed::library_watch_dirs,
             library_ops::library_dirs,
             library_ops::create_clip_folder,
             library_ops::move_clips,
             library_ops::copy_clips_to,
             library_ops::rename_library_item,
             library_ops::recycle_items,
+            library_ops::fs_without_recycle_bin,
+            library_ops::delete_items_permanently,
             explorer_fs::fs_list_dir,
+            explorer_fs::fs_drives,
             explorer_fs::fs_search,
             explorer_fs::fs_transfer,
             explorer_fs::fs_restore,
@@ -461,11 +651,17 @@ pub fn run() {
             hotkey_guard::get_hotkey_status,
             hotkey_guard::retry_hotkeys,
             startup::crash_for_test,
-            scenes::get_scenes,
-            scenes::save_scenes,
-            scenes::switch_scene,
+            startup::startup_status,
+            guard::resource_guard_status,
+            guard::recorder_health,
+            // Studio scenes are Lastshot Pro (the `pro` module's commands).
             snip::snip_cancel,
             snip::open_screenshots_folder,
+            snip::recent_shots,
+            recording::reset_bar_position,
+            recording::set_area_locked,
+            recording::resnip_recording,
+            snip::copy_picture_file,
             audio_routing::vm_status,
             audio_routing::vm_levels,
             audio_routing::vm_set,
@@ -474,7 +670,14 @@ pub fn run() {
             audio_routing::list_audio_apps,
             audio_routing::get_app_output,
             audio_routing::set_app_output,
+            audio_routing::app_output_status,
             shell::shell_restore,
+            fresh::fresh_backups,
+            fresh::fresh_start,
+            fresh::fresh_restore,
+            fresh::fresh_result,
+            fs_thumb::fs_thumbnail,
+            fs_thumb::fs_allow_preview,
             shell::shell_layout,
             shell::shell_set_active,
             shell::shell_reorder,
@@ -483,18 +686,43 @@ pub fn run() {
             shell::shell_tear_out,
             shell::shell_drag_to,
             shell::shell_drop,
+            shell::shell_gather,
             shell::shell_move_tab,
-            shell::shell_open_tab,
+            shell::shell_open,
+            shell::module_asks,
+            shell::module_need,
+            shell::module_turn_on,
+            shell::shell_navigate,
+            shell::shell_go,
+            shell::shell_duplicate,
+            shell::shell_show_tab,
+            shell::shell_close_tab,
+            shell::shell_reopen_closed,
+            shell::shell_pin_tab,
+            shell::shell_window_fullscreen,
+            shell::shell_window_on_top,
             shell::shell_focus_self,
             shell::shell_apply_scale,
             frames::viewer_copy_png,
             frames::viewer_save_png,
             frames::frame_open,
+            live_view::live_start,
+            live_view::live_stop,
+            live_view::live_pause,
+            live_view::live_fps,
+            live_view::live_ack,
+            live_view::live_display,
+            live_view::live_set_region,
+            live_view::live_show_in_recordings,
+            live_view::live_clip_region,
+            live_view::live_repick,
+            live_view::live_take_repick,
             frames::frame_list,
             frames::frame_update,
             frames::frame_set_rect,
             frames::frame_keys,
             frames::frame_chrome,
+            frames::frame_bar,
             frames::frame_fullscreen,
             frames::frame_raise,
             frames::frame_close,
@@ -511,11 +739,32 @@ pub fn run() {
             snip::snip_draw,
             snip::snip_ocr,
             snip::snip_qr,
+            snip::snip_scroll,
+            snip::snip_scroll_stop,
+            snip::snip_scroll_manual,
             snip::ocr_languages,
+            snip::ocr_install_language,
+            cli::cli_info,
+            commands::cleanup_over_quota,
+            logs::log_view,
+            logs::open_log_folder,
+            settings::settings_export,
+            settings::settings_read_file,
+            settings::settings_defaults,
             snip::snip_copy_text,
             snip::snip_delay,
             snip::set_snip_hotkey,
+            hotkeys::set_save_key,
+            hotkeys::print_screen_state,
+            hotkeys::open_windows_print_screen_settings,
+            errors::open_windows_page,
             present::present_info,
+            present::draw_bar_info,
+            present::draw_bar_state,
+            present::draw_bar_get_state,
+            present::draw_bar_cmd,
+            present::draw_bar_place,
+            present::draw_bar_fit,
             present::present_through,
             present::present_close,
             present::present_snip,
@@ -528,6 +777,9 @@ pub fn run() {
             pro_board::board_allow,
             audio_guard::guard_status,
             audio_guard::guard_set_settings,
+            audio_guard::guard_patch_settings,
+            audio_guard::guard_master,
+            keytable::key_table,
             audio_guard::guard_set_default,
             audio_guard::guard_apps,
             audio_guard::guard_set_app_input,
@@ -544,6 +796,9 @@ pub fn run() {
             audio_guard::guard_snapshot_preview,
             audio_guard::guard_snapshot_restore,
             audio_guard::guard_snapshot_delete,
+            audio_guard::guard_snapshot_undelete,
+            audio_guard::guard_undo,
+            audio_guard::guard_questions,
             audio_guard::guard_snapshot_rename,
             audio_guard::guard_snapshot_export,
             audio_guard::guard_snapshot_import,
@@ -551,8 +806,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Lastshot")
         .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = &event {
+                // The last window closed: Lastshot lives on in the tray with
+                // no window at all (a test copy has no tray and ends).
+                if code.is_none() && app.tray_by_id(TRAY_ID).is_some() {
+                    api.prevent_exit();
+                    return;
+                }
                 if let Some(state) = app.try_state::<AppState>() {
+                    hotkeys::save_pending_now(app);
                     state.engine.stop();
                 }
             }
@@ -584,10 +846,85 @@ fn invoke_handler(
     }
 }
 
-/// Before Lastshot quits: save the pop-out frames now, detach the cables
+pub(crate) const TRAY_ID: &str = "lastshot-tray";
+
+/// Quits Lastshot now: the engine stops, everything is saved, the tray icon goes.
+/// Tells every page to write what it holds (the Editor's project) before the app or a window goes.
+pub(crate) const EVT_FLUSH_NOW: &str = "lastshot://flush-now";
+/// How long the pages get to write after `EVT_FLUSH_NOW`.
+pub(crate) const FLUSH_WAIT_MS: u64 = 350;
+
+pub(crate) fn quit_now(app: &tauri::AppHandle) {
+    let _ = app.emit(EVT_FLUSH_NOW, ());
+    std::thread::sleep(std::time::Duration::from_millis(FLUSH_WAIT_MS));
+    if let Some(state) = app.try_state::<AppState>() {
+        hotkeys::save_pending_now(app);
+        state.engine.stop();
+    }
+    quit_cleanup(app);
+    // Removes the tray icon (a plain exit leaves a ghost icon).
+    app.cleanup_before_exit();
+    std::process::exit(0);
+}
+
+/// Tray Quit: when a recording runs or the replay in memory is over 10 s,
+/// the app window opens with the same question as Settings > Quit (the page
+/// listens for the event and quits when answered); otherwise it quits at once.
+pub(crate) const EVT_QUIT_ASK: &str = "lastshot://quit-ask";
+pub(crate) fn quit_or_ask(app: &tauri::AppHandle) {
+    // Something else a quit would end (a module's check, `busy`).
+    let others = busy::reasons();
+    let core_lost = app.try_state::<AppState>().is_some_and(|s| {
+        s.engine.recording_status().is_some() || {
+            let st = s.engine.stats();
+            st.state == media::recorder::EngineState::Buffering && st.buffered_seconds > 10.0
+        }
+    });
+    let worth_asking = core_lost || !others.is_empty();
+    if !worth_asking {
+        quit_now(app);
+        return;
+    }
+    // Over a full-screen game no window may open (the game would minimise),
+    // so the question cannot be asked there; it must never wait for the next
+    // time a window opens either. Asked without a window instead: Quit again
+    // within 10 s quits.
+    if let Some(k) = startup::main_blocked() {
+        let mut armed = QUIT_ARMED.lock();
+        if armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10)) {
+            log::info!("[tray] Quit again over a full-screen app ({}): quitting", k.name());
+            drop(armed);
+            quit_now(app);
+            return;
+        }
+        *armed = Some(std::time::Instant::now());
+        log::info!("[tray] Quit over a full-screen app ({}): asked in a notification", k.name());
+        // Every reason, the core's own included (a stream never hides that
+        // a recording or the replay would be lost too).
+        let mut what = others.clone();
+        if core_lost {
+            what.push("A recording or the replay would be lost.".to_string());
+        }
+        let what = what.join(" ");
+        toast::show(app, "Quit Lastshot?", &format!("{what} Choose Quit again within 10 s to quit."));
+        return;
+    }
+    // A window that does not exist yet is made now and asks when its page
+    // starts (`take_quit_ask`); one that is open hears the event.
+    commands::QUIT_ASK.store(true, std::sync::atomic::Ordering::Release);
+    startup::show_main(app);
+    let _ = app.emit(EVT_QUIT_ASK, ());
+}
+
+/// A tray Quit over a full-screen game asked in a notification: when.
+static QUIT_ARMED: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+
+/// Before Lastshot quits: save the pinned pictures now, detach the cables
 /// (Pro), stop the extension module, undo the Audio guard's temporary mutes,
 /// release Voicemeeter.
 pub(crate) fn quit_cleanup(app: &tauri::AppHandle) {
+    guard::want_replay(false);
+    startup::mark_clean_exit();
     frames::flush();
     // Window places and tabs, as they are now (a quit never docks tabs).
     shell::save_now(app);
@@ -615,15 +952,96 @@ fn allow_asset_dir(app: &tauri::AppHandle, dir: &str) {
     }
 }
 
+/// The tray items whose text follows the shortcuts and the state.
+struct TrayItems {
+    capture: Submenu<tauri::Wry>,
+    extra: [MenuItem<tauri::Wry>; 2],
+    extra_shown: std::sync::Mutex<[bool; 2]>,
+    save: MenuItem<tauri::Wry>,
+    record: MenuItem<tauri::Wry>,
+    pause: MenuItem<tauri::Wry>,
+    hub: MenuItem<tauri::Wry>,
+    area: MenuItem<tauri::Wry>,
+    toggle: MenuItem<tauri::Wry>,
+}
+
+fn with_key(label: &str, key: &str) -> String {
+    if key.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}\t{key}")
+    }
+}
+
+/// Sets the tray texts from the settings and the state: the shortcuts as they are now, "Turn on / off
+/// instant replay", "Pause / Resume recording" (only while recording) and the tooltip.
+fn refresh_tray_labels(app: &tauri::AppHandle) {
+    let (Some(items), Some(state)) = (app.try_state::<TrayItems>(), app.try_state::<AppState>()) else {
+        return;
+    };
+    let (save, record, pause, hub, area) = {
+        let s = state.settings.read();
+        (s.hotkey_save.clone(), s.hotkey_record.clone(), s.hotkey_pause.clone(), s.hotkey_snip.clone(), s.snip_keys.area.clone())
+    };
+    let rec = state.engine.recording_status();
+    let paused = rec.as_ref().is_some_and(|r| r.paused);
+    let on = state.engine.is_running();
+    let _ = items.save.set_text(with_key("Save replay", &save));
+    // "Save replay" saves the whole replay; each extra length the user set shows as its own item after it.
+    {
+        let keys = state.settings.read().save_keys.clone();
+        let mut shown = items.extra_shown.lock().unwrap_or_else(|e| e.into_inner());
+        for i in 0..2 {
+            let k = keys.get(i).filter(|k| !k.key.is_empty());
+            if let Some(k) = k {
+                let _ = items.extra[i].set_text(with_key(&format!("Save {}", k.words()), &k.key));
+            }
+            if k.is_some() && !shown[i] {
+                // After "Save replay" and any extra item already in front of this one.
+                let pos = 1 + (0..i).filter(|j| shown[*j]).count();
+                if items.capture.insert(&items.extra[i], pos).is_ok() {
+                    shown[i] = true;
+                }
+            } else if k.is_none() && shown[i] && items.capture.remove(&items.extra[i]).is_ok() {
+                shown[i] = false;
+            }
+        }
+    }
+    let _ = items.record.set_text(with_key(if rec.is_some() { "Stop recording" } else { "Start recording" }, &record));
+    let _ = items.pause.set_enabled(rec.is_some());
+    let _ = items.pause.set_text(with_key(if paused { "Resume recording" } else { "Pause recording" }, &pause));
+    let _ = items.hub.set_text(with_key(actions::label("hub"), &hub));
+    let _ = items.area.set_text(with_key(actions::label("area"), &area));
+    let _ = items.toggle.set_text(if on { "Turn off instant replay" } else { "Turn on instant replay" });
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let tip = if paused {
+            "Lastshot - recording paused"
+        } else if rec.is_some() {
+            "Lastshot - recording"
+        } else if on {
+            "Lastshot - instant replay on"
+        } else {
+            "Lastshot - instant replay off"
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
 /// Tray menu: everything you need mid-game without alt-tabbing.
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let save_key = app
         .try_state::<AppState>()
         .map(|s| s.settings.read().hotkey_save.clone())
         .unwrap_or_else(|| "Alt+C".into());
-    let save = MenuItem::with_id(app, "save", format!("Save replay\t{save_key}"), true, None::<&str>)?;
-    let last30 = MenuItem::with_id(app, "save30", "Save last 30 s", true, None::<&str>)?;
-    let toggle = MenuItem::with_id(app, "toggle", "Instant replay on / off", true, None::<&str>)?;
+    let save = MenuItem::with_id(app, "save", with_key("Save replay", &save_key), true, None::<&str>)?;
+    // The user's extra save lengths (Settings > Shortcuts): an item each while its key is set.
+    let extra = [
+        MenuItem::with_id(app, "save_k0", "Save the last 30 s", true, None::<&str>)?,
+        MenuItem::with_id(app, "save_k1", "Save the last 2 min", true, None::<&str>)?,
+    ];
+    let toggle = MenuItem::with_id(app, "toggle", "Turn off instant replay", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+    let pause_item = MenuItem::with_id(app, "pause", "Pause recording", false, None::<&str>)?;
     let record_key = app
         .try_state::<AppState>()
         .map(|s| s.settings.read().hotkey_record.clone())
@@ -631,27 +1049,30 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let record_item = MenuItem::with_id(
         app,
         "record",
-        format!("Start / stop screen recording\t{record_key}"),
+        format!("Start recording\t{record_key}"),
         true,
         None::<&str>,
     )?;
     let snip_key = app
         .try_state::<AppState>()
         .map(|s| s.settings.read().hotkey_snip.clone())
-        .unwrap_or_else(|| "Alt+S".into());
+        .unwrap_or_else(|| hotkeys::default_hub_key().into());
     let snip_item = MenuItem::with_id(
         app,
         "snip",
-        format!("Snip: screenshot\t{snip_key}"),
+        format!("{}\t{snip_key}", actions::label("hub")),
         true,
         None::<&str>,
     )?;
+    let area_key = app.try_state::<AppState>().map(|s| s.settings.read().snip_keys.area.clone()).unwrap_or_default();
+    let area_item = MenuItem::with_id(app, "snip_area", format!("{}\t{area_key}", actions::label("area")), true, None::<&str>)?;
     let snip_rec_item =
-        MenuItem::with_id(app, "snip_rec", "Snip: record an area", true, None::<&str>)?;
+        MenuItem::with_id(app, "snip_rec", actions::label("rec"), true, None::<&str>)?;
     let bar_item =
         MenuItem::with_id(app, "bar", "Show the control bar", true, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "Open Lastshot", true, None::<&str>)?;
-    let folder = MenuItem::with_id(app, "folder", "Open clips folder", true, None::<&str>)?;
+    let gather = MenuItem::with_id(app, "gather", "Bring all windows here", true, None::<&str>)?;
+    let folder = MenuItem::with_id(app, "folder", "Open save folder", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Lastshot", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
 
@@ -660,65 +1081,36 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         "capture",
         "Capture",
         true,
-        &[&save, &last30, &record_item, &snip_item, &snip_rec_item, &bar_item, &toggle],
+        &[&save, &record_item, &pause_item, &snip_item, &area_item, &snip_rec_item, &bar_item, &toggle],
     )?;
     let frames_menu = frames::tray_menu(app)?;
-    let menu = Menu::with_items(app, &[&capture, &frames_menu, &sep, &show, &folder, &sep, &quit])?;
+    // The newest clips and screenshots, one click to open.
+    let recent = tray_recent::menu(app)?;
+    let [sound_out, sound_in] = tray_sound::menus(app)?;
+    let menu = Menu::with_items(app, &[&capture, &recent, &sound_out, &sound_in, &frames_menu, &sep, &show, &settings_item, &gather, &folder, &sep, &quit])?;
+    // These items follow the settings and the state: their text is set again when the pointer enters the icon.
+    app.manage(TrayItems { capture: capture.clone(), extra: extra.clone(), extra_shown: std::sync::Mutex::new([false; 2]), save: save.clone(), record: record_item.clone(), pause: pause_item.clone(), hub: snip_item.clone(), area: area_item.clone(), toggle: toggle.clone() });
     // "Frames: turn off click-through" on top while any frame ignores the mouse.
     frames::tray_attach(app, &menu)?;
 
-    let mut builder = TrayIconBuilder::with_id("lastshot-tray")
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("Lastshot — instant replay")
+        .tooltip("Lastshot · Instant replay")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "save" => hotkeys::trigger_save(app.clone()),
-            "save30" => {
-                let h = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let Some(state) = h.try_state::<AppState>() else {
-                        return;
-                    };
-                    // Privacy mode: the ring is empty while no game is focused.
-                    if let Some(msg) = commands::privacy_blocked_message(&state, None) {
-                        let _ = h.emit(commands::EVT_ERROR, msg);
-                        return;
-                    }
-                    // Same routing + metadata + event as the hotkey and the
-                    // deck, so a tray save shows up in the gallery immediately
-                    // instead of requiring a manual Rescan.
-                    let game_folder = commands::prepare_save(&state, None);
-                    let engine = Arc::clone(&state.engine);
-                    let written = tauri::async_runtime::spawn_blocking(move || {
-                        engine.flush_to_disk(Some(30.0))
-                    })
-                    .await;
-                    match written {
-                        Ok(Ok(write)) => {
-                            crate::hotkeys::publish_saved_clip(
-                                &h,
-                                &write,
-                                game_folder,
-                                "tray",
-                                false,
-                                false,
-                            );
-                        }
-                        Ok(Err(e)) => {
-                            let _ = h.emit(commands::EVT_ERROR, e.to_string());
-                        }
-                        Err(e) => {
-                            let _ = h.emit(commands::EVT_ERROR, format!("flush task failed: {e}"));
-                        }
-                    }
-                });
-            }
+            "save_k0" => hotkeys::trigger_save_key(app.clone(), 0),
+            "save_k1" => hotkeys::trigger_save_key(app.clone(), 1),
             "toggle" => hotkeys::trigger_toggle(app.clone()),
-            "snip" => snip::begin(app.clone()),
+            "snip" => snip::begin_with(app.clone(), false, "hub-full"),
+            "snip_area" => snip::begin(app.clone()),
             "snip_rec" => snip::begin_with(app.clone(), false, "rec"),
             "bar" => recording::show_bar(app.clone()),
             "record" => recording::toggle(app.clone()),
             "show" => startup::show_main(app),
+            "settings" => shell::open_soon(app, "lastshot://settings".to_string()),
+            "pause" => recording::toggle_pause(app),
+            "gather" => shell::shell_gather(app.clone()),
             "folder" => {
                 use tauri_plugin_opener::OpenerExt;
                 if let Some(state) = app.try_state::<AppState>() {
@@ -727,30 +1119,29 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     let _ = app.opener().open_path(dir, None::<&str>);
                 }
             }
-            "quit" => {
-                if let Some(state) = app.try_state::<AppState>() {
-                    state.engine.stop();
-                }
-                quit_cleanup(app);
-                // Removes the tray icon (a plain exit leaves a ghost icon).
-                app.cleanup_before_exit();
-                std::process::exit(0);
-            }
+            "quit" => quit_or_ask(app),
             other => {
-                frames::on_tray(app, other);
+                if !tray_recent::on_menu(app, other) && !tray_sound::on_menu(app, other) {
+                    frames::on_tray(app, other);
+                }
             }
         })
         .on_tray_icon_event(|tray, event| {
             match event {
+                // Once per click: Click fires on press and on release, and a
+                // double-click is two clicks (both opened a window before).
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
                     ..
                 } => {
                     startup::show_main(tray.app_handle());
+                }
+                // Before its menu can open: Recent is read again.
+                TrayIconEvent::Enter { .. } => {
+                    refresh_tray_labels(tray.app_handle());
+                    tray_recent::refresh(tray.app_handle());
+                    tray_sound::refresh(tray.app_handle());
                 }
                 _ => {}
             }
@@ -760,6 +1151,15 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         builder = builder.icon(icon);
     }
     builder.build(app)?;
+    // Right from the first build, and again whenever the replay or a recording starts, stops or pauses.
+    refresh_tray_labels(app);
+    {
+        use tauri::Listener;
+        for evt in [commands::EVT_BUFFER_STATE, recording::EVT_RECORDING, commands::EVT_SETTINGS] {
+            let h = app.clone();
+            app.listen(evt, move |_| refresh_tray_labels(&h));
+        }
+    }
     Ok(())
 }
 

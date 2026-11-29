@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ClipMetadata } from "./types";
 import {
   allClips,
-  breadcrumb,
+
   extraHits,
   filterKind,
   mergeListing,
@@ -20,7 +20,7 @@ import {
   searchClips,
   sortEntries,
   tilesInRect,
-  upOf,
+
   type Entry,
 } from "./explorer";
 
@@ -144,20 +144,6 @@ describe("names", () => {
 });
 
 describe("navigation", () => {
-  it("path bar and up", () => {
-    const loc = { kind: "folder" as const, path: `${ROOT}\\Roblox\\Best` };
-    expect(breadcrumb(loc, ROOT).map((c) => c.label)).toEqual(["Clips", "Roblox", "Best"]);
-    expect(breadcrumb({ kind: "folder", path: "D:\\More clips\\x" }, ROOT, ["D:\\More clips"]).map((c) => c.label)).toEqual([
-      "Clips",
-      "More clips",
-      "x",
-    ]);
-    expect(breadcrumb({ kind: "all" }, ROOT).map((c) => c.label)).toEqual(["Clips", "All clips"]);
-    expect(upOf(loc, ROOT)).toEqual({ kind: "folder", path: `${ROOT}\\Roblox` });
-    expect(upOf({ kind: "folder", path: ROOT }, ROOT)).toBeNull();
-    expect(upOf({ kind: "folder", path: "D:\\More clips" }, ROOT, ["D:\\More clips"])).toEqual({ kind: "folder", path: ROOT });
-  });
-
   it("back and forward like File Explorer", () => {
     const a = { kind: "folder" as const, path: ROOT };
     const b = { kind: "folder" as const, path: `${ROOT}\\Roblox` };
@@ -259,5 +245,25 @@ describe("keyboard", () => {
     expect(moveFocus("End", 0, 10, 4, 2)).toBe(9);
     expect(moveFocus("PageUp", 9, 10, 4, 2)).toBe(1);
     expect(moveFocus("Home", 5, 0, 4, 2)).toBe(-1);
+  });
+});
+
+describe("systemPath (any folder but Windows' own)", () => {
+  it("lets every ordinary folder be changed", async () => {
+    const { systemPath } = await import("./explorer");
+    expect(systemPath("C:\\Users\\me\\Pictures")).toBe(false);
+    expect(systemPath("D:\\")).toBe(false);
+    expect(systemPath("D:\\Games\\Windows stuff")).toBe(false);
+    expect(systemPath("C:\\Windowsfoo")).toBe(false);
+  });
+  it("keeps Windows, Program Files, ProgramData, and whole drives as items", async () => {
+    const { systemPath } = await import("./explorer");
+    expect(systemPath("C:\\Windows")).toBe(true);
+    expect(systemPath("c:/program files (x86)/App/x.exe")).toBe(true);
+    expect(systemPath("C:\\ProgramData\\x")).toBe(true);
+    expect(systemPath("D:\\", true)).toBe(true);
+    expect(systemPath("\\\\nas\\share", true)).toBe(true);
+    expect(systemPath("\\\\nas\\share\\clips", true)).toBe(false);
+    expect(systemPath("C:\\x\\..\\Windows")).toBe(true);
   });
 });

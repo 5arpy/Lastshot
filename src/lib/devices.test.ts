@@ -25,6 +25,14 @@ const settings = (over: Partial<GuardSettings> = {}): GuardSettings => ({
   deviceRules: [],
   duck: { enabled: false, thresholdDb: -40, amountDb: 12, releaseMs: 800 },
   micMuteHotkey: "",
+  volUpHotkey: "",
+  volDownHotkey: "",
+  volMuteHotkey: "",
+  outNextHotkey: "",
+  inNextHotkey: "",
+  volTarget: "",
+  volStep: 5,
+  switchComms: false,
   ...over,
 });
 

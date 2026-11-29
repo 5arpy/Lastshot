@@ -55,6 +55,8 @@ export interface EngineStats {
   audio_drift_ms: number;
   /** Why audio is missing (device in exclusive mode, AAC failure...), if any. */
   audio_error: string | null;
+  /** What each sound source gives the next clip, right now (absent in old engines). */
+  audio_sources?: AudioHealth;
   /** Privacy mode: no game is focused, so capture is paused (ring empty). */
   privacy_active: boolean;
   uptime_seconds: number;
@@ -68,6 +70,44 @@ export interface EngineStats {
   qpc_freq?: number;
   /** Engine time (100 ns) of the first frame of the last instant replay saved. */
   last_save_start_hns?: number;
+  /** The replay's memory cap right now (bytes): lower than the ceiling while the PC is short of memory. */
+  ring_cap_bytes?: number;
+  /** Most memory the replay may hold (a share of the RAM, or the typed limit). */
+  ring_ceiling_bytes?: number;
+  /** The replay gave memory back because free memory fell below the floor. */
+  ring_squeezed?: boolean;
+  /** Memory kept free while the replay runs (bytes). */
+  free_floor_bytes?: number;
+  /** What the resource guard turned down to protect the game, in plain words. */
+  protect?: string | null;
+  /** Resource guard step: 0 none, 1 frame rate, 2 + bitrate, 3 paused. */
+  protect_level?: number;
+  /** The replay is paused (resource guard or memory almost full). */
+  replay_paused?: boolean;
+  /** Paused because memory is almost full (past 90 % used). */
+  memory_paused?: boolean;
+  /** Full capture restarts and in-place repairs since the app started. */
+  rebuilds?: number;
+  repairs?: number;
+}
+
+/** One sound source of the clip (PC sound or mic), as the engine sees it now. */
+export interface SourceHealth {
+  /** The user asked for this source. */
+  wanted: boolean;
+  /** "off" | "starting" | "ok" | "waiting" | "failed" | "muted" | "silent". */
+  state: "off" | "starting" | "ok" | "waiting" | "failed" | "muted" | "silent";
+  /** The device name ("Arctis Nova 7 Chat"), when known. */
+  device: string;
+  /** What of it is taken ("Everything you hear", "Only Discord", "Everything except Spotify"). */
+  scope: string;
+  /** Why it is not "ok", in plain words (null when it is). */
+  note: string | null;
+}
+
+export interface AudioHealth {
+  pc: SourceHealth;
+  mic: SourceHealth;
 }
 
 export interface ClipMetadata {
@@ -95,6 +135,34 @@ export interface ClipMetadata {
   markers?: number[];
   /** Browser-simulation only: object URL for the preview player. */
   preview_url?: string;
+  /** Still being written (a recording, or another app has it open): no length or picture yet. */
+  writing?: boolean;
+  /** The clip's own sound check: a short badge ("No mic", "PC sound gap") and the full text. */
+  sound_badge?: string | null;
+  sound_note?: string | null;
+}
+
+/** One batch of library changes (`lastshot://library-delta`), numbered. */
+export interface LibraryDelta {
+  seq: number;
+  added: ClipMetadata[];
+  changed: ClipMetadata[];
+  removed: string[];
+  renamed: { from: string; clip: ClipMetadata }[];
+  /** Folders whose contents changed (any kind of file). */
+  dirs: string[];
+  /** A folder was made, removed or renamed. */
+  folders: boolean;
+  /** A screenshot was added, removed or renamed. */
+  shots: boolean;
+  /** Too much changed to describe: read the whole list again. */
+  reset: boolean;
+}
+
+/** The whole library and the last delta it includes. */
+export interface LibrarySnapshot {
+  seq: number;
+  clips: ClipMetadata[];
 }
 
 export interface TrimResult {
@@ -118,6 +186,12 @@ export interface ShrinkResult {
   video_kbps: number;
   elapsed_ms: number;
   attempts: number;
+  /** "gpu", "cpu-hw" or "cpu"; "" when nothing was re-encoded (it already fit). */
+  engine?: string;
+  /** Set when the file was made but could not be put on the clipboard. */
+  copy_warning?: string;
+  /** Why this took longer than a plain cut. */
+  note?: string;
 }
 
 /** One piece of an export: `path` from `start` to `end` seconds (null = to the end). */
@@ -135,9 +209,26 @@ export interface CropRect {
   h: number;
 }
 
+/** A saved editor project file (`.lsproj`). */
+export interface ProjectFile {
+  path: string;
+  name: string;
+  /** Last change, ms since 1970. */
+  modified: number;
+  bytes: number;
+  /** Length of the edit in seconds. */
+  duration?: number;
+  /** Clips, pictures and sounds on its timeline. */
+  clips?: number;
+  /** The file of its first video or picture (the thumbnail). */
+  firstMedia?: string | null;
+}
+
 export interface ShrinkProgress {
   path: string;
   progress: number;
+  /** Which encode pass (1 = the first; a size target that overshot is encoded again, and the bar starts over). */
+  pass?: number;
 }
 
 /** A window outline on the snipped monitor (physical px, front-most first). */
@@ -150,6 +241,12 @@ export interface SnipWindowRect {
 }
 
 export interface SnipCapture {
+  /** Which open of the layer this is (the app's own; 0 in a browser). */
+  seq?: number;
+  /** The snip shortcut (pressed again while the overlay is open, it opens the hub). */
+  hub_key?: string;
+  /** Over a game: the layer never has the focus; the hub's input window and hook drive its mouse. */
+  nofocus?: boolean;
   image: string;
   width: number;
   height: number;
@@ -159,7 +256,7 @@ export interface SnipCapture {
    * "text" / "colour" (copy text or a colour); "last" / "window" (snip the
    * last area or the window in front at once, without showing the overlay).
    */
-  start_mode?: "shot" | "rec" | "text" | "colour" | "last" | "window";
+  start_mode?: "shot" | "rec" | "text" | "colour" | "free" | "live" | "last" | "window" | "hub" | "resnip" | "bar";
   /** The monitors in the picture (physical px, relative to it); black between them. */
   monitors?: SnipWindowRectNoTitle[];
   /** The monitor the cursor was on: the bar opens there. */
@@ -173,7 +270,17 @@ export interface SnipCapture {
 export type SnipWindowRectNoTitle = Omit<SnipWindowRect, "title">;
 
 /** Draw on screen's window: its size and monitors (physical px, relative to it). */
+/** Where the Draw toolbar's own window may go (desktop pixels). */
+export interface DrawBarInfo {
+  work: { x: number; y: number; w: number; h: number };
+  avoid: { x: number; y: number; w: number; h: number } | null;
+}
+
 export interface PresentInfo {
+  /** The toolbar is in its own window (kept out of captures); the page draws none. */
+  bar_window?: boolean;
+  /** Where the toolbar should not start: the recorded area and its bar (window pixels). */
+  avoid?: { x: number; y: number; w: number; h: number } | null;
   width: number;
   height: number;
   monitors: SnipWindowRectNoTitle[];
@@ -186,6 +293,15 @@ export interface SnipDone {
   /** A message instead of "Screenshot copied" (copied text, a colour). */
   title?: string | null;
   body?: string | null;
+}
+
+/** A screenshot in the hub's Recent strip. */
+export interface RecentShot {
+  path: string;
+  file_name: string;
+  size_bytes: number;
+  /** Last written, ms since 1970. */
+  modified_ms: number;
 }
 
 export interface OcrWord {
@@ -205,9 +321,15 @@ export interface OcrResult {
   language: string;
 }
 
-export type SnipKeyAction = "draw" | "text" | "colour" | "last" | "window";
+export type SnipKeyAction = "area" | "draw" | "text" | "colour" | "last" | "window" | "rec" | "hub" | "live";
 /** The extra screenshot hotkeys ("" = none). */
 export type SnipKeys = Record<SnipKeyAction, string>;
+/** An extra replay save key with its own length (seconds, 0 = the whole replay) and an optional wait after the press. */
+export interface SaveKey {
+  key: string;
+  seconds: number;
+  after: number;
+}
 
 /** Result of splitting a clip in two at the playhead. */
 export interface SplitResult {
@@ -226,6 +348,10 @@ export interface ClipSavedPayload {
    * the user's `openTrimmerAfterSave` setting (browser sim).
    */
   openTrimmer?: boolean;
+  /** The clip's own check found a problem (black picture, no sound). */
+  warning?: string;
+  /** What a save key with its own length saved: "the last 30 s". */
+  length?: string;
 }
 
 /** What Lastshot records (instant replay and recordings alike). */
@@ -304,6 +430,10 @@ export interface AppSettings {
   /** Seconds between keyframes, 0.25-10. */
   keyframeSeconds: number;
   encoderPreset: EncoderPreset;
+  /** Sound bit rate in kbit/s of recordings and the replay: 96, 128, 160 or 192. */
+  audioKbps: number;
+  /** One sound channel instead of two. */
+  audioMono: boolean;
   encoderBackend: EncoderBackend;
   monitorIndex: number;
   captureSystemAudio: boolean;
@@ -313,8 +443,25 @@ export interface AppSettings {
   hotkeyToggle: string;
   openTrimmerAfterSave: boolean;
   minimizeToTray: boolean;
+  /** Closing to the tray only hides the window (opens instantly, keeps its memory). */
+  keepWindowWarm?: boolean;
+  /** Double-click on a video or picture: nothing (default), full screen or play/pause. */
+  mediaDoubleClick?: "none" | "fullscreen" | "playpause" | "zoom";
+  /** The modules the user added (first run, Home); null/absent until the first run picked. */
+  modules?: string[] | null;
+  /** The heavy modules (editor, studio) that load with Lastshot; the rest load when first asked for. */
+  startModules?: string[] | null;
   autostartBuffer: boolean;
   playSaveSound: boolean;
+  /** Windows notifications make Windows' ding (default off). */
+  notifySound?: boolean;
+  /** Warn about black or silent clips: in Lastshot and as a notification, in Lastshot only, or off. */
+  clipWarn?: "both" | "app" | "off";
+  resourceGuard: boolean;
+  /** What the guard does when the PC is overloaded: warn only, or protect the game (lower the replay's frame rate, then bitrate, then pause; undone when the load drops). */
+  resourceGuardMode?: "warn" | "protect";
+  /** Most memory the replay may use, in MB (0 = automatic: a quarter of the RAM). */
+  replayRamLimitMb?: number;
   /** Pin the control deck above full-screen games. */
   alwaysOnTop: boolean;
   /** Per-game capture presets (ShadowPlay style). */
@@ -327,6 +474,8 @@ export interface AppSettings {
   launchAtStartup: boolean;
   /** Delete clips older than N days at launch (0 = keep everything). */
   autoCleanupDays: number;
+  /** Keep the save location under this many GB: the oldest unstarred clips go to the Recycle Bin at launch (0 = no limit). */
+  cleanupMaxGb: number;
   /** Save clips into per-game subfolders and tag them with the game. */
   organizeByGame: boolean;
   /** When the foreground game leaves focus, save its last 30 s automatically. */
@@ -372,8 +521,16 @@ export interface AppSettings {
   hotkeySnip: string;
   /** Also save every snip as a PNG in <clips folder>\Screenshots. */
   snipSaveToFolder: boolean;
-  /** Which screens a snip freezes: "all" (default), "cursor", or "monitor:<index>". */
+  /** Which screens a snip freezes: "auto" (default: a full-screen game's screen, else the mouse's), "all", "cursor", or "monitor:<index>". */
   snipScope: string;
+  /** The snip shortcut in an exclusive full-screen game: "shot" (a screenshot, the game keeps the screen) or "open" (the layer anyway). */
+  snipInFullscreen?: string;
+  /** What the hub shortcut opens: the full hub (default) or straight the snip. */
+  hubOpens?: "hub" | "shot";
+  /** Where the quick bar sits (its centre's x, its top's y, as fractions of its screen). */
+  quickBarAt?: [number, number] | null;
+  /** Keep the capture layer loaded while hidden (opens at once; uses some memory). */
+  snipKeepReady?: boolean;
   /**
    * Extra folders whose videos show up in Clips too. Lastshot only saves to
    * outputDir; auto-cleanup and "Delete all" never touch these.
@@ -393,6 +550,12 @@ export interface AppSettings {
   recordMaxMinutes: number;
   /** The recording stops and saves at this file size in GB (0 = no limit). */
   recordMaxGb: number;
+  /** At the time or size limit, go on in a new file instead of stopping. */
+  recordSplit: boolean;
+  /** The Quality choice made: small, balanced, max, or custom once a value below was typed. */
+  recordQuality: "small" | "balanced" | "max" | "custom";
+  /** Open the recordings folder after a recording is saved (never over a full-screen game). */
+  recordOpenFolder: boolean;
   /** File name template, e.g. "{app} Recording {date} {time}" (no extension). */
   recordFileName: string;
   /** A file with that name exists: add " 2", " 3"… or replace it (old one to the Recycle Bin). */
@@ -422,6 +585,8 @@ export interface AppSettings {
   screenshotCopy: boolean;
   /** More screenshot hotkeys (none by default). */
   snipKeys?: SnipKeys;
+  /** Extra replay save keys, each with its own length (none by default). */
+  saveKeys?: SaveKey[];
   /** Screen recording folder; empty = the save location. */
   recordingDir: string;
   /** Hides folder paths on screen. */
@@ -430,6 +595,8 @@ export interface AppSettings {
   shortcuts: Record<string, string>;
   /** UI scale of the app windows (1 = 100 %). */
   uiScale: number;
+  /** Tabs not looked at for this many minutes unload to free memory (0 = never). */
+  tabUnloadMinutes?: number;
   /** The app's windows and their tabs (written by the shell commands). */
   shell?: { windows: { label: string; tabs: string[]; active: string }[] };
 }
@@ -470,6 +637,10 @@ export interface BarState {
   hotkeyRecMic: string;
   /** Size of the recorded area ("1280×720"); null = whole screen. */
   area?: string | null;
+  /** The bar sits at the recorded area and uses its short layout. */
+  atArea?: boolean;
+  /** The recording that was just saved: the bar offers Copy / Open / Folder for a while. */
+  saved?: { path: string; fileName: string; seconds: number; bytes: number; width: number; height: number } | null;
   /** Moments marked so far in this recording. */
   markers?: number;
   /** Recording file size so far. */
@@ -482,6 +653,9 @@ export interface BarState {
   barOpen?: boolean;
   /** Drawing on the screen is on. */
   drawing?: boolean;
+  /** The recorded area can be dragged by its frame (unless locked). */
+  areaMovable?: boolean;
+  areaLocked?: boolean;
 }
 
 /** What this PC can encode: hardware encoder names per codec, and software. */
@@ -621,3 +795,39 @@ export const VENDOR_ACCENT: Record<EncoderVendor, string> = {
   "media-foundation-software": "#ffc94f",
   unavailable: "#64748b",
 };
+
+/** The engine's game-aware work (background.rs). */
+export interface BackgroundStatus {
+  activeProfileId: string | null;
+  eco: { active: boolean; reason: "battery" | "ram" | "off" } | null;
+}
+
+/** The capture layer opened: which open, and whether it is the quick bar. */
+export interface SnipOpen {
+  seq: number;
+  bar: boolean;
+  /** For the quick bar: instant replay's state with the open (it paints at once). */
+  replay?: { on: boolean; buffer_seconds: number; buffered_seconds: number } | null;
+  /** Over a full-screen app the bar has no focus: its keys are short-lived global shortcuts. */
+  keys?: BarKeys | null;
+  /** A scrolling capture's bar (the layer's window, small, beside the area). */
+  scroll?: { manual: boolean; width: number; height: number } | null;
+}
+
+/** The quick bar's keys while it has no focus (each is `mods` + its own part). */
+export interface BarKeys {
+  mods: string;
+  lengths: { seconds: number | null; key: string }[];
+  shot: string | null;
+  close: string;
+  record: string | null;
+  recording: boolean;
+  /** How the app in front fills its screen ("borderless", "exclusive", ...; empty: nothing full screen). */
+  kind: string;
+  /** Keys that could not be set (taken by another app or a Lastshot key). */
+  missing?: string[];
+  /** The wheel reaches the hub (Windows' "Scroll inactive windows when I hover over them"); false: it goes to the game. */
+  wheel?: boolean;
+  /** No full-screen app in front: the hub has the focus (typing works, the page has its own mouse and keys). */
+  focus?: boolean;
+}

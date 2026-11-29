@@ -44,3 +44,29 @@ export function clamp(value: number, min: number, max: number): number {
 export function folderName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
+
+/** "30 s", "1.5 min", "2 min", "1 h": the one way the app writes a length of time (GLOSSARY.md, Style). */
+export function formatSeconds(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds * 10) / 10);
+  if (s >= 3600 && s % 3600 === 0) return `${s / 3600} h`;
+  if (s >= 60) return `${Math.round((s / 60) * 10) / 10} min`;
+  return `${s} s`;
+}
+
+/** A typed length in seconds: "90", "90s", "1.5m", "2 min", "1:30" (null when it is not one). */
+export function parseLength(text: string): number | null {
+  const t = text.trim().toLowerCase().replace(",", ".");
+  let m = /^(\d+):(\d{1,2})$/.exec(t);
+  if (m) return Number(m[2]) < 60 ? Number(m[1]) * 60 + Number(m[2]) : null;
+  m = /^(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?)?$/.exec(t);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Math.round(m[2] && m[2].startsWith("m") ? n * 60 : n);
+}
+
+/** A length kept to what the replay allows (5 s to 60 min), with a sentence when it had to move. */
+export function clampLength(seconds: number): { seconds: number; note?: string } {
+  if (seconds < 5) return { seconds: 5, note: "Raised to 5 s, the shortest length" };
+  if (seconds > 3600) return { seconds: 3600, note: "Capped at 60 min, the longest length" };
+  return { seconds };
+}

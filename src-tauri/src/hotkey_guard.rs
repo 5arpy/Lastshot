@@ -107,12 +107,17 @@ impl KeyStatus {
 /// The notification text, in plain words.
 pub fn message(action: &str, accel: &str) -> String {
     let what = match action {
-        "save" => "clips can't be saved with it",
+        "save" | "save-1" | "save-2" => "clips can't be saved with it",
         "record" => "recordings can't be started with it",
         "pause" => "recordings can't be paused with it",
         "snip" => "screenshots can't be taken with it",
         "mic" => "the microphone can't be muted with it",
-        "frames" => "pop-out frames can't be made click-through with it",
+        "mark" => "marks can't be added with it",
+        "recmic" => "the clip microphone can't be muted with it",
+        "vol-up" | "vol-down" | "vol-mute" => "an app's volume can't be changed with it",
+        "out-next" => "the sound output can't be switched with it",
+        "in-next" => "the microphone can't be switched with it",
+        "frames" => "pinned pictures can't be made click-through with it",
         _ => "instant replay can't be turned on or off with it",
     };
     format!("{accel} is being used by another app; {what}. Change it in Settings.")
@@ -171,10 +176,10 @@ pub fn rebound(previous: &str, accel: &str) {
 /// and checked like the others. Test copies register nothing.
 pub fn set(app: &AppHandle, action: &str, accel: &str) -> Result<(), String> {
     if is_test_instance() || SKIPPED.load(Ordering::Acquire) {
-        return if accel.is_empty() { Ok(()) } else { crate::hotkeys::validate(accel).map(|_| ()) };
+        return if accel.is_empty() { Ok(()) } else { crate::hotkeys::validate_for(action, accel).map(|_| ()) };
     }
     if !accel.is_empty() {
-        crate::hotkeys::validate(accel)?;
+        crate::hotkeys::validate_for(action, accel)?;
     }
     let old = {
         let mut keys = KEYS.lock();
@@ -197,7 +202,7 @@ pub fn set(app: &AppHandle, action: &str, accel: &str) -> Result<(), String> {
         let _ = app.emit(EVT, status());
         return Ok(());
     }
-    let r = attempt(app, accel);
+    let r = attempt(app, action, accel);
     if let Some(k) = KEYS.lock().iter_mut().find(|k| k.action == action) {
         k.record(now_ms(), r.clone());
     }
@@ -229,8 +234,8 @@ pub fn start(app: &AppHandle, keys: &[(&str, String)]) {
 
 /// Tries `accel`: registers it when it is not ours, or takes it back when
 /// Windows says it is free although we think we have it.
-fn attempt(app: &AppHandle, accel: &str) -> Result<(), String> {
-    let sc = crate::hotkeys::validate(accel)?;
+fn attempt(app: &AppHandle, action: &str, accel: &str) -> Result<(), String> {
+    let sc = crate::hotkeys::validate_for(action, accel)?;
     let gs = app.global_shortcut();
     if gs.is_registered(sc) {
         match os::probe_free(&sc) {
@@ -265,7 +270,7 @@ fn pass(app: &AppHandle, all: bool) {
     let mut changed = false;
     let mut notes = Vec::new();
     for (action, accel) in todo {
-        let r = attempt(app, &accel);
+        let r = attempt(app, &action, &accel);
         let ok = r.is_ok();
         let current = {
             let mut keys = KEYS.lock();
@@ -295,8 +300,7 @@ fn pass(app: &AppHandle, all: bool) {
     }
     for n in notes {
         log::warn!("[lastshot] {n}");
-        use tauri_plugin_notification::NotificationExt;
-        let _ = app.notification().builder().title("Lastshot shortcut").body(n).show();
+        crate::toast::show(app, "Lastshot shortcut", &n);
     }
 }
 
@@ -491,12 +495,13 @@ mod tests {
         assert_eq!(os::vk(&Code::Backslash), None);
     }
 
-    /// The OS check tells free from taken. Uses Ctrl+Alt+Shift+F24, a key
-    /// no keyboard has, held for a moment by another thread.
+    /// The OS check tells free from taken. Uses Ctrl+Alt+Shift+F22, a key
+    /// no keyboard has (not F23/F24: the hub_input test holds those in parallel),
+    /// held for a moment by another thread.
     #[cfg(windows)]
     #[test]
     fn os_check_sees_a_taken_combo() {
-        let sc = crate::hotkeys::parse("Ctrl+Alt+Shift+F24").unwrap();
+        let sc = crate::hotkeys::parse("Ctrl+Alt+Shift+F22").unwrap();
         assert_eq!(os::probe_free(&sc), Some(true));
         let (tx, rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -506,7 +511,7 @@ mod tests {
                 fn RegisterHotKey(hwnd: isize, id: i32, mods: u32, vk: u32) -> i32;
                 fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
             }
-            let ok = unsafe { RegisterHotKey(0, 7, 1 | 2 | 4 | 0x4000, 0x87) } != 0;
+            let ok = unsafe { RegisterHotKey(0, 7, 1 | 2 | 4 | 0x4000, 0x85) } != 0;
             tx.send(ok).unwrap();
             let _ = done_rx.recv();
             unsafe { UnregisterHotKey(0, 7) };

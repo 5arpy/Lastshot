@@ -1,12 +1,17 @@
 /**
  * The viewer: zoom, pan, rotate and inspect a picture or a playing video.
- * Shared by the clip editor, the snip editor and pop-out frames.
+ * Shared by the clip editor, the snip editor and pinned pictures.
  *
  * - Wheel zooms at the cursor (fit … 6400 %), nearest-neighbour above 100 %.
- * - Drag (or Space+drag, or the middle button) pans.
- * - Ctrl+drag, Z+drag or Ctrl+Space+drag zooms around where it was pressed
+ * - A plain drag never moves the picture (one rule in every Lastshot picture:
+ *   moving needs a key). Alt+drag or the middle button pans; Space is never
+ *   a pan key. A host may still opt in with `leftDragPans`.
+ * - Ctrl+drag or Z+drag zooms around where it was pressed
  *   (right or down = closer), so the wheel is never needed.
- * - Ctrl+wheel steps frames, Alt+wheel turns the picture.
+ * - Right-click (with `contextMenu`): fit, zoom, turn, copy the frame...
+ * - Ctrl+wheel steps frames, Alt+wheel turns the picture. With
+ *   `frameGestures` (the clip viewer, a paused clip that is not zoomed) the
+ *   plain wheel steps frames instead, and Ctrl+wheel zooms.
  * - Keys: 0 fit · 1 100 % · 2 fill · [ ] turn · H mirror · M value check ·
  *   G grid · C colour picker · D measure · W compare · E colour · Ctrl+0 reset;
  *   video: , . frame (Shift ×10) · J K L speed · A B loop · N onion skin.
@@ -14,8 +19,10 @@
  * The picture is drawn on one canvas through a transform (see render.ts);
  * nothing is decoded again when zooming.
  */
-import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { StatusPill } from "../components/Popup";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
+import { wheelAction, wheelNotches } from "./wheel";
 import {
   DEFAULT_GRID,
   IDENTITY,
@@ -74,7 +81,10 @@ import { Btn, Chip, I, Icon, Pop, Sep, Slider } from "./ui";
 import { cn } from "../utils/cn";
 import { onShortcutsChange, splitKeys, effectiveKeys, type Shortcut } from "../lib/shortcuts";
 import { VIEWER_GESTURES, vk } from "./keys";
+import PopMenu, { type PopMenuItem } from "../components/PopMenu";
+import { PAN_HINT, isPanPress, noteAltUsed, useAltHeld } from "../lib/gestures";
 import { useShortcuts } from "../lib/useShortcuts";
+import { errSentence } from "../lib/errors";
 
 export interface ViewerSettings {
   adjust: Adjust;
@@ -153,7 +163,9 @@ export interface ViewerProps {
   onViewChange?: (v: View, stage: Size, content: Size, fitted: boolean) => void;
   settings?: ViewerSettings;
   onSettingsChange?: (s: ViewerSettings) => void;
-  /** Left-drag pans (else only Space+drag / middle button). Default true. */
+  /** Repeat-one pauses for now: the clip plays to its end once (a "stop after this one" is waiting). */
+  holdLoop?: boolean;
+  /** A plain left-drag pans (else only Alt+drag / the middle button). Default false: moving needs a key. */
   leftDragPans?: boolean;
   /** Markup on the picture (snip editor): left-button events in picture px. */
   pointer?: ContentPointer;
@@ -176,16 +188,38 @@ export interface ViewerProps {
   /** "overlay" only: the part of the viewer (CSS px) the floating bar keeps to,
    *  e.g. one monitor of a snip that covers several. Default: all of it. */
   barBox?: { x: number; y: number; w: number; h: number } | null;
-  /** Space (tapped, not held for panning) plays / pauses the video. */
+  /** Space plays / pauses the video. */
   spacePlays?: boolean;
+  /** Right-click shows a menu (fit, zoom, turn, mirror, copy / save the frame). Default off (the snip's right-click cancels). */
+  contextMenu?: boolean;
+  /** Right-click: the host shows its own menu at this point (replaces `contextMenu`). */
+  onContext?: (at: { x: number; y: number }) => void;
   /** Ctrl+Z / Ctrl+Y undo turns, flips, crop and colour (default true). */
   undo?: boolean;
   /** Show the video row (speed, frame step, loop, onion skin). */
   videoBar?: boolean;
   /** Extra buttons at the end of the bar. */
   extra?: ReactNode;
+  /** Viewer key ids a host turns off because its own keys use them (the clip viewer keeps H for the clean view and M for mute). */
+  skipKeys?: string[];
   /** Keyboard shortcuts (on the window). */
   keys?: boolean;
+  /** Asked on each key: false lets it pass (focus is in a host's panel that has its own keys). */
+  keysWhen?: () => boolean;
+  /**
+   * Frame gestures (the clip viewer): while `on` says so (a paused clip, not
+   * zoomed), the plain wheel steps a frame (Shift: ten) and Ctrl+wheel zooms,
+   * and a plain sideways drag goes to `drag` (px from where it began) instead
+   * of panning. A click without a drag is still a tap.
+   */
+  frameGestures?: { on: (how: "drag" | "wheel") => boolean; drag: (dx: number, shift: boolean, phase: "move" | "end") => void };
+  /**
+   * Prepared frames (the clip viewer): while the video is paused, a picture of the frame on show
+   * that is already decoded, at least `minW` device px across (null: draw the video).
+   */
+  still?: (minW: number) => CanvasImageSource | null;
+  /** Frame steps (keys, wheel, buttons) go to the host, which can show prepared frames at once. */
+  stepFrames?: (n: number) => void;
   /** Ctrl+C copies / Ctrl+S saves the frame. */
   exportKeys?: boolean;
   className?: string;
@@ -201,7 +235,9 @@ type Drag =
   | { kind: "measure"; a: Pt }
   | { kind: "crop"; a: Pt }
   | { kind: "wipe" }
-  | { kind: "host" };
+  | { kind: "host" }
+  /** A sideways drag that steps frames (`frameGestures`). */
+  | { kind: "frames"; x0: number; y0: number; moved: boolean; vertical: boolean };
 
 const isTyping = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
@@ -215,7 +251,7 @@ export default function Viewer(props: ViewerProps) {
     fps = 30,
     version = 0,
     name = "Lastshot",
-    leftDragPans = true,
+    leftDragPans = false,
     background = "dark",
     bar = "show",
     barPlace = "top",
@@ -320,7 +356,7 @@ export default function Viewer(props: ViewerProps) {
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const dragRef = useRef<Drag | null>(null);
-  const spaceRef = useRef(false);
+  const [ctxAt, setCtxAt] = useState<{ x: number; y: number } | null>(null);
   /** Z is held: a drag zooms. */
   const zRef = useRef(false);
   const [zHeld, setZHeld] = useState(false);
@@ -336,16 +372,36 @@ export default function Viewer(props: ViewerProps) {
   );
 
   // ---------------------------------------------------------------- size
-  useEffect(() => {
-    const el = wrapRef.current;
+  // The stage element keeps its place in the tree whatever bar is shown (see the return), and
+  // it is watched through a callback ref anyway: a stage that is re-made (a bar opening, the host
+  // re-mounting) is measured again at once. Before, a tools bar opening re-made the stage and the
+  // observer kept watching the old element, so the canvas kept its old height and was squeezed.
+  const stageRO = useRef<ResizeObserver | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const setWrap = useCallback((el: HTMLDivElement | null) => {
+    if (wrapRef.current === el) return;
+    wrapRef.current = el;
+    stageRO.current?.disconnect();
+    stageRO.current = null;
     if (!el) return;
-    const ro = new ResizeObserver(() => {
-      setStage({ w: el.clientWidth, h: el.clientHeight });
+    const measure = () => {
+      const st = { w: el.clientWidth, h: el.clientHeight };
+      setStage((o) => (o.w === st.w && o.h === st.h ? o : st));
       setDpr(window.devicePixelRatio || 1);
-    });
+      // Draw at the new size before this frame is painted (React re-renders after the paint):
+      // never a frame of the old bitmap stretched over the new box.
+      const sc = sceneRef.current;
+      if (sc && (sc.stage.w !== st.w || sc.stage.h !== st.h)) {
+        sceneRef.current = { ...sc, stage: st };
+        drawNowRef.current();
+      }
+    };
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    stageRO.current = ro;
+    measure();
   }, []);
+  useEffect(() => () => stageRO.current?.disconnect(), []);
 
   useEffect(() => {
     setNatural(naturalSize(source));
@@ -363,6 +419,7 @@ export default function Viewer(props: ViewerProps) {
   // a fitted picture stays fitted, a zoomed or panned one follows the stage
   // as `follow` says (frames: it scales with the window).
   const userMoved = useRef(false);
+  const userMovedHint = useRef(false);
   const lastStage = useRef<Size>({ w: 0, h: 0 });
   /** The fitted placement, keeping the view's turn and flips. */
   const placeHome = useCallback(
@@ -414,6 +471,10 @@ export default function Viewer(props: ViewerProps) {
 
   // ---------------------------------------------------------------- drawing
   const raf = useRef(0);
+  const stillRef = useRef(props.still);
+  stillRef.current = props.still;
+  const stepRef = useRef(props.stepFrames);
+  stepRef.current = props.stepFrames;
   const sceneRef = useRef<Scene | null>(null);
   sceneRef.current = {
     source,
@@ -443,6 +504,14 @@ export default function Viewer(props: ViewerProps) {
     const now = performance.now();
     const busy = now < busyUntil.current || (!!video && !video.paused);
     const s: Scene = { ...base, quality: busy ? "low" : "high" };
+    // A paused clip with its frame prepared: that picture, never a frame that is still being sought.
+    if (video && video.paused && stillRef.current && s.source) {
+      // Sharp enough: as wide as it is seen, or as the clip itself (a picture shown larger than the
+      // clip gets no more detail from the video). A smaller one (made small to fit the memory)
+      // bridges only until the video's own seek lands.
+      const st = stillRef.current(Math.min(s.natural.w, Math.ceil(s.natural.w * s.view.scale * s.dpr)) - 2) ?? (video.seeking ? stillRef.current(0) : null);
+      if (st) s.source = st;
+    }
     if (busy && !(video && !video.paused)) {
       // One sharp redraw once things settle.
       window.clearTimeout(settleTimer.current);
@@ -473,6 +542,8 @@ export default function Viewer(props: ViewerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [video]);
   const redrawRef = useRef<() => void>(() => undefined);
+  const drawNowRef = useRef<() => void>(() => undefined);
+  drawNowRef.current = draw;
   const drawn = useRef(0);
   const redraw = useCallback(() => {
     if (!raf.current) raf.current = requestAnimationFrame(draw);
@@ -522,16 +593,17 @@ export default function Viewer(props: ViewerProps) {
   useEffect(() => {
     if (!video) return;
     let id = 0;
+    const loopAll = settings.loopAll && !props.holdLoop;
     const loop = () => {
       if (!video.paused) {
-        const j = loopJump(video.currentTime, video.duration || 0, settings.loopAll, settings.ab);
+        const j = loopJump(video.currentTime, video.duration || 0, loopAll, settings.ab);
         if (j !== null) video.currentTime = j;
       }
       id = requestAnimationFrame(loop);
     };
     id = requestAnimationFrame(loop);
     const ended = () => {
-      if (settings.loopAll || (settings.ab.a !== null && settings.ab.b !== null)) {
+      if (loopAll || (settings.ab.a !== null && settings.ab.b !== null)) {
         video.currentTime = settings.ab.a !== null && settings.ab.b !== null ? Math.min(settings.ab.a, settings.ab.b) : 0;
         void video.play().catch(() => undefined);
       }
@@ -541,7 +613,7 @@ export default function Viewer(props: ViewerProps) {
       cancelAnimationFrame(id);
       video.removeEventListener("ended", ended);
     };
-  }, [video, settings.loopAll, settings.ab]);
+  }, [video, settings.loopAll, settings.ab, props.holdLoop]);
 
   // Onion skin: hidden copies of the video parked on the neighbouring frames.
   const ghostVids = useRef<HTMLVideoElement[]>([]);
@@ -660,11 +732,14 @@ export default function Viewer(props: ViewerProps) {
   const frame = useCallback((): HTMLCanvasElement | null => {
     if (!source || natural.w <= 0) return null;
     try {
-      return frameCanvas(source, natural, settingsRef.current.crop);
+      // The video is still seeking to a frame shown from the prepared ones: that frame is what is
+      // on screen, so that is what is copied, pinned and saved (the video would give the previous one).
+      const st = video && video.paused && video.seeking ? stillRef.current?.(0) : null;
+      return frameCanvas(st ?? source, natural, settingsRef.current.crop);
     } catch {
       return null;
     }
-  }, [source, natural]);
+  }, [source, natural, video]);
 
   const copyFrame = useCallback(async () => {
     const c = frame();
@@ -674,7 +749,7 @@ export default function Viewer(props: ViewerProps) {
       await copyPng(await canvasPng(c));
       say(`Copied ${c.width}×${c.height} picture`);
     } catch (e) {
-      say(`Could not copy: ${String(e)}`);
+      say(`Could not copy: ${errSentence(e)}`);
     }
   }, [frame, say]);
 
@@ -691,7 +766,7 @@ export default function Viewer(props: ViewerProps) {
       say(`Saved ${path.split(/[\\/]/).pop()}`);
       return path;
     } catch (e) {
-      say(`Could not save: ${String(e)}`);
+      say(`Could not save: ${errSentence(e)}`);
       return null;
     }
   }, [frame, say, name, video, fps]);
@@ -726,6 +801,7 @@ export default function Viewer(props: ViewerProps) {
   const step = useCallback(
     (n: number) => {
       if (!video) return;
+      if (stepRef.current) return stepRef.current(n);
       video.pause();
       video.currentTime = stepTime(video.currentTime, n, fps, video.duration || 0);
     },
@@ -792,12 +868,11 @@ export default function Viewer(props: ViewerProps) {
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button === 1) e.preventDefault();
     const p = stagePt(e);
-    // Z+drag, Ctrl+Space+drag (any tool), or Ctrl+drag where nothing else
-    // takes the left button: zoom.
-    const zooming =
-      e.button === 0 && (zRef.current || (spaceRef.current && e.ctrlKey) || (e.ctrlKey && leftDragPans && !props.pointer && !measuring && !cropping));
-    const panning = !zooming && (e.button === 1 || (e.button === 0 && spaceRef.current));
-    if (panning || zooming) spaceTap.current = false;
+    // Z+drag (any tool), or Ctrl+drag where nothing else takes the left
+    // button: zoom. Alt+drag or the middle button: pan with any tool.
+    const zooming = e.button === 0 && (zRef.current || (e.ctrlKey && !e.altKey && !props.pointer && !measuring && !cropping));
+    const panning = !zooming && isPanPress(e);
+    if (panning && e.altKey) noteAltUsed();
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
     if (zooming) {
       dragRef.current = { kind: "zoom", x0: e.clientX, y0: e.clientY, v0: viewRef.current, at: p, moved: false, byZ: zRef.current };
@@ -829,6 +904,10 @@ export default function Viewer(props: ViewerProps) {
       props.pointer.down(picPt(p), e);
       return;
     }
+    if (props.frameGestures?.on("drag") && !inspector) {
+      dragRef.current = { kind: "frames", x0: e.clientX, y0: e.clientY, moved: false, vertical: false };
+      return;
+    }
     dragRef.current = { kind: "pan", x0: e.clientX, y0: e.clientY, v0: viewRef.current, moved: false, tap: true };
   };
 
@@ -836,6 +915,11 @@ export default function Viewer(props: ViewerProps) {
     const d = dragRef.current;
     const p = stagePt(e);
     if (!d) return updateHover(p);
+    // The release was missed (outside the window, capture lost): the drag ends here, the hover never pans.
+    if (e.pointerType === "mouse" && e.buttons === 0 && d.kind !== "host") {
+      endDragQuietly(e);
+      return updateHover(p);
+    }
     if (d.kind === "zoom") {
       const dx = e.clientX - d.x0;
       const dy = e.clientY - d.y0;
@@ -848,7 +932,16 @@ export default function Viewer(props: ViewerProps) {
       const dx = e.clientX - d.x0;
       const dy = e.clientY - d.y0;
       if (!d.moved && Math.hypot(dx, dy) < 4) return;
-      if (!leftDragPans && d.tap) return;
+      if (!leftDragPans && d.tap) {
+        // A plain drag never moves the picture, and is not a click either (no play / pause on release).
+        d.moved = true;
+        // On a zoomed picture: say once which key moves it.
+        if (Math.hypot(dx, dy) > 14 && !userMovedHint.current && userMoved.current) {
+          userMovedHint.current = true;
+          say(`${PAN_HINT} or the middle button moves around the picture`);
+        }
+        return;
+      }
       d.moved = true;
       move({ ...d.v0, x: d.v0.x + dx, y: d.v0.y + dy });
       updateHover(p);
@@ -869,7 +962,31 @@ export default function Viewer(props: ViewerProps) {
       setWipe(Math.min(1, Math.max(0, p.x / Math.max(1, stage.w))));
     } else if (d.kind === "host") {
       props.pointer?.move(picPt(p), e);
+    } else if (d.kind === "frames") {
+      if (d.vertical) return;
+      if (!d.moved) {
+        const dx0 = e.clientX - d.x0;
+        const dy0 = e.clientY - d.y0;
+        if (Math.hypot(dx0, dy0) < 5) return;
+        // Mostly up or down: not a frame drag, and not a tap either.
+        if (Math.abs(dy0) > Math.abs(dx0)) {
+          d.vertical = true;
+          return;
+        }
+        // Count from here, so the few px it took to start never step frames.
+        d.moved = true;
+        d.x0 = e.clientX;
+      }
+      props.frameGestures?.drag(e.clientX - d.x0, e.shiftKey, "move");
     }
+  };
+
+  /** A drag the system took away (touch takeover, capture lost): it ends, a frame drag tells the host. */
+  const endDragQuietly = (e: React.PointerEvent) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (d?.kind === "crop") setCropDraft(null);
+    if (d?.kind === "frames" && d.moved) props.frameGestures?.drag(e.clientX - d.x0, false, "end");
   };
 
   const onPointerUp = (e: React.PointerEvent) => {
@@ -880,7 +997,9 @@ export default function Viewer(props: ViewerProps) {
     if (d.kind === "zoom" && !d.moved && d.byZ) {
       // Z+click zooms in at that point, Z+Alt+click out (Photoshop).
       move(zoomAt(viewRef.current, d.at, e.altKey ? 0.5 : 2, dpr, fitView(content, stage).scale / 4));
-    } else if (((d.kind === "pan" && d.tap) || d.kind === "zoom") && !d.moved) {
+    } else if (d.kind === "frames" && (d.moved || d.vertical)) {
+      if (d.moved) props.frameGestures?.drag(e.clientX - d.x0, e.shiftKey, "end");
+    } else if (((d.kind === "pan" && d.tap) || d.kind === "zoom" || d.kind === "frames") && !d.moved) {
       if (inspector && hover?.rgba) {
         const h = hex(hover.rgba[0], hover.rgba[1], hover.rgba[2]);
         void copyText(h);
@@ -911,15 +1030,20 @@ export default function Viewer(props: ViewerProps) {
 
   // Wheel: zoom at the cursor; Ctrl = frame scrub; Alt = turn. Non-passive.
   const wheelRef = useRef<(e: WheelEvent) => void>(() => undefined);
+  const notches = useRef(wheelNotches());
   wheelRef.current = (e: WheelEvent) => {
     if ((e.target as HTMLElement | null)?.closest?.("[data-viewer-ui]")) return;
     e.preventDefault();
     const p = stagePt(e);
-    if (e.ctrlKey && video) {
-      step(e.deltaY > 0 ? (e.shiftKey ? 10 : 1) : e.shiftKey ? -10 : -1);
+    // See wheel.ts: on a paused clip the plain wheel steps frames (while not zoomed) and Ctrl+wheel always zooms.
+    const act = wheelAction({ video: !!video, framesMode: !!props.frameGestures?.on("wheel"), fitted: !userMoved.current, ctrl: e.ctrlKey, alt: e.altKey });
+    if (act === "frames") {
+      // Shift+wheel arrives as a sideways scroll on Windows; a touchpad's small deltas add up to whole steps.
+      const n = notches.current(e.deltaY || e.deltaX, e.deltaMode);
+      if (n) step(n * (e.shiftKey ? 10 : 1));
       return;
     }
-    if (e.altKey) {
+    if (act === "turn") {
       const v = rotateBy(viewRef.current, (e.deltaY > 0 ? 1 : -1) * (e.shiftKey ? 1 : 5), p);
       move({ ...v, rot: snapAngle(v.rot, 0.5) });
       return;
@@ -927,10 +1051,15 @@ export default function Viewer(props: ViewerProps) {
     move(zoomAt(viewRef.current, p, wheelFactor(e.deltaY, e.deltaMode), dpr, fitView(content, stage).scale / 4));
     updateHover(p);
   };
+  // On the root (which never changes): the stage below it may be re-made, and a host may send a
+  // wheel event to the viewer's element (the snip's drawing layer does).
   useEffect(() => {
-    const el = wrapRef.current;
+    const el = rootRef.current;
     if (!el) return;
-    const h = (e: WheelEvent) => wheelRef.current(e);
+    const h = (e: WheelEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node) && e.target !== el) return;
+      wheelRef.current(e);
+    };
     el.addEventListener("wheel", h, { passive: false });
     return () => el.removeEventListener("wheel", h);
   }, []);
@@ -1006,51 +1135,47 @@ export default function Viewer(props: ViewerProps) {
   ];
   // The mouse gestures, for the cheat sheet (never matched to keys).
   const gestures: Shortcut[] = VIEWER_GESTURES.filter((g) => leftDragPans || !g.leftDrag).map(({ id, keys, label }) => ({ id, keys, label, group: "Mouse", mouse: true, run: () => undefined }));
-  useShortcuts("viewer", [...shortcuts, ...gestures], keys);
+  const keysWhenRef = useRef(props.keysWhen);
+  keysWhenRef.current = props.keysWhen;
+  const gated = shortcuts
+    .filter((x) => !props.skipKeys?.includes(x.id as string))
+    .map((x) => ({ ...x, when: () => (keysWhenRef.current?.() ?? true) && (x.when ? x.when() : true) }));
+  useShortcuts("viewer", [...gated, ...gestures], keys);
   // Tooltips follow rebinding.
   const [, setKeysVersion] = useState(0);
   useEffect(() => onShortcutsChange(() => setKeysVersion((n) => n + 1)), []);
   const tip = (id: string, label: string) => {
     const sc = shortcuts.find((x) => x.id === id);
-    const first = sc && keys ? splitKeys(effectiveKeys("viewer", sc))[0] : undefined;
+    const first = sc && keys && !props.skipKeys?.includes(id) ? splitKeys(effectiveKeys("viewer", sc))[0] : undefined;
     return first ? `${label} (${first})` : label;
   };
 
-  // Space: held, it pans with the left button; tapped, it plays / pauses
-  // (with `spacePlays`). Ctrl+V while comparing loads picture B.
-  const spaceTap = useRef(false);
+  // Space plays / pauses (with `spacePlays`); it is never held for panning.
+  // Ctrl+V while comparing loads picture B.
   useEffect(() => {
     if (!keys) return;
     const down = (e: KeyboardEvent) => {
+      if (keysWhenRef.current && !keysWhenRef.current()) return;
       if (e.code === "KeyZ" && !e.ctrlKey && !e.metaKey && !e.altKey && !isTyping(e.target) && !zRef.current) {
         zRef.current = true;
         setZHeld(true);
       }
-      if (e.code !== "Space" || isTyping(e.target)) return;
-      spaceRef.current = true;
-      if (!e.repeat) spaceTap.current = true;
-      if (spacePlays && video) e.preventDefault();
+      if (e.code !== "Space" || isTyping(e.target) || !spacePlays || !video) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (video.paused) void video.play().catch(() => undefined);
+      else video.pause();
     };
     const up = (e: KeyboardEvent) => {
       if (e.code === "KeyZ" && zRef.current) {
         zRef.current = false;
         setZHeld(false);
       }
-      if (e.code !== "Space") return;
-      spaceRef.current = false;
-      const tap = spaceTap.current;
-      spaceTap.current = false;
-      if (tap && spacePlays && video && !isTyping(e.target)) {
-        e.preventDefault();
-        if (video.paused) void video.play().catch(() => undefined);
-        else video.pause();
-      }
+      if (e.code === "Space" && spacePlays && video && !isTyping(e.target)) e.preventDefault();
     };
     const blur = () => {
       zRef.current = false;
       setZHeld(false);
-      spaceRef.current = false;
-      spaceTap.current = false;
     };
     const paste = (e: ClipboardEvent) => {
       if (compare === "off") return;
@@ -1086,6 +1211,33 @@ export default function Viewer(props: ViewerProps) {
   const portal = !!props.barTarget && bar !== "none";
   const outside = barLayout === "outside" && bar !== "none" && !portal;
   const rowBar = outside || portal;
+  // One row of tools: what does not fit hides behind ⋯ (opened, the row wraps instead).
+  const toolsRow = useRef<HTMLDivElement>(null);
+  const [toolsMore, setToolsMore] = useState<"none" | "some" | "open">("none");
+  useLayoutEffect(() => {
+    const row = toolsRow.current;
+    const host = row?.parentElement;
+    if (!row || !host) return;
+    const fit = () => {
+      const kids = Array.from(row.children).filter((k) => !(k as HTMLElement).dataset.more) as HTMLElement[];
+      kids.forEach((k) => (k.style.display = ""));
+      if (toolsMore === "open") return;
+      const limit = host.clientWidth - 2;
+      if (row.scrollWidth <= limit + 1) {
+        if (toolsMore !== "none") setToolsMore("none");
+        return;
+      }
+      let i = 0;
+      while (i < kids.length && kids[i].offsetLeft + kids[i].offsetWidth <= limit - 34) i++;
+      for (let j = i; j < kids.length; j++) kids[j].style.display = "none";
+      if (toolsMore !== "some") setToolsMore("some");
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(host);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toolsMore, showBar, !!video, compare, inspector, cropping, measuring, props.extra]);
   const swatches =
     picked.length > 0 && inspector ? (
       <div data-viewer-ui className={cn("z-20 flex gap-1 rounded-lg border border-white/10 bg-[#14161c]/85 p-1", rowBar ? "w-fit" : "absolute bottom-2 left-2")} onPointerDown={(e) => e.stopPropagation()}>
@@ -1132,12 +1284,25 @@ export default function Viewer(props: ViewerProps) {
               : undefined
           }
         >
-          <div className="relative flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-white/10 bg-[#14161c]/85 p-0.5 text-white shadow-lg backdrop-blur">
+          <div
+            ref={toolsRow}
+            className={cn("relative flex w-fit max-w-full items-center gap-0.5 rounded-lg border border-white/10 bg-[#14161c]/85 p-0.5 text-white shadow-lg backdrop-blur", toolsMore === "open" ? "flex-wrap" : "flex-nowrap")}
+            data-testid="viewer-tools-row"
+          >
             <div className="relative">
-              <Btn wide title="Zoom (wheel at the cursor). Click for presets" onClick={() => setPop(pop === "zoom" ? null : "zoom")}>
+              <Btn wide title="Zoom: Z+drag at the cursor (or Ctrl+wheel). Click for presets, + and −" onClick={() => setPop(pop === "zoom" ? null : "zoom")}>
                 <span className="w-11 font-mono">{pct}%</span>
               </Btn>
               <Pop open={pop === "zoom"} onClose={() => setPop(null)} className="min-w-[160px]">
+                <div className="mb-1.5 flex items-center gap-1">
+                  <Chip onClick={() => zoomBy(1 / 1.5)} title={tip("zoom-out", "Zoom out")}>
+                    −
+                  </Chip>
+                  <span className="min-w-[44px] text-center font-mono">{pct}%</span>
+                  <Chip onClick={() => zoomBy(1.5)} title={tip("zoom-in", "Zoom in")}>
+                    +
+                  </Chip>
+                </div>
                 <div className="flex flex-wrap gap-1">
                   {[25, 50, 100, 200, 400, 800, 1600, 3200, 6400].map((z) => (
                     <Chip key={z} on={pct === z} onClick={() => move(zoomAt(viewRef.current, centre(), z / 100 / dpr / viewRef.current.scale, dpr))}>
@@ -1150,7 +1315,7 @@ export default function Viewer(props: ViewerProps) {
             <Btn title={tip("fit", "Fit the whole picture")} on={atHome} onClick={fit}>
               <Icon d={I.fit} />
             </Btn>
-            <Btn wide title={tip("actual", "100 %: one picture pixel per screen pixel")} on={pct === 100} onClick={zoom100}>
+            <Btn wide title={tip("actual", "100 %: the picture at its own size")} on={pct === 100} onClick={zoom100}>
               1:1
             </Btn>
             <Btn title={tip("fill", "Fill the view")} onClick={fill}>
@@ -1169,6 +1334,14 @@ export default function Viewer(props: ViewerProps) {
               </Btn>
               <Pop open={pop === "rotate"} onClose={() => setPop(null)}>
                 <Slider label="Angle" value={view.rot} min={-180} max={180} step={0.5} fmt={(v) => `${v}°`} onChange={(v) => move({ ...viewRef.current, rot: v })} />
+                <div className="mt-1 flex gap-1">
+                  <Chip onClick={() => turn(-15)} title={tip("turn-left-15", "Turn left 15°")}>
+                    ↺ 15°
+                  </Chip>
+                  <Chip onClick={() => turn(15)} title={tip("turn-right-15", "Turn right 15°")}>
+                    ↻ 15°
+                  </Chip>
+                </div>
                 <div className="mt-1 flex gap-1">
                   {[-90, -45, -15, 0, 15, 45, 90].map((a) => (
                     <Chip key={a} on={view.rot === a} onClick={() => move({ ...viewRef.current, rot: a })}>
@@ -1238,7 +1411,7 @@ export default function Viewer(props: ViewerProps) {
               <Icon d={I.picker} />
             </Btn>
             <Btn
-              title={tip("measure", "Measure: drag a line for its length and angle in pixels; Shift locks to 45°")}
+              title={tip("measure", "Measure: drag a line for its length and angle in px; Shift locks to 45°")}
               on={measuring}
               onClick={() => {
                 setMeasuring(!measuring);
@@ -1248,7 +1421,7 @@ export default function Viewer(props: ViewerProps) {
             >
               <Icon d={I.measure} />
             </Btn>
-            <Btn title={s.crop ? "Crop: drag a new box, or right-click to remove the crop (Shift+C)" : "Crop: drag a box over the part to keep (Shift+C)"} on={cropping || !!s.crop} onClick={() => setCropping(!cropping)}>
+            <Btn title={tip("crop", s.crop ? "Crop: drag a new box, or right-click to remove the crop" : "Crop: drag a box over the part to keep")} on={cropping || !!s.crop} onClick={() => setCropping(!cropping)}>
               <span onContextMenu={(e) => (e.preventDefault(), patch({ crop: null }))}>
                 <Icon d={I.crop} />
               </span>
@@ -1260,7 +1433,7 @@ export default function Viewer(props: ViewerProps) {
               <Pop open={pop === "compare"} onClose={() => setPop(null)} className="min-w-[260px]">
                 <div className="mb-1 text-white/60">Picture B</div>
                 <div className="flex flex-wrap gap-1">
-                  <Chip onClick={takeCompareFromFrame} title="Use what is shown now as B (W)">
+                  <Chip onClick={takeCompareFromFrame} title={tip("compare", "Use what is shown now as B")}>
                     This frame
                   </Chip>
                   <Chip onClick={() => fileInput.current?.click()} title="Pick a picture file as B">
@@ -1297,7 +1470,7 @@ export default function Viewer(props: ViewerProps) {
                 <input
                   ref={fileInput}
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -1337,13 +1510,24 @@ export default function Viewer(props: ViewerProps) {
                 <Icon d={I.help} />
               </Btn>
               <Pop open={pop === "help"} onClose={() => setPop(null)} className="right-0 min-w-[300px]">
-                <Help video={!!video} list={keys ? shortcuts : []} />
+                <Help video={!!video} list={keys ? shortcuts : []} frames={!!props.frameGestures} />
               </Pop>
             </div>
+            {toolsMore !== "none" && (
+              // The tools that do not fit one row wait behind ⋯ (a second row only when asked for).
+              <span data-more="1" className="shrink-0" data-testid="viewer-tools-more">
+                <Btn title={toolsMore === "open" ? "Fewer tools (one row)" : "More tools"} on={toolsMore === "open"} onClick={() => setToolsMore((m) => (m === "open" ? "some" : "open"))}>
+                  <span className="w-4 text-center font-bold leading-none">{toolsMore === "open" ? "‹" : "⋯"}</span>
+                </Btn>
+              </span>
+            )}
           </div>
 
           {video && videoBar && (
             <div className="flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-white/10 bg-[#14161c]/85 p-0.5 text-white shadow-lg backdrop-blur">
+              <Btn title={tip("play", video.paused ? "Play at normal speed" : "Pause")} onClick={() => (setSpeed(1), toggleVideo())}>
+                <Icon d={video.paused ? "M5 3l8 5-8 5z" : "M5 3h2v10H5zM9 3h2v10H9z"} />
+              </Btn>
               <Btn title={tip("frame-back-10", "Back 10 frames")} onClick={() => step(-10)}>
                 <Icon d={I.prev10} />
               </Btn>
@@ -1396,17 +1580,31 @@ export default function Viewer(props: ViewerProps) {
           {rowBar && hint}
         </div>
     ) : null;
-  const cursor = zHeld || dragRef.current?.kind === "zoom" ? "zoom-in" : dragRef.current?.kind === "pan" && dragRef.current.moved ? "grabbing" : measuring || cropping || inspector || props.pointer ? "crosshair" : leftDragPans ? "grab" : "default";
+  /** The right-click menu: the viewer's own actions, with the user's keys. */
+  const ctxItems = (): PopMenuItem[] => {
+    const row = (id: string, label: string, off?: boolean): PopMenuItem => {
+      const sc = shortcuts.find((x) => x.id === id);
+      const key = sc ? (splitKeys(effectiveKeys("viewer", sc))[0] ?? "") : "";
+      return { label, key: key || undefined, run: () => sc?.run?.(), off: off || !sc };
+    };
+    const out: PopMenuItem[] = [row("fit", "Fit the whole picture"), row("actual", "100 %"), row("fill", "Fill the view"), row("zoom-in", "Zoom in"), row("zoom-out", "Zoom out"), "-", row("turn-right", "Turn right 90°"), row("mirror", "Mirror left to right"), row("flip", "Flip upside down")];
+    if (exportKeys) out.push("-", row("copy", "Copy this frame as a picture"), row("save", "Save this frame as PNG"));
+    out.push("-", row("reset", "Reset zoom, turn and colour"));
+    return out;
+  };
+  const altHeld = useAltHeld(inside);
+  const cursor = zHeld || dragRef.current?.kind === "zoom" ? "zoom-in" : dragRef.current?.kind === "pan" && dragRef.current.moved ? "grabbing" : altHeld ? "grab" : measuring || cropping || inspector || props.pointer ? "crosshair" : dragRef.current?.kind === "frames" || props.frameGestures?.on("drag") ? "ew-resize" : leftDragPans ? "grab" : "default";
 
   const stageEl = (
     <div
-      ref={wrapRef}
-      className={cn("relative touch-none select-none overflow-hidden", outside ? "min-h-0 w-full flex-1" : "h-full w-full", !outside && props.className)}
+      ref={setWrap}
+      className="relative min-h-0 w-full flex-1 touch-none select-none overflow-hidden"
       style={{ cursor }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onPointerCancel={() => (dragRef.current = null)}
+      onPointerCancel={endDragQuietly}
+      onLostPointerCapture={(e) => dragRef.current && dragRef.current.kind !== "host" && endDragQuietly(e)}
       onPointerEnter={() => setInside(true)}
       onPointerLeave={() => {
         setInside(false);
@@ -1420,7 +1618,12 @@ export default function Viewer(props: ViewerProps) {
         if (pct < 99) move(zoomAt(viewRef.current, p, 1 / dpr / viewRef.current.scale, dpr));
         else fit();
       }}
-      onContextMenu={(e) => e.preventDefault()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        if ((e.target as HTMLElement).closest("[data-viewer-ui]")) return;
+        if (props.onContext) props.onContext({ x: e.clientX, y: e.clientY });
+        else if (props.contextMenu) setCtxAt({ x: e.clientX, y: e.clientY });
+      }}
       data-viewer
     >
       <div className="absolute inset-0" style={{ isolation: "isolate" }}>
@@ -1446,24 +1649,26 @@ export default function Viewer(props: ViewerProps) {
       {!rowBar && swatches}
 
       {status && (
-        <div className="pointer-events-none absolute bottom-2 left-1/2 z-30 -translate-x-1/2 rounded-md bg-black/80 px-2.5 py-1 text-[11px] text-white">{status}</div>
+        <StatusPill onClose={() => setStatusMsg(null)} className="absolute bottom-2 left-1/2 z-30 -translate-x-1/2 text-[11px]">{status}</StatusPill>
       )}
       {!rowBar && hint}
+      {ctxAt && (
+        // The menu is in the viewer's React tree: keep its pointer events from starting a pan.
+        <div data-viewer-ui style={{ display: "contents" }} onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} onPointerMove={(e) => e.stopPropagation()}>
+          <PopMenu at={ctxAt} label="Picture" items={ctxItems()} onClose={() => setCtxAt(null)} />
+        </div>
+      )}
       <EscCancel active={cropping || measuring} onCancel={() => (setCropping(false), setMeasuring(false), setMeasureLine(null), setCropDraft(null))} />
     </div>
   );
-  if (portal) return (
-    <>
-      {stageEl}
-      {createPortal(barEl, props.barTarget!)}
-    </>
-  );
-  if (!outside) return stageEl;
+  // One tree for every bar: the stage is always the root's second child, so opening or closing a
+  // bar never re-makes the canvases (a re-made canvas drew at the old size and was stretched).
   return (
-    <div className={cn("relative flex h-full w-full flex-col overflow-hidden", props.className)} data-viewer-root>
-      {barPlace === "top" && barEl}
+    <div ref={rootRef} className={cn("relative flex h-full w-full flex-col overflow-hidden", props.className)} data-viewer-root>
+      {outside && barPlace === "top" ? barEl : null}
       {stageEl}
-      {barPlace === "bottom" && barEl}
+      {outside && barPlace === "bottom" ? barEl : null}
+      {portal ? createPortal(barEl, props.barTarget!) : null}
     </div>
   );
 }
@@ -1541,15 +1746,17 @@ function AdjustPanel({ value, onChange }: { value: Adjust; onChange: (a: Adjust)
   );
 }
 
-function Help({ video, list }: { video: boolean; list: Shortcut[] }) {
+function Help({ video, list, frames }: { video: boolean; list: Shortcut[]; frames?: boolean }) {
   const mouse: [string, string][] = [
     ["Wheel", "zoom at the cursor"],
-    ["Ctrl / Z / Ctrl+Space + drag", "zoom (right or down = closer)"],
-    ["Drag · Space+drag · middle", "pan"],
+    ["Ctrl / Z + drag", "zoom (right or down = closer)"],
+    [`${PAN_HINT} · middle-drag`, "move around the picture (a plain drag never moves it)"],
+    ["Right-click", "menu: fit, zoom, turn, copy the frame"],
     ["Alt+wheel", "turn freely (Shift: 1°)"],
     ["Double-click", "fit ↔ 100 %"],
   ];
-  if (video) mouse.push(["Ctrl+wheel", "scrub frames"]);
+  if (video && frames) mouse.push(["Wheel · Shift+drag", "paused and not zoomed: step frames (Ctrl+wheel zooms)"]);
+  else if (video) mouse.push(["Ctrl+wheel", "scrub frames"]);
   const rows = list.filter((x) => video || x.group !== "Video").map((x) => [splitKeys(effectiveKeys("viewer", x)).join(" · "), x.label] as [string, string]);
   return (
     <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5">

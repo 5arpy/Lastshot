@@ -30,3 +30,6 @@ export function stepNum(v: number, step: number, dir: 1 | -1, min: number, max: 
 
 /** How a value shows in the field (at most `digits` decimals, no trailing zeros). */
 export const showNum = (v: number, digits = 2): string => String(+v.toFixed(digits));
+
+/** A field whose minimum means "off" never steps up from Off: only a typed number turns it on. */
+export const nudgeBlocked = (offAtMin: boolean | undefined, base: number, min: number, dir: 1 | -1): boolean => !!offAtMin && dir === 1 && base <= min;

@@ -3,6 +3,7 @@
  * time at the left edge. Ctrl+wheel zooms around the mouse, "fit" shows the
  * whole timeline.
  */
+import { clockMs } from "../lib/timefmt";
 import { type Item, end } from "./model";
 
 export interface TlView {
@@ -121,15 +122,9 @@ export function rulerLabel(t: number, step: number, fps = 60): string {
   return (neg ? "-" : "") + base + tail;
 }
 
-/** "m:ss.ff" timecode (frames at `fps`) for the time display. */
-export function timecode(t: number, fps = 60): string {
-  const s = Math.max(0, t);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = Math.floor(s % 60);
-  const f = Math.min(fps - 1, Math.floor((s % 1) * fps + 1e-6));
-  const hh = h > 0 ? `${h}:${String(m).padStart(2, "0")}` : `${m}`;
-  return `${hh}:${String(sec).padStart(2, "0")}.${String(f).padStart(2, "0")}`;
+/** "m:ss.mmm" timecode (milliseconds; `fps` is kept for callers). Typing it back reads the same seconds. */
+export function timecode(t: number, _fps = 60): string {
+  return clockMs(t);
 }
 
 /**

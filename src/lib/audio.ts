@@ -4,6 +4,7 @@
  */
 
 import { isTauri } from "./bridge";
+import { simGuard } from "./simLazy";
 
 export interface VmRoute {
   name: string;
@@ -89,11 +90,12 @@ export const audio = {
     isTauri() ? invoke("vm_levels") : Promise.resolve({ running: false, dirty: false, strips: [], buses: [] }),
   vmSet: (param: string, value: number | boolean | string): Promise<void> => invoke("vm_set", { param, value }),
   vmLaunch: (): Promise<void> => invoke("vm_launch"),
-  listRenderDevices: (): Promise<RenderDevice[]> => (isTauri() ? invoke("list_render_devices") : Promise.resolve([])),
+  listRenderDevices: (): Promise<RenderDevice[]> => (isTauri() ? invoke("list_render_devices") : simGuard.renderDevices()),
   listAudioApps: (): Promise<AudioApp[]> => (isTauri() ? invoke("list_audio_apps") : Promise.resolve([])),
   /** `deviceId` null = back to Windows' default. Returns how many processes changed. */
+  /** Remembered per-app output rules (the desktop app reads them from the settings; the preview has its own). */
   setAppOutput: (exe: string, deviceId: string | null): Promise<number> =>
-    invoke("set_app_output", { exe, deviceId, remember: true }),
+    isTauri() ? invoke("set_app_output", { exe, deviceId, remember: true }) : simGuard.setAppOutput(exe, deviceId),
 };
 
 /** Linear peak (1.0 = 0 dB) → dB, floored at -60. */

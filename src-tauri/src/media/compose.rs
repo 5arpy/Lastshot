@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::compose_fx;
+use super::compose_fx::{self, Stretch};
 use super::compose_px::{self, CropF, Pose};
 use super::recorder::{RecorderError, RResult, HNS_PER_SECOND};
 
@@ -24,6 +24,30 @@ use super::recorder::{RecorderError, RResult, HNS_PER_SECOND};
 pub const MIX_RATE: u32 = 48_000;
 /// Longest project the mixer takes.
 pub const MAX_SECONDS: f64 = 3.0 * 3600.0;
+/// Fastest clip speed (source seconds per timeline second).
+pub const MAX_RATE: f64 = 16.0;
+
+/// What fills the frame where no picture covers it.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Background {
+    Black,
+    /// The bottom picture, filling the frame, blurred and dimmed (the 9:16 look).
+    Blur,
+    Color {
+        #[serde(default)]
+        rgb: [u8; 3],
+    },
+}
+
+/// The picture bitrate of a re-encode, as a share of the clean source-like rate.
+pub fn quality_factor(q: Option<&str>) -> f64 {
+    match q {
+        Some("balanced") => 0.6,
+        Some("small") => 0.35,
+        _ => 1.0,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +68,12 @@ pub struct Project {
     /// Aim for this file size (MB) instead of full quality.
     #[serde(default)]
     pub target_mb: Option<f64>,
+    /// Around pictures that leave part of the frame empty (unset = black).
+    #[serde(default)]
+    pub bg: Option<Background>,
+    /// "high" (default), "balanced" or "small": the bitrate when no size is aimed at.
+    #[serde(default)]
+    pub quality: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +107,12 @@ pub struct VideoItem {
     /// 1 = fit the frame (cover with `fill`).
     #[serde(default = "one64")]
     pub scale: f64,
+    /// The shown height factor when the picture is stretched on its own (unset = the same as `scale`).
+    #[serde(default)]
+    pub scale_y: Option<f64>,
+    /// A free turn in degrees, clockwise, on top of the quarter turn.
+    #[serde(default)]
+    pub angle: f64,
     /// Centre, as fractions of the frame.
     #[serde(default = "half")]
     pub cx: f64,
@@ -84,11 +120,64 @@ pub struct VideoItem {
     pub cy: f64,
     #[serde(default)]
     pub fill: bool,
+    /// Source seconds per timeline second (clip speed); 0 holds one frame.
+    #[serde(default = "one64")]
+    pub rate: f64,
+    /// The picture fades in from (out to) what is under it, seconds.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    /// Shown this many seconds before `start`, fading in over what is under
+    /// it (a dissolve from the clip before it).
+    #[serde(default)]
+    pub xfade: f64,
 }
 
 impl VideoItem {
+    /// The clip speed, kept to 0..=MAX_RATE (1 when it is not a number).
+    pub fn speed(&self) -> f64 {
+        if self.rate.is_finite() && self.rate >= 0.0 {
+            self.rate.min(MAX_RATE)
+        } else {
+            1.0
+        }
+    }
+
+    /// Seconds it shows before its start (the dissolve), never before 0.
+    pub fn lead(&self) -> f64 {
+        if self.xfade.is_finite() {
+            self.xfade.clamp(0.0, self.start.max(0.0)).min(10.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The source time shown at timeline time `t` (the first frame before it starts).
+    pub fn src_at(&self, t: f64) -> f64 {
+        (self.src_in + (t - self.start).max(0.0) * self.speed()).max(0.0)
+    }
+
+    /// How much of it shows at `t`: the dissolve in, then the fades. 0..1.
+    pub fn alpha(&self, t: f64) -> f32 {
+        let off = t - self.start;
+        let lead = self.lead();
+        let mut a = if off < 0.0 { if lead > 0.0 { ((off + lead) / lead).clamp(0.0, 1.0) } else { 0.0 } } else { 1.0 };
+        let fin = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let (fi, fo) = (fin(self.fade_in), fin(self.fade_out));
+        if fi > 0.0 && off >= 0.0 && off < fi {
+            a *= off / fi;
+        }
+        let left = self.duration - off;
+        if fo > 0.0 && left < fo {
+            a *= (left / fo).max(0.0);
+        }
+        a.clamp(0.0, 1.0) as f32
+    }
+
     pub fn pose(&self) -> Pose {
         let fin = |v: f64, d: f64| if v.is_finite() { v } else { d };
+        let scale_x = if self.scale.is_finite() && self.scale > 0.0 { self.scale.clamp(0.01, 50.0) } else { 1.0 };
         Pose {
             crop: self.crop.and_then(|c| {
                 let x = fin(c.x, 0.0).clamp(0.0, 1.0);
@@ -100,7 +189,12 @@ impl VideoItem {
             rot90: compose_px::norm_rot(fin(self.rot90, 0.0)),
             flip_h: self.flip_h,
             flip_v: self.flip_v,
-            scale: if self.scale.is_finite() && self.scale > 0.0 { self.scale.clamp(0.01, 50.0) } else { 1.0 },
+            scale: scale_x,
+            scale_y: self
+                .scale_y
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map_or(scale_x, |v| v.clamp(0.01, 50.0)),
+            angle: if self.angle.is_finite() { self.angle % 360.0 } else { 0.0 },
             cx: fin(self.cx, 0.5),
             cy: fin(self.cy, 0.5),
             fill: self.fill,
@@ -108,7 +202,7 @@ impl VideoItem {
     }
 
     pub fn active(&self, t: f64) -> bool {
-        t >= self.start && t < self.start + self.duration
+        t >= self.start - self.lead() && t < self.start + self.duration
     }
 }
 
@@ -124,6 +218,10 @@ pub struct Overlay {
     pub y: f32,
     #[serde(default = "one")]
     pub opacity: f32,
+    /// The PNG was drawn for a frame this many times smaller (an export at
+    /// another size than the edit): it is resized by this much.
+    #[serde(default = "one64")]
+    pub scale: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -173,6 +271,23 @@ pub struct AudioItem {
     /// Noise gate threshold, dBFS (None = off).
     #[serde(default)]
     pub gate: Option<f32>,
+    /// Clip speed (source seconds per timeline second).
+    #[serde(default = "one64")]
+    pub rate: f64,
+    /// At another speed the pitch follows it (otherwise it is kept).
+    #[serde(default)]
+    pub pitch: bool,
+}
+
+impl AudioItem {
+    /// The clip speed, 1 when it is not a sensible number (a held frame has no sound).
+    pub fn speed(&self) -> f64 {
+        if self.rate.is_finite() && self.rate > 0.0 {
+            self.rate.clamp(0.05, MAX_RATE)
+        } else {
+            1.0
+        }
+    }
 }
 
 fn one() -> f32 {
@@ -259,10 +374,14 @@ impl Project {
         Ok(())
     }
 
-    /// Picture pieces in drawing order: bottom track first, then list order.
+    /// Picture pieces in drawing order: bottom track first, then by start
+    /// (a clip dissolving in lies over the one before it), then list order.
     pub fn draw_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.video.len()).collect();
-        order.sort_by_key(|&i| (self.video[i].z, i));
+        order.sort_by(|&a, &b| {
+            let (x, y) = (&self.video[a], &self.video[b]);
+            x.z.cmp(&y.z).then(x.start.total_cmp(&y.start)).then(a.cmp(&b))
+        });
         order
     }
 }
@@ -611,7 +730,13 @@ pub fn media_info(path: &Path) -> RResult<MediaInfo> {
 /// Waveform of a file's sound: `(buckets per second, peak 0-255 each)`.
 /// Empty for files without sound.
 pub fn audio_peaks(path: &Path) -> RResult<(f64, Vec<u8>)> {
-    imp::audio_peaks(path)
+    imp::audio_peaks(path, &|| false)
+}
+
+/// The same, stopping (with an error) as soon as `stop` says so: a viewer
+/// that moved on or closed does not keep a whole-file decode going.
+pub fn audio_peaks_until(path: &Path, stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>)> {
+    imp::audio_peaks(path, stop)
 }
 
 /// PNG data URLs of the frames at `times` (source seconds), `height` px
@@ -646,7 +771,29 @@ pub fn export_audio(items: &[AudioItem], duration: f64, dest: &Path, progress: &
     }
     let items: Vec<AudioItem> =
         items.iter().filter(|a| a.duration.is_finite() && a.start.is_finite() && a.duration > 0.01).cloned().collect();
-    imp::export_audio(&items, duration, dest, &ext, progress)
+    // Written next to the target under a temp name (same extension: the
+    // encoder picks its container from it) and renamed when it is whole, so a
+    // failure, a cancel or a kill never leaves a cut-off file where the sound
+    // should be, and an old file at `dest` stays until the new one is ready.
+    let tmp = part_path(dest);
+    let _ = std::fs::remove_file(&tmp);
+    match imp::export_audio(&items, duration, &tmp, &ext, progress) {
+        Ok(()) => std::fs::rename(&tmp, dest).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            RecorderError::Io(e.to_string())
+        }),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// `dir/.name.lastshot-part.ext` for `dir/name.ext`.
+fn part_path(dest: &Path) -> std::path::PathBuf {
+    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    dest.with_file_name(format!(".{stem}.lastshot-part.{ext}"))
 }
 
 /// Writes the mix as a 16-bit PCM WAV file.
@@ -661,6 +808,9 @@ pub fn write_wav(mix: &mut MixStream, dest: &Path, progress: &mut dyn FnMut(f32)
     f.write_all(&compose_fx::wav_header(frames as u32, MIX_RATE, 2)).map_err(io)?;
     let step = MIX_RATE as usize;
     while mix.pos() < frames {
+        if super::shrink::is_cancelled() {
+            return Err(RecorderError::Other(super::shrink::CANCELLED.into()));
+        }
         let w = mix.take(mix.pos() + step)?;
         f.write_all(&w.pcm16(0, w.frames())).map_err(io)?;
         progress(mix.pos() as f32 / frames.max(1) as f32);
@@ -839,6 +989,10 @@ mod imp {
         ch: usize,
         rate: u32,
         rs: Resampler,
+        /// Keeps the pitch at another speed (None at 1x, or when the pitch follows the speed).
+        stretch: Option<Stretch>,
+        /// The file's sound for this piece is all read (the stretcher's tail may follow).
+        read_all: bool,
         fx: Fx,
         start_hns: i64,
         end_hns: i64,
@@ -855,6 +1009,17 @@ mod imp {
                     if self.written >= self.len {
                         return Ok(None);
                     }
+                    if self.read_all {
+                        let Some(mut st) = self.stretch.take() else { return Ok(None) };
+                        let mut out = st.finish();
+                        out.truncate(self.len - self.written);
+                        if out.is_empty() {
+                            return Ok(None);
+                        }
+                        self.fx.process(&mut out);
+                        self.written += out.len();
+                        return Ok(Some(out));
+                    }
                     let mut flags = 0u32;
                     let mut ts = 0i64;
                     let mut sample: Option<IMFSample> = None;
@@ -862,11 +1027,13 @@ mod imp {
                         .ReadSample(self.idx, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))
                         .map_err(err)?;
                     if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                        return Ok(None);
+                        self.read_all = true;
+                        continue;
                     }
                     let Some(sample) = sample else { continue };
                     if ts >= self.end_hns {
-                        return Ok(None);
+                        self.read_all = true;
+                        continue;
                     }
                     let mut bytes = sample_bytes(&sample)?;
                     // Drop what lies before the in-point (seeking lands on a packet edge).
@@ -880,6 +1047,9 @@ mod imp {
                         }
                     }
                     let mut out = self.rs.push(&to_stereo(&bytes, self.ch));
+                    if let Some(st) = &mut self.stretch {
+                        out = st.push(&out);
+                    }
                     out.truncate(self.len - self.written);
                     if out.is_empty() {
                         continue;
@@ -903,15 +1073,22 @@ mod imp {
         unsafe {
             let Some((r, idx, rate, ch)) = pcm_reader(&item.path)? else { return Ok(Box::new(Silent)) };
             seek(&r, item.src_in)?;
+            let speed = item.speed();
+            let other = (speed - 1.0).abs() > 1e-3;
+            // At another speed the sound is resampled as if the file ran faster (the pitch
+            // follows, like tape), or stretched in time with the pitch kept.
+            let rs = if other && item.pitch { Resampler::new((rate as f64 * speed).round().max(1.0) as u32) } else { Resampler::new(rate) };
             Ok(Box::new(MfPiece {
                 r,
                 idx,
                 ch,
                 rate,
-                rs: Resampler::new(rate),
+                rs,
+                stretch: (other && !item.pitch).then(|| Stretch::new(speed, MIX_RATE as f64)),
+                read_all: false,
                 fx: Fx::new(item.pan, item.eq, item.gate, MIX_RATE as f64),
                 start_hns: (item.src_in * HNS_PER_SECOND as f64) as i64,
-                end_hns: ((item.src_in + item.duration) * HNS_PER_SECOND as f64) as i64,
+                end_hns: ((item.src_in + item.duration * speed) * HNS_PER_SECOND as f64) as i64,
                 len: (item.duration * MIX_RATE as f64) as usize,
                 written: 0,
                 started: false,
@@ -926,7 +1103,7 @@ mod imp {
 
     // -------------------------------------------------------------- peaks
 
-    pub(super) fn audio_peaks(path: &Path) -> RResult<(f64, Vec<u8>)> {
+    pub(super) fn audio_peaks(path: &Path, stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>)> {
         let _mf = Mf::enter()?;
         unsafe {
             let Some((r, idx, rate, ch)) = pcm_reader(path)? else { return Ok((100.0, Vec::new())) };
@@ -934,6 +1111,9 @@ mod imp {
             let mut pb = compose_fx::PeakBucketer::new(rate, rate_b);
             let mut first = true;
             loop {
+                if stop() {
+                    return Err(RecorderError::Other("cancelled".into()));
+                }
                 let mut flags = 0u32;
                 let mut ts = 0i64;
                 let mut sample: Option<IMFSample> = None;
@@ -1009,7 +1189,7 @@ mod imp {
                     let raw = sample_bytes(&s)?;
                     let row = stride.unsigned_abs() as usize;
                     if row < dw * 4 || raw.len() < row * (dh - 1) + dw * 4 {
-                        return Err(RecorderError::Other("unexpected frame buffer".into()));
+                        return Err(RecorderError::Other(crate::errors::tagged("This video could not be made: the decoder gave a picture Lastshot does not expect. Try again.", crate::errors::Kind::Encoder, "unexpected frame buffer")));
                     }
                     let mut px = vec![0u8; dw * dh * 4];
                     for y in 0..dh {
@@ -1255,6 +1435,9 @@ mod imp {
         writer.BeginWriting().map_err(err)?;
         let chunk = (MIX_RATE / 2) as usize;
         while mix.pos() < mix.frames() {
+            if super::super::shrink::is_cancelled() {
+                return Err(RecorderError::Other(super::super::shrink::CANCELLED.into()));
+            }
             write_audio(&writer, s, mix, mix.pos() + chunk)?;
             progress(mix.pos() as f32 / mix.frames().max(1) as f32);
         }
@@ -1267,6 +1450,8 @@ mod imp {
     struct Clip {
         reader: IMFSourceReader,
         stream: u32,
+        /// The decoder's output type (its pitch and padding).
+        cur: IMFMediaType,
         fw: usize,
         fh: usize,
         /// Decoded frame waiting to be shown, with its source time.
@@ -1288,27 +1473,18 @@ mod imp {
         nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(err)?;
         nv12.SetUINT64(&MF_MT_FRAME_SIZE, pack(w, h)).map_err(err)?;
         r.SetCurrentMediaType(stream, None, &nv12).map_err(err)?;
+        let cur = r.GetCurrentMediaType(stream).map_err(err)?;
         seek(&r, src_in)?;
-        Ok(Clip { reader: r, stream, fw: w as usize, fh: h as usize, next: None, current: None, ended: false })
+        Ok(Clip { reader: r, stream, cur, fw: w as usize, fh: h as usize, next: None, current: None, ended: false })
     }
 
-    /// Copies a decoded NV12 sample (stride = width) into a tight buffer.
-    unsafe fn sample_nv12(sample: &IMFSample, w: usize, h: usize) -> RResult<Vec<u8>> {
+    /// Copies a decoded NV12 sample into a tight buffer, reading its real
+    /// pitch and plane offset (decoders pad both).
+    unsafe fn sample_nv12(sample: &IMFSample, cur: &IMFMediaType, w: usize, h: usize) -> RResult<Vec<u8>> {
         let buf = sample.ConvertToContiguousBuffer().map_err(err)?;
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        let mut len = 0u32;
-        buf.Lock(&mut ptr, None, Some(&mut len)).map_err(err)?;
-        let s = std::slice::from_raw_parts(ptr, len as usize);
-        let rows_y = (len as usize * 2 / 3) / w.max(1);
-        if rows_y < h {
-            let _ = buf.Unlock();
-            return Err(RecorderError::Other(format!("unexpected frame buffer ({len} bytes for {w}x{h})")));
-        }
-        let mut out = vec![0u8; w * h * 3 / 2];
-        out[..w * h].copy_from_slice(&s[..w * h]);
-        let uv = rows_y * w;
-        out[w * h..].copy_from_slice(&s[uv..uv + w * h / 2]);
-        let _ = buf.Unlock();
+        let (y, uv) = crate::media::shrink::read_nv12(&buf, cur, 0, 0, w as u32, h as u32)?;
+        let mut out = y;
+        out.extend_from_slice(&uv);
         Ok(out)
     }
 
@@ -1336,8 +1512,11 @@ mod imp {
                     self.ended = true;
                     continue;
                 }
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                    self.cur = self.reader.GetCurrentMediaType(self.stream).map_err(err)?;
+                }
                 if let Some(s) = sample {
-                    self.next = Some((ts, sample_nv12(&s, self.fw, self.fh)?));
+                    self.next = Some((ts, sample_nv12(&s, &self.cur, self.fw, self.fh)?));
                 }
             }
             Ok(())
@@ -1363,7 +1542,8 @@ mod imp {
         Nothing,
     }
 
-    unsafe fn open_source(item: &VideoItem, w: u32, h: u32) -> RResult<Source> {
+    /// Opens a picture piece; a video is sought to `from` (source seconds).
+    unsafe fn open_source(item: &VideoItem, w: u32, h: u32, from: f64) -> RResult<Source> {
         let pose = item.pose();
         if let Some(path) = &item.path {
             let info = super::super::library::probe(path)?;
@@ -1371,7 +1551,7 @@ mod imp {
             let pl = placement(&pose, nw as f64, nh as f64, w as f64, h as f64);
             let plain = pose.is_plain();
             let (dw, dh) = if plain { fit(nw, nh, w, h) } else { decode_size(&pl, nw, nh) };
-            let clip = open_clip(path, item.src_in, dw, dh)?;
+            let clip = open_clip(path, from, dw, dh)?;
             let pl = pl.rescaled_source(dw as f64 / nw as f64, dh as f64 / nh as f64);
             return Ok(Source::Video { clip, pl, plain });
         }
@@ -1404,15 +1584,47 @@ mod imp {
         }
     }
 
+    /// The blurred background: the bottom picture drawn to cover a small
+    /// copy of the frame, blurred there (cheap at 1/8 size) and stretched,
+    /// darkened, over the whole frame.
+    /// `alpha`: the clip's own fade (the background is part of the clip, so it fades with it).
+    fn blur_behind(frame: &mut [u8], w: usize, h: usize, src: &Source, alpha: f32, small: &mut Vec<u8>, scratch: &mut Vec<f32>) {
+        if alpha <= 0.002 {
+            return;
+        }
+        let sw = ((w / 8).max(8) + 1) & !1;
+        let sh = ((h / 8).max(8) + 1) & !1;
+        small.clear();
+        small.resize(sw * sh, 16);
+        small.resize(sw * sh * 3 / 2, 128);
+        let draw = match src {
+            Source::Video { clip, pl, .. } => clip.picture().and_then(|pic| Draw::new(clip.src(pic), &compose_px::cover(pl, sw as f64, sh as f64), sw, sh)),
+            Source::Still { planes, pl } => Draw::new(planes.src(), &compose_px::cover(pl, sw as f64, sh as f64), sw, sh),
+            Source::Nothing => None,
+        };
+        let Some(d) = draw else { return };
+        composite(small, sw, sh, &[d], 1);
+        let sigma = (sw.min(sh) as f64 * 0.06).max(2.0);
+        compose_px::blur(small, sw, sh, (0, 0, sw, sh), sigma, scratch);
+        compose_px::upscale_into(frame, w, h, small, sw, sh, 0.72 * alpha.clamp(0.0, 1.0));
+    }
+
     /// Renders; returns the video bitrate used.
     pub(super) fn render(p: &Project, dest: &Path, progress: &mut dyn FnMut(f32)) -> RResult<u32> {
         let _mf = Mf::enter()?;
         // The sound is mixed as the encoder goes (a fresh mix per attempt).
         let duration = p.duration();
         let mix = || (!p.audio.is_empty()).then(|| mix_stream(&p.audio, duration));
+        // The user's game and apps go first; an export only takes what is spare.
+        let _prio = compose_px::BelowNormal::enter();
         let r = unsafe { encode(p, dest, mix().as_mut(), true, progress) };
         match r {
             Ok(bps) => Ok(bps),
+            // A cancel is not a hardware problem: no second try.
+            Err(e) if super::super::shrink::is_cancelled() => {
+                let _ = std::fs::remove_file(dest);
+                Err(e)
+            }
             Err(e) => {
                 log::warn!("[lastshot] hardware render failed ({e}); retrying in software");
                 let _ = std::fs::remove_file(dest);
@@ -1433,6 +1645,8 @@ mod imp {
         let has_audio = mix.is_some();
         let plan = super::super::shrink::quality_plan(p.width, p.height, p.fps, has_audio);
         let audio_bps = if has_audio { plan.audio_bps } else { 0 };
+        // Balanced and Small trade picture detail for size (never below a watchable floor).
+        let plan_bps = ((plan.video_bps as f64 * quality_factor(p.quality.as_deref())) as u32).max(600_000).min(plan.video_bps);
         let video_bps = match p.target_mb {
             Some(mb) if mb > 0.0 => {
                 let budget = mb * 1_000_000.0 * 8.0 * 0.9 / duration.max(0.1) - audio_bps as f64;
@@ -1441,9 +1655,9 @@ mod imp {
                         "{mb:.0} MB is too small for {duration:.0} s. Make it shorter or pick a bigger size."
                     )));
                 }
-                (budget as u32).min(plan.video_bps)
+                (budget as u32).min(plan_bps)
             }
-            _ => plan.video_bps,
+            _ => plan_bps,
         };
 
         let wa = attrs(3)?;
@@ -1451,6 +1665,10 @@ mod imp {
         let _ = wa.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
         let _ = wa.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware as u32);
         let out = wide(dest);
+        // Level and colour tags are best effort: a sink that takes them at
+        // AddStream and rejects them later (input type, BeginWriting) gets a
+        // second try without them.
+        let build = |tagged: bool| -> Result<(IMFSinkWriter, u32, Option<u32>), RecorderError> {
         let writer = MFCreateSinkWriterFromURL(PCWSTR(out.as_ptr()), None, &wa).map_err(err)?;
 
         let h264 = MFCreateMediaType().map_err(err)?;
@@ -1462,6 +1680,10 @@ mod imp {
         h264.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1)).map_err(err)?;
         h264.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(err)?;
         let _ = h264.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+        // BT.709 limited range is what the compositor converts to.
+        if tagged {
+            crate::media::h264tags::set(&h264, p.width, p.height, p.fps, video_bps, Some(false));
+        }
         let v_out = writer.AddStream(&h264).map_err(err)?;
 
         let vin = MFCreateMediaType().map_err(err)?;
@@ -1483,11 +1705,25 @@ mod imp {
             None
         };
         writer.BeginWriting().map_err(err)?;
+            Ok((writer, v_out, a_out))
+        };
+        let (writer, v_out, a_out) = match build(true) {
+            Ok(x) => x,
+            Err(e) => {
+                log::warn!("[lastshot] the writer refused the level/colour tags ({e:?}), writing without them");
+                build(false)?
+            }
+        };
 
         // Overlays, converted once.
         let mut layers = Vec::new();
         for o in &p.overlays {
-            let img = decode_png(&o.png)?;
+            let mut img = decode_png(&o.png)?;
+            if o.scale.is_finite() && o.scale > 0.0 && (o.scale - 1.0).abs() > 0.01 {
+                let k = o.scale.min(8.0);
+                let (nw, nh) = (((img.width() as f64 * k).round() as u32).max(1), ((img.height() as f64 * k).round() as u32).max(1));
+                img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+            }
             let x = (o.x as f64 * w as f64).round() as i64;
             let y = (o.y as f64 * h as f64).round() as i64;
             if let Some(l) = Layer::from_rgba(&img, x, y, o.opacity, w, h) {
@@ -1502,47 +1738,73 @@ mod imp {
         let mut sources: Vec<Option<Source>> = p.video.iter().map(|_| None).collect();
         let mut frame = black_frame(w, h);
         let mut scratch: Vec<f32> = Vec::new();
+        let mut small: Vec<u8> = Vec::new();
+        let (bg_y, bg_u, bg_v) = match p.bg {
+            Some(Background::Color { rgb }) => {
+                let (y, u, v) = yuv(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32);
+                (y.round().clamp(16.0, 235.0) as u8, u.round().clamp(16.0, 240.0) as u8, v.round().clamp(16.0, 240.0) as u8)
+            }
+            _ => (16, 128, 128),
+        };
+        let blur_bg = matches!(p.bg, Some(Background::Blur));
         let chunk = (MIX_RATE / 2) as usize;
         let mut last_pct = -1i64;
 
         for k in 0..total_frames {
+            if super::super::shrink::is_cancelled() {
+                return Err(RecorderError::Other(super::super::shrink::CANCELLED.into()));
+            }
             let t = k as f64 / p.fps as f64;
             // Decoders exist only while their piece is on screen.
             for (i, v) in p.video.iter().enumerate() {
                 if !v.active(t) {
                     sources[i] = None;
                 } else if sources[i].is_none() {
-                    sources[i] = Some(open_source(v, p.width, p.height)?);
+                    sources[i] = Some(open_source(v, p.width, p.height, v.src_at(t))?);
                 }
             }
             let active: Vec<usize> = order.iter().copied().filter(|&i| sources[i].is_some()).collect();
             for &i in &active {
                 if let Some(Source::Video { clip, .. }) = &mut sources[i] {
-                    let v = &p.video[i];
-                    clip.advance(((v.src_in + (t - v.start)) * HNS_PER_SECOND as f64) as i64)?;
+                    clip.advance((p.video[i].src_at(t) * HNS_PER_SECOND as f64) as i64)?;
                 }
             }
 
-            frame[..w * h].fill(16);
-            frame[w * h..].fill(128);
+            frame[..w * h].fill(bg_y);
+            for c in frame[w * h..].chunks_exact_mut(2) {
+                c[0] = bg_u;
+                c[1] = bg_v;
+            }
+            if blur_bg {
+                if let Some(&i) = active.first() {
+                    if let Some(src) = &sources[i] {
+                        blur_behind(&mut frame, w, h, src, p.video[i].alpha(t), &mut small, &mut scratch);
+                    }
+                }
+            }
             // Fast path: a bottom clip shown whole is decoded at its fitted
             // size and copied in; only what lies above it is sampled.
             let mut above = &active[..];
             if let Some((&i, rest)) = active.split_first() {
                 if let Some(Source::Video { clip, plain: true, .. }) = &sources[i] {
-                    if let Some(pic) = clip.picture() {
-                        place(&mut frame, w, h, pic, clip.fw, clip.fh);
+                    if p.video[i].alpha(t) >= 0.999 {
+                        if let Some(pic) = clip.picture() {
+                            place(&mut frame, w, h, pic, clip.fw, clip.fh);
+                        }
+                        above = rest;
                     }
-                    above = rest;
                 }
             }
             if !above.is_empty() {
                 let draws: Vec<Draw> = above
                     .iter()
-                    .filter_map(|&i| match sources[i].as_ref()? {
-                        Source::Video { clip, pl, .. } => Draw::new(clip.src(clip.picture()?), pl, w, h),
-                        Source::Still { planes, pl } => Draw::new(planes.src(), pl, w, h),
-                        Source::Nothing => None,
+                    .filter_map(|&i| {
+                        let d = match sources[i].as_ref()? {
+                            Source::Video { clip, pl, .. } => Draw::new(clip.src(clip.picture()?), pl, w, h),
+                            Source::Still { planes, pl } => Draw::new(planes.src(), pl, w, h),
+                            Source::Nothing => None,
+                        }?;
+                        Some(d.with_alpha(p.video[i].alpha(t)))
                     })
                     .collect();
                 composite(&mut frame, w, h, &draws, threads);
@@ -1634,7 +1896,7 @@ mod imp {
     pub(super) fn media_info(_path: &Path) -> RResult<MediaInfo> {
         no()
     }
-    pub(super) fn audio_peaks(_path: &Path) -> RResult<(f64, Vec<u8>)> {
+    pub(super) fn audio_peaks(_path: &Path, _stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>)> {
         no()
     }
     pub(super) fn video_thumbs(_path: &Path, _times: &[f64], _height: u32) -> RResult<Vec<String>> {
@@ -1670,7 +1932,62 @@ mod tests {
             pan: 0.0,
             eq: [0.0; 3],
             gate: None,
+            rate: 1.0,
+            pitch: false,
         }
+    }
+
+    fn video(json: &str) -> VideoItem {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn speed_moves_the_source_and_dissolves_lead_in() {
+        let v = video(r#"{"path":"a.mp4","start":4,"duration":2,"srcIn":10,"rate":2,"xfade":1,"fadeOut":0.5}"#);
+        assert_eq!(v.src_at(5.0), 12.0);
+        assert_eq!(v.src_at(4.0), 10.0);
+        // Before its start (the dissolve's lead-in) it holds the in-point: never footage the cut left out.
+        assert_eq!((v.src_at(3.5), v.src_at(3.0)), (10.0, 10.0));
+        assert!(v.active(3.5) && !v.active(2.9) && !v.active(6.0));
+        assert!((v.alpha(3.5) - 0.5).abs() < 1e-6);
+        assert_eq!(v.alpha(4.5), 1.0);
+        assert!((v.alpha(5.75) - 0.5).abs() < 1e-6);
+        let freeze = video(r#"{"path":"a.mp4","start":0,"duration":3,"srcIn":7,"rate":0}"#);
+        assert_eq!(freeze.src_at(2.5), 7.0);
+        // A dissolve never reaches before the timeline start.
+        let first = video(r#"{"path":"a.mp4","start":0.4,"duration":3,"xfade":1}"#);
+        assert!((first.lead() - 0.4).abs() < 1e-9);
+        let plain = video(r#"{"path":"a.mp4","start":0,"duration":3}"#);
+        assert_eq!((plain.speed(), plain.alpha(0.0)), (1.0, 1.0));
+        let wild = video(r#"{"path":"a.mp4","start":0,"duration":3,"rate":500}"#);
+        assert_eq!(wild.speed(), MAX_RATE);
+    }
+
+    #[test]
+    fn later_clips_draw_over_earlier_ones_on_a_track() {
+        let p: Project = serde_json::from_str(
+            r#"{"width":64,"height":64,"fps":30,"video":[
+                {"path":"b.mp4","start":5,"duration":2,"z":0},
+                {"path":"top.mp4","start":0,"duration":2,"z":1},
+                {"path":"a.mp4","start":0,"duration":6,"z":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.draw_order(), vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn background_and_quality_parse() {
+        let p: Project = serde_json::from_str(
+            r#"{"width":64,"height":64,"fps":30,"video":[],"bg":{"kind":"color","rgb":[255,0,10]},"quality":"small"}"#,
+        )
+        .unwrap();
+        assert_eq!(p.bg, Some(Background::Color { rgb: [255, 0, 10] }));
+        assert_eq!(quality_factor(p.quality.as_deref()), 0.35);
+        let b: Project = serde_json::from_str(r#"{"width":64,"height":64,"fps":30,"video":[],"bg":{"kind":"blur"}}"#).unwrap();
+        assert_eq!(b.bg, Some(Background::Blur));
+        assert_eq!(quality_factor(None), 1.0);
+        let a: AudioItem = serde_json::from_str(r#"{"path":"a.wav","start":0,"duration":1,"rate":0}"#).unwrap();
+        assert_eq!(a.speed(), 1.0);
     }
 
     #[test]
@@ -1829,7 +2146,7 @@ mod tests {
             r#"{"width":1920,"height":1080,"fps":60,
                 "video":[
                   {"path":"a.mp4","start":0,"duration":5,"srcIn":1.5,"z":1,"crop":{"x":0.1,"y":0,"w":0.5,"h":1},
-                   "flipH":true,"flipV":false,"rot90":270,"scale":0.5,"cx":0.25,"cy":0.75,"fill":true},
+                   "flipH":true,"flipV":false,"rot90":270,"scale":0.5,"scaleY":0.25,"angle":30,"cx":0.25,"cy":0.75,"fill":true},
                   {"png":"data:image/png;base64,AAAA","start":0,"duration":5,"srcIn":0,"z":0,"scale":1,"cx":0.5,"cy":0.5},
                   {"path":"b.mp4","start":5,"duration":1,"srcIn":0,"z":0,"crop":null}],
                 "overlays":[{"png":"data:,","start":0,"duration":1,"x":0.1,"y":0.2,"opacity":0.5}],
@@ -1846,6 +2163,9 @@ mod tests {
         assert_eq!(pose.rot90, 270);
         assert_eq!(pose.crop.unwrap().w, 0.5);
         assert_eq!((pose.scale, pose.cx, pose.cy), (0.5, 0.25, 0.75));
+        assert_eq!((pose.scale_y, pose.angle), (0.25, 30.0));
+        // Without scaleY the height follows the width.
+        assert_eq!(p.video[1].pose().scale_y, p.video[1].pose().scale);
         let still = p.video[1].pose();
         assert!(still.is_plain());
         assert!(p.video[2].pose().is_plain());

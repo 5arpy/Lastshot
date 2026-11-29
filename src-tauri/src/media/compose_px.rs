@@ -29,8 +29,12 @@ pub struct Pose {
     pub rot90: u32,
     pub flip_h: bool,
     pub flip_v: bool,
-    /// 1 = fit (or cover, with `fill`) the frame.
+    /// 1 = fit (or cover, with `fill`) the frame. The width factor of the picture as shown.
     pub scale: f64,
+    /// The height factor as shown (equal to `scale` for a picture that keeps its proportions).
+    pub scale_y: f64,
+    /// A free turn in degrees, clockwise, on top of `rot90`.
+    pub angle: f64,
     /// Centre, as fractions of the frame.
     pub cx: f64,
     pub cy: f64,
@@ -40,7 +44,7 @@ pub struct Pose {
 
 impl Default for Pose {
     fn default() -> Self {
-        Pose { crop: None, rot90: 0, flip_h: false, flip_v: false, scale: 1.0, cx: 0.5, cy: 0.5, fill: false }
+        Pose { crop: None, rot90: 0, flip_h: false, flip_v: false, scale: 1.0, scale_y: 1.0, angle: 0.0, cx: 0.5, cy: 0.5, fill: false }
     }
 }
 
@@ -55,6 +59,8 @@ impl Pose {
             && !self.flip_v
             && !self.fill
             && (self.scale - 1.0).abs() < 1e-6
+            && (self.scale_y - 1.0).abs() < 1e-6
+            && self.angle.abs() < 1e-9
             && (self.cx - 0.5).abs() < 1e-6
             && (self.cy - 0.5).abs() < 1e-6
     }
@@ -80,6 +86,8 @@ pub struct Placement {
     pub dw: f64,
     pub dh: f64,
     pub rot: u32,
+    /// The free turn in degrees, clockwise, on top of `rot`.
+    pub angle: f64,
     pub flip_h: bool,
     pub flip_v: bool,
 }
@@ -94,7 +102,10 @@ pub fn placement(p: &Pose, nw: f64, nh: f64, fw: f64, fh: f64) -> Placement {
     let sh = (c.h * nh).max(1.0);
     let turned = p.rot90 == 90 || p.rot90 == 270;
     let (vw, vh) = if turned { (sh, sw) } else { (sw, sh) };
-    let k = if p.fill { (fw / vw).max(fh / vh) } else { (fw / vw).min(fh / vh) } * p.scale;
+    let k = if p.fill { (fw / vw).max(fh / vh) } else { (fw / vw).min(fh / vh) };
+    // The shown width and height (after the quarter turn); the drawn box is in the source's own axes.
+    let (shown_w, shown_h) = (vw * k * p.scale, vh * k * p.scale_y);
+    let (dw, dh) = if turned { (shown_h, shown_w) } else { (shown_w, shown_h) };
     Placement {
         sx,
         sy,
@@ -102,9 +113,10 @@ pub fn placement(p: &Pose, nw: f64, nh: f64, fw: f64, fh: f64) -> Placement {
         sh,
         cx: p.cx * fw,
         cy: p.cy * fh,
-        dw: sw * k,
-        dh: sh * k,
+        dw,
+        dh,
         rot: p.rot90,
+        angle: p.angle,
         flip_h: p.flip_h,
         flip_v: p.flip_v,
     }
@@ -130,8 +142,11 @@ impl Affine {
 impl Placement {
     /// Drawn box on the frame after the turn: `(x, y, w, h)`.
     pub fn bbox(&self) -> (f64, f64, f64, f64) {
-        let turned = self.rot == 90 || self.rot == 270;
-        let (w, h) = if turned { (self.dh, self.dw) } else { (self.dw, self.dh) };
+        let t = ((self.rot as f64 + self.angle) * std::f64::consts::PI / 180.0).rem_euclid(std::f64::consts::TAU);
+        let (c, s) = (t.cos().abs(), t.sin().abs());
+        // Exact for the quarter turns (no rounding noise), the box around the turned rectangle otherwise.
+        let (c, s) = (if c < 1e-12 { 0.0 } else { c }, if s < 1e-12 { 0.0 } else { s });
+        let (w, h) = (self.dw * c + self.dh * s, self.dw * s + self.dh * c);
         (self.cx - w / 2.0, self.cy - h / 2.0, w, h)
     }
 
@@ -145,12 +160,17 @@ impl Placement {
     /// `translate(c) rotate(rot) scale(flip)`, so the inverse undoes the turn
     /// first, then the flip, then maps the drawn box onto the source rect.
     pub fn inverse(&self) -> Affine {
-        // Undo a clockwise turn (y points down).
-        let (r00, r01, r10, r11) = match self.rot {
-            90 => (0.0, 1.0, -1.0, 0.0),
-            180 => (-1.0, 0.0, 0.0, -1.0),
-            270 => (0.0, -1.0, 1.0, 0.0),
-            _ => (1.0, 0.0, 0.0, 1.0),
+        // Undo a clockwise turn (y points down): the quarter turn and the free angle together.
+        let (r00, r01, r10, r11) = if self.angle == 0.0 {
+            match self.rot {
+                90 => (0.0, 1.0, -1.0, 0.0),
+                180 => (-1.0, 0.0, 0.0, -1.0),
+                270 => (0.0, -1.0, 1.0, 0.0),
+                _ => (1.0, 0.0, 0.0, 1.0),
+            }
+        } else {
+            let t = (self.rot as f64 + self.angle) * std::f64::consts::PI / 180.0;
+            (t.cos(), t.sin(), -t.sin(), t.cos())
         };
         let fx = if self.flip_h { -1.0 } else { 1.0 };
         let fy = if self.flip_v { -1.0 } else { 1.0 };
@@ -174,7 +194,8 @@ impl Placement {
 /// Size to decode a `nw x nh` source at: no bigger than drawn (so the
 /// sampler never minifies much) and never above native. Even, at least 2.
 pub fn decode_size(pl: &Placement, nw: u32, nh: u32) -> (u32, u32) {
-    let k = (pl.dw / pl.sw.max(1e-9)).min(1.0);
+    // The finer of the two axes, so a stretched picture is never decoded too small on one of them.
+    let k = (pl.dw / pl.sw.max(1e-9)).max(pl.dh / pl.sh.max(1e-9)).min(1.0);
     let even = |v: f64, max: u32| ((v.round() as u32).clamp(2, max.max(2))) & !1;
     (even(nw as f64 * k, nw), even(nh as f64 * k, nh))
 }
@@ -202,6 +223,8 @@ pub struct Draw<'a> {
     pub rect: (f64, f64, f64, f64),
     /// Frame pixels it can touch: `x0, y0, x1, y1` (exclusive), clipped.
     pub bbox: (usize, usize, usize, usize),
+    /// How much of it shows over what is under it (fades, dissolves): 0..1.
+    pub alpha: f32,
 }
 
 impl<'a> Draw<'a> {
@@ -222,7 +245,13 @@ impl<'a> Draw<'a> {
         if rx1 - rx0 < 0.5 || ry1 - ry0 < 0.5 {
             return None;
         }
-        Some(Draw { src, map: pl.inverse(), rect: (rx0, ry0, rx1, ry1), bbox: (x0, y0, x1, y1) })
+        Some(Draw { src, map: pl.inverse(), rect: (rx0, ry0, rx1, ry1), bbox: (x0, y0, x1, y1), alpha: 1.0 })
+    }
+
+    /// The same picture shown partly (`a` 0..1) over what is under it.
+    pub fn with_alpha(mut self, a: f32) -> Self {
+        self.alpha = if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 };
+        self
     }
 }
 
@@ -246,7 +275,11 @@ pub fn composite(frame: &mut [u8], fw: usize, fh: usize, draws: &[Draw], threads
     }
     std::thread::scope(|s| {
         for (i, (yb, uvb)) in yp.chunks_mut(band * fw).zip(uvp.chunks_mut(band / 2 * fw)).enumerate() {
-            s.spawn(move || draw_band(yb, uvb, i * band, fw, draws));
+            s.spawn(move || {
+                // Export work: the user's game and apps go first.
+                let _p = BelowNormal::enter();
+                draw_band(yb, uvb, i * band, fw, draws)
+            });
         }
     });
 }
@@ -261,6 +294,11 @@ fn draw_band(yb: &mut [u8], uvb: &mut [u8], row0: usize, fw: usize, draws: &[Dra
         let (rx0, ry0, rx1, ry1) = d.rect;
         let s = &d.src;
         let m = &d.map;
+        let ga = d.alpha;
+        if ga <= 0.002 {
+            continue;
+        }
+        let whole = ga >= 0.998;
         // Valid sample indices (pixel centres inside the source rect).
         let ix0 = rx0.floor() as f32;
         let ix1 = ((rx1.ceil() as usize).min(s.w) - 1) as f32;
@@ -291,7 +329,7 @@ fn draw_band(yb: &mut [u8], uvb: &mut [u8], row0: usize, fw: usize, draws: &[Dra
                                 + s.y[i01] as f32 * w01
                                 + s.y[i10] as f32 * w10
                                 + s.y[i11] as f32 * w11;
-                            *o = (val + 0.5) as u8;
+                            *o = if whole { (val + 0.5) as u8 } else { (val * ga + *o as f32 * (1.0 - ga) + 0.5) as u8 };
                         }
                         Some(a) => {
                             let (a00, a01, a10, a11) =
@@ -303,7 +341,7 @@ fn draw_band(yb: &mut [u8], uvb: &mut [u8], row0: usize, fw: usize, draws: &[Dra
                                     + s.y[i10] as f32 * a10
                                     + s.y[i11] as f32 * a11)
                                     / asum;
-                                let al = (asum / 255.0).min(1.0);
+                                let al = (asum / 255.0).min(1.0) * ga;
                                 *o = (c * al + *o as f32 * (1.0 - al) + 0.5) as u8;
                             }
                         }
@@ -351,8 +389,13 @@ fn draw_band(yb: &mut [u8], uvb: &mut [u8], row0: usize, fw: usize, draws: &[Dra
                                 su += s.uv[k * 2] as f32 * w;
                                 sv += s.uv[k * 2 + 1] as f32 * w;
                             }
-                            uvb[o] = (su + 0.5) as u8;
-                            uvb[o + 1] = (sv + 0.5) as u8;
+                            if whole {
+                                uvb[o] = (su + 0.5) as u8;
+                                uvb[o + 1] = (sv + 0.5) as u8;
+                            } else {
+                                uvb[o] = (su * ga + uvb[o] as f32 * (1.0 - ga) + 0.5) as u8;
+                                uvb[o + 1] = (sv * ga + uvb[o + 1] as f32 * (1.0 - ga) + 0.5) as u8;
+                            }
                         }
                         Some(ca) => {
                             let (mut su, mut sv, mut sa) = (0.0f32, 0.0f32, 0.0f32);
@@ -363,7 +406,7 @@ fn draw_band(yb: &mut [u8], uvb: &mut [u8], row0: usize, fw: usize, draws: &[Dra
                                 sa += aw;
                             }
                             if sa > 0.5 {
-                                let al = (sa / 255.0).min(1.0);
+                                let al = (sa / 255.0).min(1.0) * ga;
                                 uvb[o] = (su / sa * al + uvb[o] as f32 * (1.0 - al) + 0.5) as u8;
                                 uvb[o + 1] = (sv / sa * al + uvb[o + 1] as f32 * (1.0 - al) + 0.5) as u8;
                             }
@@ -602,6 +645,96 @@ fn box_line(img: &mut [f32], start: usize, step: usize, n: usize, r: usize, tmp:
     }
 }
 
+// ------------------------------------------------------------------ helpers
+
+/// Runs the current thread below normal priority until dropped (exports only
+/// take what the user's game and apps leave spare).
+pub struct BelowNormal(#[allow(dead_code)] i32);
+
+impl BelowNormal {
+    #[cfg(windows)]
+    pub fn enter() -> BelowNormal {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        unsafe {
+            let before = GetThreadPriority(GetCurrentThread());
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            BelowNormal(before)
+        }
+    }
+    #[cfg(not(windows))]
+    pub fn enter() -> BelowNormal {
+        BelowNormal(0)
+    }
+}
+
+impl Drop for BelowNormal {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(self.0));
+        }
+    }
+}
+
+/// Stretches a small NV12 picture `sw x sh` over the whole `fw x fh` frame
+/// (bilinear), darkened towards black by `dim` (1 = as is): the blurred
+/// background behind a picture that does not fill the frame.
+pub fn upscale_into(frame: &mut [u8], fw: usize, fh: usize, small: &[u8], sw: usize, sh: usize, dim: f32) {
+    if sw < 2 || sh < 2 || small.len() < sw * sh * 3 / 2 || frame.len() < fw * fh * 3 / 2 {
+        return;
+    }
+    let dim = dim.clamp(0.0, 1.0);
+    let (yp, uvp) = frame.split_at_mut(fw * fh);
+    let (sy, suv) = small.split_at(sw * sh);
+    // Sample position of output pixel `o` of `n` in a source of `m` pixels (centres aligned).
+    let pos = |o: usize, n: usize, m: usize| -> (usize, usize, f32) {
+        let f = ((o as f32 + 0.5) * m as f32 / n as f32 - 0.5).clamp(0.0, (m - 1) as f32);
+        let i = f.floor() as usize;
+        (i, (i + 1).min(m - 1), f - i as f32)
+    };
+    let xs: Vec<(usize, usize, f32)> = (0..fw).map(|x| pos(x, fw, sw)).collect();
+    for y in 0..fh {
+        let (y0, y1, ty) = pos(y, fh, sh);
+        let (r0, r1) = (&sy[y0 * sw..y0 * sw + sw], &sy[y1 * sw..y1 * sw + sw]);
+        let row = &mut yp[y * fw..y * fw + fw];
+        for (x, &(x0, x1, tx)) in xs.iter().enumerate() {
+            let a = r0[x0] as f32 + (r0[x1] as f32 - r0[x0] as f32) * tx;
+            let b = r1[x0] as f32 + (r1[x1] as f32 - r1[x0] as f32) * tx;
+            let v = a + (b - a) * ty;
+            row[x] = (16.0 + (v - 16.0) * dim).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    let (cw, ch, scw, sch) = (fw / 2, fh / 2, sw / 2, sh / 2);
+    if scw < 1 || sch < 1 {
+        return;
+    }
+    let cxs: Vec<(usize, usize, f32)> = (0..cw).map(|x| pos(x, cw, scw.max(1))).collect();
+    for y in 0..ch {
+        let (y0, y1, ty) = pos(y, ch, sch.max(1));
+        let row = &mut uvp[y * fw..y * fw + cw * 2];
+        for (x, &(x0, x1, tx)) in cxs.iter().enumerate() {
+            for c in 0..2 {
+                let g = |yy: usize, xx: usize| suv[yy * sw + xx * 2 + c] as f32;
+                let a = g(y0, x0) + (g(y0, x1) - g(y0, x0)) * tx;
+                let b = g(y1, x0) + (g(y1, x1) - g(y1, x0)) * tx;
+                let v = a + (b - a) * ty;
+                row[x * 2 + c] = (128.0 + (v - 128.0) * dim).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// A placement that covers a `fw x fh` frame with source rect `pl` (crop,
+/// quarter turn and flips kept; size, position and free turn dropped).
+pub fn cover(pl: &Placement, fw: f64, fh: f64) -> Placement {
+    let turned = pl.rot == 90 || pl.rot == 270;
+    let (vw, vh) = if turned { (pl.sh, pl.sw) } else { (pl.sw, pl.sh) };
+    let k = (fw / vw.max(1.0)).max(fh / vh.max(1.0));
+    let (dw, dh) = if turned { (vh * k, vw * k) } else { (vw * k, vh * k) };
+    Placement { cx: fw / 2.0, cy: fh / 2.0, dw, dh, angle: 0.0, ..*pl }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,7 +753,7 @@ mod tests {
 
     #[test]
     fn fill_covers_and_scale_multiplies() {
-        let p = Pose { fill: true, scale: 2.0, ..Pose::default() };
+        let p = Pose { fill: true, scale: 2.0, scale_y: 2.0, ..Pose::default() };
         let pl = placement(&p, 1920.0, 1080.0, 1080.0, 1920.0);
         // Cover: k = 1920/1080, then x2.
         assert!(near(pl.dh, 1080.0 * 1920.0 / 1080.0 * 2.0));
@@ -637,6 +770,43 @@ mod tests {
         assert!(near(pl.dw, 1080.0) && near(pl.dh, 1215.0));
         let (x, y, w, h) = pl.bbox();
         assert!(near(w, 1215.0) && near(h, 1080.0) && near(x, 352.5) && near(y, 0.0));
+    }
+
+    #[test]
+    fn stretch_sizes_width_and_height_apart() {
+        let p = Pose { scale: 0.5, scale_y: 0.25, ..Pose::default() };
+        let pl = placement(&p, 1920.0, 1080.0, 1920.0, 1080.0);
+        assert!(near(pl.dw, 960.0) && near(pl.dh, 270.0));
+        // Turned a quarter: the shown height (0.25) applies to the source's width axis.
+        let p = Pose { rot90: 90, scale: 1.0, scale_y: 0.5, ..Pose::default() };
+        let pl = placement(&p, 1920.0, 1080.0, 1920.0, 1080.0);
+        let (_, _, w, h) = pl.bbox();
+        assert!(near(w, 607.5) && near(h, 540.0), "{w} x {h}");
+    }
+
+    #[test]
+    fn a_free_angle_turns_the_box_and_the_map() {
+        let p = Pose { scale: 0.5, scale_y: 0.5, angle: 90.0, ..Pose::default() };
+        let pl = placement(&p, 1920.0, 1080.0, 1920.0, 1080.0);
+        let (x, y, w, h) = pl.bbox();
+        assert!(near(w, 540.0) && near(h, 960.0) && near(x, 960.0 - 270.0) && near(y, 540.0 - 480.0));
+        // 90 as an angle is the same picture as 90 as a quarter turn.
+        let q = placement(&Pose { scale: 0.5, scale_y: 0.5, rot90: 90, ..Pose::default() }, 1920.0, 1080.0, 1920.0, 1080.0);
+        let (a, b) = (pl.inverse(), q.inverse());
+        for (fx, fy) in [(960.0, 540.0), (800.0, 300.0), (1000.0, 800.0)] {
+            let (u0, v0) = a.apply(fx, fy);
+            let (u1, v1) = b.apply(fx, fy);
+            // The quarter-turned one is a differently sized box (the stretch differs), so compare the mapping of the centre only.
+            if (fx, fy) == (960.0, 540.0) {
+                assert!(near(u0, u1) && near(v0, v1));
+            }
+        }
+        // 45 degrees: the centre still maps to the source's centre, and the bounding box grows.
+        let pl45 = placement(&Pose { angle: 45.0, scale: 0.5, scale_y: 0.5, ..Pose::default() }, 1920.0, 1080.0, 1920.0, 1080.0);
+        let (u, v) = pl45.inverse().apply(960.0, 540.0);
+        assert!(near(u, 960.0) && near(v, 540.0));
+        let (_, _, w45, h45) = pl45.bbox();
+        assert!(w45 > 960.0 && h45 > 540.0 && near(w45, (960.0 + 540.0) / 2f64.sqrt()));
     }
 
     #[test]
@@ -673,7 +843,7 @@ mod tests {
 
     #[test]
     fn crop_offset_and_centre_move_the_picture() {
-        let p = Pose { crop: Some(CropF { x: 0.5, y: 0.5, w: 0.5, h: 0.5 }), cx: 0.25, cy: 0.75, scale: 0.5, ..Pose::default() };
+        let p = Pose { crop: Some(CropF { x: 0.5, y: 0.5, w: 0.5, h: 0.5 }), cx: 0.25, cy: 0.75, scale: 0.5, scale_y: 0.5, ..Pose::default() };
         let pl = placement(&p, 100.0, 100.0, 100.0, 100.0);
         // 50x50 source rect, fit k = 2, x0.5 = 1: drawn 50x50 centred at (25, 75).
         assert_eq!(pl.bbox(), (0.0, 50.0, 50.0, 50.0));
@@ -713,7 +883,7 @@ mod tests {
         }
         let s = Src { w: sw, h: sh, y: &src[..sw * sh], uv: &src[sw * sh..], a: None, ca: None };
         // Fit doubles the picture; at a 1:1 placement (scale 0.5) it is copied.
-        let pl = placement(&Pose { scale: 0.5, cx: 0.25, cy: 0.25, ..Pose::default() }, sw as f64, sh as f64, 16.0, 8.0);
+        let pl = placement(&Pose { scale: 0.5, scale_y: 0.5, cx: 0.25, cy: 0.25, ..Pose::default() }, sw as f64, sh as f64, 16.0, 8.0);
         let mut frame = nv12(16, 8, 16, 128, 128);
         let d = Draw::new(s, &pl, 16, 8).unwrap();
         composite(&mut frame, 16, 8, &[d], 1);
@@ -795,5 +965,27 @@ mod tests {
     fn region_box_clips() {
         assert_eq!(region_box(-0.1, 0.5, 0.5, 1.0, 100, 100), Some((0, 50, 40, 100)));
         assert_eq!(region_box(1.1, 0.0, 0.5, 0.5, 100, 100), None);
+    }
+
+    #[test]
+    fn upscale_fills_the_frame_and_dims() {
+        let (sw, sh) = (4usize, 4usize);
+        let mut small = vec![200u8; sw * sh];
+        small.extend(std::iter::repeat([100u8, 160u8]).take(sw * sh / 4).flatten());
+        let (fw, fh) = (16usize, 12usize);
+        let mut f = vec![0u8; fw * fh * 3 / 2];
+        upscale_into(&mut f, fw, fh, &small, sw, sh, 0.5);
+        assert!(f[..fw * fh].iter().all(|&y| y == 108));
+        assert!(f[fw * fh..].chunks(2).all(|c| c[0] == 114 && c[1] == 144));
+    }
+
+    #[test]
+    fn cover_fills_both_sides() {
+        let pl = placement(&Pose::default(), 1920.0, 1080.0, 1920.0, 1080.0);
+        let c = cover(&pl, 1080.0, 1920.0);
+        assert!((c.dh - 1920.0).abs() < 1e-6 && c.dw >= 1080.0);
+        let t = cover(&Placement { rot: 90, ..pl }, 1080.0, 1920.0);
+        // Turned: the source's width runs down the frame.
+        assert!((t.dw - 1920.0).abs() < 1e-6 && (t.dh - 1080.0).abs() < 1e-6);
     }
 }

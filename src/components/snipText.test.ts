@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { OcrResult, OcrWord } from "../lib/types";
-import { colourText, hexOf, linesLabel, luhn, ocrInside, ocrTable, ocrText, privateBoxes, privateKind } from "./snipText";
+import { colourText, hexOf, linesLabel, luhn, ocrInside, ocrLanguageMenu, ocrTable, ocrText, privateBoxes, privateKind } from "./snipText";
 
 /** A line of words, each 10 px per letter, 20 px high, 10 px apart. */
 function line(y: number, x0: number, ...texts: string[]) {
@@ -68,5 +68,36 @@ describe("colours", () => {
     expect(colourText(255, 0, 0, "rgb")).toBe("rgb(255, 0, 0)");
     expect(colourText(255, 0, 0, "hsl")).toBe("hsl(0, 100%, 50%)");
     expect(colourText(0, 0, 0, "hsl")).toBe("hsl(0, 0%, 0%)");
+  });
+});
+
+describe("OCR language list", () => {
+  const en = { tag: "en-US", name: "English (United States)" };
+  const ro = { tag: "ro-RO", name: "Romanian" };
+  it("defaults to English and never picks another installed language", () => {
+    const m = ocrLanguageMenu([ro, en], "");
+    expect(m.value).toBe("en");
+    expect(m.english).toBe(true);
+    expect(m.more.map((l) => l.tag)).toEqual(["ro-RO"]);
+    expect(m.addable.some((l) => l.tag === "ro-RO")).toBe(false);
+  });
+  it("says when Windows has no English and keeps a missing choice listed", () => {
+    const m = ocrLanguageMenu([ro], "de-DE");
+    expect(m.english).toBe(false);
+    expect(m.value).toBe("de-DE");
+    expect(m.more[0].tag).toBe("de-DE");
+    expect(m.addable.some((l) => l.tag === "de-DE")).toBe(true);
+  });
+});
+
+import { parseColour } from "./snipText";
+describe("parseColour", () => {
+  it("reads hex and rgb the way people type them", () => {
+    expect(parseColour("#FF8800")).toBe("#ff8800");
+    expect(parseColour("f80")).toBe("#ff8800");
+    expect(parseColour(" rgb(255, 136, 0) ")).toBe("#ff8800");
+    expect(parseColour("255 136 0")).toBeNull();
+    expect(parseColour("#12345")).toBeNull();
+    expect(parseColour("rgb(300,0,0)")).toBeNull();
   });
 });

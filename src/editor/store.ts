@@ -2,8 +2,9 @@
  * Saved editor projects (kept in the window's local storage, newest first)
  * and turning files into timeline items.
  */
-import { assetUrl, isTauri } from "../lib/bridge";
-import type { ClipMetadata } from "../lib/types";
+import { assetUrl, isTauri, lastshot } from "../lib/bridge";
+import { askDeleteForGood, noBinPaths } from "../lib/safeDelete";
+import type { ClipMetadata, ProjectFile } from "../lib/types";
 import { newId } from "../timeline/model";
 import { type Shape, DEFAULT_STYLE, shapeId } from "../annotate/shapes";
 import { editorApi } from "./api";
@@ -15,6 +16,8 @@ const OLD = "lastshot.editor.project";
 export const IMAGE_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
 export const AUDIO_RE = /\.(mp3|wav|m4a|aac|wma|flac|ogg)$/i;
 export const VIDEO_RE = /\.(mp4|mov|m4v|mkv|avi|wmv|webm)$/i;
+/** The file types the editor takes: the one list for the import dialog, Find the file and the "not a video" toast. */
+export const MEDIA_EXTS = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp3", "wav", "m4a", "aac", "flac", "ogg", "wma"];
 export const MEDIA_RE = /\.(png|jpe?g|webp|gif|bmp|mp3|wav|m4a|aac|wma|flac|ogg|mp4|mov|m4v|mkv|avi|wmv|webm)$/i;
 
 export const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
@@ -53,6 +56,109 @@ export function saveProjects(list: EdProject[]): boolean {
 }
 
 export const isEmpty = (p: EdProject) => p.tl.items.length === 0;
+
+// ------------------------------------------------------------- project files
+//
+// Every project with something in it is also a file,
+// `Videos\Lastshot\Projects\<name>.lsproj` (Lite saves too): it survives a
+// reinstall, can be backed up or copied with the clips, and opens from
+// Explorer. The list in local storage stays the fast cache.
+
+const FILES = "lastshot.editor.files";
+const FORMAT = "lastshot-project";
+
+function fileMap(): Record<string, string> {
+  try {
+    return JSON.parse(localStorage.getItem(FILES) ?? "{}") as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+function setFile(id: string, path: string | null) {
+  const m = fileMap();
+  if (path) m[id] = path;
+  else delete m[id];
+  try {
+    localStorage.setItem(FILES, JSON.stringify(m));
+  } catch {
+    /* full: the file still works, it just gets a new name next time */
+  }
+}
+/** The file a project is saved in (once it has something in it). */
+export const projectFileOf = (id: string): string | undefined => fileMap()[id];
+
+/** The project as file text. */
+export function projectJson(p: EdProject): string {
+  return JSON.stringify({ format: FORMAT, version: 1, saved: new Date().toISOString(), project: p }, null, 1);
+}
+
+/** Reads a project from file text; null when it is not one. */
+export function parseProject(text: string): EdProject | null {
+  try {
+    const o = JSON.parse(text) as { format?: string; project?: EdProject };
+    const p = o?.format === FORMAT ? o.project : null;
+    if (!p || !p.tl || !Array.isArray(p.tl.items) || typeof p.id !== "string") return null;
+    return { ...p, tl: withSpare(p.tl) };
+  } catch {
+    return null;
+  }
+}
+
+/** Saves the project's file (renaming it with the project). Empty projects get none. */
+export async function writeProjectFile(p: EdProject): Promise<string | null> {
+  if (!isTauri() || isEmpty(p)) return null;
+  const path = await lastshot.projectWrite(projectFileOf(p.id) ?? null, p.name, projectJson(p));
+  setFile(p.id, path);
+  return path;
+}
+
+/** Opens a project file. Its project joins the list (a newer copy in the list wins only when the file is older). */
+export async function readProjectFile(path: string): Promise<EdProject> {
+  const p = parseProject(await lastshot.projectRead(path));
+  if (!p) throw new Error("This file is not a Lastshot project.");
+  setFile(p.id, path);
+  const mine = loadProjects().find((x) => x.id === p.id);
+  return mine && mine.updated > p.updated ? mine : p;
+}
+
+/** Renames a project file (and the project inside it). */
+export async function renameProjectFile(path: string, name: string): Promise<void> {
+  const p = await readProjectFile(path);
+  await writeProjectFile({ ...p, name });
+}
+
+/** Saves a copy of a project file under a new id and "<name> copy"; returns the copy's name. */
+export async function duplicateProjectFile(path: string): Promise<{ name: string; path: string | null }> {
+  const p = await readProjectFile(path);
+  const copy = { ...structuredClone(p), id: newId("p"), name: `${p.name} copy`, source: null, updated: Date.now() };
+  return { name: copy.name, path: await writeProjectFile(copy) };
+}
+
+/** Moves a project's file to the Recycle Bin (true when it is gone or had no file; false when the user kept it); on a drive without one it asks "delete for good?" first (No keeps the file and its link). */
+export async function recycleProjectFile(id: string): Promise<boolean> {
+  const f = projectFileOf(id);
+  if (!f) return true;
+  try {
+    await lastshot.projectRecycle(f);
+  } catch (e) {
+    if (noBinPaths(e).length) {
+      if (!(await askDeleteForGood([f]))) return false;
+      await lastshot.deleteItemsPermanently([f]).catch(() => undefined);
+    }
+    // Any other error (gone already, not a project): the link goes, as before.
+  }
+  setFile(id, null);
+  return true;
+}
+
+/** Recent projects for the start list: files in the projects folder, newest first. */
+export async function recentProjectFiles(): Promise<ProjectFile[]> {
+  try {
+    return await lastshot.projectList();
+  } catch {
+    return [];
+  }
+}
 
 /** The project last open (from the list), or a new one. */
 export function lastOpen(list: EdProject[]): EdProject {
@@ -161,6 +267,17 @@ function probeVideo(url: string): Promise<{ duration: number; width: number; hei
 }
 
 export const STILL_SECONDS = 5;
+/** A number the editor remembers in its view settings (see usePersist in ui.tsx). */
+export function uiNum(key: string, fallback: number): number {
+  try {
+    const n = Number(JSON.parse(localStorage.getItem(`lastshot.editor.ui.${key}`) ?? "null"));
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  } catch {
+    return fallback;
+  }
+}
+/** How long a dropped picture lasts (Editor defaults in the settings panel). */
+export const stillSeconds = () => uiNum("stillSec", STILL_SECONDS);
 
 /**
  * A timeline item for a file (not yet placed: start 0, no track). Unknown
@@ -173,7 +290,7 @@ export async function itemFromPath(path: string, clip?: ClipMetadata): Promise<E
   if (IMAGE_RE.test(path)) {
     await editorApi.allowMedia([path]).catch(() => undefined);
     const img = await loadImage(urlOf(path));
-    return { ...common, kind: "image", duration: STILL_SECONDS, width: img.naturalWidth, height: img.naturalHeight };
+    return { ...common, kind: "image", duration: stillSeconds(), width: img.naturalWidth, height: img.naturalHeight };
   }
   if (AUDIO_RE.test(path)) {
     const info = isTauri() ? await editorApi.mediaInfo(path) : { duration: 10, hasAudio: true };

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Banner } from "./Popup";
 import type { EngineStats } from "../lib/types";
 import { formatBytes, formatDuration } from "../lib/format";
 import { cn } from "../utils/cn";
@@ -54,7 +55,7 @@ export default function PipelinePanel({
               : "border-border bg-surface-elevated text-text-secondary",
           )}
         >
-          {performanceMode ? "Game Mode ON" : "Game Mode OFF"}
+          {performanceMode ? "Light recording for games: on" : "Light recording for games: off"}
         </span>
       </div>
 
@@ -69,15 +70,15 @@ export default function PipelinePanel({
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-semibold text-text-primary">
               {performanceMode
-                ? "Low-impact mode keeps the game first"
-                : "Full-quality mode is active"}
+                ? "Light recording keeps the game first"
+                : "Full-quality recording is on"}
             </div>
             <p className="mt-1 text-[12px] leading-relaxed text-text-secondary">
               {performanceMode
                 ? integratedGpu
                   ? "Capture is capped at 720p / 30 FPS, the encoder favours speed, and Lastshot stays quiet in the background while you play."
                   : "Capture is capped at 1080p / 60 FPS, the encoder favours speed, and Lastshot stays quiet in the background while you play."
-                : "Capture follows your monitor and frame-rate settings exactly. Turn Game Mode on if you notice stutter."}
+                : "Capture follows your monitor and frame-rate settings exactly. Turn on light recording for games if you notice stutter."}
             </p>
           </div>
           <button
@@ -89,7 +90,7 @@ export default function PipelinePanel({
             )}
             role="switch"
             aria-checked={performanceMode}
-            aria-label="Toggle Game Mode"
+            aria-label="Light recording for games"
           >
             <span
               className={cn(
@@ -102,19 +103,21 @@ export default function PipelinePanel({
       </div>
 
       {integratedGpu && performanceMode && (
-        <div className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2">
-          <p className="text-[11px] leading-relaxed text-warn">
-            Integrated GPU detected ({stats.encoder.adapter_name}). The game and the
-            encoder share one graphics chip and its memory bandwidth, so Game Mode
-            records at 720p/30 to protect your frame rate.
-          </p>
-        </div>
+        <Banner>
+          <div className="rounded-lg border border-warn/40 bg-warn/10 py-2 pl-3 pr-9">
+            <p className="text-[11px] leading-relaxed text-warn">
+              Integrated GPU detected ({stats.encoder.adapter_name}). The game and the
+              encoder share one graphics chip and its memory bandwidth, so light recording
+              records at 720p/30 to protect your frame rate.
+            </p>
+          </div>
+        </Banner>
       )}
 
       {pendingRestart && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2">
+        <Banner><div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/40 bg-warn/10 py-2 pl-3 pr-9">
           <span className="text-[11px] text-warn">
-            Game Mode changed — restart the engine to apply it.
+            Light recording for games changed: restart instant replay to apply it.
           </span>
           <button
             type="button"
@@ -123,7 +126,7 @@ export default function PipelinePanel({
           >
             Apply now
           </button>
-        </div>
+        </div></Banner>
       )}
 
       <div className="grid gap-2.5 sm:grid-cols-3">
@@ -137,7 +140,7 @@ export default function PipelinePanel({
         <Metric
           label="Audio"
           value={audio || "Off"}
-          hint={armed ? "Recording into clips" : "Starts with the buffer"}
+          hint={armed ? "Recording into clips" : "Starts with instant replay"}
           tone={audio ? "ok" : "idle"}
         />
       </div>
@@ -160,7 +163,7 @@ export default function PipelinePanel({
           <DetailRow label="Encoder" value={`${stats.encoder.codec} · ${encoder}`} />
           <DetailRow label="Encode latency" value={`${stats.encode_ms_avg.toFixed(2)} ms / frame`} />
           <DetailRow label="Capture latency" value={`${stats.gpu_submit_ms_avg.toFixed(2)} ms`} />
-          <DetailRow label="Buffer in RAM" value={formatBytes(stats.ring_bytes)} />
+          <DetailRow label="Instant replay in RAM" value={formatBytes(stats.ring_bytes)} />
           <DetailRow label="Dropped frames" value={String(stats.dropped_frames)} />
           <DetailRow label="GPU adapter" value={stats.encoder.adapter_name} />
         </div>

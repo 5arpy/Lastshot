@@ -8,7 +8,7 @@
  * ("S | C | Ctrl+K | Ctrl+B"), with an id that stays the same between runs.
  */
 import { comboFromEvent, declareShortcuts, effectiveKeys, isTextField, normalizeCombo, splitKeys, type Shortcut as Reg } from "../lib/shortcuts";
-import { drawKeymap, editorKeymap, snipKeymap, type DrawActions, type EditorActions, type Shortcut, type SnipActions } from "./keys";
+import { drawKeymap, editorKeymap, hubKeymap, snipKeymap, type DrawActions, type EditorActions, type HubActions, type Shortcut, type SnipActions } from "./keys";
 
 /** What Shift turns a symbol key into (US layout), the way key presses arrive. */
 const SHIFTED: Record<string, string> = { ",": "<", ".": ">", "[": "{", "]": "}", "=": "+", "-": "_", ";": ":", "'": '"', "/": "?", "`": "~" };
@@ -56,6 +56,11 @@ declareShortcuts("editor", EDITOR_KEYS);
 export const DRAW_KEYS = toRegistry(drawKeymap(stub<DrawActions>()));
 declareShortcuts("snip", SNIP_KEYS);
 declareShortcuts("draw", DRAW_KEYS);
+/** The hub's keys as built in (the capture layer's top, Alt+S). */
+export const HUB_KEYS = toRegistry(hubKeymap(stub<HubActions>()));
+declareShortcuts("hub", HUB_KEYS);
+/** The hub's key for an action label, with the user's keys. */
+export const hubKey = (label: string) => keyOfLabel("hub", HUB_KEYS, label);
 
 /** The first entry that takes this key press now, with the user's keys (never while typing). */
 export function matchKey(scope: string, list: Reg[], e: KeyboardEvent): Reg | null {
@@ -94,3 +99,10 @@ export function keyTip(scope: string, list: Reg[], label: string, text?: string)
   const k = keyOfLabel(scope, list, label);
   return `${text ?? label}${k ? ` (${k})` : ""}`;
 }
+
+/** The editor's key for an action label, with the user's keys ("" when none); for parts outside EditorView. */
+export const editorKey = (label: string) => keyOfLabel("editor", EDITOR_KEYS, label);
+/** "Add files (Ctrl+I)": an editor tooltip with the user's keys. */
+export const editorTip = (label: string, text?: string) => keyTip("editor", EDITOR_KEYS, label, text);
+/** The snip's key for an action label, with the user's keys. */
+export const snipKey = (label: string) => keyOfLabel("snip", SNIP_KEYS, label);

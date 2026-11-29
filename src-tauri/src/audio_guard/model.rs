@@ -142,6 +142,30 @@ pub struct GuardSettings {
     /// Global shortcut that mutes the default microphone, e.g. "Ctrl+Alt+M".
     #[serde(default)]
     pub mic_mute_hotkey: String,
+    /// Keys for everyday sound (see `keys.rs`); empty = no key.
+    #[serde(default)]
+    pub vol_up_hotkey: String,
+    #[serde(default)]
+    pub vol_down_hotkey: String,
+    #[serde(default)]
+    pub vol_mute_hotkey: String,
+    #[serde(default)]
+    pub out_next_hotkey: String,
+    #[serde(default)]
+    pub in_next_hotkey: String,
+    /// The app the volume keys change ("" = the app in front).
+    #[serde(default)]
+    pub vol_target: String,
+    /// Percent per press, 1-25.
+    #[serde(default = "default_vol_step")]
+    pub vol_step: u32,
+    /// A quick switch of the output also sets the communications device.
+    #[serde(default)]
+    pub switch_comms: bool,
+}
+
+fn default_vol_step() -> u32 {
+    5
 }
 
 impl Default for GuardSettings {
@@ -156,6 +180,14 @@ impl Default for GuardSettings {
             device_rules: Vec::new(),
             duck: DuckSettings::default(),
             mic_mute_hotkey: String::new(),
+            vol_up_hotkey: String::new(),
+            vol_down_hotkey: String::new(),
+            vol_mute_hotkey: String::new(),
+            out_next_hotkey: String::new(),
+            in_next_hotkey: String::new(),
+            vol_target: String::new(),
+            vol_step: 5,
+            switch_comms: false,
         }
     }
 }
@@ -505,9 +537,233 @@ impl Ducker {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Automatic changes: every one is shown and can be undone
+// ---------------------------------------------------------------------------
+
+/// How to put one automatic change back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Undo {
+    /// Make `id` the default again for `roles` of `flow`; Lastshot had set `set`.
+    Default { flow: Flow, roles: Vec<Role>, id: String, name: String, set: String },
+    /// Put the app's processes' output (`render`) or mic back on `id` (None =
+    /// Windows default); Lastshot had set `set`. One entry covers every copy
+    /// of the app the same change moved.
+    AppDevice { exe: String, pids: Vec<u32>, render: bool, id: Option<String>, name: String, set: Option<String> },
+    /// Unmute an app strict mode muted.
+    Unmute { exe: String, pid: u32 },
+    /// Give one process back the volume / mute it had; Lastshot had set
+    /// `set_volume` / `set_mute`.
+    Volume { exe: String, pid: u32, volume: Option<f32>, mute: Option<bool>, set_volume: Option<f32>, set_mute: Option<bool> },
+}
+
+/// What is there now, for checking an Undo before it acts.
+pub struct Live<'a> {
+    pub default_of: &'a dyn Fn(Flow, Role) -> Option<String>,
+    pub app_device: &'a dyn Fn(u32, bool) -> Option<Option<String>>,
+    /// (volume, mute) of a process, None when it plays nothing.
+    pub volume: &'a dyn Fn(u32) -> Option<(f32, bool)>,
+    pub strict_muted: &'a dyn Fn(u32) -> bool,
+}
+
+/// An Undo acts only on what is still Lastshot's change: if the user (or
+/// Windows) changed it since, it would overwrite their newer choice, so it
+/// says so and does nothing. For an app, the processes still as Lastshot set
+/// them (the others are left alone).
+pub fn undo_check(u: &Undo, live: &Live) -> Result<Vec<u32>, String> {
+    let changed = "It was changed again since, so Lastshot left it as it is now.";
+    match u {
+        Undo::Default { flow, roles, set, .. } => {
+            if roles.iter().all(|r| (live.default_of)(*flow, *r).as_deref() == Some(set.as_str())) {
+                Ok(Vec::new())
+            } else {
+                Err(changed.into())
+            }
+        }
+        Undo::AppDevice { pids, render, set, .. } => {
+            let mut alive = false;
+            let ours: Vec<u32> = pids
+                .iter()
+                .copied()
+                .filter(|p| match (live.app_device)(*p, *render) {
+                    Some(now) => {
+                        alive = true;
+                        now == *set
+                    }
+                    None => false,
+                })
+                .collect();
+            match (ours.is_empty(), alive) {
+                (false, _) => Ok(ours),
+                (true, true) => Err(changed.into()),
+                (true, false) => Err("That app is not running any more.".into()),
+            }
+        }
+        Undo::Unmute { pid, .. } => {
+            if (live.strict_muted)(*pid) {
+                Ok(vec![*pid])
+            } else {
+                Err("It is not muted by Lastshot any more.".into())
+            }
+        }
+        Undo::Volume { pid, set_volume, set_mute, .. } => match (live.volume)(*pid) {
+            None => Err("That app is not playing any more.".into()),
+            Some((v, m)) => {
+                let same_v = set_volume.is_none_or(|s| (s - v).abs() <= DUCK_TOUCH);
+                let same_m = set_mute.is_none_or(|s| s == m);
+                if same_v && same_m {
+                    Ok(vec![*pid])
+                } else {
+                    Err(changed.into())
+                }
+            }
+        },
+    }
+}
+
+/// One thing the guard or a remembered rule changed by itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoChange {
+    pub id: u64,
+    /// ms since 1970.
+    pub time: u64,
+    pub text: String,
+    pub undo: Option<Undo>,
+    pub undone: bool,
+    /// A remembered rule the user set (an app's volume or output at its
+    /// start): listed, but no notification of its own.
+    pub quiet: bool,
+}
+
+/// Automatic changes kept for the page (this run).
+pub const AUTO_KEEP_CHANGES: usize = 40;
+
+/// Adds a change, newest first, keeping at most `AUTO_KEEP_CHANGES`.
+pub fn push_change(list: &mut Vec<AutoChange>, c: AutoChange) {
+    list.insert(0, c);
+    list.truncate(AUTO_KEEP_CHANGES);
+}
+
+// ---------------------------------------------------------------------------
+// Auto-duck bookkeeping: never fight a slider the user moves
+// ---------------------------------------------------------------------------
+
+/// What one duck step does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DuckPlan {
+    /// pid → volume to write.
+    pub writes: Vec<(u32, f32)>,
+    /// Apps whose volume someone moved while ducked: left as they are from
+    /// now on (and not "restored" over the new value).
+    pub touched: Vec<(u32, String)>,
+}
+
+/// A volume differs from the one Lastshot last wrote by more than this:
+/// someone else (the user, the app) set it.
+pub const DUCK_TOUCH: f32 = 0.02;
+
+/// One duck step: `live` = (pid, exe, volume now) of each app to duck,
+/// `orig` = the volume each had before ducking, `last` = what Lastshot last
+/// wrote. Apps changed by hand leave the duck (removed from `orig` and
+/// `last`, listed in `touched`); the others get `orig * gain`.
+pub fn duck_plan(
+    live: &[(u32, String, f32)],
+    orig: &mut std::collections::HashMap<u32, (String, f32)>,
+    last: &mut std::collections::HashMap<u32, f32>,
+    gain: f32,
+) -> DuckPlan {
+    let mut plan = DuckPlan::default();
+    for (pid, exe, now) in live {
+        let Some((_, o)) = orig.get(pid).cloned() else { continue };
+        if let Some(l) = last.get(pid) {
+            if (now - l).abs() > DUCK_TOUCH {
+                orig.remove(pid);
+                last.remove(pid);
+                if !plan.touched.iter().any(|t| t.0 == *pid) {
+                    plan.touched.push((*pid, exe.clone()));
+                }
+                continue;
+            }
+        }
+        let v = (o * gain).clamp(0.0, 1.0);
+        if !plan.writes.iter().any(|w| w.0 == *pid) {
+            plan.writes.push((*pid, v));
+            last.insert(*pid, v);
+        }
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duck_leaves_a_slider_the_user_moved_alone() {
+        use std::collections::HashMap;
+        let mut orig: HashMap<u32, (String, f32)> = HashMap::new();
+        let mut last: HashMap<u32, f32> = HashMap::new();
+        orig.insert(1, ("game.exe".into(), 0.8));
+        orig.insert(2, ("music.exe".into(), 0.5));
+        // First step: both lowered from their own volume.
+        let p = duck_plan(&[(1, "game.exe".into(), 0.8), (2, "music.exe".into(), 0.5)], &mut orig, &mut last, 0.25);
+        assert_eq!(p.writes, vec![(1, 0.2), (2, 0.125)]);
+        // The user drags the music up to 0.6 while ducked.
+        let p = duck_plan(&[(1, "game.exe".into(), 0.2), (2, "music.exe".into(), 0.6)], &mut orig, &mut last, 0.3);
+        assert_eq!(p.touched, vec![(2, "music.exe".to_string())]);
+        assert_eq!(p.writes.len(), 1, "the music is not written again");
+        assert!((p.writes[0].1 - 0.24).abs() < 1e-6);
+        // At the release only the game gets its volume back: the music keeps the user's 0.6.
+        assert!(orig.contains_key(&1) && !orig.contains_key(&2));
+        // A new duck cycle may lower it again, from the user's new value (it is "fresh" then).
+    }
+
+    #[test]
+    fn automatic_changes_are_kept_newest_first() {
+        let mut v = Vec::new();
+        for i in 0..(AUTO_KEEP_CHANGES as u64 + 5) {
+            push_change(&mut v, AutoChange { id: i, time: i, text: format!("{i}"), undo: None, undone: false, quiet: false });
+        }
+        assert_eq!(v.len(), AUTO_KEEP_CHANGES);
+        assert_eq!(v[0].id, AUTO_KEEP_CHANGES as u64 + 4);
+        let u = Undo::AppDevice { exe: "Discord.exe".into(), pids: vec![7], render: true, id: None, name: "Windows default".into(), set: Some("aux".into()) };
+        let j = serde_json::to_string(&u).unwrap();
+        assert!(j.contains("\"kind\":\"appDevice\""), "{j}");
+    }
+
+    #[test]
+    fn undo_never_overwrites_a_newer_change() {
+        let tv = || Some("tv".to_string());
+        let arctis = || Some("arctis".to_string());
+        // Lastshot put the output back on the Arctis; Undo would make the TV the default again.
+        let u = Undo::Default { flow: 0, roles: vec![0, 1], id: "tv".into(), name: "TV".into(), set: "arctis".into() };
+        let dev = |_: u32, _: bool| None;
+        let vol = |_: u32| None;
+        let no = |_: u32| false;
+        let still = |_: Flow, _: Role| arctis();
+        assert!(undo_check(&u, &Live { default_of: &still, app_device: &dev, volume: &vol, strict_muted: &no }).is_ok());
+        // The user picked the TV themselves meanwhile (or anything else): a late Undo does nothing.
+        let moved = |_: Flow, r: Role| if r == 0 { tv() } else { arctis() };
+        let e = undo_check(&u, &Live { default_of: &moved, app_device: &dev, volume: &vol, strict_muted: &no }).unwrap_err();
+        assert!(e.contains("changed again"), "{e}");
+        // An app: only the copies still where Lastshot put them are moved back.
+        let a = Undo::AppDevice { exe: "Discord.exe".into(), pids: vec![1, 2, 3], render: true, id: None, name: String::new(), set: Some("aux".into()) };
+        let per = |p: u32, _: bool| match p {
+            1 => Some(Some("aux".to_string())),
+            2 => Some(Some("speakers".to_string())),
+            _ => None,
+        };
+        let any = |_: Flow, _: Role| None;
+        assert_eq!(undo_check(&a, &Live { default_of: &any, app_device: &per, volume: &vol, strict_muted: &no }).unwrap(), vec![1]);
+        // A volume the user moved since is theirs.
+        let v = Undo::Volume { exe: "x.exe".into(), pid: 4, volume: Some(0.9), mute: None, set_volume: Some(0.3), set_mute: None };
+        let at = |_: u32| Some((0.31, false));
+        let moved_v = |_: u32| Some((0.8, false));
+        assert!(undo_check(&v, &Live { default_of: &any, app_device: &dev, volume: &at, strict_muted: &no }).is_ok());
+        assert!(undo_check(&v, &Live { default_of: &any, app_device: &dev, volume: &moved_v, strict_muted: &no }).is_err());
+    }
 
     fn pick(id: &str, name: &str) -> DevicePick {
         DevicePick { id: id.into(), name: name.into() }

@@ -5,16 +5,18 @@ import {
   accepts,
   audioJob,
   dropTrack,
+  freeStart,
   freeTrack,
   mainTrack,
   newProject,
+  nextTrackNumber,
   renderJob,
   trackLimit,
   tracksOf,
   withSpare,
 } from "./project";
 import { picturesAt, shapesAt } from "./compose";
-import { moveItems, pasteItems, removeItems, splitAt } from "../timeline/ops";
+import { moveItems, pasteItems, place, removeItems, removeTrack, splitAt } from "../timeline/ops";
 
 const spareOf = (p: EdProject) => tracksOf(p.tl, "spare")[0].id;
 
@@ -41,7 +43,7 @@ describe("free track limit and the spare track", () => {
   it("a new project has one track of each kind plus a spare lane above the video", () => {
     const p = newProject();
     expect(p.tl.tracks.map((t) => t.kind)).toEqual(["overlay", "spare", "video", "audio"]);
-    expect(tracksOf(p.tl, "spare")[0].name).toBe("Spare: drop anything");
+    expect(tracksOf(p.tl, "spare")[0].name).toBe("Second lane");
     expect(trackLimit("video")).toBe(1);
     expect(trackLimit("audio")).toBe(1);
     expect(trackLimit("spare", 8)).toBe(1);
@@ -125,5 +127,62 @@ describe("free track limit and the spare track", () => {
     expect(onSpare()[0].start).toBe(3);
     const pasted = pasteItems(tl, [onSpare()[0]], 7, () => sp, "overwrite");
     expect(pasted.tl.items.filter((i) => i.track === sp).length).toBe(2);
+  });
+
+  it("a drop with every lane busy is flagged full, and moving on to a free start cuts nothing", () => {
+    const base = project([{ id: "a", start: 0, duration: 10 }]);
+    const main = mainTrack(base.tl)!;
+    const full = { ...base.tl, items: [...base.tl.items, { ...base.tl.items[0], id: "s", track: spareOf(base), start: 2, duration: 8 }] };
+    const r = dropTrack(full, { kind: "video" }, main, 4, 8);
+    expect(r.full).toBe(true);
+    expect(r.track).toBe(main);
+    // Not full: a free lane exists, or the drop inserts.
+    expect(dropTrack(base.tl, { kind: "video" }, main, 4, 8).full).toBeUndefined();
+    expect(dropTrack(full, { kind: "video" }, main, 4, 8, { insert: true }).full).toBeUndefined();
+    // The caller moves to the first start where the clip fits on that lane, then places it: no other clip changes length.
+    const t = freeStart(full, [{ track: main, off: 0, dur: 4 }], 4);
+    expect(t).toBe(10);
+    const it = { ...full.items[0], id: "n", start: t, duration: 4 };
+    const after = place(full, [it], "overwrite");
+    for (const o of full.items) expect(after.items.find((x) => x.id === o.id)?.duration).toBe(o.duration);
+    expect(after.items.length).toBe(full.items.length + 1);
+    // A gap that fits is used before the end.
+    const gap = { ...full, items: [{ ...full.items[0], duration: 3 }, { ...full.items[0], id: "b", start: 8, duration: 2 }, full.items[1]] };
+    expect(freeStart({ ...gap, items: gap.items.filter((i) => i.id !== "s") }, [{ track: main, off: 0, dur: 4 }], 0)).toBe(3);
+  });
+
+  it("a paste group moves together to where every clip fits", () => {
+    const p = project([{ id: "a", start: 0, duration: 10 }]);
+    const main = mainTrack(p.tl)!;
+    const clip = [
+      { ...p.tl.items[0], id: "x", start: 0, duration: 2 },
+      { ...p.tl.items[0], id: "y", track: spareOf(p), start: 3, duration: 2 },
+    ];
+    const t = freeStart(p.tl, [{ track: main, off: 0, dur: 2 }, { track: spareOf(p), off: 3, dur: 2 }], 1);
+    expect(t).toBe(10);
+    const r = pasteItems(p.tl, clip, t, () => main, "overwrite");
+    expect(r.tl.items.find((i) => i.id === "a")?.duration).toBe(10);
+  });
+
+  it("two overlapping objects on the free build: the second finds both object lanes busy", () => {
+    const p = newProject();
+    const ov = tracksOf(p.tl, "overlay")[0].id;
+    const sp = spareOf(p);
+    const obj = (id: string, track: string) => ({ id, track, kind: "shape" as const, name: "Text", start: 1, duration: 4, srcIn: 0 }) as EdItem;
+    const tl = { ...p.tl, items: [obj("t1", ov), obj("t2", sp)] };
+    const r = freeTrack(tl, "overlay", 2, 5);
+    expect(r.full).toBe(true);
+    expect(freeStart(r.tl, [{ track: r.track!, off: 0, dur: 3 }], 2)).toBe(5);
+  });
+
+  it("a new track gets the first free number, not the count + 1", () => {
+    let p = project([{ id: "a", start: 0, duration: 10 }]);
+    let r = freeTrack(p.tl, "video", 0, 5, 3);
+    expect(tracksOf(r.tl, "video").map((t) => t.name)).toEqual(["Video 2", "Video 1"]);
+    // Remove "Video 1": the next new one is Video 1 again.
+    const tl = removeTrack({ ...r.tl, items: [] }, tracksOf(r.tl, "video")[1].id);
+    expect(nextTrackNumber(tl, "video")).toBe(1);
+    expect(nextTrackNumber(p.tl, "overlay")).toBe(2);
+    expect(tracksOf(newProject().tl, "overlay")[0].name).toBe("Pictures and text");
   });
 });

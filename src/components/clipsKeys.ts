@@ -17,10 +17,10 @@ const NAV_LABEL: Record<(typeof NAV_KEYS)[number], string> = {
   PageDown: "Page down",
 };
 export const CLIPS_KEYS: { id: string; keys: string; label: string; group: string }[] = [
-  { id: "back", keys: "Alt+Left | BrowserBack", label: "Back", group: "Folders" },
-  { id: "forward", keys: "Alt+Right | BrowserForward", label: "Forward", group: "Folders" },
+  // Back / Forward: the window's toolbar (app-wide keys, Alt+Left / Alt+Right).
   { id: "up", keys: "Alt+Up | Backspace", label: "Up a folder", group: "Folders" },
-  { id: "address", keys: "Ctrl+L | Alt+D | F4", label: "Type a path", group: "Folders" },
+  // Ctrl+L / Alt+D: the app's address bar (it opens folders here too).
+  { id: "address", keys: "F4", label: "Type a path", group: "Folders" },
   { id: "search", keys: "Ctrl+F | Ctrl+E | F3", label: "Search", group: "Folders" },
   { id: "refresh", keys: "F5 | Ctrl+R", label: "Refresh", group: "Folders" },
   { id: "new-folder", keys: "Ctrl+Shift+N", label: "New folder", group: "Files" },
@@ -28,9 +28,12 @@ export const CLIPS_KEYS: { id: string; keys: string; label: string; group: strin
   { id: "open-default", keys: "Ctrl+Enter", label: "Open in its default app", group: "Files" },
   { id: "rename", keys: "F2", label: "Rename", group: "Files" },
   { id: "delete", keys: "Delete", label: "Delete (to the Recycle Bin)", group: "Files" },
+  { id: "delete-permanent", keys: "Shift+Delete", label: "Delete permanently (asks first, skips the Recycle Bin)", group: "Files" },
   { id: "copy", keys: "Ctrl+C", label: "Copy", group: "Files" },
   { id: "cut", keys: "Ctrl+X", label: "Cut", group: "Files" },
   { id: "paste", keys: "Ctrl+V", label: "Paste", group: "Files" },
+  { id: "move-to", keys: "Ctrl+Shift+M", label: "Move to…", group: "Files" },
+  { id: "copy-to", keys: "Ctrl+Shift+Y", label: "Copy to…", group: "Files" },
   { id: "copy-path", keys: "Ctrl+Shift+C", label: "Copy path", group: "Files" },
   { id: "undo", keys: "Ctrl+Z", label: "Undo", group: "Files" },
   { id: "properties", keys: "Alt+Enter", label: "Properties", group: "Files" },

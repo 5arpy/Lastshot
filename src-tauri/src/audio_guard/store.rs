@@ -13,7 +13,12 @@ use super::model::*;
 
 pub struct Store {
     dir: PathBuf,
+    /// The newest automatic snapshot, cached (None = read it again).
+    latest: parking_lot::Mutex<Option<Option<SnapshotMeta>>>,
 }
+
+/// Deleted snapshots stay in the bin this long.
+pub const TRASH_KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
 
 /// A snapshot without its contents, for the list.
 #[derive(Debug, Clone, Serialize)]
@@ -32,7 +37,11 @@ pub fn now_ms() -> u64 {
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(dir.join("snapshots"));
-        Self { dir }
+        Self { dir, latest: parking_lot::Mutex::new(None) }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     fn snap_path(&self, id: &str) -> Option<PathBuf> {
@@ -53,6 +62,7 @@ impl Store {
 
     pub fn save(&self, s: &Snapshot) -> Result<(), String> {
         let p = self.snap_path(&s.id).ok_or("Bad snapshot id")?;
+        self.forget_latest();
         let tmp = p.with_extension("tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         fs::rename(&tmp, &p).map_err(|e| e.to_string())
@@ -66,7 +76,80 @@ impl Store {
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let p = self.snap_path(id).ok_or("Bad snapshot id")?;
+        self.forget_latest();
         fs::remove_file(p).map_err(|e| e.to_string())
+    }
+
+    fn trash_dir(&self) -> PathBuf {
+        self.dir.join("snapshots").join("deleted")
+    }
+
+    /// The user's Delete: the snapshot moves to `snapshots/deleted/` (kept
+    /// 30 days) so the toast's Undo, or a later look in the folder, can bring
+    /// it back. The time it was deleted is in its name (`<id>@<ms>.json`),
+    /// not in the file's date, so a failed date change can't make it look old.
+    pub fn trash(&self, id: &str) -> Result<(), String> {
+        let p = self.snap_path(id).ok_or("Bad snapshot id")?;
+        let d = self.trash_dir();
+        fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        fs::rename(&p, d.join(format!("{id}@{}.json", now_ms()))).map_err(|e| e.to_string())?;
+        self.forget_latest();
+        Ok(())
+    }
+
+    /// The newest copy of `id` in the bin.
+    fn in_trash(&self, id: &str) -> Option<PathBuf> {
+        let rd = fs::read_dir(self.trash_dir()).ok()?;
+        let prefix = format!("{id}@");
+        rd.flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                let t = n.strip_prefix(&prefix)?.strip_suffix(".json")?.parse::<u64>().ok()?;
+                Some((t, e.path()))
+            })
+            .max_by_key(|x| x.0)
+            .map(|x| x.1)
+    }
+
+    /// Undo of `trash`.
+    pub fn untrash(&self, id: &str) -> Result<(), String> {
+        let p = self.snap_path(id).ok_or("Bad snapshot id")?;
+        let from = self.in_trash(id).ok_or("That snapshot is no longer in the bin")?;
+        fs::rename(&from, &p).map_err(|e| e.to_string())?;
+        self.forget_latest();
+        Ok(())
+    }
+
+    /// Deleted snapshots older than 30 days go for good.
+    pub fn empty_old_trash(&self) {
+        self.empty_trash_before(now_ms().saturating_sub(TRASH_KEEP_MS));
+    }
+
+    /// Removes what was deleted before `cutoff` (ms since 1970). A file
+    /// whose name has no time is left alone.
+    fn empty_trash_before(&self, cutoff: u64) {
+        let Ok(rd) = fs::read_dir(self.trash_dir()) else { return };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            let t = n.strip_suffix(".json").and_then(|x| x.rsplit_once('@')).and_then(|(_, t)| t.parse::<u64>().ok());
+            if t.is_some_and(|t| t < cutoff) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+
+    /// The newest automatic snapshot (for "Back to how it was"), read from
+    /// disk only after a change, not on every view.
+    pub fn latest_auto_meta(&self) -> Option<SnapshotMeta> {
+        let mut c = self.latest.lock();
+        if c.is_none() {
+            *c = Some(self.list().into_iter().find(|m| m.name.is_none()));
+        }
+        c.clone().flatten()
+    }
+
+    fn forget_latest(&self) {
+        *self.latest.lock() = None;
     }
 
     pub fn list(&self) -> Vec<SnapshotMeta> {
@@ -148,7 +231,8 @@ impl Store {
     pub fn export_log(&self, to: &Path) -> Result<usize, String> {
         let entries = self.read_log(usize::MAX);
         let text: String = entries.iter().rev().filter_map(|e| serde_json::to_string(e).ok()).map(|l| l + "\n").collect();
-        fs::write(to, text).map_err(|e| e.to_string())?;
+        // Whole or not at all; the reason in words when it fails (full disk, read-only folder).
+        crate::paths::write_atomic(to, text.as_bytes()).map_err(|e| format!("Lastshot could not write {}: {e}", to.display()))?;
         Ok(entries.len())
     }
 }
@@ -175,6 +259,46 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lastshot-guard-test-{}-{}-{n}", std::process::id(), now_ms()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn a_deleted_snapshot_can_be_brought_back() {
+        let d = tmp();
+        let st = Store::new(d.clone());
+        let mut s = snap("20261128-120000-000");
+        s.name = Some("Mine".into());
+        st.save(&s).unwrap();
+        st.trash(&s.id).unwrap();
+        assert!(st.list().is_empty(), "the bin is not listed");
+        assert!(st.load(&s.id).is_err());
+        st.untrash(&s.id).unwrap();
+        assert_eq!(st.list().len(), 1);
+        assert!(st.untrash(&s.id).is_err());
+        st.empty_old_trash();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_bin_keeps_a_snapshot_30_days() {
+        let d = tmp();
+        let st = Store::new(d.clone());
+        let mut s = snap("20261129-100000-000");
+        s.name = Some("Stream".into());
+        st.save(&s).unwrap();
+        st.trash(&s.id).unwrap();
+        let now = now_ms();
+        // 29 days later it can still come back.
+        st.empty_trash_before(now + 29 * 24 * 3600 * 1000 - TRASH_KEEP_MS);
+        assert!(st.in_trash(&s.id).is_some());
+        // 31 days later it is gone for good.
+        st.empty_trash_before(now + 31 * 24 * 3600 * 1000 - TRASH_KEEP_MS);
+        assert!(st.in_trash(&s.id).is_none());
+        assert!(st.untrash(&s.id).is_err());
+        // A file with no time in its name is never purged by mistake.
+        fs::write(st.trash_dir().join("odd.json"), b"{}").unwrap();
+        st.empty_trash_before(u64::MAX);
+        assert!(st.trash_dir().join("odd.json").exists());
+        let _ = fs::remove_dir_all(&d);
     }
 
     fn snap(id: &str) -> Snapshot {

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CloseX } from "../components/Popup";
 import AnnotationLayer from "../annotate/AnnotationLayer";
 import { drawShape } from "../annotate/draw";
-import { TOOLS } from "../annotate/StyleControls";
 import { type Pt, type Shape, type Style, PALETTE, hit, moveBy, shapeId } from "../annotate/shapes";
 import { monitorAt, monitorsOf } from "../components/snipGeo";
-import { DRAW_TOOL_KEYS, drawKeymap } from "../editor/keys";
+import { drawKeymap } from "../editor/keys";
 import { DRAW_KEYS, keyOfLabel, matchKey, toRegistry } from "../editor/keyTables";
 import { isTauri, lastshot, showCurrentWindow } from "../lib/bridge";
 import { setShortcutOverrides } from "../lib/shortcuts";
@@ -12,20 +12,18 @@ import { useShortcuts } from "../lib/useShortcuts";
 import { APP_SCOPE, ak } from "../lib/appKeys";
 import ShortcutsOverlay from "../components/ShortcutsOverlay";
 import type { PresentInfo } from "../lib/types";
+import DrawToolbar, { type DrawBarCmd, type DrawBarState, ICON, svg } from "./DrawToolbar";
 import { History } from "../timeline/history";
 import { cn } from "../utils/cn";
+import PopMenu from "../components/PopMenu";
+import { openPage } from "../lib/shell";
+import { errSentence } from "../lib/errors";
 import {
-  type Board,
   type DrawPrefs,
   type DrawTool,
-  MAIN_TOOLS,
-  MORE_TOOLS,
-  FADE_CHOICES,
-  PEN_WIDTHS,
   along,
   boardCss,
   clampBar,
-  clampFade,
   fadeAlpha,
   parseDrawPrefs,
   stepWidth,
@@ -84,25 +82,6 @@ function demoInfo(): PresentInfo {
   return { width: Math.round(window.innerWidth * d), height: Math.round(window.innerHeight * d), monitors: [], home: 0 };
 }
 
-const svg = (d: string, cls = "h-4 w-4") => (
-  <svg viewBox="0 0 16 16" className={cn(cls, "fill-none stroke-current")} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-    <path d={d} />
-  </svg>
-);
-const ICON = {
-  grip: "M6 3.5h.01M10 3.5h.01M6 8h.01M10 8h.01M6 12.5h.01M10 12.5h.01",
-  undo: "M5.5 4L2.5 7l3 3M2.5 7h7a4 4 0 0 1 0 8H8",
-  redo: "M10.5 4l3 3-3 3M13.5 7h-7a4 4 0 0 0 0 8H8",
-  clear: "M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9",
-  eye: "M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8zM8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z",
-  eyeOff: "M2 2l12 12M6.6 6.6a2 2 0 0 0 2.8 2.8M4.2 4.6C2.6 5.8 1.5 8 1.5 8s2.4 4.5 6.5 4.5c1.3 0 2.4-.4 3.3-1M7 3.6c.3 0 .7-.1 1-.1 4.1 0 6.5 4.5 6.5 4.5s-.5 1-1.5 2.1",
-  mouse: "M4 2l8.5 6-3.6.8 2.3 4.4-1.7.9-2.3-4.4L4.5 12z",
-  camera: "M2 5h3l1.5-2h3L11 5h3v8H2zM8 11.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z",
-  more: "M3.5 8h.01M8 8h.01M12.5 8h.01",
-  shapes: "M2.5 13.5l4-7 4 7zM10 2.5h3.5V6H10z",
-  eraser: "M6.5 13.5h7M3.2 9.8l5.6-6.3 4.3 3.8-5.6 6.2H5.8z",
-  close: "M4 4l8 8M12 4l-8 8",
-};
 
 export default function PresentWindow() {
   // The user's keys (Settings → Shortcuts → Draw on screen).
@@ -127,10 +106,24 @@ export default function PresentWindow() {
   const editingRef = useRef<string | null>(null);
   editingRef.current = editing;
   const [mouse, setMouse] = useState(false);
+  /**
+   * The drawing as it was last kept (Enter / M, or going to the mouse).
+   * Esc throws away what came after it and gives the mouse back.
+   */
+  const kept = useRef<Shape[]>([]);
+  // Giving the mouse back in any way (M, the toolbar) keeps the drawing.
+  useEffect(() => {
+    if (mouse) kept.current = shapesRef.current;
+  }, [mouse]);
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
   hiddenRef.current = hidden;
-  const [menu, setMenu] = useState<null | "more" | "width" | "colour" | "tools">(null);
+  /** A toolbar menu is open; `closeMenus` is bumped to close it. */
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [closeMenus, setCloseMenus] = useState(0);
+  const closeMenu = useCallback(() => setCloseMenus((n) => n + 1), []);
+  /** The right-click menu on the drawing (select, duplicate, delete…). */
+  const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null);
   const [snipping, setSnipping] = useState(false);
   const [barPos, setBarPos] = useState<{ x: number; y: number } | null>(null);
   const [last, setLast] = useState<Shape[] | null>(readLast);
@@ -219,9 +212,9 @@ export default function PresentWindow() {
       if (t !== "select") setPickedState([]);
       setMouse(false);
       setHidden(false);
-      setMenu(null);
+      closeMenu();
     },
-    [setPrefs],
+    [setPrefs, closeMenu],
   );
   const chooseColour = useCallback(
     (c: string) => {
@@ -246,11 +239,16 @@ export default function PresentWindow() {
     let alive = true;
     (isTauri() ? lastshot.presentInfo() : Promise.resolve(demoInfo()))
       .then((i) => alive && setInfo(i))
-      .catch((e) => alive && setError(String(e)));
-    const onResize = () => setView({ w: window.innerWidth, h: window.innerHeight });
+      .catch((e) => alive && setError(errSentence(e)));
+    const onResize = () => setView((v) => (v.w === window.innerWidth && v.h === window.innerHeight ? v : { w: window.innerWidth, h: window.innerHeight }));
     window.addEventListener("resize", onResize);
+    // The window may have been sized between the first render and now, and
+    // may still be on its way: read its size again, now and shortly after.
+    onResize();
+    const again = [100, 400, 1200].map((ms) => window.setTimeout(onResize, ms));
     return () => {
       alive = false;
+      again.forEach((t) => window.clearTimeout(t));
       window.removeEventListener("resize", onResize);
     };
   }, []);
@@ -331,7 +329,7 @@ export default function PresentWindow() {
     setLast(null);
   }, [last, commitShapes]);
   const snip = useCallback(async () => {
-    setMenu(null);
+    closeMenu();
     setPickedState([]);
     setEditing(null);
     setMouse(false);
@@ -341,7 +339,7 @@ export default function PresentWindow() {
     try {
       await lastshot.presentSnip();
     } catch (e) {
-      setError(String(e));
+      setError(errSentence(e));
     } finally {
       setSnipping(false);
     }
@@ -357,7 +355,7 @@ export default function PresentWindow() {
     const r = barRef.current?.getBoundingClientRect();
     const bar: [number, number, number, number] | null = r ? [r.left * scale, r.top * scale, r.width * scale, r.height * scale] : null;
     void lastshot.presentThrough(true, bar).catch(() => undefined);
-  }, [mouse, scale]);
+  }, [mouse, scale, info?.bar_window]);
   useEffect(() => {
     reportThrough();
   }, [reportThrough, barPos]);
@@ -371,9 +369,9 @@ export default function PresentWindow() {
   useEffect(() => {
     if (mouse) {
       setPickedState([]);
-      setMenu(null);
+      closeMenu();
     }
-  }, [mouse]);
+  }, [mouse, closeMenu]);
 
   // ------------------------------------------------------------ keyboard
   const [sheet, setSheet] = useState<null | "keys" | "commands">(null);
@@ -417,15 +415,29 @@ export default function PresentWindow() {
       colour: (n) => PALETTE[n] && chooseColour(PALETTE[n]),
       snip: () => void snip(),
       picked: () => picked.length > 0,
+      // Esc, one layer back: a menu, the selection, then what was drawn
+      // since it was last kept (gone, and the mouse is back), then the
+      // mouse back with the drawing kept; with no drawing at all, Draw closes.
       escape: () => {
-        if (menu) setMenu(null);
+        if (menuOpen) closeMenu();
         else if (picked.length) setPickedState([]);
+        else if (shapesRef.current.length !== kept.current.length || shapesRef.current.some((x, i) => x !== kept.current[i])) {
+          commitShapes(kept.current, "once", "Cancel the drawing");
+          setMouse(true);
+        } else if (shapesRef.current.length) setMouse(true);
         else close();
+      },
+      keep: () => {
+        kept.current = shapesRef.current;
+        setPickedState([]);
+        setMouse(true);
       },
     }),
   );
   // Registered too, so F1 / ? and the command list show (and run) them.
   useShortcuts("draw", drawList, !!info);
+  /** Runs a Draw action by its label (the right-click menu). */
+  const runDraw = (label: string) => drawList.find((x) => x.label === label)?.run();
   useShortcuts(APP_SCOPE, [
     { ...ak("cheat-sheet"), run: () => toggleSheet("keys") },
     { ...ak("commands"), run: () => toggleSheet("commands") },
@@ -503,12 +515,25 @@ export default function PresentWindow() {
   const barStyle: React.CSSProperties = barPos
     ? { left: barPos.x, top: barPos.y, maxWidth: view.w - 8 }
     : { left: work.x + work.w / 2, top: work.y + 12, transform: "translateX(-50%)", maxWidth: work.w - 16 };
+  // While something is recorded, the bar starts next to the recorded area
+  // and the recording's own bar: above them, else below, never on them
+  // (so it is not in an area recording and does not hide Stop).
+  const placedAround = useRef(false);
+  useLayoutEffect(() => {
+    const a = info?.avoid;
+    const r = barRef.current?.getBoundingClientRect();
+    if (!a || !r || !r.width || placedAround.current || barPos) return;
+    placedAround.current = true;
+    const box = { x: a.x / scale, y: a.y / scale, w: a.w / scale, h: a.h / scale };
+    const x = Math.max(work.x + 8, Math.min(work.x + work.w - r.width - 8, box.x + box.w / 2 - r.width / 2));
+    const above = box.y - 10 - r.height;
+    const below = box.y + box.h + 10;
+    if (above >= work.y + 4) setBarPos({ x, y: above });
+    else if (below + r.height <= work.y + work.h - 4) setBarPos({ x, y: below });
+  }, [info, scale, work, barPos]);
+
 
   const keyOf = (label: string) => keyOfLabel("draw", DRAW_KEYS, label);
-  const tip = (text: string, label: string) => {
-    const k = keyOf(label);
-    return k ? `${text} (${k})` : text;
-  };
   const penCursor = useMemo(() => {
     if (tool === "eraser") {
       const ring = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><circle cx='10' cy='10' r='8' fill='white' fill-opacity='0.25' stroke='black' stroke-opacity='0.7'/><circle cx='10' cy='10' r='7' fill='none' stroke='white'/></svg>";
@@ -523,31 +548,83 @@ export default function PresentWindow() {
     return `url("data:image/svg+xml,${encodeURIComponent(dot)}") ${Math.round(c)} ${Math.round(c)}, crosshair`;
   }, [tool, style.width, style.color, scale]);
 
-  const btn = "inline-flex h-8 min-w-8 items-center justify-center rounded-lg px-1.5 text-white/80 hover:bg-white/10 disabled:opacity-35";
+  // ------------------------------------------------------------ the toolbar
+  const barState: DrawBarState = {
+    tool,
+    mouse,
+    color: style.color,
+    width: style.width,
+    canUndo: !!hist.current.undoLabel,
+    canRedo: !!hist.current.redoLabel,
+    count: shapes.length,
+    hidden,
+    canRestore: !!last && !shapes.length,
+    board,
+    fade,
+    closeMenus,
+  };
+  const onBarCmd = (c: DrawBarCmd) => {
+    switch (c.t) {
+      case "tool":
+        return chooseTool(c.id);
+      case "colour":
+        return chooseColour(c.c);
+      case "width":
+        return chooseWidth(c.w);
+      case "undo":
+        return undo();
+      case "redo":
+        return redo();
+      case "clear":
+        return clear();
+      case "hidden":
+        return setHidden(c.on);
+      case "mouse":
+        return setMouse(c.on);
+      case "snip":
+        return void snip();
+      case "restore":
+        return restore();
+      case "board":
+        return setPrefs({ board: c.b });
+      case "fade":
+        return setPrefs({ fade: c.s });
+      case "keys":
+        closeMenu();
+        return toggleSheet("keys");
+      case "close":
+        return close();
+      case "menu":
+        return setMenuOpen(c.open);
+      case "key":
+        // Pressed while the toolbar's window had the focus: handled as if pressed here.
+        return void window.dispatchEvent(new KeyboardEvent("keydown", { key: c.key, code: c.code, ctrlKey: c.ctrl, shiftKey: c.shift, altKey: c.alt, bubbles: true, cancelable: true }));
+    }
+  };
+  // The toolbar in its own window: it is told what to show, and its clicks come back here.
+  const barWindow = !!info?.bar_window;
+  const barJson = JSON.stringify(barState);
+  useEffect(() => {
+    if (barWindow) void lastshot.drawBarState(JSON.parse(barJson) as DrawBarState).catch(() => undefined);
+  }, [barWindow, barJson]);
+  const onBarCmdRef = useRef(onBarCmd);
+  onBarCmdRef.current = onBarCmd;
+  const mouseRef = useRef(mouse);
+  mouseRef.current = mouse;
+  useEffect(() => {
+    if (!barWindow) return;
+    const off = lastshot.onDrawBarCmd((c) => {
+      onBarCmdRef.current(c);
+      // The keyboard goes back to the drawing (its keys), unless the mouse
+      // is working the apps under it.
+      if (c.t !== "menu" && c.t !== "key" && c.t !== "close" && c.t !== "mouse" && !mouseRef.current) void showCurrentWindow();
+    });
+    return () => {
+      void off.then((f) => f());
+    };
+  }, [barWindow]);
   // Menus open towards the middle of the window (up when the bar is low).
   const low = (barRef.current?.getBoundingClientRect().top ?? 0) > view.h / 2;
-  const pop = low ? "bottom-full mb-1" : "top-full mt-1";
-  const toolLabel = (id: DrawTool) => (id === "eraser" ? "Eraser: drag over drawings" : (TOOLS.find((x) => x.id === id)?.label ?? id));
-  const toolIcon = (id: DrawTool) => (id === "eraser" ? ICON.eraser : (TOOLS.find((x) => x.id === id)?.icon ?? ICON.shapes));
-  const toolButton = (id: DrawTool) => {
-    const label = toolLabel(id);
-    const on = tool === id && !mouse;
-    return (
-      <button
-        key={id}
-        type="button"
-        title={tip(label, DRAW_TOOL_KEYS.find((x) => x.tool === id)?.label ?? "") || label}
-        aria-label={label}
-        aria-pressed={on}
-        data-testid={`draw-tool-${id}`}
-        onClick={() => chooseTool(id)}
-        className={cn(btn, on && "bg-[#5d72db] text-white hover:bg-[#5d72db]")}
-      >
-        {svg(toolIcon(id))}
-      </button>
-    );
-  };
-  const sep = <div className="mx-0.5 h-6 w-px shrink-0 bg-white/15" />;
   const layerView = useMemo(() => ({ scale: 1 / scale, ox: 0, oy: 0 }), [scale]);
 
   return (
@@ -558,8 +635,28 @@ export default function PresentWindow() {
       data-count={shapes.length}
       data-mouse={mouse ? "1" : "0"}
       onWheel={onWheel}
-      onContextMenu={(e) => e.preventDefault()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        if (!mouse) setCtx({ x: e.clientX, y: e.clientY });
+      }}
     >
+      {ctx && (
+        <PopMenu
+          at={ctx}
+          label="Drawing"
+          onClose={() => setCtx(null)}
+          items={[
+            { label: "Undo", key: keyOf("Undo"), run: undo },
+            { label: "Redo", key: keyOf("Redo"), run: redo },
+            "-",
+            { label: "Select all", key: keyOf("Select all"), run: () => runDraw("Select all"), off: !shapes.length },
+            { label: "Duplicate", key: keyOf("Duplicate"), run: () => runDraw("Duplicate"), off: !picked.length },
+            { label: "Delete", key: keyOf("Delete"), run: () => runDraw("Delete"), off: !picked.length },
+            "-",
+            { label: "Clear the drawing", key: keyOf("Clear the drawing"), run: clear, off: !shapes.length, danger: true },
+          ]}
+        />
+      )}
       {penCursor && <style>{`[data-draw-layer] > div { cursor: ${penCursor} !important; }`}</style>}
       <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" data-testid="draw-canvas" />
       {info && (
@@ -569,8 +666,8 @@ export default function PresentWindow() {
           style={{ pointerEvents: mouse ? "none" : "auto" }}
           onPointerDownCapture={(e) => {
             // A click that closes a menu only closes it.
-            if (menu) {
-              setMenu(null);
+            if (menuOpen) {
+              closeMenu();
               e.stopPropagation();
               e.preventDefault();
               return;
@@ -582,6 +679,7 @@ export default function PresentWindow() {
           onPointerCancel={onEraseUp}
         >
           <AnnotationLayer
+            keyFor={keyOf}
             className="absolute inset-0"
             shapes={shapes}
             content={{ w: info.width, h: info.height }}
@@ -611,10 +709,17 @@ export default function PresentWindow() {
             editing={editing}
             setEditing={setEditing}
             nextStep={shapes.filter((x) => x.kind === "step").reduce((m, x) => Math.max(m, x.n ?? 0), 0) + 1}
+            onRevert={() => {
+              if (!gesture.current) return;
+              const back = gesture.current;
+              gesture.current = null;
+              setShapes(back);
+            }}
           />
         </div>
       )}
 
+      {!barWindow && (
       <div
         ref={barRef}
         className={cn(
@@ -627,269 +732,26 @@ export default function PresentWindow() {
         onPointerDown={(e) => e.stopPropagation()}
         onWheel={(e) => e.stopPropagation()}
       >
-        <div
-          className="grid h-8 w-5 shrink-0 cursor-grab place-items-center text-white/40 active:cursor-grabbing"
-          title="Drag to move the bar"
-          onPointerDown={onGripDown}
-          onPointerMove={onGripMove}
-          onPointerUp={onGripUp}
-          onPointerCancel={onGripUp}
-          onDoubleClick={() => setBarPos(null)}
-        >
-          {svg(ICON.grip, "h-4 w-4 stroke-[2.5]")}
-        </div>
-        {MAIN_TOOLS.map((id) => toolButton(id))}
-        <div className="relative">
-          <button
-            type="button"
-            title={`More tools: ${MORE_TOOLS.map((id) => toolLabel(id)).join(", ")}`}
-            aria-pressed={MORE_TOOLS.includes(tool) && !mouse}
-            data-testid="draw-tools-more"
-            onClick={() => setMenu((m) => (m === "tools" ? null : "tools"))}
-            className={cn(btn, "gap-0.5", MORE_TOOLS.includes(tool) && !mouse && "bg-[#5d72db] text-white hover:bg-[#5d72db]", menu === "tools" && "bg-white/15")}
-          >
-            {svg(MORE_TOOLS.includes(tool) ? toolIcon(tool) : ICON.shapes)}
-            <span className="text-[9px] text-white/60">▾</span>
-          </button>
-          {menu === "tools" && (
-            <div className={cn("absolute left-0 z-30 flex items-center gap-0.5 rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl", pop)} data-testid="draw-tools-menu">
-              {MORE_TOOLS.map((id) => toolButton(id))}
+        <DrawToolbar
+          s={barState}
+          act={onBarCmd}
+          low={low}
+          grip={
+            <div
+              className="grid h-8 w-5 shrink-0 cursor-grab place-items-center text-white/40 active:cursor-grabbing"
+              title="Drag to move the bar"
+              onPointerDown={onGripDown}
+              onPointerMove={onGripMove}
+              onPointerUp={onGripUp}
+              onPointerCancel={onGripUp}
+              onDoubleClick={() => setBarPos(null)}
+            >
+              {svg(ICON.grip, "h-4 w-4 stroke-[2.5]")}
             </div>
-          )}
-        </div>
-        {sep}
-        <div className="relative">
-          <button
-            type="button"
-            title={`Colour ${style.color}: the palette or any colour (${keyOf("Colour 1 (red)") || "1"}–${keyOf(`Colour ${PALETTE.length} (black)`) || PALETTE.length})`}
-            data-testid="draw-colour"
-            onClick={() => setMenu((m) => (m === "colour" ? null : "colour"))}
-            className={cn(btn, "gap-0.5", menu === "colour" && "bg-white/15")}
-          >
-            <span className="h-5 w-5 rounded-full border-2 border-white/70" style={{ background: style.color }} />
-            <span className="text-[9px] text-white/60">▾</span>
-          </button>
-          {menu === "colour" && (
-            <div className={cn("absolute left-0 z-30 flex items-center gap-1 rounded-lg border border-white/10 bg-[#1c1e25] p-1.5 shadow-2xl", pop)} data-testid="draw-colours">
-              {PALETTE.map((c, i) => (
-                <button
-                  key={c}
-                  type="button"
-                  title={tip(`Colour ${c}`, `Colour ${i + 1} (${["red", "yellow", "green", "blue", "purple", "white", "black"][i]})`)}
-                  onClick={() => {
-                    chooseColour(c);
-                    setMenu(null);
-                  }}
-                  className={cn("mx-px h-6 w-6 shrink-0 rounded-full border-2", style.color.toLowerCase() === c ? "border-white" : "border-white/20")}
-                  style={{ background: c }}
-                />
-              ))}
-              <label className="relative mx-px h-6 w-6 shrink-0 cursor-pointer overflow-hidden rounded-full border-2 border-dashed border-white/30" title="Any colour">
-                <input
-                  type="color"
-                  value={/^#[0-9a-f]{6}$/i.test(style.color) ? style.color : "#ffffff"}
-                  onChange={(e) => chooseColour(e.target.value)}
-                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                />
-                <span className="pointer-events-none grid h-full place-items-center text-[10px] text-white/60">+</span>
-              </label>
-            </div>
-          )}
-        </div>
-        <div className="relative">
-          <button
-            type="button"
-            title={`Pen width ${style.width} px (${keyOf("Thinner") || "["} / ${keyOf("Thicker") || "]"}, Ctrl+wheel)`}
-            data-testid="draw-width"
-            onClick={() => setMenu((m) => (m === "width" ? null : "width"))}
-            className={cn(btn, "gap-1")}
-          >
-            <span className="rounded-full bg-white" style={{ width: Math.min(14, 2 + style.width / 2), height: Math.min(14, 2 + style.width / 2) }} />
-            <span className="tabular-nums text-[11px] text-white/60">{style.width}</span>
-          </button>
-          {menu === "width" && (
-            <div className={cn("absolute left-0 z-30 flex items-center gap-1 rounded-lg border border-white/10 bg-[#1c1e25] p-1.5 shadow-2xl", pop)} data-testid="draw-widths">
-              {PEN_WIDTHS.map((w) => (
-                <button
-                  key={w}
-                  type="button"
-                  title={`${w} px`}
-                  onClick={() => chooseWidth(w)}
-                  className={cn("grid h-8 w-8 place-items-center rounded-md hover:bg-white/10", style.width === w && "bg-white/15")}
-                >
-                  <span className="rounded-full bg-white" style={{ width: Math.min(18, 2 + w / 1.5), height: Math.min(18, 2 + w / 1.5) }} />
-                </button>
-              ))}
-              <input
-                type="number"
-                min={1}
-                max={200}
-                title="Any width (px)"
-                defaultValue={style.width}
-                key={style.width}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Enter") chooseWidth(Number((e.target as HTMLInputElement).value) || style.width);
-                }}
-                onBlur={(e) => chooseWidth(Number(e.target.value) || style.width)}
-                className="h-7 w-14 rounded-md border border-white/15 bg-black/30 px-1.5 text-[12px] text-white outline-none"
-              />
-            </div>
-          )}
-        </div>
-        {sep}
-        <button
-          type="button"
-          className={btn}
-          title={`${tip("Undo", "Undo")}${keyOf("Redo") ? ` · redo: ${keyOf("Redo")}` : ""}`}
-          disabled={!hist.current.undoLabel}
-          onClick={undo}
-          data-testid="draw-undo"
-        >
-          {svg(ICON.undo)}
-        </button>
-        <button type="button" className={btn} title={tip("Clear the drawing", "Clear the drawing")} disabled={!shapes.length} onClick={clear} data-testid="draw-clear">
-          {svg(ICON.clear)}
-        </button>
-        {hidden && (
-          // Shown only while the drawing is hidden (I), so it can always come back with a click.
-          <button type="button" className={cn(btn, "bg-white/15 text-white")} title={tip("Show the drawing", "Hide / show the drawing")} onClick={() => setHidden(false)} data-testid="draw-ink">
-            {svg(ICON.eyeOff)}
-          </button>
-        )}
-        {sep}
-        <button
-          type="button"
-          className={cn(btn, "gap-1.5 px-2", mouse && "bg-[#2f9e6b] text-white hover:bg-[#2f9e6b]")}
-          title={
-            mouse
-              ? "Mouse mode is on: clicks go to the apps under the drawing. Pick a tool (or click here) to draw again."
-              : tip("Use the mouse: the drawing stays, clicks go to the apps under it", "Use the mouse (click-through)")
           }
-          aria-pressed={mouse}
-          onClick={() => setMouse((m) => !m)}
-          data-testid="draw-mouse"
-        >
-          {svg(ICON.mouse)}
-          <span className="whitespace-nowrap">{mouse ? "Mouse on" : "Mouse"}</span>
-        </button>
-        <button type="button" className={btn} title={tip("Snip the screen with the drawing", "Snip the screen with the drawing")} onClick={() => void snip()} data-testid="draw-snip">
-          {svg(ICON.camera)}
-        </button>
-        {last && !shapes.length && (
-          <button
-            type="button"
-            className="whitespace-nowrap rounded-lg px-2 py-1.5 text-[12px] text-[#9fb0ff] hover:bg-white/10"
-            title="Bring back the drawing you had when you last stopped"
-            onClick={restore}
-            data-testid="draw-restore"
-          >
-            Bring back last
-          </button>
-        )}
-        <div className="relative">
-          <button
-            type="button"
-            className={cn(btn, menu === "more" && "bg-white/15")}
-            title="More: redo, hide the drawing, whiteboard, fading ink"
-            onClick={() => setMenu((m) => (m === "more" ? null : "more"))}
-            data-testid="draw-more"
-          >
-            {svg(ICON.more, "h-4 w-4 stroke-[2.5]")}
-          </button>
-          {menu === "more" && (
-            <div className={cn("absolute right-0 z-30 w-64 space-y-2.5 rounded-lg border border-white/10 bg-[#1c1e25] p-2.5 text-[12px] text-white/80 shadow-2xl", pop)} data-testid="draw-menu">
-              <div className="grid grid-cols-2 gap-1">
-                <button
-                  type="button"
-                  disabled={!hist.current.redoLabel}
-                  onClick={redo}
-                  data-testid="draw-redo"
-                  className="flex items-center gap-1.5 rounded-md border border-white/10 px-2 py-1 text-left hover:bg-white/10 disabled:opacity-35"
-                >
-                  {svg(ICON.redo, "h-3.5 w-3.5")} Redo{keyOf("Redo") && <span className="ml-auto text-white/40">{keyOf("Redo")}</span>}
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={hidden}
-                  onClick={() => setHidden((h) => !h)}
-                  data-testid="draw-ink-menu"
-                  className={cn("flex items-center gap-1.5 rounded-md border px-2 py-1 text-left", hidden ? "border-[#5d72db] bg-[#5d72db]/20 text-white" : "border-white/10 hover:bg-white/10")}
-                >
-                  {svg(hidden ? ICON.eyeOff : ICON.eye, "h-3.5 w-3.5")} Hide{keyOf("Hide / show the drawing") && <span className="ml-auto text-white/40">{keyOf("Hide / show the drawing")}</span>}
-                </button>
-              </div>
-              <div>
-                <div className="mb-1 text-white/50">Behind the drawing</div>
-                <div className="grid grid-cols-2 gap-1">
-                  {(
-                    [
-                      ["none", "The screen", ""],
-                      ["dim", "Dimmed screen", ""],
-                      ["white", "Whiteboard", "Whiteboard"],
-                      ["black", "Blackboard", "Blackboard"],
-                    ] as [Board, string, string][]
-                  ).map(([b, label, keyLabel]) => (
-                    <button
-                      key={b}
-                      type="button"
-                      onClick={() => setPrefs({ board: b })}
-                      className={cn("rounded-md border px-2 py-1 text-left", board === b ? "border-[#5d72db] bg-[#5d72db]/20 text-white" : "border-white/10 hover:bg-white/10")}
-                    >
-                      {label}
-                      {keyLabel && keyOf(keyLabel) && <span className="ml-1 text-white/40">{keyOf(keyLabel)}</span>}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div>
-                <div className="mb-1 text-white/50">Ink fades away after</div>
-                <div className="flex flex-wrap items-center gap-1">
-                  {FADE_CHOICES.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => setPrefs({ fade: s })}
-                      className={cn("rounded-md border px-2 py-1", fade === s ? "border-[#5d72db] bg-[#5d72db]/20 text-white" : "border-white/10 hover:bg-white/10")}
-                    >
-                      {s ? `${s} s` : "Never"}
-                    </button>
-                  ))}
-                  <input
-                    type="number"
-                    min={0}
-                    max={600}
-                    step={0.5}
-                    title="Any number of seconds (0 = never)"
-                    defaultValue={FADE_CHOICES.includes(fade) ? "" : fade}
-                    placeholder="s"
-                    onKeyDown={(e) => {
-                      e.stopPropagation();
-                      if (e.key === "Enter") setPrefs({ fade: clampFade((e.target as HTMLInputElement).value) });
-                    }}
-                    onBlur={(e) => e.target.value !== "" && setPrefs({ fade: clampFade(e.target.value) })}
-                    className="h-7 w-14 rounded-md border border-white/15 bg-black/30 px-1.5 text-white outline-none"
-                  />
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenu(null);
-                  toggleSheet("keys");
-                }}
-                data-testid="draw-keys"
-                className="flex w-full items-center gap-1.5 rounded-md border border-white/10 px-2 py-1 text-left hover:bg-white/10"
-              >
-                All keys (change them in Settings › Shortcuts)<span className="ml-auto text-white/40">F1</span>
-              </button>
-            </div>
-          )}
-        </div>
-        <button type="button" className={btn} title={tip("Stop drawing", "Drop the selection, or stop drawing")} onClick={close} data-testid="draw-close">
-          {svg(ICON.close)}
-        </button>
+        />
       </div>
+      )}
 
       {sheet && (
         <>
@@ -900,7 +762,7 @@ export default function PresentWindow() {
               mode={sheet}
               onClose={() => setSheet(null)}
               onEdit={() => {
-                void window.__TAURI__?.core.invoke("shell_open_tab", { tab: "settings", payload: { section: "shortcuts" } }).catch(() => undefined);
+                void openPage("lastshot://settings/shortcuts");
                 close();
               }}
             />
@@ -909,11 +771,9 @@ export default function PresentWindow() {
       )}
 
       {error && (
-        <div className="absolute bottom-6 left-1/2 z-30 -translate-x-1/2 rounded-lg bg-[#3a1d22] px-3 py-2 text-[12px] text-white shadow-2xl">
+        <div role="alert" className="absolute bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-lg bg-[#3a1d22] py-2 pl-3 pr-2 text-[12px] text-white shadow-2xl">
           {error}
-          <button type="button" className="ml-3 text-white/60 hover:text-white" onClick={() => setError(null)}>
-            ✕
-          </button>
+          <CloseX onClick={() => setError(null)} className="text-white/70" />
         </div>
       )}
     </div>

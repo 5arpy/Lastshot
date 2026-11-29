@@ -1,0 +1,14 @@
+How to send me your performance numbers after a play session
+(nothing leaves your PC unless you send the file; it holds no screenshots, no paths of your clips, no names)
+
+1. Quit Lastshot completely (tray icon > Quit).
+2. Open PowerShell and run:
+     $env:LASTSHOT_PERF_LOG = '1'
+     & 'C:\Program Files\Lastshot\Lastshot.exe' --tray
+   (Same window only: the variable is not saved anywhere. For your own copy, use its exe path.)
+3. Play as usual, with Instant Replay on. Save a clip or two. 30 minutes or more is best.
+4. Quit Lastshot from the tray when done.
+5. Send me this file:   %APPDATA%\Lastshot\perf.log
+   It is one line every 10 seconds: CPU, memory, handles, threads, WebView2 count, dropped frames,
+   replay buffer size, encoder wait, and your Save times. A new session adds to the same file.
+Next time you start Lastshot without step 2's variable, nothing is measured and nothing is written.

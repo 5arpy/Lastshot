@@ -4,6 +4,7 @@
  * Properties, native file drags out, and the real paths of dropped files.
  */
 import { isTauri } from "./bridge";
+import { endDragOut, noteDragOut } from "./dragOut";
 
 export interface FsEntry {
   name: string;
@@ -13,6 +14,15 @@ export interface FsEntry {
   modifiedMs: number;
   hidden: boolean;
   readonly: boolean;
+}
+
+export interface DriveInfo {
+  /** "C:\\" */
+  root: string;
+  label: string;
+  kind: "fixed" | "removable" | "network" | "disc" | "other";
+  totalBytes: number;
+  freeBytes: number;
 }
 
 export interface DroppedItem {
@@ -30,6 +40,10 @@ export const EVT_DROP_PATHS = "lastshot://drop-paths";
 const DROP_MESSAGE = "lastshot-drop:";
 
 export const fs = {
+  /** Every drive (This PC). */
+  drives: (): Promise<DriveInfo[]> => (isTauri() ? invoke("fs_drives") : Promise.resolve([])),
+  /** Volume + file ids (NTFS, ReFS) that survive a rename; null where a drive has none. */
+  fileIds: (paths: string[]): Promise<(string | null)[]> => (isTauri() ? invoke("file_ids", { paths }) : Promise.resolve(paths.map(() => null))),
   listDir: (path: string, showHidden = false): Promise<FsEntry[]> =>
     isTauri() ? invoke("fs_list_dir", { path, showHidden }) : Promise.resolve([]),
   search: (roots: string[], query: string, limit = 500): Promise<FsEntry[]> =>
@@ -48,7 +62,11 @@ export const fs = {
   clipboardFiles: (): Promise<{ paths: string[]; cut: boolean }> =>
     isTauri() ? invoke("fs_clipboard_files") : Promise.resolve({ paths: [], cut: false }),
   /** Native drag of real files (call in `dragstart` after `preventDefault`). */
-  startDrag: (paths: string[]): Promise<void> => (isTauri() ? invoke("start_file_drag", { paths }) : Promise.resolve()),
+  startDrag: (paths: string[]): Promise<void> => {
+    if (!isTauri()) return Promise.resolve();
+    noteDragOut(paths);
+    return invoke<void>("start_file_drag", { paths }).finally(endDragOut);
+  },
 };
 
 type WebviewBridge = { postMessageWithAdditionalObjects?: (msg: string, objs: unknown) => void };
@@ -76,37 +94,83 @@ export function muteIpcNoise(now = Date.now(), con: Pick<Console, "error"> = con
  * has none). Empty when the window cannot tell (a browser, an old WebView2).
  */
 export function droppedPaths(dt: DataTransfer | null): Promise<DroppedItem[]> {
+  return readDrop(dt).then((r) => r.items);
+}
+
+/** Why the paths of a drop could not be read (for the message the user sees). */
+export type DropFail = "no-files" | "no-bridge" | "post-failed" | "no-answer" | "empty-answer";
+export interface DropRead {
+  items: DroppedItem[];
+  why?: DropFail;
+}
+
+/** What the user is told when a drop could not be read, saying what really failed. */
+export function dropFailText(why: DropFail | undefined): string {
+  switch (why) {
+    case "no-bridge":
+      return "This window cannot read where dropped files are (it is not running inside Lastshot's shell). Use the + button, Open a clip or picture.";
+    case "post-failed":
+      return "The window refused to hand the files over. Drag them again, or use the + button, Open a clip or picture.";
+    case "no-answer":
+      return "Lastshot's window did not answer in 3 seconds when asked where the files are. Drag them again; if it keeps happening, restart Lastshot.";
+    case "empty-answer":
+      return "Windows says these are not files on disk (a zip entry, an email attachment or a web image). Save them first, then drop them.";
+    default:
+      return "Windows did not say where they are. Drag them again, or use the + button, Open a clip or picture.";
+  }
+}
+
+/** Both bridge answers as items: the shell's own ({items}) or the editor's ({paths}, `isDir` decides the folders). */
+export function itemsFromAnswer(p: { items?: DroppedItem[]; paths?: string[] } | undefined, isDir: (path: string) => boolean): DroppedItem[] {
+  if (!p) return [];
+  if (Array.isArray(p.items)) return p.items;
+  return (p.paths ?? []).filter(Boolean).map((path) => ({ path, dir: isDir(path) }));
+}
+
+/**
+ * Like {@link droppedPaths}, but says why it found nothing. Two bridges can
+ * answer (explorer_fs for every window, editor_media for the shell's windows);
+ * if the first is silent after 1.2 s the second one is asked as well.
+ */
+export function readDrop(dt: DataTransfer | null): Promise<DropRead> {
   const files = Array.from(dt?.files ?? []);
   const wv = (window as unknown as { chrome?: { webview?: WebviewBridge } }).chrome?.webview;
   const t = window.__TAURI__;
-  if (!files.length || !wv?.postMessageWithAdditionalObjects || !t) return Promise.resolve([]);
+  if (!files.length) return Promise.resolve({ items: [], why: "no-files" });
+  if (!wv?.postMessageWithAdditionalObjects || !t) return Promise.resolve({ items: [], why: "no-bridge" });
   const id = Math.random().toString(36).slice(2) + Date.now().toString(36);
   return new Promise((resolve) => {
     let off: (() => void) | undefined;
     let done = false;
-    const finish = (items: DroppedItem[]) => {
+    const timers: number[] = [];
+    const finish = (r: DropRead) => {
       if (done) return;
       done = true;
+      timers.forEach((x) => window.clearTimeout(x));
       off?.();
-      resolve(items);
+      resolve(r);
     };
-    const timer = window.setTimeout(() => finish([]), 3000);
+    const post = (msg: string) => {
+      try {
+        muteIpcNoise();
+        wv.postMessageWithAdditionalObjects?.(msg, files);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    timers.push(window.setTimeout(() => finish({ items: [], why: "no-answer" }), 3000));
     void t.event
-      .listen<{ id: string; items: DroppedItem[] }>(EVT_DROP_PATHS, (e) => {
+      .listen<{ id: string; items?: DroppedItem[]; paths?: string[] }>(EVT_DROP_PATHS, (e) => {
         if (e.payload?.id !== id) return;
-        window.clearTimeout(timer);
-        finish(e.payload.items ?? []);
+        const items = itemsFromAnswer(e.payload, (p) => !/\.[a-z0-9]{1,6}$/i.test(p));
+        finish(items.length ? { items } : { items: [], why: "empty-answer" });
       })
       .then((u) => {
         off = u;
-        if (done) u();
-        try {
-          muteIpcNoise();
-          wv.postMessageWithAdditionalObjects?.(DROP_MESSAGE + id, files);
-        } catch {
-          window.clearTimeout(timer);
-          finish([]);
-        }
+        if (done) return u();
+        if (!post(DROP_MESSAGE + id)) return finish({ items: [], why: "post-failed" });
+        timers.push(window.setTimeout(() => post(JSON.stringify({ lastshotDrop: id })), 1200));
       });
   });
 }

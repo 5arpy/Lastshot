@@ -123,7 +123,7 @@ function FolderRow({
             <button
               type="button"
               onClick={onOpen}
-              title="Open in Explorer"
+              title="Show in folder"
               aria-label={`Open ${group.label} in Explorer`}
               className="rounded px-1 text-[11px] leading-4 text-ink-3 hover:text-ink"
             >

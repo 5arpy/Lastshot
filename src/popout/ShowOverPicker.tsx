@@ -4,6 +4,7 @@
  * of open apps (and apps already picked, also when closed), a box to type an
  * exe name, and "Every app".
  */
+import { CloseX } from "../components/Popup";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "../utils/cn";
 import { appName, normApp, showOverChoices, showOverLabel, toggleApp } from "./showOver";
@@ -77,8 +78,9 @@ export default function ShowOverPicker({
           role="dialog"
           aria-label={`Show ${frameTitle} over`}
           data-testid="frame-show-over"
-          className="absolute left-12 right-0 top-7 z-30 rounded-lg border border-line-2 bg-surface-2 p-1.5 shadow-xl"
+          className="absolute left-12 right-0 top-7 z-30 rounded-lg border border-line-2 bg-surface-2 p-1.5 pr-8 shadow-xl"
         >
+          <CloseX corner onClick={() => setShown(false)} />
           <label className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 hover:bg-surface">
             <input type="checkbox" checked={value.length === 0} onChange={() => onChange([])} data-testid="frame-show-over-every" />
             <span className="text-ink">Every app</span>

@@ -200,3 +200,22 @@ describe("setting a length (Inspector)", () => {
     expect(out.items.find((i) => i.id === "b")?.duration).toBe(2);
   });
 });
+
+describe("dragging a clip against another (fit)", () => {
+  it("stops at the edge instead of cutting or splitting the clip it meets", () => {
+    const t = tl([it2("a", "v1", 0, 4), it2("b", "v1", 6, 2)]);
+    // b dragged left into the far side of a: it stops at a's end.
+    const out = moveItems(t, [{ id: "b", start: 3, track: "v1" }], "fit");
+    expect(trackItems(out, "v1").map((i) => [i.id, i.start, i.duration])).toEqual([["a", 0, 4], ["b", 4, 2]]);
+    // b dragged into the middle of a: it goes to the nearer side, a stays whole.
+    const mid = moveItems(t, [{ id: "b", start: 1, track: "v1" }], "fit");
+    expect(trackItems(mid, "v1").map((i) => [i.id, i.start, i.duration])).toEqual([["a", 0, 4], ["b", 4, 2]]);
+    expectValid(out);
+  });
+  it("moves a linked pair together", () => {
+    const t = tl([it2("a", "v1", 0, 4), it2("v", "v1", 6, 2, { link: "L" }), it2("s", "a1", 6, 2, { link: "L" })]);
+    const out = moveItems(t, [{ id: "v", start: 3, track: "v1" }, { id: "s", start: 3, track: "a1" }], "fit");
+    expect(startOf(out, "v")).toBe(4);
+    expect(startOf(out, "s")).toBe(4);
+  });
+});

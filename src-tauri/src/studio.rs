@@ -23,10 +23,8 @@ fn layers_file() -> std::path::PathBuf {
 /// Loads the saved layers into the engine (at startup).
 pub fn init(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else { return };
-    if let Ok(raw) = std::fs::read_to_string(layers_file()) {
-        if let Ok(v) = serde_json::from_str::<Vec<LayerSpec>>(&raw) {
-            state.engine.layers().set(v);
-        }
+    if let Some(v) = crate::paths::load_state(&layers_file(), |raw| serde_json::from_str::<Vec<LayerSpec>>(raw).ok()) {
+        state.engine.layers().set(unwritten_text_cleared(v));
     }
     sync(app);
 }
@@ -37,11 +35,16 @@ pub fn sync(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else { return };
     let mode = state.settings.read().studio_layers.clone();
     let recording = state.engine.recording_status().is_some();
-    let want = match mode.as_str() {
-        "always" => true,
-        "recording" => recording,
-        _ => false,
-    };
+    // Layers are placed on the whole screen: a snipped area gets a stray
+    // piece of one ("Your text" in the middle of every snipped clip), so
+    // area recordings stay clean.
+    let area = state.engine.recording_is_area();
+    let want = !area
+        && match mode.as_str() {
+            "always" => true,
+            "recording" => recording,
+            _ => false,
+        };
     state.engine.layers().set_enabled(want);
     // The old on-screen layer window is not used any more.
     if OPEN.swap(false, Ordering::Relaxed) || app.get_webview_window(SCENE_LABEL).is_some() {
@@ -57,14 +60,24 @@ pub fn sync(app: &AppHandle) {
     }
 }
 
+/// The text a new text layer had before 2026-11-18. A layer that still says
+/// it was never written, so it is not drawn into recordings.
+const OLD_PLACEHOLDER: &str = "Your text";
+
+fn unwritten_text_cleared(mut layers: Vec<LayerSpec>) -> Vec<LayerSpec> {
+    for l in layers.iter_mut() {
+        if l.kind == "text" && l.text.as_deref().map(str::trim) == Some(OLD_PLACEHOLDER) {
+            l.text = Some(String::new());
+        }
+    }
+    layers
+}
+
 /// Studio saved its layers: draw them from the next frame on.
 #[tauri::command]
 pub fn set_studio_layers(app: AppHandle, state: State<'_, AppState>, layers: Vec<LayerSpec>) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&layers).map_err(|e| e.to_string())?;
-    if let Some(dir) = layers_file().parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    std::fs::write(layers_file(), json).map_err(|e| e.to_string())?;
+    crate::paths::save_state(&layers_file(), json.as_bytes()).map_err(|e| e.to_string())?;
     let paths: Vec<String> = layers.iter().filter_map(|l| l.path.clone()).collect();
     for p in paths {
         if let Some(dir) = std::path::Path::new(&p).parent() {
@@ -185,4 +198,18 @@ pub struct ScreenShot {
 #[tauri::command]
 pub fn sync_layers(app: AppHandle) {
     sync(&app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_old_placeholder_text_is_not_drawn() {
+        let j = r##"[{"id":"a","kind":"text","name":"Text","visible":true,"x":0.2,"y":0.4,"w":0.2,"aspect":0.5625,"opacity":1,"text":"Your text","fontSize":0.07,"color":"#ffffff","box":true},
+                     {"id":"b","kind":"text","name":"Text","visible":true,"x":0.2,"y":0.4,"w":0.2,"aspect":0.5625,"opacity":1,"text":"Your text here","fontSize":0.07}]"##;
+        let v = unwritten_text_cleared(serde_json::from_str(j).unwrap());
+        assert_eq!(v[0].text.as_deref(), Some(""));
+        assert_eq!(v[1].text.as_deref(), Some("Your text here"));
+    }
 }

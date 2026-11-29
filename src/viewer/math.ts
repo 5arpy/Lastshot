@@ -9,7 +9,7 @@
  *   stage = (x, y) + R(rot) · (scale·fx·(px − cw/2), scale·fy·(py − ch/2))
  *
  * where fx/fy are −1 when flipped. Everything here is pure so it can be unit
- * tested and shared by the clip viewer, the snip editor and pop-out frames.
+ * tested and shared by the clip viewer, the snip editor and pinned pictures.
  */
 
 export interface View {
@@ -253,7 +253,7 @@ export function pixelAt(view: View, content: Size, p: Pt): Pt | null {
  * - "scale": the picture scales with the stage (by the change of the fit
  *   scale) and the picture point at the centre stays at the centre. A fitted
  *   picture stays fitted; a zoomed one keeps its zoom relative to the window
- *   (PureRef / pop-out frames).
+ *   (PureRef / pinned pictures).
  * - "centre": the zoom stays; only the centre point is kept (image editors).
  */
 export type StageFollow = "scale" | "centre";
@@ -377,7 +377,7 @@ export function measure(a: Pt, b: Pt): Measure {
 // Video
 // ---------------------------------------------------------------------------
 
-export const SPEEDS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+export const SPEEDS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8];
 
 export function nextSpeed(cur: number, dir: 1 | -1): number {
   if (dir > 0) return SPEEDS.find((s) => s > cur + 1e-6) ?? SPEEDS[SPEEDS.length - 1];
@@ -391,6 +391,8 @@ export function nextSpeed(cur: number, dir: 1 | -1): number {
 export function stepTime(t: number, n: number, fps: number, duration: number): number {
   const f = fps > 0 ? fps : 30;
   const idx = Math.floor(t * f + 1e-4) + n;
+  // Length not known yet (0, NaN) or open-ended: step by frames alone, never snap to 0.
+  if (!(duration > 0) || !Number.isFinite(duration)) return (Math.max(0, idx) + 0.5) / f;
   const last = Math.max(0, Math.floor(duration * f - 1e-4));
   const clamped = Math.max(0, Math.min(last, idx));
   return Math.min(duration, (clamped + 0.5) / f);

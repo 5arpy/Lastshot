@@ -241,6 +241,11 @@ mod imp {
             }
         }
 
+        /// The size frames arrive at (follows the item when it changes).
+        pub fn size(&self) -> (u32, u32) {
+            (self.size.Width.max(0) as u32, self.size.Height.max(0) as u32)
+        }
+
         /// The window was closed (the source should look for it again).
         pub fn is_closed(&self) -> bool {
             self.closed.load(Ordering::Acquire)

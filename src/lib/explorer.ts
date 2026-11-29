@@ -7,7 +7,16 @@
  */
 import type { ClipMetadata } from "./types";
 
-export type Loc = { kind: "folder"; path: string } | { kind: "all" } | { kind: "recent" };
+export type Loc =
+  | { kind: "folder"; path: string }
+  | { kind: "all" }
+  | { kind: "recent" }
+  /** Starred clips, from every library folder. */
+  | { kind: "starred" }
+  /** Clips with one tag. */
+  | { kind: "tag"; tag: string }
+  /** This PC: the drives. */
+  | { kind: "pc" };
 export type SortCol = "name" | "game" | "date" | "length" | "size" | "resolution";
 export interface SortSpec {
   col: SortCol;
@@ -54,12 +63,25 @@ export function samePath(a: string, b: string): boolean {
 export function parentOf(p: string): string {
   const s = p.replace(/[\\/]+$/, "");
   const i = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/"));
-  return i > 0 ? s.slice(0, i) : s;
+  const r = i > 0 ? s.slice(0, i) : s;
+  return /^[A-Za-z]:$/.test(r) ? `${r}\\` : r;
 }
 export function baseName(p: string): string {
   const s = p.replace(/[\\/]+$/, "");
   return s.slice(Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/")) + 1);
 }
+/**
+ * Windows' own folders, which Lastshot never changes (the app checks the
+ * real ones too): Windows, Program Files, ProgramData on any drive. With
+ * `item` (rename, move, delete) also a whole drive or network share.
+ */
+export function systemPath(p: string, item = false): boolean {
+  const s = normPath(p).replace(/\\+$/, "");
+  if (/(^|\\)\.\.(\\|$)/.test(s)) return true;
+  if (item && (/^[a-z]:$/.test(s) || /^\\\\[^\\]+\\[^\\]+$/.test(s))) return true;
+  return /^[a-z]:\\(windows|program files|program files \(x86\)|programdata)(\\|$)/.test(s);
+}
+
 /** Whether `p` is inside `dir` (not equal). */
 export function isInside(p: string, dir: string): boolean {
   const a = normPath(p);
@@ -263,34 +285,96 @@ export interface Crumb {
   loc: Loc;
 }
 
-/** Path bar: "Clips › Roblox › Best". `roots` are the save folder and the extra folders. */
-export function breadcrumb(loc: Loc, saveDir: string, externals: readonly string[] = []): Crumb[] {
-  const top: Crumb = { label: "Clips", loc: { kind: "folder", path: saveDir } };
-  if (loc.kind === "all") return [top, { label: "All clips", loc }];
-  if (loc.kind === "recent") return [top, { label: "Recent", loc }];
-  const root = samePath(loc.path, saveDir) || isInside(loc.path, saveDir) ? saveDir : externals.find((e) => samePath(loc.path, e) || isInside(loc.path, e));
-  if (!root) return [top, { label: baseName(loc.path), loc }];
-  const out: Crumb[] = [top];
-  if (!samePath(root, saveDir)) out.push({ label: baseName(root), loc: { kind: "folder", path: root } });
-  const rest = loc.path.replace(/\//g, "\\").slice(root.replace(/[\\/]+$/, "").length).split("\\").filter(Boolean);
-  let p = root.replace(/[\\/]+$/, "");
-  for (const seg of rest) {
+/** `C:\` or `\server\share`, or null for a path that has no root we know. */
+export function rootOf(p: string): string | null {
+  const s = p.replace(/\//g, "\\");
+  const d = /^[A-Za-z]:/.exec(s);
+  if (d) return `${d[0]}\\`;
+  const u = /^\\\\[^\\]+\\[^\\]+/.exec(s);
+  return u ? u[0] : null;
+}
+/** A drive root such as `C:\` (nothing above it but This PC). */
+export const isRoot = (p: string) => {
+  const r = rootOf(p);
+  return !!r && normPath(r) === normPath(p);
+};
+
+/** The real path as clickable pieces: `C:` › `Users` › `You`. */
+export function pathCrumbs(path: string): { label: string; path: string }[] {
+  const full = path.replace(/\//g, "\\").replace(/\\+$/, "");
+  const root = rootOf(full) ?? rootOf(`${full}\\`);
+  if (!root) return [{ label: full || path, path }];
+  const out = [{ label: root.replace(/\\$/, ""), path: root }];
+  let p = root.replace(/\\+$/, "");
+  for (const seg of full.slice(p.length).split("\\").filter(Boolean)) {
     p = `${p}\\${seg}`;
-    out.push({ label: seg, loc: { kind: "folder", path: p } });
+    out.push({ label: seg, path: p });
   }
   return out;
 }
 
-/** One level up, or null at the top. */
-export function upOf(loc: Loc, saveDir: string, externals: readonly string[] = []): Loc | null {
+/**
+ * Path bar. A folder shows its real path (`C:` › Users › You › Videos), so you can
+ * see and click every level; the places that are not folders show "Clips › Recent".
+ */
+export function breadcrumb(loc: Loc, saveDir: string, _externals: readonly string[] = []): Crumb[] {
+  const top: Crumb = { label: "Clips", loc: { kind: "folder", path: saveDir } };
+  switch (loc.kind) {
+    case "all":
+      return [top, { label: "All clips", loc }];
+    case "recent":
+      return [top, { label: "Recent", loc }];
+    case "starred":
+      return [top, { label: "Starred", loc }];
+    case "tag":
+      return [top, { label: `#${loc.tag}`, loc }];
+    case "pc":
+      return [{ label: "This PC", loc }];
+    default:
+      return pathCrumbs(loc.path).map((c) => ({ label: c.label, loc: { kind: "folder" as const, path: c.path } }));
+  }
+}
+
+/** What the path box holds when you click it: the real path, or the name of the place. Never empty. */
+export function locText(loc: Loc): string {
+  switch (loc.kind) {
+    case "folder":
+      return loc.path;
+    case "all":
+      return "All clips";
+    case "recent":
+      return "Recent";
+    case "starred":
+      return "Starred";
+    case "tag":
+      return `#${loc.tag}`;
+    case "pc":
+      return "This PC";
+  }
+}
+
+/** One level up: the parent folder (a drive goes up to This PC), or null at This PC. */
+export function upOf(loc: Loc, saveDir: string, _externals: readonly string[] = []): Loc | null {
+  if (loc.kind === "pc") return null;
   if (loc.kind !== "folder") return { kind: "folder", path: saveDir };
-  if (samePath(loc.path, saveDir)) return null;
-  if (externals.some((e) => samePath(e, loc.path))) return { kind: "folder", path: saveDir };
+  if (isRoot(loc.path) || !rootOf(loc.path)) return { kind: "pc" };
   return { kind: "folder", path: parentOf(loc.path) };
 }
 
 export function sameLoc(a: Loc, b: Loc): boolean {
-  return a.kind === b.kind && (a.kind !== "folder" || samePath(a.path, (b as { path: string }).path));
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "folder") return samePath(a.path, (b as { path: string }).path);
+  if (a.kind === "tag") return a.tag === (b as { tag: string }).tag;
+  return true;
+}
+
+/** Starred clips, newest first. */
+export function starredClips(clips: readonly ClipMetadata[]): Entry[] {
+  return [...clips].filter((c) => c.favorite).sort(byNewest).map((clip) => ({ kind: "clip" as const, clip }));
+}
+/** Clips with one tag, newest first. */
+export function taggedClips(clips: readonly ClipMetadata[], tag: string): Entry[] {
+  return [...clips].filter((c) => c.tags.includes(tag)).sort(byNewest).map((clip) => ({ kind: "clip" as const, clip }));
 }
 
 export interface History {
@@ -465,4 +549,10 @@ export function moveFocus(key: string, at: number, count: number, cols: number, 
       break;
   }
   return Math.min(count - 1, Math.max(0, i));
+}
+
+/** Clicks that keep their own focus: inside a dialog or a menu, on a field, or on anything marked `data-keeps-focus`. The list takes focus back after any other button click. */
+export function keepsOwnFocus(target: EventTarget | null): boolean {
+  const t = target as { closest?: (s: string) => unknown } | null;
+  return !!t?.closest?.('[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"] input,input,textarea,select,[contenteditable]:not([contenteditable="false"]),[data-keeps-focus]');
 }

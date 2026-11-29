@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { CloseX } from "./Popup";
 import { lastshot } from "../lib/bridge";
 import type { BarState } from "../lib/types";
 import { timeLeftText } from "../lib/recordOptions";
 import { useCountdown } from "../lib/useCountdown";
+import { errSentence } from "../lib/errors";
 
 /** "Pause (Alt+Shift+R)", or just "Pause" without a key. */
 const withKey = (label: string, key?: string | null) => (key ? `${label} (${key})` : label);
@@ -26,13 +28,14 @@ function Btn({
   title: string;
   onClick: () => void;
   children: React.ReactNode;
-  tone?: "plain" | "red" | "on";
+  tone?: "plain" | "red" | "on" | "main";
   disabled?: boolean;
 }) {
   const tones = {
     plain: "text-white/85 hover:bg-white/10",
     red: "bg-red-500/90 text-white hover:bg-red-500",
     on: "bg-white/15 text-white",
+    main: "bg-[#5d72db] text-white hover:bg-[#6f83e6]",
   };
   return (
     <button
@@ -41,7 +44,7 @@ function Btn({
       aria-label={title}
       disabled={disabled}
       onClick={onClick}
-      className={`flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-md px-2 text-[12px] font-medium transition-colors disabled:opacity-40 ${tones[tone]}`}
+      className={`flex h-8 min-w-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[12px] font-medium transition-colors disabled:opacity-40 ${tones[tone]}`}
     >
       {children}
     </button>
@@ -62,12 +65,18 @@ function sizeText(bytes: number): string {
  * recordings, replays or screenshots.
  */
 export default function ControlBar() {
+  // A notice the user closed stays closed (a different one shows again).
+  const [noticeShut, setNoticeShut] = useState<string | null>(null);
   const [state, setState] = useState<BarState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Discard asks once: the first click arms it for a few seconds.
   const [armed, setArmed] = useState(false);
+  // Failed reads of the bar state in a row: from the second the bar says it lost contact
+  // (a stale recording clock must not pass for the truth).
+  const [pollFails, setPollFails] = useState(0);
   const [flash, setFlash] = useState<string | null>(null);
+  const [flashShot, setFlashShot] = useState<string | null>(null);
   const [compact, setCompact] = useState(false);
   // Local clock between backend updates: seconds at `at`.
   const base = useRef({ seconds: 0, at: Date.now() });
@@ -77,13 +86,15 @@ export default function ControlBar() {
     document.documentElement.style.background = "transparent";
     document.body.style.background = "rgb(24 26 32)";
     const apply = (s: BarState) => {
+      setPollFails(0);
       setState(s);
       base.current = { seconds: s.recording?.seconds ?? 0, at: Date.now() };
     };
-    void lastshot.getBarState().then(apply).catch(() => undefined);
+    const poll = () => void lastshot.getBarState().then(apply).catch(() => setPollFails((n) => n + 1));
+    poll();
     const off = lastshot.onRecording(apply);
     // Re-sync now and then: the backend count is the truth.
-    const sync = setInterval(() => void lastshot.getBarState().then(apply).catch(() => undefined), 3000);
+    const sync = setInterval(poll, 3000);
     const t = setInterval(() => tick((n) => n + 1), 250);
     return () => {
       void off.then((f) => f());
@@ -98,14 +109,24 @@ export default function ControlBar() {
     try {
       await fn();
     } catch (e) {
-      setError(String(e));
-      setTimeout(() => setError(null), 4000);
+      // Stays until it is closed or the next action starts (a timer used to wipe it before it was read).
+      setError(errSentence(e));
     } finally {
       setBusy(false);
     }
   };
 
   const rec = state?.recording ?? null;
+  const saved = !rec && state?.finishing == null ? (state?.saved ?? null) : null;
+  const [copied, setCopied] = useState(false);
+  useEffect(() => setCopied(false), [saved?.path]);
+  // The saved card needs the whole bar.
+  useEffect(() => {
+    if (saved && compact) {
+      setCompact(false);
+      void lastshot.setBarCompact(false);
+    }
+  }, [saved, compact]);
   useEffect(() => {
     if (!armed) return;
     const t = setTimeout(() => setArmed(false), 3500);
@@ -134,6 +155,16 @@ export default function ControlBar() {
     setCompact(on);
     void lastshot.setBarCompact(on);
   };
+  // At a recorded area the bar is short: Stop first, then what is used while recording.
+  const atArea = !!state?.atArea;
+  const snap = () =>
+    void run(async () => {
+      const done = await lastshot.snapRecording();
+      if (done) {
+        setFlashShot(done.copied ? "Copied" : "Saved");
+        setTimeout(() => setFlashShot(null), 1400);
+      }
+    });
 
   if (compact) {
     return (
@@ -141,11 +172,15 @@ export default function ControlBar() {
         data-tauri-drag-region
         className="flex h-screen w-screen select-none items-center gap-1 overflow-hidden bg-[rgb(24,26,32)] px-1.5 text-white"
       >
-        <span data-tauri-drag-region className="cursor-grab px-0.5 text-white/35" title="Drag to move">
+        <span data-tauri-drag-region className="cursor-grab px-0.5 text-white/35" title="Drag to move (it stays there) · double-click: back to the corner" onDoubleClick={() => void window.__TAURI__?.core.invoke("reset_bar_position").catch(() => undefined)}>
           ⋮⋮
         </span>
         <span data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-[13px] tabular-nums">
-          {rec ? (
+          {pollFails >= 2 ? (
+            <span className="font-sans text-[11px] text-amber-300" title="Could not reach Lastshot: show the whole bar to retry" role="alert">
+              No contact
+            </span>
+          ) : rec ? (
             <>
               <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${rec.paused ? "bg-amber-400" : "animate-pulse bg-red-500"}`} />
               {clockTime(seconds)}
@@ -186,19 +221,116 @@ export default function ControlBar() {
       data-tauri-drag-region
       className="flex h-screen w-screen select-none items-center gap-1 overflow-hidden bg-[rgb(24,26,32)] px-1.5 text-white"
     >
-      <span data-tauri-drag-region className="cursor-grab px-1 text-white/35" title="Drag to move">
+      <span data-tauri-drag-region className="cursor-grab px-1 text-white/35" title="Drag to move (it stays there) · double-click: back to the corner" onDoubleClick={() => void window.__TAURI__?.core.invoke("reset_bar_position").catch(() => undefined)}>
         ⋮⋮
       </span>
 
       {error ? (
-        <span className="min-w-0 flex-1 truncate text-[11px] text-amber-300" title={error}>
-          {error}
+        <span className="flex min-w-0 flex-1 items-center gap-1 text-[11px] text-amber-300" title={error} role="alert">
+          <span className="min-w-0 flex-1 truncate">{error}</span>
+          <CloseX onClick={() => setError(null)} className="h-5 w-5 text-amber-300" />
         </span>
+      ) : pollFails >= 2 ? (
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] text-amber-300" role="alert" data-testid="bar-lost">
+          <span className="min-w-0 flex-1 truncate" title="The bar cannot read what Lastshot is doing, so the time and state shown may be out of date.">
+            Could not reach Lastshot
+          </span>
+          <Btn
+            title="Try to reach Lastshot again"
+            onClick={() =>
+              void lastshot
+                .getBarState()
+                .then((s) => {
+                  setPollFails(0);
+                  setState(s);
+                  base.current = { seconds: s.recording?.seconds ?? 0, at: Date.now() };
+                })
+                .catch(() => undefined)
+            }
+          >
+            Retry
+          </Btn>
+        </span>
+      ) : saved ? (
+        <div
+          className="flex min-w-0 flex-1 items-center gap-1"
+          onMouseEnter={() => void lastshot.keepSavedCard(true)}
+          onMouseLeave={() => void lastshot.keepSavedCard(false)}
+          data-testid="bar-saved"
+        >
+          {/* Dragging the name drags the file itself: into a chat, a folder, an upload box. */}
+          <span
+            draggable
+            onDragStart={(e) => {
+              e.preventDefault();
+              void lastshot.keepSavedCard(true);
+              void lastshot.startClipDrag(saved.path).catch(() => undefined);
+            }}
+            className="flex min-w-0 flex-1 cursor-grab items-center gap-1.5 rounded-md px-1 py-1.5 text-[12px] hover:bg-white/10 active:cursor-grabbing"
+            title={`${saved.fileName} · ${saved.width}×${saved.height}
+Drag it into a chat or a folder`}
+            data-testid="bar-saved-drag"
+          >
+            <svg viewBox="0 0 16 16" className="h-4 w-4 shrink-0 fill-none stroke-emerald-400" strokeWidth="2">
+              <path d="M3 8.5l3.2 3L13 4.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span className="font-medium">Saved</span>
+            <span className="truncate font-mono text-[11px] tabular-nums text-white/55">
+              {clockTime(saved.seconds)} · {sizeText(saved.bytes)}
+            </span>
+          </span>
+          <Btn
+            title="Copy the recording: paste it in a chat or a folder"
+            tone="main"
+            onClick={() =>
+              void run(async () => {
+                await lastshot.copyClip(saved.path);
+                setCopied(true);
+              })
+            }
+          >
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M5.5 5.5h7v8h-7zM3.5 10.5v-8h7" strokeLinejoin="round" />
+            </svg>
+            {copied ? "Copied" : "Copy"}
+          </Btn>
+          <Btn
+            title="Open it in Lastshot"
+            onClick={() =>
+              void run(async () => {
+                await lastshot.openInLastshot(saved.path);
+                await lastshot.dismissSavedCard();
+              })
+            }
+          >
+            Open
+          </Btn>
+          <Btn title="Show it in its folder" onClick={() => void run(() => lastshot.revealClip(saved.path))}>
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M2 4.5h4l1.5 1.5H14v6.5H2z" strokeLinejoin="round" />
+            </svg>
+          </Btn>
+          <Btn title="Close (Esc)" onClick={() => void lastshot.dismissSavedCard()}>
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
+            </svg>
+          </Btn>
+        </div>
       ) : state?.finishing != null ? (
         <span className="flex min-w-0 flex-1 items-center gap-2 text-[12px] text-white/85">
           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#6b80e4]" />
           {state.finishingLabel ?? "Saving the recording"}…
           {state.finishingLabel?.startsWith("Cutting") && ` ${Math.round(state.finishing * 100)}%`}
+          {state.finishingLabel?.startsWith("Cutting") && (
+            <button
+              type="button"
+              title="Stop cutting and keep the whole screen (the record key does the same)"
+              className="ml-auto rounded-md border border-white/20 px-2 py-0.5 text-[11px] text-white/85 hover:bg-white/10"
+              onClick={() => void lastshot.cancelAreaCrop()}
+            >
+              Cancel
+            </button>
+          )}
         </span>
       ) : countdown != null && !rec ? (
         <>
@@ -213,16 +345,123 @@ export default function ControlBar() {
             Cancel
           </Btn>
         </>
+      ) : rec && atArea ? (
+        <>
+          <span
+            data-tauri-drag-region
+            role="timer"
+            className="flex min-w-[64px] shrink-0 items-center gap-1.5 pr-1 font-mono text-[13px] tabular-nums"
+            title={`Recording this area (${state?.area ?? ""}). ${sizeText(rec.bytes ?? state?.bytes ?? 0)} so far${secondsLeft != null ? `, stops by itself in about ${timeLeftText(secondsLeft).replace(/ left$/, "")}` : ""}.${rec.notice ? ` ${rec.notice}` : ""}`}
+            data-testid="bar-timer"
+          >
+            <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${rec.paused ? "bg-amber-400" : "animate-pulse bg-red-500"}`} />
+            {clockTime(seconds)}
+            {rec.notice && <span className="font-sans font-bold text-amber-300">!</span>}
+          </span>
+          <Btn
+            title={withKey("Stop and save", state?.hotkeyRecord)}
+            tone="red"
+            onClick={() => void run(() => lastshot.stopRecording())}
+            disabled={busy}
+          >
+            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-current"><rect x="3" y="3" width="10" height="10" rx="1.5" /></svg>
+            Stop
+          </Btn>
+          <Btn
+            title={withKey(rec.paused ? "Resume" : "Pause", state?.hotkeyPause)}
+            onClick={() => void run(() => lastshot.pauseRecording(!rec.paused))}
+            disabled={busy}
+          >
+            {rec.paused ? (
+              <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current"><path d="M5 3.5v9l7-4.5z" /></svg>
+            ) : (
+              <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current"><path d="M4.5 3h2.5v10H4.5zM9 3h2.5v10H9z" /></svg>
+            )}
+          </Btn>
+          <Btn
+            title="Re-snip: throw this recording away and pick the area again (the same area is selected, to move or resize it)"
+            onClick={() => void run(() => lastshot.resnipRecording())}
+            disabled={busy}
+          >
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5" strokeLinecap="round">
+              <path d="M2 5V3a1 1 0 0 1 1-1h2M11 2h2a1 1 0 0 1 1 1v2M14 11v2a1 1 0 0 1-1 1h-2M5 14H3a1 1 0 0 1-1-1v-2" />
+              <path d="M10.5 6.5A3 3 0 1 0 11 9M10.8 4.6v2h-2" />
+            </svg>
+          </Btn>
+          {state?.areaMovable && (
+            <Btn
+              title={state.areaLocked ? "Unlock the frame: drag it (or its grip) to move the recorded area" : "Lock the frame: it cannot be moved and clicks go through it"}
+              tone={state.areaLocked ? "on" : "plain"}
+              onClick={() => void run(() => lastshot.setAreaLocked(!state.areaLocked))}
+              disabled={busy}
+            >
+              <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5" strokeLinecap="round">
+                <rect x="3.5" y="7" width="9" height="6.5" rx="1.2" />
+                <path d={state.areaLocked ? "M5.5 7V5a2.5 2.5 0 0 1 5 0v2" : "M5.5 7V5a2.5 2.5 0 0 1 4.9-.7"} />
+              </svg>
+            </Btn>
+          )}
+          <span className="mx-0.5 h-5 w-px shrink-0 bg-white/15" />
+          {state?.micOn && (
+            <Btn
+              title={withKey(state.micMuted ? "Unmute mic in clips" : "Mute mic in clips", state.hotkeyRecMic)}
+              tone={state.micMuted ? "on" : "plain"}
+              onClick={() => void run(() => lastshot.setMicMuted(!state.micMuted))}
+            >
+              <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+                <rect x="5.5" y="2" width="5" height="8" rx="2.5" />
+                <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5" strokeLinecap="round" />
+                {state.micMuted && <path d="M2.5 2.5l11 11" strokeLinecap="round" className="stroke-red-400" />}
+              </svg>
+            </Btn>
+          )}
+          <Btn
+            title={drawing ? "Stop drawing (Esc in it does too; the recording goes on)" : "Draw on the screen: pen, arrows, boxes, text (the drawings are in the recording)"}
+            tone={drawing ? "on" : "plain"}
+            onClick={toggleDrawing}
+            disabled={busy}
+          >
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M10.5 2.5l3 3L6 13H3v-3z M9 4l3 3" strokeLinejoin="round" />
+            </svg>
+          </Btn>
+          <Btn title="Screenshot of the area as it is now (saved and copied; the recording goes on)" onClick={snap} disabled={busy}>
+            {flashShot ?? (
+              <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+                <path d="M2 5h3l1.5-2h3L11 5h3v8H2z" strokeLinejoin="round" />
+                <circle cx="8" cy="9" r="2.5" />
+              </svg>
+            )}
+          </Btn>
+          <Btn title={withKey("Mark this moment (it shows on the editor timeline)", state?.hotkeyMark)} onClick={mark} disabled={busy}>
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M4 14V2.5M4 3h8l-2 3 2 3H4" strokeLinejoin="round" />
+            </svg>
+            {flash ?? (state?.markers ? state.markers : null)}
+          </Btn>
+          <Btn
+            title={armed ? "Click again to delete this recording" : "Stop and delete: click twice"}
+            tone={armed ? "red" : "plain"}
+            onClick={() => (armed ? void run(() => lastshot.discardRecording()) : setArmed(true))}
+            disabled={busy}
+          >
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {armed && "Delete?"}
+          </Btn>
+        </>
       ) : rec ? (
         <>
-          <span data-tauri-drag-region className="flex min-w-[78px] items-center gap-1.5 font-mono text-[13px] tabular-nums">
+          <span data-tauri-drag-region role="timer" className="flex min-w-[78px] items-center gap-1.5 font-mono text-[13px] tabular-nums">
             <span className={`h-2.5 w-2.5 rounded-full ${rec.paused ? "bg-amber-400" : "animate-pulse bg-red-500"}`} />
             {clockTime(seconds)}
           </span>
           <span data-tauri-drag-region className="flex min-w-0 max-w-[118px] flex-col leading-tight text-[10px] text-white/50">
-            {rec.notice ? (
-              <span data-tauri-drag-region className="truncate font-medium text-amber-300" title={rec.notice} role="status">
-                ⚠ {rec.notice}
+            {rec.notice && rec.notice !== noticeShut ? (
+              <span data-tauri-drag-region className="flex items-center gap-0.5 font-medium text-amber-300" title={rec.notice} role="status">
+                <span className="truncate">⚠ {rec.notice}</span>
+                <CloseX onClick={() => setNoticeShut(rec.notice ?? null)} className="h-4 w-4 text-amber-300" />
               </span>
             ) : (
               <span data-tauri-drag-region className="truncate" title={state?.area ? "Recording only this area" : "Recording the whole screen"}>
@@ -255,7 +494,7 @@ export default function ControlBar() {
             {flash ?? (state?.markers ? state.markers : null)}
           </Btn>
           <Btn
-            title={drawing ? "Close Draw on screen (Esc in it does too)" : "Draw on screen: pen, shapes, text, the same keys as from the snip bar (the drawings are in the recording)"}
+            title={drawing ? "Close Draw on screen (Esc in it does too)" : "Draw on screen: pen, shapes, text, the same shortcuts as in the capture hub (the drawings are in the recording)"}
             tone={drawing ? "on" : "plain"}
             onClick={toggleDrawing}
             disabled={busy}
@@ -274,7 +513,7 @@ export default function ControlBar() {
             Stop
           </Btn>
           <Btn
-            title={armed ? "Click again to delete this recording" : "Stop and delete (asks first)"}
+            title={armed ? "Click again to delete this recording" : "Stop and delete: click twice"}
             tone={armed ? "red" : "plain"}
             onClick={() => (armed ? void run(() => lastshot.discardRecording()) : setArmed(true))}
             disabled={busy}
@@ -312,11 +551,18 @@ export default function ControlBar() {
         </>
       )}
 
-      <span data-tauri-drag-region className="flex-1 self-stretch" />
+      {!saved && <span data-tauri-drag-region className="flex-1 self-stretch" />}
 
-      {state?.micOn && (
+      {atArea && !saved && (
+        <Btn title="Make the bar small (timer only)" onClick={() => toggleCompact(true)}>
+          <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+            <path d="M4 8h8" strokeLinecap="round" />
+          </svg>
+        </Btn>
+      )}
+      {!atArea && !saved && state?.micOn && (
         <Btn
-          title={withKey(state.micMuted ? "Unmute the microphone in the recording" : "Mute the microphone in the recording", state.hotkeyRecMic)}
+          title={withKey(state.micMuted ? "Unmute mic in clips" : "Mute mic in clips", state.hotkeyRecMic)}
           tone={state.micMuted ? "on" : "plain"}
           onClick={() => void run(() => lastshot.setMicMuted(!state.micMuted))}
         >
@@ -327,27 +573,31 @@ export default function ControlBar() {
           </svg>
         </Btn>
       )}
-      <Btn title={withKey("Screenshot", state?.hotkeySnip)} onClick={() => void run(() => lastshot.startSnip())}>
-        <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
-          <path d="M2 5V3a1 1 0 0 1 1-1h2M11 2h2a1 1 0 0 1 1 1v2M14 11v2a1 1 0 0 1-1 1h-2M5 14H3a1 1 0 0 1-1-1v-2" strokeLinecap="round" />
-        </svg>
-      </Btn>
-      <Btn title="Open Lastshot" onClick={() => void lastshot.showMainWindow()}>
-        <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
-          <rect x="2" y="3" width="12" height="10" rx="1.5" />
-          <path d="M2 6h12" />
-        </svg>
-      </Btn>
-      <Btn title="Make the bar small (timer only)" onClick={() => toggleCompact(true)}>
-        <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
-          <path d="M4 8h8" strokeLinecap="round" />
-        </svg>
-      </Btn>
-      <Btn title="Close the bar (bring it back from Home or the tray icon)" onClick={() => void lastshot.hideBar()}>
-        <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
-          <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
-        </svg>
-      </Btn>
+      {!atArea && !saved && (
+        <>
+          <Btn title={withKey("Screenshot", state?.hotkeySnip)} onClick={() => void run(() => lastshot.startSnip())}>
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M2 5V3a1 1 0 0 1 1-1h2M11 2h2a1 1 0 0 1 1 1v2M14 11v2a1 1 0 0 1-1 1h-2M5 14H3a1 1 0 0 1-1-1v-2" strokeLinecap="round" />
+            </svg>
+          </Btn>
+          <Btn title="Open Lastshot" onClick={() => void lastshot.showMainWindow()}>
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <rect x="2" y="3" width="12" height="10" rx="1.5" />
+              <path d="M2 6h12" />
+            </svg>
+          </Btn>
+          <Btn title="Make the bar small (timer only)" onClick={() => toggleCompact(true)}>
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M4 8h8" strokeLinecap="round" />
+            </svg>
+          </Btn>
+          <Btn title="Hide the bar (bring it back from Home or the tray)" onClick={() => void lastshot.hideBar()}>
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
+            </svg>
+          </Btn>
+        </>
+      )}
     </div>
   );
 }

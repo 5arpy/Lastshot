@@ -17,6 +17,9 @@ export function shownPath(path: string | null | undefined): string {
   if (!path) return "";
   if (!streamer) return path;
   const parts = path.split(/[\\/]+/).filter(Boolean);
+  // The user folder itself (C:\Users\<name>) is the Windows user name.
+  const u = parts.findIndex((p) => p.toLowerCase() === "users");
+  if (u >= 0 && u === parts.length - 2) return "…\\Users\\…";
   return parts.length ? `…\\${parts[parts.length - 1]}` : "…";
 }
 

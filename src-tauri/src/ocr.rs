@@ -36,6 +36,36 @@ pub struct OcrLanguage {
     pub name: String,
 }
 
+/// The language read when the user picked none: English (a user choice;
+/// other installed Windows OCR languages are offered, never picked on their own).
+pub const DEFAULT_LANGUAGE: &str = "en";
+
+/// Which installed recogniser `want` means: the exact tag, else the first one
+/// with the same main language ("en" or "en-GB" finds "en-US").
+pub fn resolve_language<'a>(want: &str, installed: &'a [String]) -> Option<&'a str> {
+    let want = if want.trim().is_empty() { DEFAULT_LANGUAGE } else { want.trim() };
+    let main = |t: &str| t.split('-').next().unwrap_or("").to_ascii_lowercase();
+    installed
+        .iter()
+        .find(|t| t.eq_ignore_ascii_case(want))
+        .or_else(|| {
+            let m = main(want);
+            // en-US first among the English ones (Windows' own default).
+            installed.iter().filter(|t| main(t) == m).min_by_key(|t| !t.eq_ignore_ascii_case("en-US"))
+        })
+        .map(|s| s.as_str())
+}
+
+/// A language tag safe to hand to the Windows capability installer ("ro-RO", "sr-Latn-RS").
+pub fn valid_tag(tag: &str) -> bool {
+    let parts: Vec<&str> = tag.split('-').collect();
+    (1..=3).contains(&parts.len())
+        && parts[0].len() >= 2
+        && parts[0].len() <= 3
+        && parts[0].chars().all(|c| c.is_ascii_alphabetic())
+        && parts[1..].iter().all(|p| (2..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
 /// An area of an RGB picture `pic_w` wide, clamped to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Area {
@@ -145,22 +175,24 @@ mod imp {
     use windows::Media::Ocr::OcrEngine;
     use windows::Security::Cryptography::CryptographicBuffer;
 
-    const NO_LANGUAGE: &str =
-        "Windows has no text-recognition language installed. Add one in Settings › Time & language › Language & region (a language with \"Optical character recognition\").";
-
+    /// The recogniser for the language the user picked (English when none).
+    /// Never falls back to another installed language on its own.
     fn engine(lang: Option<&str>) -> Result<OcrEngine, String> {
-        if let Some(tag) = lang.filter(|t| !t.is_empty()) {
-            if let Ok(l) = Language::CreateLanguage(&HSTRING::from(tag)) {
-                if let Ok(e) = OcrEngine::TryCreateFromLanguage(&l) {
-                    return Ok(e);
-                }
-            }
-        }
-        OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| NO_LANGUAGE.to_string())
+        let want = lang.filter(|t| !t.trim().is_empty()).unwrap_or(DEFAULT_LANGUAGE);
+        let installed: Vec<String> = languages().into_iter().map(|l| l.tag).collect();
+        let missing = || {
+            format!(
+                "Windows can't read {} text yet. Pick \"Add a language…\" in the language list (one admin click), or another language under \"More languages\".",
+                if want.to_ascii_lowercase().starts_with("en") { "English".to_string() } else { format!("\"{want}\"") }
+            )
+        };
+        let tag = resolve_language(want, &installed).ok_or_else(missing)?;
+        let l = Language::CreateLanguage(&HSTRING::from(tag)).map_err(|_| missing())?;
+        OcrEngine::TryCreateFromLanguage(&l).map_err(|_| missing())
     }
 
     /// The text in an area of the picture. `lang`: a language tag the user
-    /// picked, else the user's own languages.
+    /// picked, else English.
     pub fn recognize(rgb: &[u8], pic_w: u32, a: Area, lang: Option<&str>) -> Result<OcrResult, String> {
         let engine = engine(lang)?;
         let max = OcrEngine::MaxImageDimension().unwrap_or(2600);
@@ -214,6 +246,28 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_is_the_default_and_never_another_language() {
+        let both = vec!["ro-RO".to_string(), "en-GB".to_string(), "en-US".to_string()];
+        assert_eq!(resolve_language("", &both), Some("en-US"));
+        assert_eq!(resolve_language("en", &both), Some("en-US"));
+        assert_eq!(resolve_language("en-GB", &both), Some("en-GB"));
+        assert_eq!(resolve_language("ro", &both), Some("ro-RO"));
+        // English missing: no silent switch to Romanian.
+        assert_eq!(resolve_language("", &["ro-RO".to_string()]), None);
+        assert_eq!(resolve_language("de-DE", &both), None);
+    }
+
+    #[test]
+    fn only_plain_language_tags_reach_the_installer() {
+        for ok in ["ro-RO", "en-US", "sr-Latn-RS", "zh-CN", "de"] {
+            assert!(valid_tag(ok), "{ok}");
+        }
+        for bad in ["", "r", "ro-RO;calc", "ro RO", "en-US-x-y-z", "'en'", "en-US~0"] {
+            assert!(!valid_tag(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn areas_are_clamped_to_the_picture() {

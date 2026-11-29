@@ -22,7 +22,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::AppState;
-use crate::library_ops::{free_path, within};
+use crate::library_ops::free_path;
 
 /// Sent to the window a drop happened in: `{ id, items: [{ path, dir }] }`.
 pub const EVT_DROP_PATHS: &str = "lastshot://drop-paths";
@@ -57,20 +57,18 @@ fn test_instance() -> bool {
     std::env::var("LASTSHOT_TEST_INSTANCE").as_deref() == Ok("1")
 }
 
-/// A reason a person understands, for a folder that cannot be read.
+/// A reason a person understands, for a folder that cannot be read: the
+/// app-wide words from `errors` (a gone drive or share is named), said about
+/// a folder.
 pub fn explain(e: &std::io::Error, path: &Path) -> String {
-    use std::io::ErrorKind;
-    let drive = path.components().next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
-    match e.kind() {
-        ErrorKind::NotFound => {
-            if !drive.is_empty() && !Path::new(&format!("{drive}\\")).exists() {
-                format!("Drive {drive} is not connected. Plug it in, or remove the link to this folder.")
-            } else {
-                "This folder is not there any more: it was moved, renamed or deleted.".to_string()
-            }
-        }
-        ErrorKind::PermissionDenied => "Windows does not allow Lastshot to read this folder.".to_string(),
-        _ => format!("Could not read this folder: {e}"),
+    use crate::errors::{explain_io, tagged, Kind};
+    let full = explain_io(e, Some(path));
+    let raw = e.to_string();
+    match full.lines().nth(1).unwrap_or_default() {
+        t if t.starts_with("[missing]") => tagged("Can't find this folder. It may have been moved, renamed or deleted.", Kind::Missing, &raw),
+        t if t.starts_with("[access-denied]") => tagged("Windows does not allow Lastshot to read this folder.", Kind::AccessDenied, &raw),
+        t if t.starts_with("[other]") => tagged("Could not read this folder.", Kind::Other, &raw),
+        _ => full,
     }
 }
 
@@ -125,6 +123,70 @@ pub async fn fs_list_dir(path: String, show_hidden: Option<bool>) -> Result<Vec<
     tauri::async_runtime::spawn_blocking(move || list_dir(Path::new(&path), show_hidden.unwrap_or(false)))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// A drive for "This PC" in the Clips explorer.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveInfo {
+    /// `C:\`
+    pub root: String,
+    /// The volume name ("Games"), empty when it has none or cannot be read.
+    pub label: String,
+    /// "fixed", "removable", "network", "disc" or "other".
+    pub kind: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[cfg(windows)]
+fn read_drives() -> Vec<DriveInfo> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        let kind = match unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } {
+            2 => "removable",
+            3 => "fixed",
+            4 => "network",
+            5 => "disc",
+            _ => "other",
+        };
+        let (mut label, mut total, mut free) = (String::new(), 0u64, 0u64);
+        // Discs and network shares can hang while they wake up: only look at local drives.
+        if kind == "fixed" || kind == "removable" {
+            let mut name = [0u16; 261];
+            if unsafe { GetVolumeInformationW(PCWSTR(wide.as_ptr()), Some(&mut name[..]), None, None, None, None) }.is_ok() {
+                let n = name.iter().position(|c| *c == 0).unwrap_or(0);
+                label = String::from_utf16_lossy(&name[..n]);
+            }
+            let mut avail = 0u64;
+            let _ = unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut avail), Some(&mut total), Some(&mut free)) };
+            if free == 0 {
+                free = avail;
+            }
+        }
+        out.push(DriveInfo { root, label, kind: kind.into(), total_bytes: total, free_bytes: free });
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn read_drives() -> Vec<DriveInfo> {
+    Vec::new()
+}
+
+/// Every drive, for the explorer's "This PC".
+#[tauri::command]
+pub async fn fs_drives() -> Vec<DriveInfo> {
+    tauri::async_runtime::spawn_blocking(read_drives).await.unwrap_or_default()
 }
 
 /// Names containing every word of `query` (any case), below `roots`, at most
@@ -234,7 +296,9 @@ fn shell_transfer(pairs: &[(PathBuf, PathBuf)], moving: bool) -> Result<(), Stri
     let from = list(&|p| &p.0);
     let to = list(&|p| &p.1);
     let mut flags = FOF_MULTIDESTFILES.0 | FOF_NOCONFIRMATION.0 | FOF_NOCONFIRMMKDIR.0 | FOF_NOERRORUI.0 | FOF_ALLOWUNDO.0;
-    if test_instance() {
+    // Never show Windows' progress window from tests: it takes the foreground
+    // and pulls the user out of a game (2026-11-19, cargo test stole focus).
+    if test_instance() || cfg!(test) {
         flags |= FOF_SILENT.0;
     }
     let mut op = SHFILEOPSTRUCTW {
@@ -248,14 +312,20 @@ fn shell_transfer(pairs: &[(PathBuf, PathBuf)], moving: bool) -> Result<(), Stri
     if op.fAnyOperationsAborted.as_bool() {
         return Err("Cancelled".into());
     }
-    match r {
-        0 => Ok(()),
-        0x20 | 0x80 => Err("A file is in use by another app. Close it and try again.".into()),
-        0x5 | 0x78 => Err("Windows did not allow it (access denied).".into()),
-        0x70 => Err("There is not enough free space.".into()),
-        0x7C | 0x402 => Err("A source file is not there any more.".into()),
-        r => Err(format!("{} failed (code {r:#x})", if moving { "Moving" } else { "Copying" })),
+    if r == 0 {
+        return Ok(());
     }
+    Err(transfer_error(r, moving))
+}
+
+/// SHFileOperation's result in the app's words. Most results are Win32 codes;
+/// a few are its own (0x78 security, 0x7C and 0x402 a source gone, 0x80 a
+/// destination in use).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn transfer_error(r: i32, moving: bool) -> String {
+    let details = format!("{} failed (code {r:#x})", if moving { "Moving" } else { "Copying" });
+    let fallback = format!("Windows could not {} the files. What did not arrive is still where it was.", if moving { "move" } else { "copy" });
+    crate::errors::explain_shell_op(r, &fallback, &details)
 }
 
 #[cfg(not(windows))]
@@ -271,14 +341,14 @@ fn shell_transfer(pairs: &[(PathBuf, PathBuf)], moving: bool) -> Result<(), Stri
 }
 
 /// Copies (`mode` "copy") or moves ("move") files and folders from anywhere
-/// into `dest`, which must be in the clips folders. Returns `[from, to]` for
+/// into `dest`, anywhere but Windows' own folders. Returns `[from, to]` for
 /// each item that went somewhere (for undo). Stars and tags follow a move.
 #[tauri::command]
-pub async fn fs_transfer(state: State<'_, AppState>, paths: Vec<String>, dest: String, mode: String) -> Result<Vec<[String; 2]>, String> {
+pub async fn fs_transfer(app: AppHandle, state: State<'_, AppState>, paths: Vec<String>, dest: String, mode: String) -> Result<Vec<[String; 2]>, String> {
     let roots = roots(&state);
     let dest = PathBuf::from(&dest);
-    if !within(&dest, &roots) {
-        return Err(format!("{} is not in your clips folders", dest.display()));
+    if let Some(why) = crate::library_ops::protected(&dest, false) {
+        return Err(why);
     }
     let moving = mode == "move";
     let srcs: Vec<PathBuf> = paths.iter().map(PathBuf::from).filter(|p| p.exists()).collect();
@@ -288,12 +358,15 @@ pub async fn fs_transfer(state: State<'_, AppState>, paths: Vec<String>, dest: S
     if moving {
         for s in &srcs {
             if roots.iter().any(|r| norm(r) == norm(s)) {
-                return Err("A clips folder itself cannot be moved here".into());
+                return Err("A save or added folder itself cannot be moved here".into());
+            }
+            if let Some(why) = crate::library_ops::protected(s, true) {
+                return Err(why);
             }
         }
     }
     let pairs = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<(PathBuf, PathBuf)>, String> {
-        std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dest).map_err(|e| crate::errors::explain_io(&e, Some(&dest)))?;
         let pairs = plan_targets(&srcs, &dest, moving, |p| p.exists())?;
         shell_transfer(&pairs, moving)?;
         Ok(pairs)
@@ -303,13 +376,20 @@ pub async fn fs_transfer(state: State<'_, AppState>, paths: Vec<String>, dest: S
     let out: Vec<[String; 2]> = pairs.iter().map(|(a, b)| [a.to_string_lossy().to_string(), b.to_string_lossy().to_string()]).collect();
     if moving {
         let mut meta = state.clip_meta.lock();
+        let mut saved = Ok(());
         for [from, to] in &out {
-            if Path::new(to).is_dir() {
-                meta.migrate_prefix(from, to);
-            } else {
-                meta.migrate(from, to);
+            let r = if Path::new(to).is_dir() { meta.migrate_prefix(from, to) } else { meta.migrate(from, to) };
+            if saved.is_ok() {
+                saved = r;
             }
         }
+        drop(meta);
+        crate::clipmeta::report(&app, saved);
+        for [from, to] in &out {
+            crate::library_feed::renamed(from, to);
+        }
+    } else {
+        crate::library_feed::touched(&out.iter().map(|[_, to]| to.clone()).collect::<Vec<_>>());
     }
     Ok(out)
 }
@@ -317,12 +397,11 @@ pub async fn fs_transfer(state: State<'_, AppState>, paths: Vec<String>, dest: S
 /// Undo of a move: puts each `[from, to]` item (now at `to`, in the clips
 /// folders) back at exactly `from`. An item whose old place is taken stays.
 #[tauri::command]
-pub async fn fs_move_back(state: State<'_, AppState>, pairs: Vec<[String; 2]>) -> Result<u32, String> {
-    let roots = roots(&state);
+pub async fn fs_move_back(app: AppHandle, state: State<'_, AppState>, pairs: Vec<[String; 2]>) -> Result<u32, String> {
     let back: Vec<(PathBuf, PathBuf)> = pairs
         .iter()
         .map(|[from, to]| (PathBuf::from(to), PathBuf::from(from)))
-        .filter(|(now, old)| within(now, &roots) && now.exists() && !old.exists())
+        .filter(|(now, old)| crate::library_ops::protected(now, true).is_none() && crate::library_ops::protected(old, true).is_none() && now.exists() && !old.exists())
         .collect();
     if back.is_empty() {
         return Err("Nothing to put back: the items moved again or their old places are taken".into());
@@ -340,14 +419,17 @@ pub async fn fs_move_back(state: State<'_, AppState>, pairs: Vec<[String; 2]>) -
     .await
     .map_err(|e| e.to_string())??;
     let mut meta = state.clip_meta.lock();
+    let mut saved = Ok(());
     for (now, old) in &moved {
         let (a, b) = (now.to_string_lossy(), old.to_string_lossy());
-        if old.is_dir() {
-            meta.migrate_prefix(&a, &b);
-        } else {
-            meta.migrate(&a, &b);
+        let r = if old.is_dir() { meta.migrate_prefix(&a, &b) } else { meta.migrate(&a, &b) };
+        if saved.is_ok() {
+            saved = r;
         }
+        crate::library_feed::renamed(now, old);
     }
+    drop(meta);
+    crate::clipmeta::report(&app, saved);
     Ok(n)
 }
 
@@ -510,6 +592,7 @@ pub async fn fs_restore(paths: Vec<String>) -> Result<Vec<String>, String> {
         if out.is_empty() && missing > 0 {
             return Err("Not in the Recycle Bin any more (emptied, or too big for it)".into());
         }
+        crate::library_feed::touched(&out);
         Ok(out)
     })
     .await
@@ -734,15 +817,9 @@ struct DropPaths {
 /// Lets a page learn the paths of files and folders dropped on it (see the
 /// module notes). Safe to call more than once per webview.
 pub fn attach_drop_paths(webview: &tauri::Webview) {
-    use std::sync::Mutex;
-    static DONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let label = webview.label().to_string();
-    {
-        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-        if done.contains(&label) {
-            return;
-        }
-        done.push(label.clone());
+    if !claim_drop_label(&label) {
+        return;
     }
     #[cfg(windows)]
     {
@@ -788,9 +865,30 @@ pub fn attach_drop_paths(webview: &tauri::Webview) {
             let _ = core.add_WebMessageReceived(&handler, &mut token);
         });
         if r.is_err() {
-            DONE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l != &label);
+            forget_drop_label(&label);
         }
     }
+}
+
+static DROP_LABELS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// True the first time a window label is seen (its webview needs the bridge).
+/// The label is forgotten when the window is destroyed ([`forget_drop_label`]):
+/// the main window is made again on demand under the same label, and its new
+/// webview has no handler. (Before this, a window reopened from the tray never
+/// learned the paths of dropped files: every drop timed out.)
+fn claim_drop_label(label: &str) -> bool {
+    let mut done = DROP_LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    if done.iter().any(|l| l == label) {
+        return false;
+    }
+    done.push(label.to_string());
+    true
+}
+
+/// A window with this label is gone: its replacement needs the bridge again.
+pub fn forget_drop_label(label: &str) {
+    DROP_LABELS.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l != label);
 }
 
 #[cfg(test)]
@@ -802,6 +900,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_window_made_again_under_the_same_label_gets_the_drop_bridge_again() {
+        assert!(claim_drop_label("zz-test-main"));
+        assert!(!claim_drop_label("zz-test-main"), "the same webview is attached once");
+        forget_drop_label("zz-test-main"); // the window was destroyed
+        assert!(claim_drop_label("zz-test-main"), "its replacement needs the bridge again");
+        forget_drop_label("zz-test-main");
     }
 
     #[test]
@@ -817,9 +924,20 @@ mod tests {
         assert!(l[0].modified_ms > 0);
         assert_eq!(list_dir(&d, true).unwrap().len(), 3);
         let gone = list_dir(&d.join("nope"), false).unwrap_err();
-        assert!(gone.contains("not there"), "{gone}");
+        assert!(gone.starts_with("Can't find this folder"), "{gone}");
+        assert!(gone.contains("\n[missing] "), "{gone}");
         let unplugged = list_dir(Path::new("Q:\\no\\such"), false).unwrap_err();
-        assert!(unplugged.contains("Drive Q:") || unplugged.contains("not there"), "{unplugged}");
+        assert!(unplugged.starts_with("Drive Q: is not connected") || unplugged.contains("Can't find this folder"), "{unplugged}");
+        assert_eq!(transfer_error(0x70, false).lines().next(), Some(crate::errors::Kind::DiskFull.sentence()));
+        assert!(transfer_error(0x20, true).ends_with("[in-use] Moving failed (code 0x20)"));
+        // SHFileOperation's own codes are not Win32 codes: 0x79 is a path too deep, not a time-out.
+        let deep = transfer_error(0x79, false);
+        assert!(deep.starts_with("The path or the name is too long"), "{deep}");
+        assert!(deep.contains("\n[other] "), "{deep}");
+        assert!(transfer_error(0x80, true).starts_with("A file and a folder there have the same name"));
+        assert!(transfer_error(0x78, true).contains("\n[access-denied] "));
+        assert!(transfer_error(0x75, true).contains("\n[cancelled]"));
+        assert!(transfer_error(0x4242, true).starts_with("Windows could not move the files"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

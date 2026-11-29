@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { cn } from "../utils/cn";
-import { PALETTE, type Shape, type Style, type Tool } from "./shapes";
+import { EMOJIS, FONTS, PALETTE, type Shape, type Style, type StepFmt, type Tool, stepLabel } from "./shapes";
 
 /**
  * Style and arrange controls for annotation objects: colour, fill, width,
@@ -9,20 +9,23 @@ import { PALETTE, type Shape, type Style, type Tool } from "./shapes";
  * Shared by the video editor's inspector and the screenshot window.
  */
 
-export const TOOLS: { id: Tool; label: string; key: string; icon: string }[] = [
-  { id: "select", label: "Select and move", key: "V", icon: "M3 2l9 5-4 1.5L6.5 13z" },
-  { id: "text", label: "Text", key: "T", icon: "M3 3h10M8 3v10M6 13h4" },
-  { id: "rect", label: "Rectangle", key: "R", icon: "M2.5 4h11v8h-11z" },
-  { id: "ellipse", label: "Ellipse", key: "E", icon: "M8 3.5c3.3 0 6 2 6 4.5s-2.7 4.5-6 4.5S2 10.5 2 8s2.7-4.5 6-4.5z" },
-  { id: "arrow", label: "Arrow", key: "A", icon: "M3 13L13 3M7 3h6v6" },
-  { id: "line", label: "Line", key: "Shift+A", icon: "M3 13L13 3" },
-  { id: "pen", label: "Pen", key: "P", icon: "M3 13c2-1 3-5 5-6s3 2 5 0" },
-  { id: "highlight", label: "Highlighter", key: "H", icon: "M3 11l6-6 3 3-6 6H3zM9 5l2-2 3 3-2 2" },
-  { id: "step", label: "Number step", key: "U", icon: "M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM7 6l1.5-1v6" },
-  { id: "pixelate", label: "Pixelate (hide names, chat)", key: "Shift+B", icon: "M3 3h3v3H3zM8 3h3v3H8zM5.5 7.5h3v3h-3zM3 10h3v3H3zM10 10h3v3h-3z" },
-  { id: "blur", label: "Blur", key: "", icon: "M8 2c2.5 3 4 5 4 7a4 4 0 0 1-8 0c0-2 1.5-4 4-7z" },
-  { id: "redact", label: "Black box (redact)", key: "", icon: "M2.5 5h11v6h-11z" },
-  { id: "spotlight", label: "Spotlight (dim the rest)", key: "", icon: "M1.5 2.5h13v11h-13zM5 6h6v4H5z" },
+/** The drawing tools (their keys come from each window's shortcut registry). */
+export const TOOLS: { id: Tool; label: string; icon: string }[] = [
+  { id: "select", label: "Select and move", icon: "M3 2l9 5-4 1.5L6.5 13z" },
+  { id: "text", label: "Text", icon: "M3 3h10M8 3v10M6 13h4" },
+  { id: "rect", label: "Rectangle", icon: "M2.5 4h11v8h-11z" },
+  { id: "ellipse", label: "Ellipse", icon: "M8 3.5c3.3 0 6 2 6 4.5s-2.7 4.5-6 4.5S2 10.5 2 8s2.7-4.5 6-4.5z" },
+  { id: "arrow", label: "Arrow", icon: "M3 13L13 3M7 3h6v6" },
+  { id: "line", label: "Line", icon: "M3 13L13 3" },
+  { id: "pen", label: "Pen", icon: "M3 13c2-1 3-5 5-6s3 2 5 0" },
+  { id: "highlight", label: "Highlighter", icon: "M3 11l6-6 3 3-6 6H3zM9 5l2-2 3 3-2 2" },
+  { id: "callout", label: "Speech bubble (callout with a tail)", icon: "M2.5 3h11v7h-6l-3 3v-3h-2z" },
+  { id: "emoji", label: "Emoji sticker", icon: "M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM5.8 6.5v1M10.2 6.5v1M5.5 9.8c1.5 1.6 3.5 1.6 5 0" },
+  { id: "step", label: "Number step", icon: "M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM7 6l1.5-1v6" },
+  { id: "pixelate", label: "Pixelate (hide names, chat)", icon: "M3 3h3v3H3zM8 3h3v3H8zM5.5 7.5h3v3h-3zM3 10h3v3H3zM10 10h3v3h-3z" },
+  { id: "blur", label: "Blur", icon: "M8 2c2.5 3 4 5 4 7a4 4 0 0 1-8 0c0-2 1.5-4 4-7z" },
+  { id: "redact", label: "Black box (redact)", icon: "M2.5 5h11v6h-11z" },
+  { id: "spotlight", label: "Spotlight (dim the rest)", icon: "M1.5 2.5h13v11h-13zM5 6h6v4H5z" },
 ];
 
 const WIDTHS = [2, 4, 6, 10, 16];
@@ -67,6 +70,7 @@ export default function StyleControls({
   onPatch,
   arrange,
   tool,
+  keyFor,
 }: {
   selected: Shape[];
   style: Style;
@@ -75,11 +79,23 @@ export default function StyleControls({
   onPatch: (p: (s: Shape) => Partial<Shape>, commit: boolean, label: string) => void;
   arrange: ArrangeActions;
   tool: Tool;
+  /** The key in effect for an action label ("Flip horizontally"), from the window's shortcut registry. */
+  keyFor?: (label: string) => string;
 }) {
   const first = selected[0];
-  const hasText = first ? selected.some((s) => s.kind === "text") : tool === "text";
-  const hasStroke = first ? selected.some((s) => !["text", "image", "blur", "pixelate", "redact", "step"].includes(s.kind)) : !["text", "select", "blur", "pixelate", "redact", "step"].includes(tool);
-  const hasFill = first ? selected.some((s) => s.kind === "rect" || s.kind === "ellipse" || s.kind === "text") : ["rect", "ellipse", "text"].includes(tool);
+  /** "Flip horizontally (Shift+H)", with the user's keys. */
+  const t = (label: string, text?: string) => {
+    const k = keyFor?.(label) ?? "";
+    return `${text ?? label}${k ? ` (${k})` : ""}`;
+  };
+  const isTextKind = (s: Shape) => s.kind === "text" || s.kind === "callout";
+  const hasText = first ? selected.some(isTextKind) : tool === "text" || tool === "callout";
+  const hasFont = first ? selected.some((s) => isTextKind(s) && s.font !== "emoji") : tool === "text" || tool === "callout";
+  const hasEmoji = first ? selected.some((s) => s.kind === "text" && s.font === "emoji") : tool === "emoji";
+  const hasStep = first ? selected.some((s) => s.kind === "step") : tool === "step";
+  const hasArrow = first ? selected.some((s) => s.kind === "arrow") : tool === "arrow";
+  const hasStroke = first ? selected.some((s) => !["text", "image", "blur", "pixelate", "redact", "step"].includes(s.kind)) : !["text", "select", "blur", "pixelate", "redact", "step", "emoji"].includes(tool);
+  const hasFill = first ? selected.some((s) => s.kind === "rect" || s.kind === "ellipse" || s.kind === "text" || s.kind === "callout") : ["rect", "ellipse", "text", "callout"].includes(tool);
   const censor = first ? selected.some((s) => s.kind === "blur" || s.kind === "pixelate") : tool === "blur" || tool === "pixelate";
   const color = first?.color ?? style.color;
   const fill = first ? first.fill ?? null : style.fill;
@@ -90,7 +106,7 @@ export default function StyleControls({
 
   /** Sets a value on the selection, and as the default for new objects. */
   const set = (p: Partial<Style> & Partial<Shape>, label: string, commit = true) => {
-    const styleKeys = ["color", "fill", "width", "opacity", "size", "bold", "italic", "align", "outline", "shadow", "dash"] as const;
+    const styleKeys = ["color", "fill", "width", "opacity", "size", "bold", "italic", "align", "outline", "shadow", "dash", "font", "stepFmt", "head", "double", "emoji"] as const;
     const sp: Partial<Style> = {};
     for (const k of styleKeys) if (k in p) (sp as Record<string, unknown>)[k] = (p as Record<string, unknown>)[k];
     if (Object.keys(sp).length) onStyle(sp);
@@ -99,7 +115,7 @@ export default function StyleControls({
 
   return (
     <div className="space-y-2.5 text-[11px] text-ink-3">
-      {!censor && (
+      {!censor && !(hasEmoji && !hasText) && (
         <div>
           <div className="mb-1">Colour</div>
           <div className="flex flex-wrap items-center gap-1">
@@ -114,7 +130,7 @@ export default function StyleControls({
               />
             ))}
             <label className="relative h-6 w-6 cursor-pointer overflow-hidden rounded-full border-2 border-dashed border-line" title="Any colour">
-              <input type="color" value={/^#[0-9a-f]{6}$/i.test(color) ? color : "#ffffff"} onChange={(e) => set({ color: e.target.value }, "Colour", false)} onBlur={(e) => set({ color: e.target.value }, "Colour")} className="absolute inset-0 h-full w-full cursor-pointer opacity-0" />
+              <input type="color" aria-label="Any colour" value={/^#[0-9a-f]{6}$/i.test(color) ? color : "#ffffff"} onChange={(e) => set({ color: e.target.value }, "Colour", false)} onBlur={(e) => set({ color: e.target.value }, "Colour")} className="absolute inset-0 h-full w-full cursor-pointer opacity-0" />
               <span className="pointer-events-none grid h-full place-items-center text-[11px] text-ink-3">+</span>
             </label>
             {"EyeDropper" in window && (
@@ -161,6 +177,94 @@ export default function StyleControls({
           <Chip on={!!(first ? first.dash : style.dash)} onClick={() => set({ dash: !(first ? first.dash : style.dash) }, "Dashes")} title="Dashed line">
             - -
           </Chip>
+        </div>
+      )}
+      {hasArrow && (
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="w-14">Head</span>
+          {(
+            [
+              ["filled", "Filled head", "M3 13L13 3M7 3h6v6"],
+              ["open", "Open head", "M3 13L13 3M6 3h7v7"],
+              ["dot", "Round end", "M3 13L11 5"],
+            ] as const
+          ).map(([k, t, d]) => (
+            <Chip key={k} on={(first && first.kind === "arrow" ? first.head ?? "filled" : style.head) === k} onClick={() => set({ head: k }, "Arrow head")} title={t}>
+              {k === "dot" ? (
+                <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-current stroke-current" strokeWidth="1.5" strokeLinecap="round">
+                  <path d={d} fill="none" />
+                  <circle cx="13" cy="3" r="2" />
+                </svg>
+              ) : (
+                svg(d)
+              )}
+            </Chip>
+          ))}
+          <Chip on={!!(first && first.kind === "arrow" ? first.double : style.double)} onClick={() => set({ double: !(first && first.kind === "arrow" ? first.double : style.double) }, "Both ends")} title="Heads at both ends">
+            ⇄
+          </Chip>
+        </div>
+      )}
+      {hasStep && (
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="w-14">Count</span>
+          {(["1", "A", "i"] as StepFmt[]).map((k) => (
+            <Chip
+              key={k}
+              on={(first && first.kind === "step" ? first.fmt ?? "1" : style.stepFmt) === k}
+              onClick={() => {
+                onStyle({ stepFmt: k });
+                if (selected.length) onPatch((x) => (x.kind === "step" ? { fmt: k } : {}), true, "Step style");
+              }}
+              title={k === "1" ? "1, 2, 3" : k === "A" ? "A, B, C" : "i, ii, iii"}
+            >
+              {stepLabel(1, k)}-{stepLabel(3, k)}
+            </Chip>
+          ))}
+          {first && first.kind === "step" && (
+            <label className="ml-1 flex items-center gap-1" title="This badge's number (the next one counts on from the highest)">
+              no.
+              <StepNo
+                n={first.n ?? 1}
+                onCommit={(n) => onPatch((x) => (x.kind === "step" ? { n } : {}), true, "Step number")}
+              />
+            </label>
+          )}
+        </div>
+      )}
+      {hasEmoji && (
+        <div>
+          <div className="mb-1">Sticker (click one, then click the picture)</div>
+          <div className="grid grid-cols-10 gap-0.5">
+            {EMOJIS.map((e) => (
+              <button
+                key={e}
+                type="button"
+                onClick={() => onStyle({ emoji: e })}
+                className={cn("grid h-6 w-6 place-items-center rounded text-[15px] leading-none", style.emoji === e ? "bg-accent/25" : "hover:bg-surface-2")}
+                style={{ fontFamily: '"Segoe UI Emoji", "Apple Color Emoji", sans-serif' }}
+              >
+                {e}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {hasFont && (
+        <div className="flex items-center gap-1.5">
+          <span className="w-14">Font</span>
+          <select
+            value={first && selected.some((s) => s.kind === "text" || s.kind === "callout") ? first.font ?? "" : style.font}
+            onChange={(e) => set({ font: e.target.value }, "Font")}
+            className="min-w-0 flex-1 rounded-md border border-line bg-surface-2 px-1.5 py-1 text-ink"
+            style={{ fontFamily: (first?.font ?? style.font) || undefined }}
+          >
+            {FONTS.map((f) => (
+              <option key={f} value={f} style={{ fontFamily: f || undefined }}>
+                {f || "Segoe UI (default)"}
+              </option>
+            ))}
+          </select>
         </div>
       )}
       {hasText && (
@@ -238,31 +342,37 @@ export default function StyleControls({
       )}
       {first && (
         <div className="flex flex-wrap gap-1 pt-1">
-          <Chip onClick={() => arrange.flip("x")} title="Flip horizontally (Shift+H)">
+          <Chip onClick={() => arrange.flip("x")} title={t("Flip horizontally")}>
             {svg("M8 2v12M6 4L2 12h4zM10 4l4 8h-4z")}
           </Chip>
-          <Chip onClick={() => arrange.flip("y")} title="Flip vertically (Shift+V)">
+          <Chip onClick={() => arrange.flip("y")} title={t("Flip vertically")}>
             {svg("M2 8h12M4 6L12 2v4zM4 10l8 4v-4z")}
           </Chip>
-          <Chip onClick={() => arrange.rotate(-90)} title="Turn 90° left (Ctrl+Shift+R)">
+          <Chip onClick={() => arrange.rotate(-90)} title={t("Turn 90° left")}>
             {svg("M3 8a5 5 0 1 0 1.5-3.5M3 2v3h3")}
           </Chip>
-          <Chip onClick={() => arrange.rotate(90)} title="Turn 90° right (Shift+R)">
+          <Chip onClick={() => arrange.rotate(90)} title={t("Turn 90° right")}>
             {svg("M13 8a5 5 0 1 1-1.5-3.5M13 2v3h-3")}
           </Chip>
-          <Chip onClick={() => arrange.order(Infinity)} title="Bring to front (Ctrl+Shift+])">
+          <Chip onClick={() => arrange.order(Infinity)} title={t("Bring to front")}>
             {svg("M2 2h8v8H2zM6 6h8v8H6z")}
           </Chip>
-          <Chip onClick={() => arrange.order(-Infinity)} title="Send to back (Ctrl+Shift+[)">
+          <Chip onClick={() => arrange.order(-Infinity)} title={t("Send to back")}>
             {svg("M6 6h8v8H6zM2 2h8v8H2z")}
           </Chip>
-          <Chip onClick={arrange.duplicate} title="Duplicate (Ctrl+D)">
+          <Chip onClick={() => arrange.order(1)} title={t("Bring forward")}>
+            {svg("M2 2h8v8H2zM8 8h6v6H8zM12 5V2.5M10.5 4L12 2.5 13.5 4")}
+          </Chip>
+          <Chip onClick={() => arrange.order(-1)} title={t("Send backward")}>
+            {svg("M2 2h8v8H2zM8 8h6v6H8zM12 11v2.5M10.5 12L12 13.5 13.5 12")}
+          </Chip>
+          <Chip onClick={arrange.duplicate} title={t("Duplicate")}>
             {svg("M5 5h8v9H5zM3 11V2h8")}
           </Chip>
-          <Chip on={!!first.locked} onClick={arrange.lock} title="Lock / unlock (Ctrl+Shift+L)">
+          <Chip on={!!first.locked} onClick={arrange.lock} title={t("Lock / unlock")}>
             {svg(first.locked ? "M4 7h8v7H4zM5.5 7V5a2.5 2.5 0 0 1 5 0v2" : "M4 7h8v7H4zM5.5 7V5a2.5 2.5 0 0 1 5-.5")}
           </Chip>
-          <Chip onClick={arrange.remove} title="Delete (Del)">
+          <Chip onClick={arrange.remove} title={t("Delete")}>
             {svg("M3 4h10M6 4V2.5h4V4M4.5 4l.7 9.5h5.6l.7-9.5")}
           </Chip>
           {arrange.align && selected.length > 0 && (
@@ -312,6 +422,27 @@ function HexField({ value, onCommit }: { value: string; onCommit: (c: string) =>
       title="Colour code (#rrggbb)"
       spellCheck={false}
       className="h-6 w-[72px] rounded border border-line bg-surface-2 px-1.5 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+    />
+  );
+}
+
+/** The step badge's number: emptying the box to type a new one does not turn it into 1 on every key. */
+function StepNo({ n, onCommit }: { n: number; onCommit: (n: number) => void }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <input
+      type="number"
+      min={1}
+      max={999}
+      value={draft ?? n}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        const v = Number(e.target.value);
+        if (e.target.value.trim() !== "" && Number.isFinite(v)) onCommit(Math.max(1, Math.min(999, Math.round(v))));
+      }}
+      onBlur={() => setDraft(null)}
+      onKeyDown={(e) => e.stopPropagation()}
+      className="w-12 rounded border border-line bg-surface-2 px-1 py-0.5 text-ink"
     />
   );
 }

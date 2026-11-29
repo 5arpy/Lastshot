@@ -15,6 +15,9 @@ import {
   renderRecordName,
   timeLeftText,
   vendorsFound,
+  currentQuality,
+  qualityMbit,
+  qualityPatch,
 } from "./recordOptions";
 import type { EncoderCaps } from "./types";
 
@@ -41,7 +44,7 @@ describe("recording file names", () => {
   it("says why a pattern can't be a file name", () => {
     expect(recordNameError(DEFAULT_RECORD_NAME)).toBeNull();
     expect(recordNameError("   ")).toMatch(/Type a name/);
-    for (const c of [":", "*", "?", '"', "<", ">", "|", "/", "\\"]) expect(recordNameError(`a${c}b`), c).toMatch(/can't contain/);
+    for (const c of [":", "*", "?", '"', "<", ">", "|"]) expect(recordNameError(`a${c}b`), c).toMatch(/can't contain/);
     expect(recordNameError("{app} {dat}")).toMatch(/Unknown name part \{dat\}/);
     expect(recordNameError("{APP} {Fps}fps")).toBeNull();
   });
@@ -138,5 +141,50 @@ describe("recording times", () => {
     expect(recordLimitText(30, 0)).toBe("Stops by itself after 30 min.");
     expect(recordLimitText(120, 4)).toBe("Stops by itself after 2 h or at 4 GB.");
     expect(recordLimitText(0, 2.5)).toBe("Stops by itself at 2.5 GB.");
+  });
+});
+
+describe("subfolders in the file name", () => {
+  it("a slash makes a folder, tokens work in every part", () => {
+    expect(renderRecordName("{game}/{date}/{time}", ctx)).toBe("Roblox/2026-11-17/20-15-03.mp4");
+    expect(renderRecordName("{app}\\Clips\\{date}", ctx)).toBe("Roblox/Clips/2026-11-17.mp4");
+    expect(renderRecordName("a//b", ctx)).toBe("a/b.mp4");
+  });
+  it("says what is wrong with a folder layout", () => {
+    expect(recordNameError("{game}/{date}")).toBeNull();
+    expect(recordNameError("/x")).toMatch(/Start with a folder/);
+    expect(recordNameError("a//b")).toMatch(/empty/);
+    expect(recordNameError("a/")).toMatch(/nothing after/);
+    expect(recordNameError("a/../b")).toMatch(/can't be/);
+    expect(recordNameError("C:/x")).toMatch(/can't contain/);
+    expect(recordNameError("a/b/c/d/e/f/g")).toMatch(/deep/);
+  });
+});
+
+describe("the Small / Balanced / Max choice", () => {
+  const c = { width: 1920, height: 1080, fps: 60, codec: "h264" as const, lightRecording: false, gentle: false };
+  it("Balanced at 1080p60 is the old default, Small half, Max double", () => {
+    expect(qualityMbit("balanced", c)).toBe(12);
+    expect(qualityMbit("small", c)).toBe(6);
+    expect(qualityMbit("max", c)).toBe(24);
+  });
+  it("a bigger or faster picture gets more, HEVC less, Game Mode caps the picture", () => {
+    expect(qualityMbit("balanced", { ...c, width: 3840, height: 2160 })).toBeGreaterThan(30);
+    expect(qualityMbit("balanced", { ...c, fps: 120 })).toBeGreaterThan(18);
+    expect(qualityMbit("balanced", { ...c, codec: "hevc" })).toBeLessThan(10);
+    expect(qualityMbit("balanced", { ...c, width: 3840, height: 2160, fps: 144, lightRecording: true })).toBe(12);
+    expect(qualityMbit("balanced", { ...c, width: 0, height: 0, fps: 0 })).toBe(12);
+  });
+  it("sets the preset by level and the PC, and is recognised again", () => {
+    expect(qualityPatch("small", c).encoderPreset).toBe("speed");
+    expect(qualityPatch("balanced", c).encoderPreset).toBe("auto");
+    expect(qualityPatch("max", c).encoderPreset).toBe("quality");
+    expect(qualityPatch("max", { ...c, gentle: true }).encoderPreset).toBe("balanced");
+    for (const l of ["small", "balanced", "max"] as const) expect(currentQuality(qualityPatch(l, c), c)).toBe(l);
+    expect(currentQuality({ bitrateKbps: 13_000, rateControl: "vbr", encoderPreset: "auto" }, c)).toBeNull();
+    expect(currentQuality({ bitrateKbps: 12_000, rateControl: "cqp", encoderPreset: "auto" }, c)).toBeNull();
+    // The user's CBR stays; constant quality becomes VBR.
+    expect(qualityPatch("small", c, "cbr").rateControl).toBe("cbr");
+    expect(qualityPatch("small", c, "cqp").rateControl).toBe("vbr");
   });
 });

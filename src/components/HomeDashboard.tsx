@@ -1,11 +1,21 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Banner, CloseX } from "./Popup";
+import { sourceProblem } from "../lib/clipSound";
+import { EVT_GUARD, guard } from "../lib/devices";
 import type { AppSettings, BarState, CaptureSource, DiskInfo, EngineStats } from "../lib/types";
 import SourcePicker, { sourceLabel } from "./SourcePicker";
-import { formatBytes } from "../lib/format";
+import QuickSettings from "./QuickSettings";
+import { clampLength, formatBytes, parseLength } from "../lib/format";
 import { cn } from "../utils/cn";
+import { ControlRow } from "./ControlRow";
+import { replayMb } from "../lib/modules";
 import { clockTime } from "./ControlBar";
 import { recordLimitText, timeLeftText } from "../lib/recordOptions";
 import { useCountdown } from "../lib/useCountdown";
+import { ACTIONS } from "../lib/actions";
+import { lastshot } from "../lib/bridge";
+import { errSentence } from "../lib/errors";
+import pro from "lastshot-pro";
 
 interface Props {
   stats: EngineStats;
@@ -20,7 +30,8 @@ interface Props {
   onToggleReplay: () => void;
   onSaveReplay: () => void;
   onSelectDuration: (seconds: number) => void;
-  onStartRecording: () => void;
+  /** Changes settings from the quick chips (quality, fps, sound, screen). */
+  onPatch: (patch: Partial<AppSettings>) => void;
   onStopRecording: () => void;
   onPauseRecording: (paused: boolean) => void;
   /** Stops the countdown before a recording (the recording does not start). */
@@ -37,6 +48,8 @@ interface Props {
   onOpenSettings: (section: string) => void;
   onControlBar: (mode: AppSettings["controlBar"]) => void;
   onOpenClips: () => void;
+  /** Opens Audio (where the guard's questions are answered). */
+  onOpenAudio?: () => void;
 }
 
 const DURATIONS = [15, 30, 60, 120, 300];
@@ -66,7 +79,7 @@ function ActionCard({
     <div
       className={cn(
         "flex flex-col gap-3 rounded-xl border p-4",
-        tone === "live" ? "border-red-500/40 bg-red-500/[0.06]" : "border-line bg-surface",
+        tone === "live" ? "border-accent/40 bg-accent-subtle" : "border-line bg-surface",
       )}
     >
       <div className="flex items-start justify-between gap-2">
@@ -74,7 +87,7 @@ function ActionCard({
           <h3 className="text-[14px] font-semibold text-ink">{title}</h3>
           <p className="mt-0.5 text-[12px] leading-snug text-ink-3">{hint}</p>
         </div>
-        <Kbd>{hotkey}</Kbd>
+        {hotkey ? <Kbd>{hotkey}</Kbd> : null}
       </div>
       <div className="mt-auto space-y-2.5">{children}</div>
     </div>
@@ -127,6 +140,40 @@ function SoundPill({
   );
 }
 
+/** "45 s", "4 min 10 s". */
+function lengthOf(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  return s % 60 ? `${m} min ${s % 60} s` : `${m} min`;
+}
+
+/** A short label for what the engine wants the user to know (the full text is the chip's tooltip). */
+function noticeLabel(notice: string): string {
+  const n = notice.toLowerCase();
+  if (n.includes("black")) return "Black picture";
+  if (n.includes("lock screen") || n.includes("administrator")) return "Paused: secure screen";
+  if (n.includes("driver reset")) return "Driver reset";
+  if (n.includes("no picture")) return "No picture";
+  if (n.includes("memory is almost full")) return "Paused: memory full";
+  if (n.includes("cpu encodes")) return "CPU encoding";
+  if (n.includes("other graphics card") || n.includes("encoder")) return "Other encoder";
+  if (n.includes("duplication")) return "Capture issue";
+  return "Note";
+}
+
+/** What the replay costs now: the memory it really holds, how long that is, and frames it had to drop. */
+function replayCost(stats: EngineStats, settings: AppSettings): string {
+  if (!stats.ring_bytes) return `about ${replayMb(settings)} MB of memory`;
+  const filling = stats.buffered_seconds + 2 < stats.buffer_seconds;
+  const parts = [
+    `${formatBytes(stats.ring_bytes)} of memory`,
+    filling ? `${lengthOf(stats.buffered_seconds)} of ${lengthOf(stats.buffer_seconds)} held` : `${lengthOf(stats.buffered_seconds)} held`,
+  ];
+  if (stats.dropped_frames > 0) parts.push(`${stats.dropped_frames.toLocaleString()} frames dropped`);
+  return parts.join(" · ");
+}
+
 /**
  * Home: the three things Lastshot does, each with its shortcut in plain
  * sight, plus what sound goes into clips.
@@ -142,6 +189,7 @@ export default function HomeDashboard({
   onToggleReplay,
   onSaveReplay,
   onSelectDuration,
+  onPatch,
   onStopRecording,
   onPauseRecording,
   onCancelCountdown,
@@ -154,20 +202,30 @@ export default function HomeDashboard({
   onOpenSettings,
   onControlBar,
   onOpenClips,
+  onOpenAudio,
 }: Props) {
+  const questions = useGuardQuestions();
   const on = stats.state === "buffering" || stats.state === "flushing";
-  const starting = stats.state === "starting" || stats.state === "recovering";
+  // "recovering" can last (capture keeps failing): the switch stays usable so
+  // the user can turn it off, and Record stays open (beta test, 2026-11-30).
+  const recovering = stats.state === "recovering";
+  const starting = stats.state === "starting" || recovering;
+  const justStarting = stats.state === "starting";
   const rec = bar?.recording ?? null;
   const countdown = useCountdown(rec ? null : bar?.countdown);
   const pauseKey = bar?.hotkeyPause || settings.hotkeyPause;
   // Time left ticks with the recording clock between the backend's updates.
   const secondsLeft =
     rec?.seconds_left != null ? Math.max(0, rec.seconds_left - Math.max(0, recordingSeconds - rec.seconds)) : null;
+  // Each source says for itself what the next clip misses (EngineStats.audio_sources);
+  // the old one-line audio_error is only the fallback for an engine that doesn't report it.
+  const src = stats.audio_sources;
   const err = (stats.audio_error ?? "").toLowerCase();
-  const micProblem = stats.audio_mic && /mic/.test(err) ? stats.audio_error : null;
-  const pcProblem = stats.audio_system && stats.audio_error && !micProblem ? stats.audio_error : null;
+  const micProblem = src ? sourceProblem(src.mic) : stats.audio_mic && /microphone/.test(err) ? errSentence(stats.audio_error) : null;
+  const pcProblem = src ? sourceProblem(src.pc) : stats.audio_system && stats.audio_error && !micProblem ? errSentence(stats.audio_error) : null;
   const lowDisk = disk && (disk.freeBytes < 5e9 || disk.freeBytes / disk.totalBytes < 0.05);
   // Delete asks once: the first click arms it for a few seconds.
+  const [noticeShut, setNoticeShut] = useState<string | null>(null);
   const [armed, setArmed] = useState(false);
   const [picking, setPicking] = useState(false);
   useEffect(() => {
@@ -177,10 +235,17 @@ export default function HomeDashboard({
   }, [armed]);
 
   const status = stats.privacy_active
-    ? { dot: "bg-amber-400", text: "Instant replay is paused by privacy mode (no game in front)" }
+    ? { dot: "bg-amber-400", text: "Instant replay is paused: no game in front (Pause outside games)" }
     : stats.state === "error"
-      ? { dot: "bg-red-400", text: stats.last_error ?? "Recording is unavailable" }
-      : starting
+      ? { dot: "bg-red-400", text: stats.last_error ? errSentence(stats.last_error) : "Recording is unavailable" }
+      : recovering
+        ? {
+            dot: "bg-amber-400 animate-rec",
+            text: stats.last_error
+              ? `Capture stopped working, trying again: ${errSentence(stats.last_error)}`
+              : "Capture stopped working, trying again…",
+          }
+        : starting
         ? { dot: "bg-blue-400 animate-rec", text: "Starting…" }
         : on
           ? {
@@ -193,41 +258,65 @@ export default function HomeDashboard({
 
   return (
     <section className="space-y-3">
-      {/* Status line */}
+      {/* Status line: the switch first, then what it is and its state, then its cost (APP-MODEL 2.13). */}
       <div className="panel flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3">
-        <div className="flex min-w-0 items-center gap-2.5">
+        <ControlRow
+          on={on || starting}
+          disabled={busy || justStarting}
+          onToggle={onToggleReplay}
+          hint={`${on ? "Turn off" : "Turn on"} instant replay · ${settings.hotkeyToggle}`}
+          cost={on ? replayCost(stats, settings) : undefined}
+          className="flex-1 py-0.5"
+          testid="replay-control"
+        >
           <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", status.dot)} />
           <span className="truncate text-[13px] font-medium text-ink">{status.text}</span>
           {on && stats.width > 0 && (
-            <span className="hidden font-mono text-[11px] text-ink-3 md:inline">
-              {stats.width}×{stats.height} · {stats.target_fps} fps{stats.capture_method ? ` · ${stats.capture_method}` : ""}
+            <span className="hidden font-mono text-[11px] text-ink-3 lg:inline" title={stats.capture_method ? `Captured with: ${stats.capture_method}` : undefined}>
+              {stats.width}×{stats.height}
             </span>
           )}
-          {on && stats.notice && (
+          {(on || starting) && stats.notice && (
             <span title={stats.notice} className="truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-warn">
-              Black picture
+              {noticeLabel(stats.notice)}
+            </span>
+          )}
+          {on && stats.protect && (
+            <span title={stats.protect} className="truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-warn">
+              {(stats.protect_level ?? 0) >= 3 ? "Paused for the game" : "Lighter for the game"}
+            </span>
+          )}
+          {on && stats.memory_paused && (
+            <span
+              title="Memory is almost full, so the replay is paused to keep the PC under 90 % used. What it holds can still be saved meanwhile; it goes on by itself when memory frees up, starting fresh after the pause. A recording is never paused."
+              className="truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-warn"
+            >
+              Paused: memory full
+            </span>
+          )}
+          {on && stats.ring_squeezed && (
+            <span
+              title={`Free memory ran short, so the replay gave some back (oldest part first): it holds ${lengthOf(stats.buffered_seconds)} of the ${lengthOf(stats.buffer_seconds)} set, in ${formatBytes(stats.ring_bytes)}. It grows back when memory is free again.`}
+              className="truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-warn"
+            >
+              Low memory
             </span>
           )}
           {eco?.active && (
-            <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-warn">
+            <span title="ECO: a shorter, lighter replay while on battery or low on memory. Settings › Instant replay." className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-warn">
               ECO ({eco.reason === "battery" ? "battery" : "low RAM"})
             </span>
           )}
-        </div>
-        <button
-          type="button"
-          onClick={onToggleReplay}
-          disabled={busy || starting}
-          title={`Shortcut: ${settings.hotkeyToggle}`}
-          className={cn(
-            "rounded-lg border px-3.5 py-1.5 text-[12px] font-medium transition-colors disabled:opacity-50",
-            on
-              ? "border-line-3 bg-surface-2 text-ink hover:border-red-500/50 hover:text-danger"
-              : "border-accent bg-accent text-white hover:bg-accent-hover",
-          )}
-        >
-          {on ? "Turn off" : "Turn on instant replay"}
-        </button>
+        </ControlRow>
+        {/* The settings people change most, right here (the same ones as in Settings). */}
+        <QuickSettings
+          className="w-full border-t border-line pt-2.5"
+          settings={settings}
+          picture={{ width: stats.width, height: stats.height }}
+          onPatch={onPatch}
+          onAdvanced={onOpenSettings}
+          which={["quality", "fps", "sound", "screen"]}
+        />
       </div>
 
       {/* The three actions */}
@@ -245,41 +334,7 @@ export default function HomeDashboard({
           >
             {busy ? "Saving…" : on ? `Save the last ${stats.buffer_seconds >= 60 ? `${stats.buffer_seconds / 60} min` : `${stats.buffer_seconds} s`}` : "Turn on instant replay first"}
           </button>
-          <div className="flex items-center gap-1" role="group" aria-label="How much to keep">
-            <span className="mr-1 text-[11px] text-ink-3">Keep</span>
-            {DURATIONS.map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => onSelectDuration(d)}
-                className={cn(
-                  "flex-1 rounded-md border py-1 font-mono text-[11px] transition-colors",
-                  settings.bufferSeconds === d
-                    ? "border-accent bg-accent/15 text-accent-fg"
-                    : "border-line bg-surface-2 text-ink-3 hover:text-ink",
-                )}
-              >
-                {d >= 60 ? `${d / 60}m` : `${d}s`}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => onOpenSettings("recording")}
-              title="Type any length up to 60 minutes in Settings"
-              className={cn(
-                "flex-1 rounded-md border py-1 font-mono text-[11px] transition-colors",
-                !DURATIONS.includes(settings.bufferSeconds)
-                  ? "border-accent bg-accent/15 text-accent-fg"
-                  : "border-line bg-surface-2 text-ink-3 hover:text-ink",
-              )}
-            >
-              {DURATIONS.includes(settings.bufferSeconds)
-                ? "…"
-                : settings.bufferSeconds >= 60
-                  ? `${Math.round(settings.bufferSeconds / 6) / 10}m`
-                  : `${settings.bufferSeconds}s`}
-            </button>
-          </div>
+          <LengthChips seconds={settings.bufferSeconds} onSelect={onSelectDuration} />
         </ActionCard>
 
         <ActionCard
@@ -329,7 +384,7 @@ export default function HomeDashboard({
               <button
                 type="button"
                 onClick={() => onPauseRecording(!rec.paused)}
-                title={pauseKey ? `Shortcut: ${pauseKey}` : undefined}
+                title={pauseKey ? `Shortcut: ${pauseKey}` : "Set a shortcut in Settings › Shortcuts"}
                 className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] font-medium text-ink hover:border-line-3"
               >
                 {rec.paused ? "Resume" : "Pause"}
@@ -338,21 +393,22 @@ export default function HomeDashboard({
                 type="button"
                 onClick={onStopRecording}
                 disabled={busy}
-                className="rounded-lg bg-red-500 px-3 py-2 text-[12px] font-semibold text-white hover:bg-red-600 disabled:opacity-50"
+                className="rounded-lg bg-accent px-3 py-2 text-[12px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
               >
-                Stop &amp; save
+                {busy ? "Saving…" : "Stop & save"}
               </button>
             </div>
-            {rec.notice && (
-              <div role="status" className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-warn">
-                {rec.notice}
+            {rec.notice && rec.notice !== noticeShut && (
+              <div role="status" className="flex items-start justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 py-1.5 pl-2.5 pr-1.5 text-[11px] text-warn">
+                <span className="min-w-0">{rec.notice}</span>
+                <CloseX onClick={() => setNoticeShut(rec.notice ?? null)} className="h-5 w-5 text-warn" />
               </div>
             )}
             <div className="flex items-center gap-2 text-[11px]">
               <button
                 type="button"
                 onClick={onMarker}
-                title="Mark this moment; marks show on the editor timeline"
+                title={`Mark this moment; markers show on the editor timeline${settings.hotkeyMark ? ` · Shortcut: ${settings.hotkeyMark}` : ""}`}
                 className="flex-1 rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-ink-2 hover:border-line-3 hover:text-ink"
               >
                 ⚑ Mark moment{bar?.markers ? ` (${bar.markers})` : ""}
@@ -366,6 +422,7 @@ export default function HomeDashboard({
                   } else setArmed(true);
                 }}
                 disabled={busy}
+                title={armed ? "The recording is deleted, not saved" : "Delete this recording instead of saving it"}
                 className={cn(
                   "flex-1 rounded-md border px-2 py-1 font-medium",
                   armed
@@ -373,16 +430,16 @@ export default function HomeDashboard({
                     : "border-line bg-surface-2 text-ink-3 hover:border-red-500/50 hover:text-danger",
                 )}
               >
-                {armed ? "Click again to delete" : "Discard"}
+                {armed ? "Click again to delete" : "Delete"}
               </button>
               {!bar?.barOpen && (
                 <button
                   type="button"
                   onClick={onShowBar}
-                  title="Bring back the small control bar"
+                  title="Bring back the control bar"
                   className="flex-1 rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-ink-2 hover:border-line-3 hover:text-ink"
                 >
-                  Show bar
+                  Show the bar
                 </button>
               )}
             </div>
@@ -392,9 +449,9 @@ export default function HomeDashboard({
               <button
                 type="button"
                 onClick={() => onRecordSource({ kind: "display" })}
-                disabled={busy || starting}
+                disabled={busy || justStarting}
                 title="Record the whole screen"
-                className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-2.5 text-[13px] font-semibold text-danger transition-colors hover:bg-red-500/20 disabled:opacity-50"
+                className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-line-3 bg-surface-2 px-3 py-2.5 text-[13px] font-semibold text-ink transition-colors hover:border-accent/60 hover:bg-accent-subtle disabled:opacity-50"
               >
                 <span className="h-2.5 w-2.5 rounded-full bg-red-500" />
                 Full screen
@@ -402,9 +459,9 @@ export default function HomeDashboard({
               <button
                 type="button"
                 onClick={() => setPicking(true)}
-                disabled={busy || starting}
+                disabled={busy || justStarting}
                 title="Record one window or app (even when covered), or an area"
-                className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-2.5 text-[13px] font-semibold text-danger transition-colors hover:bg-red-500/20 disabled:opacity-50"
+                className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-line-3 bg-surface-2 px-3 py-2.5 text-[13px] font-semibold text-ink transition-colors hover:border-accent/60 hover:bg-accent-subtle disabled:opacity-50"
               >
                 <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.5">
                   <path d="M2 5V3a1 1 0 0 1 1-1h2M11 2h2a1 1 0 0 1 1 1v2M14 11v2a1 1 0 0 1-1 1h-2M5 14H3a1 1 0 0 1-1-1v-2" strokeLinecap="round" />
@@ -428,7 +485,7 @@ export default function HomeDashboard({
               onClose={() => setPicking(false)}
             />
           )}
-          <label className="flex items-center justify-between gap-2 text-[11px] text-ink-3" title="A small bar with a timer, pause, stop, mute and screenshot. It never shows up in your recordings.">
+          <label className="flex items-center justify-between gap-2 text-[11px] text-ink-3" title="The control bar: a timer, pause, stop, mute and screenshot. It never shows up in your recordings.">
             <span>On-screen control bar</span>
             <select
               value={settings.controlBar}
@@ -442,17 +499,23 @@ export default function HomeDashboard({
           </label>
         </ActionCard>
 
-        <ActionCard
-          title="Snip"
-          hint="Drag a box, click a window, or press F for the whole screen. Then draw on it and copy. The bar at the top switches to Record."
-          hotkey={settings.hotkeySnip}
-        >
+        <ActionCard title={ACTIONS.area.name} hint={`${ACTIONS.area.about} Then draw on it and copy.`} hotkey={settings.snipKeys?.area ?? ""}>
           <button
             type="button"
             onClick={onScreenshot}
             className="w-full rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-[13px] font-semibold text-ink transition-colors hover:border-accent"
           >
-            Take a screenshot
+            {ACTIONS.area.label}
+          </button>
+          <button
+            type="button"
+            onClick={() => void lastshot.startSnip("hub")}
+            title={ACTIONS.hub.about}
+            data-testid="home-capture-hub"
+            className="flex w-full items-center justify-between gap-2 rounded-lg border border-line px-3 py-1.5 text-[12px] text-ink-2 transition-colors hover:border-accent hover:text-ink"
+          >
+            <span>{ACTIONS.hub.label}</span>
+            {settings.hotkeySnip && <kbd className="rounded border border-line-3 bg-surface px-1.5 font-mono text-[10px] text-ink-2">{settings.hotkeySnip}</kbd>}
           </button>
           <button
             type="button"
@@ -463,6 +526,9 @@ export default function HomeDashboard({
           </button>
         </ActionCard>
       </div>
+
+      {/* Lastshot Pro's Home sections (none in the free build). */}
+      {pro.homeSections?.map((Section, i) => <Section key={i} stats={stats} settings={settings} onOpenSettings={onOpenSettings} />)}
 
       {/* What sound goes into clips */}
       <div className="flex flex-col gap-2 sm:flex-row">
@@ -494,15 +560,148 @@ export default function HomeDashboard({
         />
       </div>
 
-      {lowDisk && disk && (
+      {/* The Audio guard asked something: nothing changes until it is answered, so say it here too. */}
+      {questions.length > 0 && onOpenAudio && (
         <button
           type="button"
-          onClick={onOpenClips}
+          data-testid="home-guard-question"
+          onClick={onOpenAudio}
           className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-left text-[12px] text-warn"
         >
-          Only {formatBytes(disk.freeBytes)} free on {disk.root}. Clips may fail to save. See what takes space in Clips ›
+          Sound needs your answer: {questions[0].text}
+          {questions.length > 1 ? ` (and ${questions.length - 1} more)` : ""} Answer in Audio ›
         </button>
       )}
+
+      {lowDisk && disk && (
+        <Banner>
+          <button
+            type="button"
+            onClick={onOpenClips}
+            className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 py-2 pl-3.5 pr-9 text-left text-[12px] text-warn"
+          >
+            Only {formatBytes(disk.freeBytes)} free on {disk.root}. Clips may fail to save. See what takes space in Clips ›
+          </button>
+        </Banner>
+      )}
     </section>
+  );
+}
+
+/** The Audio guard's open questions, kept current by its event. */
+function useGuardQuestions() {
+  const [q, setQ] = useState<{ id: number; text: string }[]>([]);
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      void guard
+        .questions()
+        .then((x) => alive && setQ(x))
+        .catch(() => undefined);
+    load();
+    let un: (() => void) | undefined;
+    window.__TAURI__?.event
+      ?.listen(EVT_GUARD, load)
+      .then((u: () => void) => {
+        if (alive) un = u;
+        else u();
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+      un?.();
+    };
+  }, []);
+  return q;
+}
+
+/** The Length chips of Save replay: five presets and a last chip that turns into a field to type any length. */
+function LengthChips({ seconds, onSelect }: { seconds: number; onSelect: (s: number) => void }) {
+  const [typing, setTyping] = useState(false);
+  const [draft, setDraft] = useState("");
+  const custom = !DURATIONS.includes(seconds);
+  const chip = (on: boolean) =>
+    cn("flex-1 rounded-md border py-1 font-mono text-[11px] transition-colors", on ? "border-accent bg-accent/15 text-accent-fg" : "border-line bg-surface-2 text-ink-3 hover:text-ink");
+  const [problem, setProblem] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  // Escape (or a finished commit) closes the field; the blur that follows must do nothing.
+  const closed = useRef(false);
+  const close = () => {
+    closed.current = true;
+    setTyping(false);
+  };
+  const commit = (fromBlur: boolean) => {
+    if (closed.current) return;
+    const s = parseLength(draft);
+    if (s === null) {
+      if (fromBlur) {
+        close();
+        setProblem(null);
+      } else setProblem("Not a length. Try 90, 90 s, 2 min or 1:30.");
+      return;
+    }
+    const c = clampLength(s);
+    close();
+    setProblem(null);
+    setNote(c.note ?? null);
+    if (c.note) window.setTimeout(() => setNote(null), 4000);
+    if (c.seconds !== seconds) onSelect(c.seconds);
+  };
+  return (
+    <>
+    <div className="flex items-center gap-1" role="group" aria-label="Length">
+      <span className="mr-1 text-[11px] text-ink-3">Length</span>
+      {DURATIONS.map((d) => (
+        <button key={d} type="button" onClick={() => onSelect(d)} aria-pressed={seconds === d} title={lengthOf(d)} className={chip(seconds === d)}>
+          {d >= 60 ? `${d / 60}m` : `${d}s`}
+        </button>
+      ))}
+      {typing ? (
+        <input
+          autoFocus
+          value={draft}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setProblem(null);
+          }}
+          onFocus={(e) => e.currentTarget.select()}
+          onBlur={() => commit(true)}
+          aria-invalid={problem ? true : undefined}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commit(false);
+            else if (e.key === "Escape") {
+              e.stopPropagation();
+              setProblem(null);
+              close();
+            }
+          }}
+          placeholder="90 s, 2 min"
+          aria-label="Length: seconds or minutes, up to 60 min"
+          title="Type a length: 90, 90 s, 2 min or 1:30 (5 s to 60 min). Enter to set"
+          className="w-20 rounded-md border border-accent bg-surface-2 px-1.5 py-1 text-center font-mono text-[11px] text-ink outline-none"
+        />
+      ) : (
+        <button
+          type="button"
+          onClick={() => {
+            closed.current = false;
+            setDraft(String(seconds));
+            setProblem(null);
+            setTyping(true);
+          }}
+          aria-pressed={custom}
+          title={custom ? `${lengthOf(seconds)}. Click to type another length` : "Type any length, 5 s to 60 min"}
+          className={chip(custom)}
+        >
+          {custom ? (seconds >= 60 ? `${Math.round((seconds / 60) * 10) / 10}m` : `${seconds}s`) : "…"}
+        </button>
+      )}
+    </div>
+      {(problem || note) && (
+        <p role="status" className={cn("mt-1 text-[11px]", problem ? "text-danger" : "text-ink-3")}>
+          {problem ?? note}
+        </p>
+      )}
+    </>
   );
 }

@@ -1,29 +1,21 @@
 /// <reference types="vite/client" />
+import { Banner } from "./Popup";
 import { useCallback, useEffect, useRef, useState, type ComponentType, type KeyboardEvent, type PointerEvent } from "react";
 import CablesModule from "lastshot-cables";
 import pro from "lastshot-pro";
-import {
-  audio,
-  dbToPos,
-  isVoicemeeterDevice,
-  toDb,
-  type AppOutputRule,
-  type AudioApp,
-  type RenderDevice,
-  type VmLevels,
-  type VmStatus,
-} from "../lib/audio";
-import { lastshot } from "../lib/bridge";
+import { audio, dbToPos, toDb, type VmLevels, type VmStatus } from "../lib/audio";
 import DevicesSection from "./DevicesSection";
+import { AdvancedButton, useAdvanced } from "./ui";
 import { cn } from "../utils/cn";
+import { errText } from "../lib/errors";
 
 /**
- * Audio: a simple remote for Voicemeeter (faders, mutes, meters, which
+ * Audio: where your sound plays and what your microphone is (a quick switch), every app's volume and output, keys for both, and the guard that keeps Windows from moving them. Voicemeeter, for people who run it, is a simple remote (faders, mutes, meters, which
  * outputs each input goes to) and "send this app to that output".
  * Voicemeeter does the mixing; Lastshot only reads and sets its controls.
  */
 
-type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string) => void;
+type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string, action?: { label: string; run: () => void }) => void;
 
 /**
  * Lastshot Pro: the Cables section, when this build has it (the
@@ -88,18 +80,16 @@ function useThrottledSet(onError: (e: unknown) => void) {
 export default function AudioPanel({ active = true, onToast }: { active?: boolean; onToast: Toast }) {
   const [status, setStatus] = useState<VmStatus | null>(null);
   const [levels, setLevels] = useState<VmLevels | null>(null);
-  const [apps, setApps] = useState<AudioApp[]>([]);
-  const [devices, setDevices] = useState<RenderDevice[]>([]);
-  const [rules, setRules] = useState<AppOutputRule[]>([]);
   const [starting, setStarting] = useState(false);
-  /** Outputs that are Lastshot cables (Pro), for the "Send to" list. */
-  const [cableIds, setCableIds] = useState<Set<string>>(NO_CABLES);
+  /** Outputs that are Lastshot cables (Pro): the cables section reports them; the apps list reads them from the guard. */
+  const [, setCableIds] = useState<Set<string>>(NO_CABLES);
+  const [vmOpen, toggleVm] = useAdvanced("audio-voicemeeter");
   const shown = useWindowShown();
   const live = active && shown;
   /** No status refresh over a control that is being moved. */
   const editingUntil = useRef(0);
 
-  const onError = useCallback((e: unknown) => onToast("err", "Voicemeeter did not take the change", String(e)), [onToast]);
+  const onError = useCallback((e: unknown) => onToast("err", "Voicemeeter did not take the change", errText(e)), [onToast]);
   const send = useThrottledSet(onError);
 
   const refreshStatus = useCallback(async () => {
@@ -107,35 +97,24 @@ export default function AudioPanel({ active = true, onToast }: { active?: boolea
     try {
       setStatus(await audio.vmStatus());
     } catch (e) {
-      setStatus({ installed: false, running: false, kind: 0, edition: "", error: String(e), strips: [], buses: [] });
+      setStatus({ installed: false, running: false, kind: 0, edition: "", error: errText(e), strips: [], buses: [] });
     }
   }, []);
 
-  const refreshApps = useCallback(async () => {
-    try {
-      const [a, d, s] = await Promise.all([audio.listAudioApps(), audio.listRenderDevices(), lastshot.getSettings()]);
-      setApps(a);
-      setDevices(d);
-      setRules(((s as unknown as { appOutputs?: AppOutputRule[] }).appOutputs ?? []) as AppOutputRule[]);
-    } catch {
-      /* lists stay as they were */
-    }
-  }, []);
 
-  // Status: on show, then every 2 s while Voicemeeter is not running (to see
+  // Status: on show, then (with the Voicemeeter remote open) every 2 s while it is not running (to see
   // it start); while running, only when Voicemeeter says something changed.
   useEffect(() => {
     if (!live) return;
     void refreshStatus();
-    const t = window.setInterval(() => {
-      if (!status?.running) void refreshStatus();
-    }, 2000);
+    if (!vmOpen || status?.running) return;
+    const t = window.setInterval(() => void refreshStatus(), 2000);
     return () => window.clearInterval(t);
-  }, [live, status?.running, refreshStatus]);
+  }, [live, vmOpen, status?.running, refreshStatus]);
 
   // Meters: about 20 times a second, only while this tab is on screen.
   useEffect(() => {
-    if (!live || !status?.running) {
+    if (!live || !vmOpen || !status?.running) {
       setLevels(null);
       return;
     }
@@ -154,15 +133,7 @@ export default function AudioPanel({ active = true, onToast }: { active?: boolea
       }
     }, 50);
     return () => window.clearInterval(t);
-  }, [live, status?.running, refreshStatus]);
-
-  // Apps and outputs: on show and every 5 s.
-  useEffect(() => {
-    if (!live) return;
-    void refreshApps();
-    const t = window.setInterval(() => void refreshApps(), 5000);
-    return () => window.clearInterval(t);
-  }, [live, refreshApps]);
+  }, [live, vmOpen, status?.running, refreshStatus]);
 
   const change = (param: string, value: number | boolean | string, patch: (s: VmStatus) => VmStatus) => {
     editingUntil.current = Date.now() + 600;
@@ -186,94 +157,98 @@ export default function AudioPanel({ active = true, onToast }: { active?: boolea
       onToast("info", "Starting Voicemeeter…");
       window.setTimeout(() => void refreshStatus(), 2500);
     } catch (e) {
-      onToast("err", "Could not start Voicemeeter", String(e));
+      onToast("err", "Could not start Voicemeeter", errText(e));
     } finally {
       window.setTimeout(() => setStarting(false), 2500);
-    }
-  };
-
-  const sendApp = async (app: AudioApp, deviceId: string | null) => {
-    try {
-      await audio.setAppOutput(app.exe, deviceId);
-      const name = deviceId ? devices.find((d) => d.id === deviceId)?.name ?? "that output" : "Windows' default output";
-      onToast("ok", `${app.exe.replace(/\.exe$/i, "")} now plays on ${name}`);
-      void refreshApps();
-    } catch (e) {
-      onToast("err", "Could not change the app's output", String(e));
-    }
-  };
-
-  const forget = async (exe: string) => {
-    try {
-      await audio.setAppOutput(exe, null);
-      void refreshApps();
-    } catch (e) {
-      onToast("err", "Could not forget it", String(e));
     }
   };
 
   const busTitle = (name: string) => {
     const b = status?.buses.find((x) => x.name === name);
     if (!b) return name;
-    const what = b.virtual ? `${b.role} — apps can record it (e.g. as Discord's mic)` : b.device || "a speaker or headset";
+    const what = b.virtual ? `${b.role}: apps can record it (e.g. as Discord's mic)` : b.device || "a speaker or headset";
     return `${name}${b.label ? ` (${b.label})` : ""}: ${what}`;
   };
 
   const running = !!status?.running;
-  const notRunning = rules.filter((r) => !apps.some((a) => a.exe.toLowerCase() === r.exe.toLowerCase()));
 
   return (
     <div className="space-y-5">
-      {/* Header / banner */}
-      <section className="panel rounded-xl p-5">
+      <DevicesSection live={live} onToast={onToast} />
+
+      {CablesSection && <CablesSection live={live} onToast={onToast} onCableIds={setCableIds} />}
+
+      {/* Extra sections from an extension module (none in the free build). */}
+      {pro.audioSections.map((Section, i) => (
+        <Section key={i} live={live} onToast={onToast} />
+      ))}
+
+      {/* Voicemeeter: for people who run it; out of the way for everyone else. */}
+      <section className="panel rounded-xl p-5" data-testid="voicemeeter">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-[15px] font-semibold text-ink">Audio</h2>
+            <h3 className="text-[14px] font-semibold text-ink">Voicemeeter</h3>
             <p className="mt-0.5 max-w-[760px] text-[12px] leading-relaxed text-ink-3">
-              A simple remote for Voicemeeter. <b className="text-ink-2">Inputs</b> are where sound comes from (your mic,
-              or apps sent to a Voicemeeter input). <b className="text-ink-2">A1–A5</b> are your speakers and headsets.{" "}
-              <b className="text-ink-2">B1–B3</b> are virtual outputs other apps can record: B1 = what Discord can use
-              as a mic (“Voicemeeter Out B1”).
+              A simple remote for VB-Audio's Voicemeeter, if you use it: faders, mutes and meters for its inputs and outputs, and which outputs each
+              input goes to. You do not need it for anything above.
             </p>
           </div>
-          {running && (
-            <span className="flex items-center gap-1.5 rounded-md border border-line bg-surface-2 px-2.5 py-1 text-[11px] text-ink-3">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-              {status?.edition} is running
-            </span>
-          )}
-        </div>
-        {status && !running && (
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3">
-            {status.installed ? (
-              <>
-                <div className="text-[13px] text-ink">
-                  <b>Voicemeeter isn't running.</b>{" "}
-                  <span className="text-ink-3">Its virtual inputs and outputs only work while it runs.</span>
-                </div>
-                <button
-                  type="button"
-                  disabled={starting}
-                  onClick={() => void start()}
-                  className="rounded-md bg-accent px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-accent-hover disabled:opacity-60"
-                >
-                  {starting ? "Starting…" : "Start it"}
-                </button>
-              </>
-            ) : (
-              <div className="text-[13px] text-ink">
-                <b>Voicemeeter isn't installed.</b>{" "}
-                <span className="text-ink-3">
-                  This tab controls Voicemeeter, VB-Audio's virtual mixer (free from vb-audio.com). Sending apps to an
-                  output and Lastshot's own Cables below work without it.
-                </span>
-              </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {running && (
+              <span className="flex items-center gap-1.5 rounded-md border border-line bg-surface-2 px-2.5 py-1 text-[11px] text-ink-3">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                {status?.edition} is running
+              </span>
             )}
+            <AdvancedButton open={vmOpen} onClick={toggleVm} label="Voicemeeter remote" />
           </div>
+        </div>
+        {vmOpen && (
+          <>
+            {status && !running && (
+              <Banner className="mt-4"><div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 py-3 pl-4 pr-10">
+                {status.installed ? (
+                  <>
+                    <div className="text-[13px] text-ink">
+                      <b>Voicemeeter isn't running.</b>{" "}
+                      <span className="text-ink-3">Its virtual inputs and outputs only work while it runs.</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={starting}
+                      onClick={() => void start()}
+                      className="rounded-md bg-accent px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-accent-hover disabled:opacity-60"
+                    >
+                      {starting ? "Starting…" : "Start it"}
+                    </button>
+                  </>
+                ) : (
+                  <div className="text-[13px] text-ink">
+                    <b>Voicemeeter isn't installed.</b>{" "}
+                    <span className="text-ink-3">
+                      This remote controls Voicemeeter, VB-Audio's virtual mixer (free from vb-audio.com).
+                      Everything above, including Lastshot's own cables, works without it.
+                    </span>
+                    <span className="mt-2 block">
+                      <button
+                        type="button"
+                        data-testid="get-voicemeeter"
+                        // Opens VB-Audio's page in the browser; Lastshot downloads and installs nothing.
+                        onClick={() => void window.__TAURI__?.core.invoke("plugin:opener|open_url", { url: "https://vb-audio.com/Voicemeeter/" }).catch(() => undefined)}
+                        className="rounded-md border border-line-3 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-2 hover:border-accent hover:text-ink"
+                      >
+                        Get Voicemeeter (vb-audio.com)
+                      </button>
+                    </span>
+                  </div>
+                )}
+              </div></Banner>
+            )}
+          </>
         )}
       </section>
 
-      {running && status && (
+      {vmOpen && running && status && (
         <>
           {/* Inputs */}
           <section className="panel rounded-xl p-5">
@@ -349,64 +324,6 @@ export default function AudioPanel({ active = true, onToast }: { active?: boolea
           </section>
         </>
       )}
-
-      <DevicesSection live={live} onToast={onToast} />
-
-      {CablesSection && <CablesSection live={live} onToast={onToast} onCableIds={setCableIds} />}
-
-      {/* Extra sections from an extension module (none in the free build). */}
-      {pro.audioSections.map((Section, i) => (
-        <Section key={i} live={live} onToast={onToast} />
-      ))}
-
-      {/* Apps */}
-      <section className="panel rounded-xl p-5">
-        <SectionHead
-          title="Apps"
-          hint="Send an app's sound to its own output — for example Discord to “Voicemeeter AUX Input” and your game to “Voicemeeter Input”, so each gets its own fader above. Lastshot remembers it and sets it again whenever the app starts."
-        />
-        {apps.length === 0 ? (
-          <p className="py-3 text-[12px] text-ink-4">No app is making sound right now. Apps show up here once they play something.</p>
-        ) : (
-          <div className="divide-y divide-line">
-            {apps.map((a) => (
-              <div key={a.exe} className="flex items-center justify-between gap-4 py-2.5">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span
-                    title={a.active ? "Playing now" : "Quiet"}
-                    className={cn("h-2 w-2 shrink-0 rounded-full", a.active ? "bg-emerald-400" : "bg-ink-5/50")}
-                  />
-                  <span className="truncate text-[13px] font-medium text-ink">{a.exe.replace(/\.exe$/i, "")}</span>
-                  {a.pids.length > 1 && <span className="font-mono text-[10px] text-ink-4">×{a.pids.length}</span>}
-                </div>
-                <label className="flex shrink-0 items-center gap-2 text-[12px] text-ink-3">
-                  Send to
-                  <DeviceSelect devices={devices} cableIds={cableIds} value={a.output} onChange={(id) => void sendApp(a, id)} />
-                </label>
-              </div>
-            ))}
-          </div>
-        )}
-        {notRunning.length > 0 && (
-          <div className="mt-3 border-t border-line pt-3">
-            <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-ink-4">Remembered, not running now</div>
-            {notRunning.map((r) => (
-              <div key={r.exe} className="flex items-center justify-between gap-3 py-1 text-[12px]">
-                <span className="text-ink-2">
-                  {r.exe.replace(/\.exe$/i, "")} → <span className="text-ink-3">{r.deviceName || "an output"}</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void forget(r.exe)}
-                  className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
-                >
-                  Forget
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
     </div>
   );
 }
@@ -417,62 +334,6 @@ function SectionHead({ title, hint }: { title: string; hint: string }) {
       <h3 className="text-[14px] font-semibold text-ink">{title}</h3>
       <p className="mt-0.5 text-[12px] text-ink-3">{hint}</p>
     </div>
-  );
-}
-
-function DeviceSelect({
-  devices,
-  cableIds,
-  value,
-  onChange,
-}: {
-  devices: RenderDevice[];
-  /** Render endpoints that are Lastshot cables. */
-  cableIds: Set<string>;
-  value: string | null;
-  onChange: (id: string | null) => void;
-}) {
-  const vm = devices.filter((d) => isVoicemeeterDevice(d.name));
-  const cab = devices.filter((d) => cableIds.has(d.id));
-  const other = devices.filter((d) => !isVoicemeeterDevice(d.name) && !cableIds.has(d.id));
-  const missing = value && !devices.some((d) => d.id === value);
-  return (
-    <select
-      value={value ?? ""}
-      onChange={(e) => onChange(e.target.value || null)}
-      className="max-w-[300px] rounded-md border border-line bg-surface-2 px-2 py-1 text-[12px] text-ink"
-    >
-      <option value="">Default (Windows' output)</option>
-      {missing && <option value={value}>A device that is not connected</option>}
-      {vm.length > 0 && (
-        <optgroup label="Voicemeeter">
-          {vm.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name}
-            </option>
-          ))}
-        </optgroup>
-      )}
-      {cab.length > 0 && (
-        <optgroup label="Lastshot cables">
-          {cab.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name}
-            </option>
-          ))}
-        </optgroup>
-      )}
-      {other.length > 0 && (
-        <optgroup label="Other outputs">
-          {other.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name}
-              {d.isDefault ? " (Windows default)" : ""}
-            </option>
-          ))}
-        </optgroup>
-      )}
-    </select>
   );
 }
 

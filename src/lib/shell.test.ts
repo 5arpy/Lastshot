@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { cycleTab, insertIndex, isTabId, myWindow, type ShellLayout } from "./shell";
+import { cycleTab, insertIndex, myWindow, tabKind, tabTitle, type ShellLayout } from "./shell";
+import { explorerAddress, explorerPlace, pageOf, pageTitle, readAddress } from "./pages";
 import { isBrowserKey } from "./browserKeys";
 
 describe("tabs", () => {
@@ -23,10 +24,9 @@ describe("tabs", () => {
     expect(insertIndex([], 50)).toBe(0);
   });
 
-  it("knows tab ids and finds this window", () => {
-    expect(isTabId("editor")).toBe(true);
-    expect(isTabId("pop-editor")).toBe(false);
+  it("finds this window", () => {
     const l: ShellLayout = {
+      tabs: {},
       windows: [
         { label: "main", tabs: ["home"], active: "home" },
         { label: "shell-1", tabs: ["editor", "studio"], active: "studio" },
@@ -53,5 +53,42 @@ describe("browser keys", () => {
     expect(isBrowserKey("Ctrl+Z", true, false)).toBe(false);
     expect(isBrowserKey("Alt+Left", true, true)).toBe(false);
     expect(isBrowserKey("", true, false)).toBe(false);
+  });
+});
+
+describe("pages and addresses", () => {
+  const t = (address: string) => ({ address, history: [address], at: 0 });
+  const l: ShellLayout = {
+    windows: [{ label: "main", tabs: ["t1", "t2", "t3"], active: "t1" }],
+    tabs: { t1: t("lastshot://home"), t2: t("D:\\v\\a.mp4"), t3: t("lastshot://settings/sound#mic") },
+  };
+  it("a tab is whatever page its address shows", () => {
+    expect(tabKind("t1", l)).toBe("home");
+    expect(tabKind("t2", l)).toBe("viewer");
+    expect(tabTitle("t2", l)).toBe("a.mp4");
+    expect(tabKind("t3", l)).toBe("settings");
+    expect(pageOf("lastshot://settings/sound#mic")).toMatchObject({ kind: "settings", sub: "sound", hash: "mic" });
+    expect(pageOf("D:\\Clips").kind).toBe("explorer");
+    expect(pageOf("D:\\p\\x.lsproj").kind).toBe("editor");
+    expect(pageOf("").kind).toBe("home");
+    expect(pageTitle("D:\\")).toBe("Drive D:");
+    expect(pageTitle("lastshot://clips/recent")).toBe("Recent");
+  });
+  it("maps explorer places to addresses and back", () => {
+    for (const loc of [{ kind: "folder", path: "D:\\Clips\\cs2" }, { kind: "recent" }, { kind: "starred" }, { kind: "tag", tag: "funny one" }, { kind: "pc" }]) {
+      expect(explorerPlace(explorerAddress(loc))).toEqual(loc);
+    }
+    expect(explorerPlace("lastshot://clips")).toBeNull();
+    expect(explorerPlace("lastshot://home")).toBeNull();
+  });
+  it("reads what was typed", () => {
+    expect(readAddress("lastshot://settings/shortcuts")).toEqual({ open: "lastshot://settings/shortcuts" });
+    expect(readAddress('"D:\\Videos\\a b.mp4"')).toEqual({ open: "D:\\Videos\\a b.mp4" });
+    expect(readAddress("d:/videos")).toEqual({ open: "d:\\videos" });
+    expect(readAddress("C:")).toEqual({ open: "C:\\" });
+    expect(readAddress("\\\\nas\\clips")).toEqual({ open: "\\\\nas\\clips" });
+    expect(readAddress("file:///C:/a%20b.mkv")).toEqual({ open: "C:\\a b.mkv" });
+    expect(readAddress("Settings")).toEqual({ open: "lastshot://settings" });
+    expect(readAddress("export video")).toEqual({ text: "export video" });
   });
 });

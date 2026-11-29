@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS } from "../viewer/Viewer";
-import { badgesOf, DEFAULT_LOOK, ECHO_MS, hexColor, LOOK_SWATCHES, lookCss, MANY_FRAMES, pickEcho, popOutMany, viewFlags, type Frame } from "./frames";
+import { badgesOf, hintDecision, DEFAULT_LOOK, ECHO_MS, hexColor, LOOK_SWATCHES, lookCss, MANY_FRAMES, pickEcho, popOutMany, viewFlags, type Frame } from "./frames";
 import { ago } from "./FramesPanel";
 
 const frame = (p: Partial<Frame>): Frame => ({
@@ -113,5 +113,17 @@ describe("frame look", () => {
     expect(hexColor("red")).toBeNull();
     expect(hexColor("")).toBeNull();
     for (const c of LOOK_SWATCHES) expect(hexColor(c)).toBe(c);
+  });
+});
+
+describe("the click-through reminder on the picture", () => {
+  it("shows once, the first time ever, then stays off", () => {
+    expect(hintDecision(null)).toEqual({ show: true, next: "seen" });
+    expect(hintDecision("seen")).toEqual({ show: false, next: null });
+  });
+  it("never when closed for good, every time only when asked for", () => {
+    expect(hintDecision("0").show).toBe(false);
+    expect(hintDecision("1").show).toBe(true);
+    expect(hintDecision("1").next).toBeNull();
   });
 });

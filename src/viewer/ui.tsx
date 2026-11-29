@@ -1,6 +1,8 @@
 /** Small building blocks for the viewer's floating bars (dark, over pictures). */
+import { CloseX } from "../components/Popup";
 import { useEffect, useRef, type ReactNode } from "react";
 import { cn } from "../utils/cn";
+import { attachDismiss, useFitInWindow } from "../lib/popupDismiss";
 
 export function Btn({
   title,
@@ -50,27 +52,31 @@ export function Icon({ d, fill }: { d: string; fill?: boolean }) {
 
 export const Sep = () => <span className="mx-0.5 h-5 w-px shrink-0 bg-white/15" />;
 
-/** A panel that opens under a bar button and closes on outside clicks / Esc. */
+/**
+ * A panel that opens under a bar button and closes on outside clicks / Esc. A second click on
+ * the button that opened it only closes it (app-wide rule, lib/popupDismiss), and it is kept
+ * inside the window.
+ */
 export function Pop({ open, onClose, children, className }: { open: boolean; onClose: () => void; children: ReactNode; className?: string }) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
     if (!open) return;
-    const down = (e: PointerEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
+    const off = attachDismiss({ close: () => closeRef.current(), inside: (t) => !!ref.current?.contains(t as Node), onResize: false });
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        closeRef.current();
       }
     };
-    window.addEventListener("pointerdown", down, true);
     window.addEventListener("keydown", key, true);
     return () => {
-      window.removeEventListener("pointerdown", down, true);
+      off();
       window.removeEventListener("keydown", key, true);
     };
-  }, [open, onClose]);
+  }, [open]);
+  useFitInWindow(ref, open);
   if (!open) return null;
   return (
     <div
@@ -82,6 +88,9 @@ export function Pop({ open, onClose, children, className }: { open: boolean; onC
         className,
       )}
     >
+      <div className="-mb-1 flex justify-end">
+        <CloseX onClick={onClose} className="h-5 w-5" />
+      </div>
       {children}
     </div>
   );

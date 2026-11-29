@@ -190,8 +190,9 @@ fn tool(name: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    for dir in [r"D:\Others\shotcut\Shotcut", r"D:\Others\kdenlive\kdenlive-25.04.3_standalone\bin"] {
-        let p = PathBuf::from(dir).join(name);
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let p = dir.join(name);
         if p.exists() {
             return Some(p);
         }

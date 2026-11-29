@@ -18,6 +18,7 @@ export function acceleratorFromEvent(e: KeyboardEvent): string | null {
   if (/^[a-z0-9]$/i.test(key)) token = key.toUpperCase();
   else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) token = key.toUpperCase();
   else if (key === " ") token = "Space";
+  else if (key === "PrintScreen") return [...mods, "PrintScreen"].join("+");
   else return null;
 
   if (mods.length === 0) return null;

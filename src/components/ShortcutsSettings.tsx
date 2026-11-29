@@ -13,7 +13,9 @@
  *   taken asks: Replace, Keep both (only across tabs: the tab's own key wins
  *   inside that tab) or Cancel. Reset per action, per tab, or all.
  */
-import { useEffect, useMemo, useState } from "react";
+import { CloseX } from "./Popup";
+import { useContext, useEffect, useMemo, useState } from "react";
+import { SettingsReveal, SettingsSearch, matchesAll } from "./ui";
 import type { AppSettings } from "../lib/types";
 import { DEFAULT_SETTINGS } from "../lib/bridge";
 import { acceleratorFromEvent } from "../lib/accelerator";
@@ -35,6 +37,7 @@ import "../popout/frameKeys";
 import "../editor/keyTables";
 import { cn } from "../utils/cn";
 import { Keys } from "./ShortcutsOverlay";
+import AudioKeyRows from "./AudioKeyRows";
 import { OS_HOTKEYS, osCombo, type OsHotkeyField } from "../lib/osHotkeys";
 
 const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "CapsLock", "NumLock", "ScrollLock", "AltGraph"]);
@@ -46,7 +49,7 @@ const CHIP_NAMES: Record<string, string> = {
   viewer: "Viewer",
   frame: "Frames",
   editor: "Editor",
-  snip: "Snip",
+  snip: "Screenshot",
   draw: "Draw on screen",
   os: "Windows-wide",
 };
@@ -141,6 +144,16 @@ export default function ShortcutsSettings({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const all = useMemo(() => allShortcuts(), [ver, overrides]);
   const scopes = useMemo(() => [...new Set(all.map((s) => s.scope))].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)), [all]);
+  // lastshot://settings/shortcuts#editor (from F1 in the Editor, "Change
+  // shortcuts…" in a page's key sheet) opens that part's keys.
+  const reveal = useContext(SettingsReveal);
+  useEffect(() => {
+    if (reveal && (scopes.includes(reveal) || reveal === "os")) {
+      setTab(reveal);
+      setQ("");
+      setKeyQ(null);
+    }
+  }, [reveal, scopes]);
   const osHotkeys = useMemo(
     () =>
       OS_KEYS.map((o) => ({ ...o, value: (settings[o.field] as string) || "", combo: osCombo((settings[o.field] as string) || "") })).filter(
@@ -163,9 +176,15 @@ export default function ShortcutsSettings({
     scope === "all" ? clashes.length : clashes.filter((c) => c.a.scope === scope || c.b.scope === scope).length;
 
   const words = useMemo(() => q.toLowerCase().split(/\s+/).filter(Boolean), [q]);
+  // The Settings search filters this list too while its own box is empty
+  // (unless the search named this section: then everything shows).
+  const page = useContext(SettingsSearch);
+  const pageWords = q || page.sectionHit ? "" : page.words.join(" ");
   const rows = useMemo(() => {
     let list: ShortcutInfo[];
+    const pw = pageWords.split(" ").filter(Boolean);
     if (keyQ) list = all.filter((s) => splitKeys(s.keys).includes(keyQ));
+    else if (!words.length && pw.length) list = all.filter((s) => matchesAll(`${s.label} ${s.keys} ${s.group ?? ""} ${chipName(s.scope)}`, pw));
     else if (words.length)
       list = all.filter((s) => {
         const hay = `${s.label} ${s.keys} ${s.group ?? ""} ${chipName(s.scope)}`.toLowerCase();
@@ -177,12 +196,14 @@ export default function ShortcutsSettings({
     return [...list].sort(
       (a, b) => rank(a.scope) - rank(b.scope) || a.scope.localeCompare(b.scope) || (a.group ?? "").localeCompare(b.group ?? ""),
     );
-  }, [all, words, tab, keyQ]);
+  }, [all, words, tab, keyQ, pageWords]);
   const osRows = useMemo(() => {
+    const pw = pageWords.split(" ").filter(Boolean);
     if (keyQ) return osHotkeys.filter((o) => o.combo === keyQ);
+    if (!words.length && pw.length) return osHotkeys.filter((o) => matchesAll(`${o.label} ${o.value} windows`, pw));
     if (words.length) return osHotkeys.filter((o) => words.every((w) => `${o.label} ${o.value} windows`.toLowerCase().includes(w)));
     return tab === "all" || tab === "os" ? osHotkeys : [];
-  }, [osHotkeys, words, tab, keyQ]);
+  }, [osHotkeys, words, tab, keyQ, pageWords]);
 
   const save = (next: Record<string, string>) => onChange({ shortcuts: next });
   const put = (next: Record<string, string>, s: ShortcutInfo, keys: string[]) => {
@@ -201,7 +222,7 @@ export default function ShortcutsSettings({
         key: keyOf(s),
         combo: c,
         add,
-        text: `'${c}' is already the Windows-wide hotkey for ${hot.label}; Windows gives it to Lastshot first, so pick another key`,
+        text: `'${c}' is already the Windows-wide shortcut for ${hot.label}; Windows gives it to Lastshot first, so pick another key`,
         others: [],
         canKeepBoth: false,
       });
@@ -237,7 +258,7 @@ export default function ShortcutsSettings({
         key: `os:${field}`,
         combo: accel,
         add: false,
-        text: `'${accel}' is already the Windows-wide hotkey for ${otherOs.label}`,
+        text: `'${accel}' is already the Windows-wide shortcut for ${otherOs.label}`,
         others: [],
         canKeepBoth: false,
       });
@@ -250,7 +271,7 @@ export default function ShortcutsSettings({
         key: `os:${field}`,
         combo: accel,
         add: false,
-        text: `'${accel}' is used by ${names}; as the hotkey for ${label}, Windows would take it first`,
+        text: `'${accel}' is used by ${names}; as the shortcut for ${label}, Windows would take it first`,
         others,
         canKeepBoth: false,
       });
@@ -365,7 +386,7 @@ export default function ShortcutsSettings({
     return (
       <div
         role="alert"
-        className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-300"
+        className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/10 py-1.5 pl-2.5 pr-1.5 text-[11px] text-red-300"
       >
         <span>{problem.text}.</span>
         <span className="flex gap-1.5">
@@ -373,7 +394,7 @@ export default function ShortcutsSettings({
             <button
               type="button"
               onClick={() => (s ? apply(s, problem.combo, problem.add, "replace") : os && applyOs(os, problem.combo, "replace"))}
-              title={s ? `${s.label} gets ${problem.combo}; the others lose it` : "The hotkey gets it; the others lose it"}
+              title={s ? `${s.label} gets ${problem.combo}; the others lose it` : "The shortcut gets it; the others lose it"}
               className="rounded border border-line bg-surface px-2 py-0.5 text-ink hover:border-accent"
             >
               Replace
@@ -392,13 +413,14 @@ export default function ShortcutsSettings({
           <button type="button" onClick={() => setProblem(null)} className="rounded px-2 py-0.5 text-ink-3 hover:text-ink">
             Cancel
           </button>
+          <CloseX onClick={() => setProblem(null)} className="text-red-300" />
         </span>
       </div>
     );
   };
 
   const iconBtn = "grid h-6 w-6 place-items-center rounded text-ink-3 hover:bg-surface-2 hover:text-ink disabled:opacity-30";
-  const hiddenUntilHover = "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100";
+  const hiddenUntilHover = "opacity-30 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100";
 
   let lastHead = "";
   return (
@@ -430,7 +452,7 @@ export default function ShortcutsSettings({
             setListening((l) => !l);
           }}
           aria-pressed={listening}
-          title="Press a key to see what it does in every tab"
+          title={listening ? "Press a key to see what it does in every tab. Esc cancels" : "Press a key to see what it does in every tab"}
           className={cn(
             "rounded-md border px-2.5 py-1.5 text-[12px]",
             listening ? "border-accent bg-accent/15 text-accent-fg" : "border-line bg-surface-2 text-ink hover:border-accent",
@@ -443,7 +465,7 @@ export default function ShortcutsSettings({
           disabled={!changed}
           onClick={resetAll}
           className="rounded-md border border-line bg-surface-2 px-2.5 py-1.5 text-[12px] text-ink hover:border-accent disabled:opacity-40"
-          title="Every key back to how it came"
+          title={changed ? "Every shortcut back to how it came" : "Nothing to reset: no shortcut has been changed"}
         >
           Reset all{changed ? ` (${changed})` : ""}
         </button>
@@ -640,6 +662,7 @@ export default function ShortcutsSettings({
             </div>
           );
         })}
+        {(tab === "all" || tab === "os") && !keyQ && <AudioKeyRows query={q} />}
       </div>
 
       {tab !== "all" && !keyQ && !words.length && changedIn(tab) > 0 && (

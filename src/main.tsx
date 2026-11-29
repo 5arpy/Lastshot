@@ -1,36 +1,45 @@
 import { StrictMode, lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
-import App from "./App";
+const App = lazy(() => import("./App"));
 import ErrorBoundary from "./components/ErrorBoundary";
 import { currentWindowLabel, lastshot } from "./lib/bridge";
 import { setShortcutOverrides } from "./lib/shortcuts";
 import { initTheme } from "./lib/theme";
 import { installBrowserKeyGuard } from "./lib/browserKeys";
-import { frameIdOf } from "./popout/frames";
+import { installRightClickCancel } from "./lib/rightClick";
+import { barIdOf, frameIdOf } from "./popout/frames";
 
-// The screenshot overlay runs in its own window ("snip"); `?snip` opens it in
-// a plain browser for testing. It is loaded separately so the main window
-// does not carry its code.
-const SnipOverlay = lazy(() => import("./components/SnipOverlay"));
+// The screenshot overlay runs in its own window ("snip"), kept loaded and
+// hidden between opens (SnipHost); `?snip` opens it in a plain browser for
+// testing. It is loaded separately so the main window does not carry its code.
+const SnipHost = lazy(() => import("./components/SnipHost"));
 const ControlBar = lazy(() => import("./components/ControlBar"));
 const SceneWindow = lazy(() => import("./components/StudioLayers"));
 const FrameWindow = lazy(() => import("./popout/FrameWindow"));
+const FrameBar = lazy(() => import("./popout/FrameBar"));
 const PresentWindow = lazy(() => import("./present/PresentWindow"));
+const DrawBarWindow = lazy(() => import("./present/DrawBarWindow"));
 const params = new URLSearchParams(location.search);
 const isSnip = currentWindowLabel() === "snip" || params.has("snip");
 const isBar = currentWindowLabel() === "bar" || params.has("bar");
 const isScene = currentWindowLabel() === "scene" || params.has("scene");
 // Draw on screen ("present"), `?present` in a browser.
 const isPresent = currentWindowLabel() === "present" || params.has("present");
+// Draw on screen's toolbar in its own window ("drawbar"), `?drawbar` in a browser.
+const isDrawBar = currentWindowLabel() === "drawbar" || params.has("drawbar");
 // A pop-out frame (`frame-<id>`), or `?frame=<id>` in a browser.
 const frameId = frameIdOf(currentWindowLabel(), location.search);
+// A pop-out frame detached control bar (`framebar-<id>`).
+const barFrameId = barIdOf(currentWindowLabel(), location.search);
 
 initTheme();
 // Every window: no browser keys or menus (reload, print, zoom, devtools…).
 installBrowserKeyGuard();
+// Every window: a right-click while a menu is open only closes it.
+installRightClickCancel();
 // Windows with keys (the app's, frames): the user's rebound shortcuts, kept current.
-if (lastshot.isTauri() && !isSnip && !isBar && !isScene && !isPresent) {
+if (lastshot.isTauri() && !isSnip && !isBar && !isScene && !isPresent && !isDrawBar) {
   void lastshot.getSettings().then((s) => setShortcutOverrides(s.shortcuts)).catch(() => undefined);
   void lastshot.onSettings((s) => setShortcutOverrides(s.shortcuts));
 }
@@ -38,9 +47,17 @@ if (lastshot.isTauri() && !isSnip && !isBar && !isScene && !isPresent) {
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ErrorBoundary>
-      {frameId ? (
+      {barFrameId ? (
+        <Suspense fallback={null}>
+          <FrameBar id={barFrameId} />
+        </Suspense>
+      ) : frameId ? (
         <Suspense fallback={null}>
           <FrameWindow id={frameId} />
+        </Suspense>
+      ) : isDrawBar ? (
+        <Suspense fallback={null}>
+          <DrawBarWindow />
         </Suspense>
       ) : isPresent ? (
         <Suspense fallback={null}>
@@ -55,12 +72,14 @@ createRoot(document.getElementById("root")!).render(
           <ControlBar />
         </Suspense>
       ) : isSnip ? (
-        <Suspense fallback={<div className="fixed inset-0 bg-black" />}>
-          <SnipOverlay />
+        <Suspense fallback={null}>
+          <SnipHost />
         </Suspense>
       ) : (
         // The main window and windows of tabs dragged out of it (`shell-<n>`).
-        <App />
+        <Suspense fallback={null}>
+          <App />
+        </Suspense>
       )}
     </ErrorBoundary>
   </StrictMode>

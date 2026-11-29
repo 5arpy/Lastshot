@@ -8,6 +8,7 @@ import { allShortcuts, findClashes, splitKeys } from "./shortcuts";
 import { APP_KEYS, APP_SCOPE } from "./appKeys";
 import "../components/clipsKeys";
 import "../viewer/keys";
+import "../viewer/clipKeys";
 import "../popout/frameKeys";
 import { DRAW_KEYS, EDITOR_KEYS, SNIP_KEYS } from "../editor/keyTables";
 
@@ -16,18 +17,25 @@ const defaults = () => allShortcuts().map((s) => ({ scope: s.scope, id: s.id, la
 describe("default shortcuts", () => {
   it("covers every scope's table", () => {
     const scopes = new Set(allShortcuts().map((s) => s.scope));
-    for (const s of [APP_SCOPE, "clips", "viewer", "frame", "editor", "snip", "draw"]) expect(scopes.has(s), s).toBe(true);
+    for (const s of [APP_SCOPE, "clips", "viewer", "clipview", "frame", "editor", "snip", "draw"]) expect(scopes.has(s), s).toBe(true);
     expect(EDITOR_KEYS.length).toBeGreaterThan(80);
     expect(SNIP_KEYS.length).toBeGreaterThan(20);
   });
 
   it("have no clashes (same tab, or a tab on an app-wide key)", () => {
-    const clashes = findClashes(defaults(), APP_SCOPE).map((c) => `${c.combo}: ${c.a.scope}/${c.a.id} vs ${c.b.scope}/${c.b.id}`);
+    // A page keeps a shell key only for its reference app's muscle memory
+    // (APP-MODEL 2.7 / 10.1): the Editor's Alt+Left/Right (Premiere's nudge)
+    // and Ctrl+Shift+A (Deselect all), Ctrl+N / Ctrl+O (new / open a project). The shell commands keep a mouse path
+    // and a second key there (mouse 4/5 and the arrows; the address bar).
+    const allowed = /^(Alt\+(Left|Right): global\/(back|forward) vs editor\/nudge-(left|right)-one-frame|Ctrl\+Shift\+A: global\/tab-search vs editor\/.+|Ctrl\+O: global\/open-file vs editor\/open-a-project-file|Ctrl\+N: global\/new-window vs editor\/new-project)$/;
+    const clashes = findClashes(defaults(), APP_SCOPE)
+      .map((c) => `${c.combo}: ${c.a.scope}/${c.a.id} vs ${c.b.scope}/${c.b.id}`)
+      .filter((c) => !allowed.test(c));
     expect(clashes).toEqual([]);
   });
 
   it("app-wide keys are standards or three-key Ctrl+Shift combos (no Ctrl+Alt+letter)", () => {
-    const standard = /^(F1|\?|Ctrl\+[1-9]|Ctrl\+(Shift\+)?Tab|Ctrl\+Page(Up|Down)|Ctrl\+\+|Ctrl\+_)$/;
+    const standard = /^(F1|F6|\/|\?|Ctrl\+W|Ctrl\+F4|Ctrl\+T|Ctrl\+L|Alt\+D|Ctrl\+[1-9]|Ctrl\+(Shift\+)?Tab|Ctrl\+Page(Up|Down)|Ctrl\+Shift\+Page(Up|Down)|Ctrl\+N|Ctrl\+O|Browser(Back|Forward)|Alt\+(Left|Right)|Ctrl\+\+|Ctrl\+_)$/;
     for (const k of APP_KEYS)
       for (const c of splitKeys(k.keys)) {
         expect(/^Ctrl\+Alt\+[A-Z]$/.test(c), `${k.id}: ${c}`).toBe(false);

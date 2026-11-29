@@ -92,14 +92,14 @@ fn unique_in(dir: &Path, file_name: &str) -> PathBuf {
 /// Moves a clip (e.g. from an extra library folder) into the save folder,
 /// keeping its star and tags. Works across drives (copy, then delete).
 #[tauri::command]
-pub async fn move_clip_to_library(state: State<'_, AppState>, path: String) -> Result<String, String> {
+pub async fn move_clip_to_library(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<String, String> {
     let out = state.output_dir();
     let source = PathBuf::from(&path);
     if source.parent().is_some_and(|p| p.starts_with(&out)) {
         return Err("This clip is already in the Lastshot folder".into());
     }
     let dest = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
-        std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&out).map_err(|e| crate::errors::explain_io(&e, Some(&out)))?;
         let name = source
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -107,20 +107,21 @@ pub async fn move_clip_to_library(state: State<'_, AppState>, path: String) -> R
         let dest = unique_in(&out, &name);
         if std::fs::rename(&source, &dest).is_err() {
             // Another drive: copy, check, then remove the original.
-            let copied = std::fs::copy(&source, &dest).map_err(|e| e.to_string())?;
+            let copied = std::fs::copy(&source, &dest).map_err(|e| crate::errors::explain_copy(&e, &source, &dest))?;
             let original = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
             if copied != original {
                 let _ = std::fs::remove_file(&dest);
-                return Err("the copy came out incomplete; the clip was left where it was".into());
+                return Err("The copy came out incomplete, so the clip was left where it was.".into());
             }
-            std::fs::remove_file(&source).map_err(|e| e.to_string())?;
+            std::fs::remove_file(&source).map_err(|e| crate::errors::explain_io(&e, Some(&source)))?;
         }
         Ok(dest)
     })
     .await
     .map_err(|e| format!("move failed: {e}"))??;
     let dest_s = dest.to_string_lossy().to_string();
-    state.clip_meta.lock().migrate(&path, &dest_s);
+    let saved = state.clip_meta.lock().migrate(&path, &dest_s);
+    crate::clipmeta::report(&app, saved);
     Ok(dest_s)
 }
 
@@ -160,27 +161,50 @@ pub async fn open_video_file(app: AppHandle, path: String) -> Result<ClipMetadat
             tags: Vec::new(),
             folder: p.parent().map(|d| d.to_string_lossy().to_string()),
             markers: Vec::new(),
+            writing: false,
+            sound_badge: None,
+            sound_note: None,
         })
     })
     .await
     .map_err(|e| format!("open failed: {e}"))?
 }
 
-/// A video path among command-line arguments, if any.
+/// What Lastshot opens from the command line ("Open with"): videos, sound
+/// and pictures (the viewer) and saved editor projects.
+pub const OPENABLE: [&str; 21] = [
+    "mp4", "m4v", "mov", "mkv", "webm", "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "lsproj",
+];
+
+/// A file Lastshot opens among command-line arguments, if any.
 pub fn video_arg(args: &[String]) -> Option<String> {
     args.iter()
         .skip(1)
         .find(|a| {
-            let l = a.to_ascii_lowercase();
-            (l.ends_with(".mp4") || l.ends_with(".mov") || l.ends_with(".m4v")) && Path::new(a).is_file()
+            let ext = Path::new(a).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            OPENABLE.contains(&ext.as_str()) && Path::new(a).is_file()
         })
         .cloned()
 }
 
-/// Called at startup and when a second instance is launched with a file.
+/// What the command line asks to open: a media file or project, a folder,
+/// or a `lastshot://` page (`lastshot.exe lastshot://settings/sound`).
+pub fn address_arg(args: &[String]) -> Option<String> {
+    video_arg(args).or_else(|| {
+        args.iter().skip(1).find(|a| a.to_ascii_lowercase().starts_with("lastshot://") || (!a.starts_with('-') && Path::new(a).is_dir())).cloned()
+    })
+}
+
+/// Called at startup and when a second instance is launched with a file:
+/// it opens in a tab of the main window (shell::open). A project also goes
+/// to the editor's queue through the page (it loads it), which asks for it
+/// once it is ready when the window was not up yet.
 pub fn request_open(app: &AppHandle, path: String) {
-    *PENDING_OPEN.lock() = Some(path.clone());
-    let _ = app.emit(EVT_OPEN_FILE, path);
+    if path.to_ascii_lowercase().ends_with(".lsproj") {
+        *PENDING_OPEN.lock() = Some(path.clone());
+        let _ = app.emit(EVT_OPEN_FILE, path.clone());
+    }
+    crate::shell::open_soon(app, path);
 }
 
 /// The page asks once it is ready (an event sent before that is lost).

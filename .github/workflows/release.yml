@@ -74,6 +74,9 @@ jobs:
           $deps
           if ($LASTEXITCODE -ne 0) { throw "dumpbin failed" }
           if ($deps -match '(?i)vcruntime140|msvcp140') { throw "lastshot.exe imports the VC++ runtime: it would not start on PCs without the redistributable" }
+          # The free exe stays at or under 10,000,000 bytes.
+          ./scripts/size-check.ps1 -Exe src-tauri\target\release\lastshot.exe
+          if ($LASTEXITCODE -ne 0) { throw "lastshot.exe is over the 10 MB limit" }
 
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v0

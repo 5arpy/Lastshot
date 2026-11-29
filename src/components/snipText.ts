@@ -223,3 +223,48 @@ export function colourText(r: number, g: number, b: number, f: ColourFormat): st
   }
   return hexOf(r, g, b);
 }
+
+// ------------------------------------------------------------------ OCR languages
+
+/** Text recognition reads English unless the user picks another language (never chosen automatically). */
+export const OCR_DEFAULT = "en";
+
+/** The languages Windows can add for text recognition (the "Language.OCR" capabilities). */
+export const WINDOWS_OCR_LANGUAGES: { tag: string; name: string }[] = [
+  ["ar-SA", "Arabic"], ["bs-Latn-BA", "Bosnian"], ["zh-CN", "Chinese (Simplified)"], ["zh-HK", "Chinese (Hong Kong)"], ["zh-TW", "Chinese (Traditional)"],
+  ["hr-HR", "Croatian"], ["cs-CZ", "Czech"], ["da-DK", "Danish"], ["nl-NL", "Dutch"], ["en-GB", "English (UK)"], ["en-US", "English (US)"],
+  ["fi-FI", "Finnish"], ["fr-CA", "French (Canada)"], ["fr-FR", "French"], ["de-DE", "German"], ["el-GR", "Greek"], ["hu-HU", "Hungarian"],
+  ["it-IT", "Italian"], ["ja-JP", "Japanese"], ["ko-KR", "Korean"], ["nb-NO", "Norwegian"], ["pl-PL", "Polish"], ["pt-BR", "Portuguese (Brazil)"],
+  ["pt-PT", "Portuguese"], ["ro-RO", "Romanian"], ["ru-RU", "Russian"], ["sr-Cyrl-RS", "Serbian (Cyrillic)"], ["sr-Latn-RS", "Serbian (Latin)"],
+  ["sk-SK", "Slovak"], ["sl-SI", "Slovenian"], ["es-ES", "Spanish"], ["es-MX", "Spanish (Mexico)"], ["sv-SE", "Swedish"], ["tr-TR", "Turkish"],
+].map(([tag, name]) => ({ tag, name }));
+
+const mainOf = (tag: string) => tag.split("-")[0].toLowerCase();
+
+/**
+ * What the snip's language list shows: English first (whether Windows has it),
+ * the other installed languages under "More languages", and what can still be
+ * added. `current` stays listed even when it is not installed.
+ */
+export function ocrLanguageMenu(installed: { tag: string; name: string }[], current: string) {
+  const cur = current.trim() || OCR_DEFAULT;
+  const english = installed.some((l) => mainOf(l.tag) === "en");
+  const more = installed.filter((l) => mainOf(l.tag) !== "en");
+  if (mainOf(cur) !== "en" && !more.some((l) => l.tag.toLowerCase() === cur.toLowerCase())) more.unshift({ tag: cur, name: `${cur} (not installed)` });
+  const has = (t: string) => installed.some((l) => l.tag.toLowerCase() === t.toLowerCase());
+  const addable = WINDOWS_OCR_LANGUAGES.filter((l) => !has(l.tag));
+  return { value: cur, english, more, addable };
+}
+
+/** A colour typed by hand ("#ff8800", "f80", "rgb(255, 136, 0)") as "#rrggbb", or null when it isn't one. */
+export function parseColour(text: string): string | null {
+  const t = text.trim().toLowerCase();
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*(?:[,/]\s*[\d.]+%?\s*)?\)$/.exec(t);
+  if (rgb) {
+    const [r, g, b] = [rgb[1], rgb[2], rgb[3]].map(Number);
+    return r > 255 || g > 255 || b > 255 ? null : hexOf(r, g, b).toLowerCase();
+  }
+  const h = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/.exec(t)?.[1];
+  if (!h) return null;
+  return "#" + (h.length === 3 ? [...h].map((c) => c + c).join("") : h);
+}

@@ -143,3 +143,31 @@ pub fn get_foreground_game() -> Option<ForegroundGame> {
 pub fn foreground_exe() -> Option<String> {
     None
 }
+
+/// Lowercase exe name of a process (for log lines about other apps).
+pub fn exe_of_pid(pid: u32) -> Option<String> {
+    #[cfg(all(windows, not(feature = "headless-sim")))]
+    return exe_name_for_pid(pid);
+    #[cfg(any(not(windows), feature = "headless-sim"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The process id of the window in front (one read, nothing sent to it).
+pub fn foreground_pid() -> Option<u32> {
+    #[cfg(all(windows, not(feature = "headless-sim")))]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        return (pid != 0).then_some(pid);
+    }
+    #[cfg(any(not(windows), feature = "headless-sim"))]
+    None
+}

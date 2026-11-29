@@ -1,0 +1,8 @@
+{
+  "exeBytes": 9500000,
+  "startupChunkBytes": 360000,
+  "indexHtmlBytes": 2000,
+  "lazyChunkBytes": 170000,
+  "appChunkBytes": 210000,
+  "idleRamMb": 150
+}

@@ -1,9 +1,10 @@
 /**
- * The Pop-outs panel in the main window: every pop-out frame with all of its
+ * The Pinned pictures in the main window: every pop-out frame with all of its
  * settings, so a click-through frame (which cannot be clicked) can still be
  * changed. Opens from the nav bar, the tray, a frame's own bar or the
  * `lastshot://frames-panel` event.
  */
+import { CloseX } from "../components/Popup";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import pro from "lastshot-pro";
@@ -12,11 +13,15 @@ import NumberField from "../components/NumberField";
 import { cn } from "../utils/cn";
 import ShowOverPicker from "./ShowOverPicker";
 import { openApps } from "./showOver";
-import { DEFAULT_LOOK, frames, pickEcho, popOutMany, popOutPicturePath, viewFlags, type ClosedFrame, type Frame, type FrameCmd } from "./frames";
+import { confirmAsk } from "../lib/confirm";
+import { barDetached, hintAlways, saveHintAlways, DEFAULT_LOOK, frames, pickEcho, saveBarDetached, popOutMany, popOutPicturePath, viewFlags, type ClosedFrame, type Frame, type FrameCmd } from "./frames";
 import LookRows from "./LookRows";
+import { errText } from "../lib/errors";
+import EmptyState from "../components/EmptyState";
 
 /** What the panel's view buttons can do for image and clip frames. */
 const MEDIA_CMDS: FrameCmd[] = ["zoomOut", "zoomIn", "fit", "actual", "flipH", "flipV", "gray", "grid"];
+const LIVE_CMDS: FrameCmd[] = ["zoomOut", "zoomIn", "fit", "actual"];
 
 /** "3 min ago" for the Recently closed list. */
 export function ago(ms: number, now = Date.now()): string {
@@ -67,8 +72,8 @@ export default function FramesPanel({
   const [closed, setClosed] = useState<ClosedFrame[]>([]);
   const [hotkey, setHotkey] = useState("");
   const [recording, setRecording] = useState(false);
+  const [remind, setRemind] = useState(hintAlways);
   const [notice, setNotice] = useState("");
-  const [askAll, setAskAll] = useState(false);
   // Apps with a window, for "Show over" (refreshed when the panel opens).
   const [apps, setApps] = useState<{ exe: string; title: string }[]>([]);
   useEffect(() => {
@@ -117,13 +122,13 @@ export default function FramesPanel({
           setHotkey(k);
           onToast("ok", "Shortcut changed", `${k} turns click-through on or off for every frame.`);
         })
-        .catch((err) => onToast("warn", "Shortcut not changed", String(err)));
+        .catch((err) => onToast("warn", "Could not change the shortcut", errText(err)));
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
   }, [recording, onToast]);
 
-  const fail = useCallback((e: unknown) => onToast("warn", "Pop-out", String(e)), [onToast]);
+  const fail = useCallback((e: unknown) => onToast("warn", "Could not pin to screen", errText(e)), [onToast]);
   const upd = (f: Frame, p: Parameters<typeof frames.update>[1]) => {
     setList((l) => l.map((x) => (x.id === f.id ? { ...x, ...p } : x)));
     void frames.update(f.id, p).catch(fail);
@@ -139,8 +144,8 @@ export default function FramesPanel({
     await popOutMany(
       paths,
       popOutPicturePath,
-      (n) => window.confirm(`Pop out ${n} pictures? Each opens a frame of its own.`),
-      (m) => onToast("warn", "Pop-out", m),
+      (n) => confirmAsk({ title: `Pin ${n} pictures to screen?`, body: "Each stays on top of other apps.", confirmLabel: `Pin ${n} pictures` }),
+      (m) => onToast("warn", "Could not pin to screen", m),
     );
   };
 
@@ -148,13 +153,19 @@ export default function FramesPanel({
   const throughCount = list.filter((f) => f.clickThrough && !f.hidden).length;
   const allHidden = list.length > 0 && list.every((f) => f.hidden);
   const holding = list.filter((f) => (f.items ?? 0) > 0);
+  const askCloseAll = (holders: number) =>
+    void confirmAsk({
+      title: `Close all ${list.length} frames?`,
+      body: `${holders === 1 ? "One holds pictures; it goes" : `${holders || "Some"} hold pictures; they go`} to Recently closed below for 7 days.`,
+      confirmLabel: "Close all pinned pictures",
+      danger: true,
+    }).then((yes) => yes && closeAll(true));
   const closeAll = (force: boolean) => {
-    setAskAll(false);
     void frames
       .closeAll(force)
       .then((r) => {
         // Something reported its pictures only now: ask about the rest.
-        if (r.kept) setAskAll(true);
+        if (r.kept) askCloseAll(r.kept);
       })
       .catch(fail);
   };
@@ -182,16 +193,14 @@ export default function FramesPanel({
               See-through frames that stay on top, to trace in Blender or a drawing app.
             </div>
           </div>
-          <button type="button" className={btn} onClick={onClose} title="Close (Esc)">
-            ✕
-          </button>
+<CloseX onClick={onClose} />
         </header>
 
         <div className="flex flex-wrap gap-1.5 border-b border-line px-4 py-2.5">
-          <button type="button" className={btn} onClick={() => void frames.fromClipboard().catch(fail)} title="Pop out the picture on the clipboard (or press Ctrl+V in Lastshot)">
+          <button type="button" className={btn} onClick={() => void frames.fromClipboard().catch(fail)} title="Pin the clipboard picture to screen (or press Ctrl+V in Lastshot)">
             Paste picture
           </button>
-          <button type="button" className={btn} onClick={() => void openPicture()} title="Pop out picture files (or drop them on Lastshot)">
+          <button type="button" className={btn} onClick={() => void openPicture()} title="Pin picture files to screen (or drop them on Lastshot)">
             Open picture…
           </button>
           {pro.panelActions.map((a) => (
@@ -237,7 +246,7 @@ export default function FramesPanel({
             data-testid="frames-close-all"
             className={cn(btn, "hover:border-red-500/60 hover:text-red-400")}
             disabled={!list.length}
-            onClick={() => (holding.length ? setAskAll(true) : closeAll(false))}
+            onClick={() => (holding.length ? askCloseAll(holding.length) : closeAll(false))}
           >
             Close all
           </button>
@@ -261,38 +270,46 @@ export default function FramesPanel({
           </span>
         </div>
 
-        {askAll && (
-          <div className="flex flex-wrap items-center gap-2 border-b border-line bg-red-500/10 px-4 py-2.5 text-[11.5px] text-ink-2" data-testid="frames-close-all-ask">
-            <span className="min-w-0 flex-1">
-              Close all {list.length} frames? {holding.length === 1 ? "One holds pictures; it goes" : `${holding.length || "Some"} hold pictures; they go`} to
-              Recently closed below for 7 days.
-            </span>
-            <button type="button" className={btn} onClick={() => setAskAll(false)}>
-              Cancel
-            </button>
-            <button type="button" data-testid="frames-close-all-yes" className={cn(btn, "border-red-500/60 text-red-400")} onClick={() => closeAll(true)}>
-              Close all
-            </button>
-          </div>
-        )}
+        <label
+          className="flex items-center gap-2 border-b border-line px-4 py-2 text-[11px] text-ink-3"
+          title="Frames sit over other apps, so nothing is written on the picture by default. The reminder shows once, the first time click-through is turned on."
+        >
+          <input
+            type="checkbox"
+            data-testid="frames-remind"
+            checked={remind}
+            onChange={(e) => {
+              setRemind(e.target.checked);
+              saveHintAlways(e.target.checked);
+            }}
+          />
+          Remind me on the picture each time click-through turns on (off: only the first time)
+        </label>
+
         {notice && (
           <div className="flex items-center gap-2 border-b border-line bg-amber-500/10 px-4 py-2 text-[11.5px] text-ink-2" data-testid="frames-notice">
             <span className="min-w-0 flex-1">{notice}</span>
-            <button type="button" className="text-ink-4 hover:text-ink" title="Dismiss" onClick={() => setNotice("")}>
-              ✕
-            </button>
+            <CloseX onClick={() => setNotice("")} />
           </div>
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
           {!list.length && (
-            <div className="rounded-lg border border-dashed border-line-3 px-4 py-6 text-center text-[12px] leading-relaxed text-ink-3">
-              No frames yet. Pop one out with <b>Pop out</b> in the clip editor or the snip editor, <b>right-click a clip › Pop out</b>, drop a
-              picture on Lastshot, or paste one with <b>Ctrl+V</b>.
+            <div className="rounded-lg border border-dashed border-line-3">
+              <EmptyState
+                testid="frames-empty"
+                title="No pinned pictures yet."
+                why={
+                  <>
+                    Pin one with <b>Pin to screen</b> in the clip editor or the screenshot editor, <b>right-click a clip › Pin to screen</b>, drop a picture on Lastshot, or paste one with{" "}
+                    <b>Ctrl+V</b>.
+                  </>
+                }
+              />
             </div>
           )}
           {list.map((f) => (
-            <FrameRow key={f.id} f={f} upd={upd} cmd={cmd} fail={fail} apps={apps} known={known} onLook={() => onToast("ok", "Look saved", "New pop-outs start with this background and outline.")} />
+            <FrameRow key={f.id} f={f} upd={upd} cmd={cmd} fail={fail} apps={apps} known={known} onLook={() => onToast("ok", "Look saved", "New pinned pictures start with this background and outline.")} />
           ))}
 
           {closed.length > 0 && (
@@ -346,11 +363,12 @@ function FrameRow({
   upd: (f: Frame, p: Parameters<typeof frames.update>[1]) => void;
   cmd: (f: Frame, c: FrameCmd) => void;
   fail: (e: unknown) => void;
-  /** After this frame's look became the default for new pop-outs. */
+  /** After this frame's look became the default for new pinned pictures. */
   onLook?: () => void;
 }) {
   const flags = viewFlags(f);
   const [full, setFull] = useState(false);
+  const [det, setDet] = useState(barDetached);
   const [asking, setAsking] = useState(false);
   const thumb = f.kind === "image" && f.src ? assetUrl(f.src) : "";
   // Slider: show the value at once, send at most every 40 ms. Values that
@@ -366,7 +384,7 @@ function FrameRow({
     opTimer.current = window.setTimeout(() => upd(f, { opacity: v / 100 }), wait);
   };
   // The view buttons this kind of frame handles (a Pro board names its own).
-  const cmds = f.kind === "image" || f.kind === "video" ? MEDIA_CMDS : (pro.frameCommands?.[f.kind] ?? []);
+  const cmds = f.kind === "image" || f.kind === "video" ? MEDIA_CMDS : f.kind === "live" ? LIVE_CMDS : (pro.frameCommands?.[f.kind] ?? []);
   const has = (c: FrameCmd) => cmds.includes(c);
   const items = f.items ?? 0;
   const close = (force: boolean) =>
@@ -464,6 +482,45 @@ function FrameRow({
         >
           Full screen
         </button>
+        <button
+          type="button"
+          className={chip(det)}
+          data-testid="frame-row-detach"
+          onClick={() => {
+            // Every frame follows the choice (it is remembered); this one reacts at once.
+            saveBarDetached(!det);
+            setDet(!det);
+            void frames.control(f.id, { op: det ? "attach" : "detach" }).catch(fail);
+          }}
+          title={det ? "Controls are in their own small window: put them back on the frame" : "Controls in their own small window, so nothing sits on the frame"}
+        >
+          {det ? "Controls: own window" : "Controls: on frame"}
+        </button>
+        {f.kind === "live" && (
+          <>
+            <button type="button" className={chip(false)} data-testid="frame-row-freeze" onClick={() => void frames.control(f.id, { op: "liveFreeze" }).catch(fail)} title="Stop capturing and keep looking (costs nothing), or go live again">
+              Freeze / resume
+            </button>
+            {[10, 30, 60].map((n) => (
+              <button key={n} type="button" className={chip(false)} data-testid={`frame-row-fps-${n}`} onClick={() => void frames.control(f.id, { op: "liveFps", fps: n }).catch(fail)} title={`${n} frames a second`}>
+                {n} fps
+              </button>
+            ))}
+            <button type="button" className={chip(false)} data-testid="frame-row-repick" onClick={() => void frames.control(f.id, { op: "liveRepick" }).catch(fail)} title="Pick another part of the screen for this frame">
+              Pick the part again
+            </button>
+          </>
+        )}
+        {f.kind === "video" && (
+          <>
+            <button type="button" className={chip(false)} data-testid="frame-row-play" onClick={() => void frames.control(f.id, { op: "playPause" }).catch(fail)} title="Play or pause this clip">
+              Play / pause
+            </button>
+            <button type="button" className={chip(false)} data-testid="frame-row-mute" onClick={() => void frames.control(f.id, { op: "mute" }).catch(fail)} title="Sound on or off">
+              Mute
+            </button>
+          </>
+        )}
       </div>
 
       {/* The look, with typed colours: a picture frame's own menu cannot take typing. */}
@@ -473,7 +530,7 @@ function FrameRow({
           type="button"
           className={cn(chip(false), "font-medium")}
           data-testid="frame-row-look-default"
-          title="New pop-outs start with this background, outline and shadow"
+          title="New pinned pictures start with this background, outline and shadow"
           onClick={() =>
             void frames
               .setDefaultLook({ ...DEFAULT_LOOK, ...(f.look ?? {}) })
@@ -481,7 +538,7 @@ function FrameRow({
               .catch(fail)
           }
         >
-          Use this look for new pop-outs
+          Use this look for new pinned pictures
         </button>
       </div>
 
@@ -505,7 +562,7 @@ function FrameRow({
             </button>
           )}
           {has("actual") && (
-            <button type="button" className={chip(false)} onClick={() => cmd(f, "actual")} title="100 %: one picture pixel per screen pixel">
+            <button type="button" className={chip(false)} onClick={() => cmd(f, "actual")} title="100 %: the picture at its own size">
               1:1
             </button>
           )}

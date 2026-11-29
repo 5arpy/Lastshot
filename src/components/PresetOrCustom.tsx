@@ -20,6 +20,8 @@ export interface PresetOrCustomProps {
   unit?: string;
   /** What an emptied typed field commits, in field units (e.g. 0 = off). */
   emptyValue?: number;
+  /** The minimum means "off": nudging never steps away from it. */
+  offAtMin?: boolean;
   disabled?: boolean;
   /** Fill the row (the list grows, the field keeps its size). */
   wide?: boolean;
@@ -47,6 +49,7 @@ export default function PresetOrCustom({
   digits = 0,
   unit,
   emptyValue,
+  offAtMin,
   disabled,
   wide,
   className,
@@ -88,11 +91,13 @@ export default function PresetOrCustom({
             digits={digits}
             disabled={disabled}
             emptyValue={emptyValue}
+            offAtMin={offAtMin}
             // Picked "Custom…" from the list: the cursor goes straight into the field.
             autoFocus={custom}
             // Whole numbers of the stored unit; with scale 1 the shown decimals are kept.
             onChange={(v) => onChange(+(v * scale).toFixed(scale === 1 ? digits : 0))}
-            aria-label={label ? `${label}, custom value` : undefined}
+            aria-label={label ? `${label}, custom value` : "Custom value"}
+            unit={unit}
             testid={testid ? `${testid}-custom` : undefined}
             className={fieldClassName}
           />

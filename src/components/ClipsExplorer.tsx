@@ -1,16 +1,43 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { attachDismiss, useFitInWindow } from "../lib/popupDismiss";
+import { createPortal } from "react-dom";
+import SoundBadge from "./SoundBadge";
 import { assetUrl, isTauri, lastshot } from "../lib/bridge";
 import type { ClipMetadata } from "../lib/types";
 import { formatBytes, formatDuration } from "../lib/format";
-import { cacheThumbnail, getCachedThumbnail } from "../lib/thumbCache";
 import { cn } from "../utils/cn";
 import * as X from "../lib/explorer";
-import { dragHasFiles, droppedPaths, dropMode, fileKind, fs, isShowablePicture, splitExt, type DroppedItem } from "../lib/files";
+import { dragHasFiles, droppedPaths, dropMode, fileKind, fs, isClipVideo, isShowablePicture, splitExt, type DroppedItem } from "../lib/files";
 import { isPinned, togglePin, repointPin, usePins } from "../lib/pins";
+import { shownPath } from "../lib/pathDisplay";
 import { useShortcuts } from "../lib/useShortcuts";
-import { activeShortcuts, comboFromEvent, isTextField, splitKeys, withKeys } from "../lib/shortcuts";
+import { activeShortcuts, comboFromEvent, isTextField, keyHint, splitKeys, withKeys } from "../lib/shortcuts";
 import { CLIPS_KEYS, NAV_KEYS } from "./clipsKeys";
 import { popOutPicturePath } from "../popout/frames";
+import ExplorerNav from "./ExplorerNav";
+import ExplorerAddress from "./ExplorerAddress";
+import StatsPanel from "./StatsPanel";
+import { Ic, DropMenu, type DropItem } from "./ExplorerUi";
+import type { DiskInfo } from "../lib/types";
+import { CloseX, useEscClose } from "./Popup";
+import PermanentDelete from "./PermanentDelete";
+import LoadState from "./LoadState";
+import ErrorCard from "./ErrorCard";
+import EmptyState, { type EmptyAction } from "./EmptyState";
+import { errText } from "../lib/errors";
+import { describeDelete } from "../lib/permDelete";
+import { describeRecycle, recycleSafely } from "../lib/safeDelete";
+import type { DriveInfo } from "../lib/files";
+import { keyOf, useLibrary, useLibraryDelta, useWatchDir } from "../lib/libraryStore";
+import SavingBadge from "./SavingBadge";
+import { FileThumb, FolderIcon, KindIcon, Thumb } from "../fileview/thumbs";
+import { NameCell } from "../fileview/NameCell";
+import ListHeader, { fitWidth } from "../fileview/ListHeader";
+import { emptyColumnPrefs, gridTemplate, minRowWidth, moveColumn, setWidth, toggleColumn, visibleColumns, type ColumnDef } from "../fileview/columns";
+import { modulePrefs, rowHeight, THUMB_MAX, THUMB_MIN, useModulePrefs, type ListKind } from "../fileview/prefs";
+import { factsOf, useFacts } from "../fileview/facts";
+import { LISTED, VIEWABLE } from "../viewer/viewable";
+import { takeReturnFile } from "../fileview/returnTo";
 
 /**
  * The Clips tab as a file explorer: real folders (the save folder and the
@@ -26,7 +53,7 @@ import { popOutPicturePath } from "../popout/frames";
 
 type Tone = "ok" | "err" | "warn" | "info";
 
-interface Props {
+export interface ExplorerProps {
   clips: ClipMetadata[];
   saveDir: string;
   /** Linked library folders (shown as folders at the top). */
@@ -34,8 +61,10 @@ interface Props {
   loading?: boolean;
   selected: ReadonlySet<string>;
   onSelection: (paths: string[], anchor: string | null) => void;
-  /** Opens the clip editor. */
-  onOpen: (clip: ClipMetadata) => void;
+  /** Opens the clip in the viewer (`newTab`: in a new tab, like middle-click in a browser). */
+  onOpen: (clip: ClipMetadata, opts?: { newTab?: boolean }) => void;
+  /** Opens the clip in the editor as a new edit. */
+  onEdit?: (clip: ClipMetadata) => void;
   onPlay: (clip: ClipMetadata) => void;
   onReveal: (path: string) => void;
   onCopyForDiscord: (paths: string[]) => void;
@@ -47,17 +76,57 @@ interface Props {
   onToggleFavorite: (clip: ClipMetadata) => void;
   /** Files changed: read the library again. */
   onChanged: () => void;
-  onToast: (tone: Tone, title: string, body?: string) => void;
+  onToast: (tone: Tone, title: string, body?: string, action?: undefined, more?: undefined, file?: string) => void;
   /** Visible order, for "select all" outside. */
   onOrder?: (paths: string[]) => void;
   /** The sidebar asks to go somewhere (`n` changes on each ask). */
   navRequest?: { loc: X.Loc; n: number };
-  onLocation?: (loc: X.Loc) => void;
+  /** Where it is now; `fresh` when that is a start place (no back or forward), not a step. */
+  onLocation?: (loc: X.Loc, fresh: boolean) => void;
   shareProgress?: ReadonlyMap<string, number>;
   /** Adds folders to the library as links (their paths, never copies). */
   onLinkFolders?: (dirs: string[]) => void | Promise<void>;
   /** Removes a linked folder from the library (the files stay). */
   onUnlinkFolder?: (dir: string) => void | Promise<void>;
+  /** Space on the drive of the save folder (the navigation pane's storage bar). */
+  disk?: DiskInfo | null;
+  /** Star or unstar the selected clips. */
+  /** `paths`: the selected clips (the viewer's side list has a selection of its own). */
+  onStarSelected?: (on: boolean, paths: string[]) => void;
+  /** Add or remove a tag on the selected clips. */
+  onTagSelected?: (tag: string, add: boolean, paths: string[]) => void;
+  /** Join the selected clips into one. */
+  onJoinSelected?: (paths: string[]) => void;
+  /** Opens any video file (not only library clips) in the viewer. */
+  onOpenPath?: (path: string) => void;
+  /** The window toolbar's address slot: the address row (up, refresh, the
+   * path pieces, search) is drawn there, so the window has one address bar. */
+  addressHost?: HTMLElement | null;
+  /** Typed text that is no place of the explorer's (a page, words): the
+   * window's address bar handles it. */
+  onOtherAddress?: (text: string) => void;
+  /** Shown as the viewer's side list (the Folder tab): narrow layout, own view
+   * settings, the playing file marked, Enter / double-click play it there. */
+  side?: ExplorerSide;
+  /** Where it opens (default: Recent). */
+  startLoc?: X.Loc;
+}
+
+export interface ExplorerSide {
+  /** The file the viewer shows (marked, kept in view). */
+  current: string | null;
+  /** Show this file in the viewer (Enter, double-click). */
+  onPlay: (path: string) => void;
+  /** Play next / add to the end of the playlist (menu, middle-click). */
+  onQueue: (paths: string[], how: "next" | "add") => void;
+  /** Esc with nothing selected: back to the picture. */
+  onLeave?: () => void;
+  /** About to delete the file on show: the viewer lets go of it; the returned function takes it back if it stays. */
+  release?: () => () => void;
+  /** The file on show was deleted (or its folder): the viewer moves on. */
+  onGone?: (path: string) => void;
+  /** Items were renamed or moved here ([from, to]): the viewer and its list follow. */
+  onMoved?: (pairs: [string, string][]) => void;
 }
 
 const PREF_KEY = "lastshot.explorer.v1";
@@ -68,115 +137,97 @@ interface Prefs {
   kind: X.KindFilter;
   preview: boolean;
   hoverPlay: boolean;
+  /** The navigation pane (folders on the left). */
+  nav: boolean;
+  navW: number;
+  showHidden: boolean;
+  /** Details view: column widths and the columns taken away. */
+  colW: Record<string, number>;
+  hiddenCols: string[];
 }
-const DEFAULT_PREFS: Prefs = { view: "grid", size: 220, sort: { col: "date", desc: true }, kind: "all", preview: false, hoverPlay: true };
-function loadPrefs(): Prefs {
+const DEFAULT_PREFS: Prefs = { view: "grid", size: 220, sort: { col: "date", desc: true }, kind: "all", preview: false, hoverPlay: true, nav: true, navW: 232, showHidden: false, colW: {}, hiddenCols: [] };
+/** The viewer's side list: details, no folder pane (it peeks out on its button), no preview. */
+const SIDE_PREF_KEY = "lastshot.explorer.side.v1";
+const SIDE_PREFS: Prefs = { ...DEFAULT_PREFS, view: "details", size: 140, sort: { col: "name", desc: false }, nav: false };
+function loadPrefs(key = PREF_KEY, d = DEFAULT_PREFS): Prefs {
   try {
-    const p = JSON.parse(localStorage.getItem(PREF_KEY) ?? "{}");
+    const raw = localStorage.getItem(key);
+    if (raw == null) return d;
+    const p = JSON.parse(raw);
     return {
-      view: p.view === "details" ? "details" : "grid",
+      view: p.view === "details" ? "details" : p.view === "grid" ? "grid" : d.view,
       size: Math.min(360, Math.max(120, Number(p.size) || 220)),
       sort: p.sort?.col ? p.sort : DEFAULT_PREFS.sort,
       kind: X.KIND_FILTERS.includes(p.kind) ? p.kind : "all",
       preview: !!p.preview,
       hoverPlay: p.hoverPlay !== false,
+      nav: typeof p.nav === "boolean" ? p.nav : d.nav,
+      navW: Math.min(420, Math.max(150, Number(p.navW) || 232)),
+      showHidden: !!p.showHidden,
+      colW: p.colW && typeof p.colW === "object" ? p.colW : {},
+      hiddenCols: Array.isArray(p.hiddenCols) ? p.hiddenCols.filter((c: unknown) => typeof c === "string") : [],
     };
   } catch {
-    return DEFAULT_PREFS;
+    return d;
   }
 }
 
-// At most three thumbnails decode at once; the rest wait their turn.
-let running = 0;
-const waiting: Array<() => void> = [];
-function thumbFor(path: string): Promise<string | null> {
-  const hit = getCachedThumbnail(path);
-  if (hit) return Promise.resolve(hit);
-  return new Promise((resolve) => {
-    const run = () => {
-      running++;
-      lastshot
-        .getClipThumbnail(path, 1)
-        .then((t) => {
-          if (t) cacheThumbnail(path, t);
-          resolve(t || null);
-        })
-        .catch(() => resolve(null))
-        .finally(() => {
-          running--;
-          waiting.shift()?.();
-        });
-    };
-    if (running < 3) run();
-    else waiting.push(run);
-  });
-}
-
-/** A video's picture (from the scan, the cache or made on demand). */
-function Thumb({ path, have, className }: { path: string | null; have?: string | null; className?: string }) {
-  const [src, setSrc] = useState<string | null>(path ? (have ?? getCachedThumbnail(path) ?? null) : null);
-  useEffect(() => {
-    if (!path) return setSrc(null);
-    let alive = true;
-    const h = have ?? getCachedThumbnail(path);
-    if (h) setSrc(h);
-    else {
-      setSrc(null);
-      void thumbFor(path).then((t) => alive && setSrc(t));
-    }
-    return () => {
-      alive = false;
-    };
-  }, [path, have]);
-  return src ? (
-    <img src={src} alt="" draggable={false} className={cn("h-full w-full object-cover", className)} />
-  ) : (
-    <div className={cn("h-full w-full bg-surface-4", className)} />
-  );
-}
-
-/** A picture file shown as itself (loaded lazily, only when on screen). */
-function PictureThumb({ path, className }: { path: string; className?: string }) {
-  const [bad, setBad] = useState(false);
-  const src = isTauri() ? assetUrl(path) : "";
-  if (!src || bad) return <KindIcon name={path} />;
-  return <img src={src} alt="" loading="lazy" decoding="async" draggable={false} onError={() => setBad(true)} className={cn("h-full w-full object-cover", className)} />;
-}
-
-const FolderIcon = ({ className }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" className={className} fill="currentColor" aria-hidden>
-    <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2H19.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" />
-  </svg>
-);
-
-const KIND_TONE: Record<string, string> = {
-  video: "text-sky-300",
-  picture: "text-emerald-300",
-  audio: "text-fuchsia-300",
-  doc: "text-ink-2",
-  archive: "text-amber-300",
-  other: "text-ink-3",
-};
-/** A file-type badge: the extension on a page. */
-function KindIcon({ name, small }: { name: string; small?: boolean }) {
-  const ext = splitExt(X.baseName(name))[1].slice(1).toUpperCase().slice(0, 4) || "FILE";
-  return (
-    <div className={cn("grid h-full w-full place-items-center bg-surface-3", KIND_TONE[fileKind(name)])}>
-      <span className={cn("rounded border border-current px-1 font-mono font-semibold", small ? "text-[8px]" : "text-[11px]")}>{ext}</span>
-    </div>
-  );
-}
-
-const COLS: Array<{ col: X.SortCol; label: string; w: string }> = [
-  { col: "name", label: "Name", w: "minmax(220px,3fr)" },
-  { col: "game", label: "Game / type", w: "minmax(90px,1fr)" },
-  { col: "date", label: "Date", w: "150px" },
-  { col: "length", label: "Length", w: "80px" },
-  { col: "size", label: "Size", w: "90px" },
-  { col: "resolution", label: "Resolution", w: "100px" },
+const COLS: Array<{ col: X.SortCol; label: string }> = [
+  { col: "name", label: "Name" },
+  { col: "game", label: "Game / type" },
+  { col: "date", label: "Date" },
+  { col: "length", label: "Length" },
+  { col: "size", label: "Size" },
+  { col: "resolution", label: "Resolution" },
 ];
-const GRID_TEMPLATE = COLS.map((c) => c.w).join(" ");
-const ROW_H = 30;
+const entrySize = (e: X.Entry) => (e.kind === "clip" ? e.clip.size_bytes : e.kind === "file" ? e.size : e.bytes);
+const entryDate = (e: X.Entry) => (e.kind === "clip" ? e.clip.created_unix_ms : e.kind === "folder" ? (e.latest?.created_unix_ms ?? 0) : e.modified);
+function entryType(e: X.Entry): string {
+  if (e.kind === "clip") return X.clipGame(e.clip);
+  if (e.kind === "folder") return e.count ? plural(e.count, "clip") : "Folder";
+  return `${splitExt(e.name)[1].slice(1).toUpperCase() || "File"} ${fileKind(e.name) === "other" ? "file" : fileKind(e.name)}`;
+}
+/** The length of a clip, or of a plain media file once its header was read. */
+function entryLength(e: X.Entry): number | null {
+  if (e.kind === "clip") return e.clip.duration_seconds;
+  if (e.kind === "file") return factsOf({ path: e.path, size: e.size, modifiedMs: e.modified })?.length ?? null;
+  return null;
+}
+function entryRes(e: X.Entry): string {
+  if (e.kind === "clip") return e.clip.width ? `${e.clip.width}×${e.clip.height}` : "";
+  if (e.kind === "file") {
+    const f = factsOf({ path: e.path, size: e.size, modifiedMs: e.modified });
+    return f?.width ? `${f.width}×${f.height}` : "";
+  }
+  return "";
+}
+const shortDate = (ms: number) => {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const today = new Date();
+  return d.toDateString() === today.toDateString()
+    ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString(undefined, { year: d.getFullYear() === today.getFullYear() ? undefined : "2-digit", month: "short", day: "numeric" });
+};
+/** Details columns (sorting itself stays in lib/explorer: folders first, games, live clips). */
+function entryColumns(side: boolean): ColumnDef<X.Entry>[] {
+  const sortable = () => 0;
+  return [
+    { id: "name", label: "Name", width: side ? 140 : 260, min: 100, fixed: true, sortValue: sortable, text: (e) => (e.kind === "clip" ? X.displayName(e.clip) : e.name) },
+    { id: "game", label: "Game / type", width: 130, min: 60, max: 400, hiddenByDefault: side, sortValue: sortable, text: entryType },
+    { id: "date", label: "Date", width: side ? 84 : 160, min: 60, max: 300, sortValue: sortable, descFirst: true, text: (e) => (side ? shortDate(entryDate(e)) : fmtDate(entryDate(e))) },
+    { id: "length", label: "Length", width: 64, min: 48, max: 160, align: "right", sortValue: sortable, descFirst: true, text: (e) => { const l = entryLength(e); return l == null ? "" : formatDuration(l); } },
+    { id: "size", label: "Size", width: side ? 70 : 84, min: 50, max: 200, align: "right", hiddenByDefault: side, sortValue: sortable, descFirst: true, text: (e) => (e.kind === "folder" && !e.count ? "" : formatBytes(entrySize(e))) },
+    { id: "resolution", label: "Resolution", width: 92, min: 60, max: 200, hiddenByDefault: side, sortValue: sortable, text: entryRes },
+  ];
+}
+const COLS_MAIN = entryColumns(false);
+const COLS_SIDE = entryColumns(true);
+const COL_GAP = 12;
+/** Where each place was scrolled to, for the whole session (a return from the viewer lands where you were). */
+const SCROLL_MEM = new Map<string, number>();
+
+const ROW_PAD = 16;
 const GAP = 12;
 const LABEL_H = 46;
 const MIME = "application/x-lastshot-paths";
@@ -184,15 +235,11 @@ const MIME = "application/x-lastshot-paths";
 const fmtDate = (ms: number) =>
   ms ? new Date(ms).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
 
-/** Windows' errors, said plainly. */
-function friendly(err: unknown): string {
-  const s = String(err).replace(/^Error:\s*/, "");
-  if (/os error 32|being used by another process|sharing violation/i.test(s)) return "It is open in another app (or still recording). Close it and try again.";
-  if (/os error 5\b|access is denied|permission denied/i.test(s)) return "Windows won't let Lastshot change it (read-only or protected).";
-  if (/os error 3\b|os error 2\b|cannot find|not found/i.test(s)) return "It is not there any more (moved or deleted outside Lastshot).";
-  if (/os error 112|not enough space|disk full/i.test(s)) return "The drive is full.";
-  return s;
-}
+/**
+ * An error for a toast: the raw text, so the toast reads it with the app's
+ * one mapper (lib/errors.ts) and keeps Windows' words under Copy details.
+ */
+const friendly = (err: unknown): string => errText(err);
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -205,25 +252,40 @@ interface UndoStep {
   label: string;
   run: () => Promise<unknown>;
 }
-type MenuItem = { id?: string; label: string; key?: string; run: () => void; danger?: boolean; off?: boolean; check?: boolean } | "-";
+type MenuItem = { id?: string; label: string; key?: string; run: (ev?: { shiftKey: boolean }) => void; danger?: boolean; off?: boolean; check?: boolean } | "-";
 
-function ClipsExplorer(props: Props) {
+function ClipsExplorer(props: ExplorerProps) {
   const { clips, saveDir, externals, selected, onSelection, onToast, onChanged } = props;
-  const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
+  const side = props.side;
+  const prefKey = side ? SIDE_PREF_KEY : PREF_KEY;
+  const [prefs, setPrefs] = useState<Prefs>(() => (side ? loadPrefs(SIDE_PREF_KEY, SIDE_PREFS) : loadPrefs()));
   useEffect(() => {
     try {
-      localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+      localStorage.setItem(prefKey, JSON.stringify(prefs));
     } catch {
       /* per-viewer convenience only */
     }
-  }, [prefs]);
-  const [hist, setHist] = useState<X.History>(() => X.historyStart({ kind: "folder", path: saveDir }));
+  }, [prefs, prefKey]);
+  // Details: the shared column model and row settings (Files' own, the side list's own).
+  const listKind: ListKind = side ? "browse" : "files";
+  const lp = useModulePrefs().lists[listKind];
+  // Once: the old Files column widths and hidden columns move into the shared model.
+  useEffect(() => {
+    if (side || (!Object.keys(prefs.colW).length && !prefs.hiddenCols.length)) return;
+    const cur = modulePrefs.get().lists.files.cols;
+    if (!cur.order.length && !cur.hidden.length && !Object.keys(cur.widths).length)
+      modulePrefs.setList("files", { cols: { ...emptyColumnPrefs(), hidden: prefs.hiddenCols, widths: prefs.colW } });
+    setPrefs((p) => ({ ...p, colW: {}, hiddenCols: [] }));
+    // Once, on open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // Opens on Recent (what you just saved, newest first); Folders is one click away.
+  const [hist, setHist] = useState<X.History>(() => X.historyStart(props.startLoc ?? { kind: "recent" }));
   const loc = hist.cur;
   const [dirs, setDirs] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [everywhere, setEverywhere] = useState(false);
   const [menu, setMenu] = useState<Menu | null>(null);
-  const [places, setPlaces] = useState(false);
   const [renaming, setRenaming] = useState<{ path: string; draft?: string } | null>(null);
   const [picker, setPicker] = useState<{ mode: "move" | "copy"; paths: string[] } | null>(null);
   const [cutPaths, setCutPaths] = useState<string[]>([]);
@@ -235,9 +297,29 @@ function ClipsExplorer(props: Props) {
   const [hover, setHover] = useState<string | null>(null);
   const [undo, setUndo] = useState<UndoStep[]>([]);
   const [tick, setTick] = useState(0);
+  // Disk search runs again only when files came, went or were renamed.
+  const [searchTick, setSearchTick] = useState(0);
+  // Clips that just arrived (highlight), from this window's live library.
+  const { fresh } = useLibrary();
+  // New clips that arrived above the part of the list on screen ("2 new" chip).
+  const [newAbove, setNewAbove] = useState<string[]>([]);
   const [listing, setListing] = useState<{ dir: string; items: X.Listed[] } | null>(null);
   const [listErr, setListErr] = useState<{ dir: string; msg: string } | null>(null);
   const [diskHits, setDiskHits] = useState<{ q: string; items: X.Listed[] }>({ q: "", items: [] });
+  // Shift held: "Delete" says "Delete permanently" (the click does it).
+  const [shiftDown, setShiftDown] = useState(false);
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => setShiftDown(e.shiftKey);
+    const off = () => setShiftDown(false);
+    window.addEventListener("keydown", on);
+    window.addEventListener("keyup", on);
+    window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("keydown", on);
+      window.removeEventListener("keyup", on);
+      window.removeEventListener("blur", off);
+    };
+  }, []);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -251,17 +333,100 @@ function ClipsExplorer(props: Props) {
   const renameDone = useRef(false);
   const native = isTauri();
   const pins = usePins();
+  const [drives, setDrives] = useState<DriveInfo[]>([]);
+  // A drive list that failed says so (with Try again), never "No drives found".
+  const [drivesErr, setDrivesErr] = useState<string | null>(null);
+  const [drivesTry, setDrivesTry] = useState(0);
+  // Reading the drive list: LoadState says "Still waiting." after 10 s (a dead mapped drive can stall it).
+  const [drivesBusy, setDrivesBusy] = useState(false);
+  const [cmdMenu, setCmdMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [tagAsk, setTagAsk] = useState<"add" | "remove" | null>(null);
+  const [tagText, setTagText] = useState("");
+  const [showStats, setShowStats] = useState(false);
+  const [permDel, setPermDel] = useState<string[] | null>(null);
+  useEscClose(() => setShowStats(false), undefined, showStats);
+  // A narrow window starts without the folder tree (it would take a third of the width); the button still shows it.
+  // Measured on its own box, so the viewer's side list (and a split window) count as narrow too.
+  const [tight, setTight] = useState(() => !!side || (typeof window !== "undefined" && window.innerWidth < 760));
+  const [navPeek, setNavPeek] = useState(false);
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setTight(el.clientWidth > 0 && el.clientWidth < 760));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const showNav = tight ? navPeek : prefs.nav;
+  const toggleNav = () => (tight ? setNavPeek((v) => !v) : setPrefs((p) => ({ ...p, nav: !p.nav })));
+  const pendingSelect = useRef<string | null>(null);
+  // Back from the viewer: the file it showed last is selected and scrolled to (not in this place: the scroll comes back instead).
+  const tookReturn = useRef(false);
+  if (!tookReturn.current) {
+    tookReturn.current = true;
+    if (!side) pendingSelect.current = takeReturnFile();
+  }
+  useEffect(() => {
+    if (!pendingSelect.current) return;
+    const t = window.setTimeout(() => (pendingSelect.current = null), 2500);
+    return () => window.clearTimeout(t);
+  }, []);
+  const lastClick = useRef<{ path: string; at: number } | null>(null);
+  const noRestore = useRef(false);
+  const scrollMem = useRef(SCROLL_MEM);
+  const headRef = useRef<HTMLDivElement | null>(null);
 
   // The save folder can change in Settings: start over there.
+  const firstDir = useRef(true);
   useEffect(() => {
+    if (firstDir.current) {
+      firstDir.current = false;
+      return;
+    }
     setHist(X.historyStart({ kind: "folder", path: saveDir }));
   }, [saveDir]);
+  // Nothing from the last 7 days: start in the folders instead of an empty list.
+  const recentChecked = useRef(false);
+  useEffect(() => {
+    if (recentChecked.current || props.loading || props.startLoc) return;
+    recentChecked.current = true;
+    if (!X.recentClips(clips).length) setHist((h) => (h.cur.kind === "recent" && !h.back.length && !h.fwd.length ? X.historyStart({ kind: "folder", path: saveDir }) : h));
+    // Once, when the first list has arrived.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.loading, clips]);
 
   // Keys work as soon as Clips opens.
   useEffect(() => {
+    // Not the viewer's side list: the viewer keeps the keys until you click in the list.
+    if (side) return;
     const a = document.activeElement;
     if (!a || a === document.body) rootRef.current?.focus({ preventScroll: true });
+    // On open only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Drives (This PC and the navigation pane's drive list).
+  useEffect(() => {
+    let alive = true;
+    if (native) {
+      setDrivesBusy(true);
+      void fs
+        .drives()
+        .then((d) => {
+          if (!alive) return;
+          setDrives(d);
+          setDrivesErr(null);
+        })
+        .catch((e) => alive && setDrivesErr(String((e as Error)?.message ?? e)))
+        .finally(() => alive && setDrivesBusy(false));
+    }
+    else {
+      const r = X.rootOf(saveDir);
+      if (r) setDrives([{ root: r, label: "", kind: "fixed", totalBytes: props.disk?.totalBytes ?? 0, freeBytes: props.disk?.freeBytes ?? 0 }]);
+    }
+    return () => {
+      alive = false;
+    };
+  }, [native, saveDir, props.disk?.totalBytes, props.disk?.freeBytes, drivesTry]);
 
   const readDirs = useCallback(() => {
     void lastshot
@@ -271,38 +436,63 @@ function ClipsExplorer(props: Props) {
   }, []);
   useEffect(() => {
     readDirs();
-  }, [readDirs, clips]);
+  }, [readDirs]);
 
+  // After one of our own file actions: the live library already has the
+  // clips; the folder tree and the open folder are read again (cheap).
   const refresh = useCallback(() => {
-    onChanged();
     readDirs();
     setTick((t) => t + 1);
-  }, [onChanged, readDirs]);
+  }, [readDirs]);
 
   // Read the folders again when Clips opens (changes made while it was closed).
   useEffect(() => {
-    onChanged();
+    if (!side) onChanged();
     // On open only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Folder watch: files changed in File Explorer show up by themselves.
-  useEffect(() => {
-    let off: (() => void) | undefined;
-    let alive = true;
-    void lastshot.onLibraryChanged(refresh).then((u) => (alive ? (off = u) : u()));
-    return () => {
-      alive = false;
-      off?.();
-    };
-  }, [refresh]);
-
   // The real folder: every file in it (not only scanned clips).
   const folderPath = loc.kind === "folder" ? loc.path : null;
+  // Watched while it is open (also a folder outside the library, like File Explorer).
+  useWatchDir(native ? folderPath : null);
+
+  // Live changes (our own actions, File Explorer, a recording): the clips come
+  // with the library; only the open folder, the folder tree or a search is read again.
+  const relist = useRef<number | null>(null);
+  const dirsRef = useRef(dirs);
+  dirsRef.current = dirs;
+  useEffect(() => () => void (relist.current && window.clearTimeout(relist.current)), []);
+  useLibraryDelta((d) => {
+    const newDir = d.added.some((c) => {
+      const parent = X.parentOf(c.path);
+      return !X.samePath(parent, saveDir) && !externals.some((x) => X.samePath(x, parent)) && !dirsRef.current.some((x) => X.samePath(x, parent));
+    });
+    if (d.folders || newDir) readDirs();
+    if (folderPath && d.dirs.some((x) => X.samePath(x, folderPath))) {
+      if (relist.current) window.clearTimeout(relist.current);
+      relist.current = window.setTimeout(() => {
+        relist.current = null;
+        setTick((t) => t + 1);
+      }, 250);
+    }
+    if (d.added.length || d.removed.length || d.renamed.length || d.folders) setSearchTick((t) => t + 1);
+    // A renamed or moved clip stays selected under its new name.
+    if (d.renamed.length && selected.size) {
+      const map = new Map(d.renamed.map((r) => [keyOf(r.from), r.clip.path]));
+      if ([...selected].some((p) => map.has(keyOf(p)))) {
+        const next = [...selected].map((p) => map.get(keyOf(p)) ?? p);
+        onSelection(next, (anchorRef.current && map.get(keyOf(anchorRef.current))) ?? anchorRef.current);
+        if (focus && map.has(keyOf(focus))) setFocus(map.get(keyOf(focus))!);
+      }
+    }
+  });
   useEffect(() => {
     if (!folderPath || !native) return;
     let alive = true;
-    fs.listDir(folderPath)
+    // Its pictures and videos can show full size and hover-play, wherever it is.
+    void lastshot.fsAllowPreview(folderPath).catch(() => undefined);
+    fs.listDir(folderPath, prefs.showHidden)
       .then((items) => {
         if (!alive) return;
         setListing({ dir: folderPath, items });
@@ -311,12 +501,12 @@ function ClipsExplorer(props: Props) {
       .catch((e) => {
         if (!alive) return;
         setListing(null);
-        setListErr({ dir: folderPath, msg: friendly(e) });
+        setListErr({ dir: folderPath, msg: errText(e) });
       });
     return () => {
       alive = false;
     };
-  }, [folderPath, tick, clips, native]);
+  }, [folderPath, tick, native, prefs.showHidden]);
 
   const navigate = useCallback((to: X.Loc) => {
     setHist((h) => X.go(h, to));
@@ -332,7 +522,8 @@ function ClipsExplorer(props: Props) {
   }, [props.navRequest?.n]);
   const { onLocation } = props;
   useEffect(() => {
-    onLocation?.(loc);
+    onLocation?.(loc, !hist.back.length && !hist.fwd.length);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loc, onLocation]);
 
   // Search: clips by name / game / tags, plus any file on disk with the words.
@@ -353,12 +544,19 @@ function ClipsExplorer(props: Props) {
       alive = false;
       window.clearTimeout(t);
     };
-  }, [q, searchRoots, native, tick]);
+  }, [q, searchRoots, native, tick, searchTick]);
 
   const roots = useMemo(() => [saveDir, ...externals], [saveDir, externals]);
   const inRoots = useCallback((p: string) => roots.some((r) => X.samePath(r, p) || X.isInside(p, r)), [roots]);
   const atRoot = loc.kind === "folder" && X.samePath(loc.path, saveDir);
   const clipPaths = useMemo(() => new Set(clips.map((c) => X.normPath(c.path))), [clips]);
+  const tagList = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const c of clips) for (const t of c.tags) m.set(t, (m.get(t) ?? 0) + 1);
+    return [...m].map(([tag, count]) => ({ tag, count })).sort((a, b) => a.tag.localeCompare(b.tag));
+  }, [clips]);
+  /** Whether Lastshot may change files here: any folder but Windows' own (like File Explorer). */
+  const mine = loc.kind === "folder" && !X.systemPath(loc.path);
   const shownErr = listErr && folderPath && X.samePath(listErr.dir, folderPath) ? listErr.msg : null;
   const entries = useMemo(() => {
     let list: X.Entry[];
@@ -367,13 +565,66 @@ function ClipsExplorer(props: Props) {
       list = diskHits.q === q ? [...hits, ...X.extraHits(hits, diskHits.items, clipPaths)] : hits;
     } else if (loc.kind === "all") list = X.allClips(clips);
     else if (loc.kind === "recent") return X.filterKind(X.recentClips(clips), prefs.kind);
+    else if (loc.kind === "starred") list = X.starredClips(clips);
+    else if (loc.kind === "tag") list = X.taggedClips(clips, loc.tag);
+    else if (loc.kind === "pc")
+      list = drives.map((d) => ({
+        kind: "folder" as const,
+        path: d.root,
+        name: `${d.label || (d.kind === "network" ? "Network drive" : d.kind === "removable" ? "Removable drive" : d.kind === "disc" ? "Disc drive" : "Local Disk")} (${d.root.replace(/\\$/, "")})`,
+        count: 0,
+        bytes: 0,
+        latest: null,
+      }));
     else if (shownErr) list = [];
     else {
       list = X.folderContents(clips, dirs, loc.path, atRoot ? externals : []);
       if (listing && X.samePath(listing.dir, loc.path)) list = X.mergeListing(list, listing.items, loc.path);
     }
     return X.sortEntries(X.filterKind(list, prefs.kind), prefs.sort);
-  }, [clips, dirs, loc, q, everywhere, externals, atRoot, prefs.sort, prefs.kind, listing, diskHits, clipPaths, shownErr]);
+  }, [clips, dirs, loc, q, everywhere, externals, atRoot, prefs.sort, prefs.kind, listing, diskHits, clipPaths, shownErr, drives]);
+  // A new place: nothing selected, the list back where you left it there (or at the top).
+  const locKey = `${side ? "s" : "m"}:${loc.kind === "folder" ? `f:${X.normPath(loc.path)}` : loc.kind === "tag" ? `t:${loc.tag}` : loc.kind}`;
+  const locKeyRef = useRef(locKey);
+  locKeyRef.current = locKey;
+  const firstLoc = useRef(true);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (firstLoc.current) firstLoc.current = false;
+    else {
+      onSelection([], null);
+      setFocus(null);
+    }
+    const restore = () => {
+      if (!el || pendingSelect.current || noRestore.current) return;
+      el.scrollTop = scrollMem.current.get(locKey) ?? 0;
+    };
+    restore();
+    // Again once the folder's list is in (a long folder read after a return from the viewer).
+    const t = window.setTimeout(restore, 120);
+    const t2 = window.setTimeout(restore, 450);
+    return () => {
+      window.clearTimeout(t);
+      window.clearTimeout(t2);
+    };
+    // Only when the place changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locKey]);
+  // A path typed in the address bar can name a file: select it once its folder has loaded.
+  useEffect(() => {
+    const want = pendingSelect.current;
+    if (!want) return;
+    const hit = order.find((x) => X.samePath(x, want));
+    if (!hit) return;
+    pendingSelect.current = null;
+    noRestore.current = true;
+    window.setTimeout(() => (noRestore.current = false), 400);
+    onSelection([hit], hit);
+    setFocus(hit);
+    window.setTimeout(() => ensureVisible(hit), 0);
+    // Runs when the list changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entries]);
   const order = useMemo(() => entries.map(X.entryPath), [entries]);
   const { onOrder } = props;
   useEffect(() => onOrder?.(order), [order, onOrder]);
@@ -390,16 +641,78 @@ function ClipsExplorer(props: Props) {
     ro.observe(el);
     return () => ro.disconnect();
   }, [prefs.view, prefs.preview]);
-  const onScroll = () => setBox((b) => ({ ...b, top: scrollRef.current?.scrollTop ?? 0 }));
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (el) {
+      const r = Math.ceil(el.scrollTop / pitch);
+      const p = order[r * perRow];
+      scrollAnchor.current = p ? { key: keyOf(p), row: r, ctx: anchorCtx } : null;
+      if (el.scrollTop < pitch / 2 && newAbove.length) setNewAbove([]);
+    }
+    setBox((b) => ({ ...b, top: scrollRef.current?.scrollTop ?? 0 }));
+    if (scrollRef.current) SCROLL_MEM.set(locKeyRef.current, scrollRef.current.scrollTop);
+    if (headRef.current && scrollRef.current) headRef.current.scrollLeft = scrollRef.current.scrollLeft;
+  };
   const tileW = prefs.size;
   const cols = Math.max(1, Math.floor((box.w - 16 + GAP) / (tileW + GAP)));
   const tileH = Math.round((tileW * 9) / 16) + LABEL_H;
-  const pitch = prefs.view === "grid" ? tileH + GAP : ROW_H;
+  // The viewer's side list when narrow: each row on two lines (the whole name, then date, size and
+  // resolution under it), so names are never cut to a few letters. Only the name and the length
+  // stay as columns; Sort (and the column menu once wider) still reach the rest.
+  const stacked = !!side && box.w > 0 && box.w < 440;
+  const rowH = stacked ? Math.max(rowHeight(lp), 38) : rowHeight(lp);
+  const pitch = prefs.view === "grid" ? tileH + GAP : rowH;
   const perRow = prefs.view === "grid" ? cols : 1;
   const rows = Math.ceil(entries.length / perRow);
   const first = Math.max(0, Math.floor(box.top / pitch) - 2);
   const last = Math.min(rows, Math.ceil((box.top + box.h) / pitch) + 2);
   const visible = entries.slice(first * perRow, last * perRow);
+  // Lengths and sizes of plain media files on screen (Details), read from their headers.
+  useFacts(prefs.view === "details" ? visible.flatMap((e) => (e.kind === "file" ? [{ path: e.path, size: e.size, modifiedMs: e.modified }] : [])) : []);
+  // The row under the pointer or the keyboard: a cut name glides to its end.
+  const [hot, setHot] = useState<string | null>(null);
+  const hotTimer = useRef<number | undefined>(undefined);
+  const [liveW, setLiveW] = useState<{ id: string; w: number } | null>(null);
+  useEffect(() => () => window.clearTimeout(hotTimer.current), []);
+
+  // The scroll anchor: something arriving above what is on screen (a new clip
+  // at the top of a newest-first list) never moves what you are looking at;
+  // a chip says how many arrived and jumps there. At the top, the new clip
+  // simply shows (highlighted).
+  const scrollAnchor = useRef<{ key: string; row: number; ctx: string } | null>(null);
+  const counted = useRef(new Set<string>());
+  const anchorCtx = `${locKey}|${q}|${prefs.view}|${perRow}|${prefs.sort.col}${prefs.sort.desc}|${prefs.kind}`;
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const a = scrollAnchor.current;
+    if (a && a.ctx === anchorCtx && el.scrollTop > 2) {
+      const i = order.findIndex((p) => keyOf(p) === a.key);
+      const row = i >= 0 ? Math.floor(i / perRow) : a.row;
+      if (row !== a.row) el.scrollTop = Math.max(0, el.scrollTop + (row - a.row) * pitch);
+    }
+    // Fresh clips that landed above the rows on screen.
+    const topRow = Math.floor(el.scrollTop / pitch);
+    const above: string[] = [];
+    for (const k of fresh) {
+      if (counted.current.has(k)) continue;
+      counted.current.add(k);
+      const i = order.findIndex((p) => keyOf(p) === k);
+      if (i >= 0 && topRow > 0 && Math.floor(i / perRow) < topRow) above.push(order[i]);
+    }
+    if (above.length) setNewAbove((n) => [...n, ...above.filter((p) => !n.includes(p))]);
+    if (counted.current.size > 500) counted.current = new Set(fresh);
+    const r = Math.ceil(el.scrollTop / pitch);
+    const p = order[r * perRow];
+    scrollAnchor.current = p ? { key: keyOf(p), row: r, ctx: anchorCtx } : null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [order, fresh, anchorCtx, pitch]);
+  // The chip goes when the list is back at the top or the place changes.
+  useEffect(() => setNewAbove([]), [locKey]);
+  const jumpToNew = () => {
+    setNewAbove([]);
+    scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   // Ctrl + wheel: picture size, like File Explorer (a passive React wheel
   // handler could not stop the page zoom).
@@ -409,11 +722,16 @@ function ClipsExplorer(props: Props) {
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
-      setPrefs((p) => ({ ...p, view: "grid", size: Math.min(360, Math.max(120, p.size + (e.deltaY < 0 ? 20 : -20))) }));
+      // Details: the row pictures grow (and turn on); pictures view: the tiles.
+      if (viewRef.current === "details")
+        modulePrefs.setList(listKind, (l) => ({ thumbs: "always", thumbSize: Math.min(THUMB_MAX, Math.max(THUMB_MIN, (l.thumbs === "always" ? l.thumbSize : THUMB_MIN) + (e.deltaY < 0 ? 6 : -6))) }));
+      else setPrefs((p) => ({ ...p, size: Math.min(360, Math.max(120, p.size + (e.deltaY < 0 ? 20 : -20))) }));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [listKind]);
+  const viewRef = useRef(prefs.view);
+  viewRef.current = prefs.view;
 
   const ensureVisible = (path: string) => {
     const i = order.findIndex((p) => X.samePath(p, path));
@@ -430,6 +748,21 @@ function ClipsExplorer(props: Props) {
     // shorter: check again once that layout is in.
     requestAnimationFrame(fit);
   };
+  // The side list keeps the file on show in view (and the keyboard starts from it),
+  // unless you are working in the list right now.
+  const sideCur = side?.current ?? null;
+  const orderKey = order.length;
+  // Once per file on show: a clip saved meanwhile (the list grows) does not pull a list you are scrolling back.
+  const followed = useRef<string | null>(null);
+  useEffect(() => {
+    if (!sideCur || followed.current === sideCur || rootRef.current?.contains(document.activeElement)) return;
+    if (!order.some((p) => X.samePath(p, sideCur))) return;
+    followed.current = sideCur;
+    setFocus(sideCur);
+    ensureVisible(sideCur);
+    // When the file on show changes, or its folder's list arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sideCur, orderKey]);
 
   // ------------------------------------------------------------ selection
   const select = (path: string, e: { ctrlKey: boolean; shiftKey: boolean; metaKey?: boolean }) => {
@@ -477,13 +810,13 @@ function ClipsExplorer(props: Props) {
     });
   };
 
-  const openEntry = (e: X.Entry) => {
+  const openEntry = (e: X.Entry, newTab = false) => {
     if (e.kind === "folder") return navigate({ kind: "folder", path: e.path });
-    if (e.kind === "clip") return props.onOpen(e.clip);
-    if (native && isShowablePicture(e.name)) {
-      void popOutPicturePath(e.path).catch((err) => onToast("err", "Could not open the picture", friendly(err)));
-      return;
-    }
+    // The viewer's side list: everything it lists plays there (it explains what it cannot decode).
+    if (side && !newTab && (e.kind === "clip" || LISTED.test(e.name))) return side.onPlay(X.entryPath(e));
+    if (e.kind === "clip") return props.onOpen(e.clip, { newTab });
+    // Videos, songs and pictures open in the viewer (with their folder as the list); the rest in their app. A picture is pinned to the screen only from the menu.
+    if (e.kind === "file" && props.onOpenPath && VIEWABLE.test(e.name) && (isClipVideo(e.name) || /[.]webm$/i.test(e.name) || modulePrefs.get().openOthers === "viewer")) return props.onOpenPath(e.path);
     openDefault(e.path);
   };
   const openDefault = (path: string) => void lastshot.openClip(path).catch((err) => onToast("err", "Could not open it", friendly(err)));
@@ -494,7 +827,7 @@ function ClipsExplorer(props: Props) {
     void navigator.clipboard
       ?.writeText(text)
       .then(() => onToast("ok", paths.length === 1 ? "Path copied" : `${paths.length} paths copied`, paths.length === 1 ? paths[0] : undefined))
-      .catch((err) => onToast("err", "Could not copy the path", String(err)));
+      .catch((err) => onToast("err", "Could not copy the path", friendly(err)));
   };
 
   // Repair / convert to MP4: path -> progress 0-1 (-1 while it is being checked).
@@ -533,7 +866,22 @@ function ClipsExplorer(props: Props) {
       if (d.need === "unfixable") return onToast("err", `${X.baseName(path)} can't be repaired`, d.message);
       setRepairs((m) => new Map(m).set(path, 0));
       const r = await lastshot.repairClip(path);
-      onToast("ok", d.need === "remux" ? "Converted to MP4" : "Repaired", r.message || X.baseName(r.path));
+      onToast("ok", d.need === "remux" ? "Converted to MP4" : "Repaired", r.message || X.baseName(r.path), undefined, undefined, r.path);
+      if (r.newFile && alone && native && !X.samePath(r.path, path)) {
+        // The repaired copy is next to the original: keep both, or send the original to the Recycle Bin.
+        try {
+          const { ask } = await import("@tauri-apps/plugin-dialog");
+          const drop = await ask(`${X.baseName(r.path)} was saved next to ${X.baseName(path)}. Move the original to the Recycle Bin?`, {
+            title: "Repaired copy saved",
+            kind: "info",
+            okLabel: "Move original to Recycle Bin",
+            cancelLabel: "Keep both",
+          });
+          if (drop) await recycleSafely([path]);
+        } catch {
+          /* keep both */
+        }
+      }
       if (r.newFile && alone) {
         anchorRef.current = r.path;
         setFocus(r.path);
@@ -565,58 +913,124 @@ function ClipsExplorer(props: Props) {
     })();
   };
 
-  const newFolder = () => {
-    if (loc.kind !== "folder") return;
+  const systemOnly = (what: string) => onToast("info", what, "Lastshot doesn't change files in Windows' own folders (Windows, Program Files, ProgramData). File Explorer can, as administrator.");
+  const newFolder = () => newFolderIn(currentDir);
+  const newFolderIn = (parent: string) => {
+    if (loc.kind !== "folder" && !X.samePath(parent, currentDir)) return;
+    if (X.systemPath(parent)) return systemOnly("This is a Windows folder");
     void run("Could not make a folder", async () => {
-      const p = await lastshot.createClipFolder(currentDir, "New folder");
-      pushUndo({ label: `New folder “${X.baseName(p)}”`, run: () => lastshot.recycleItems([p]) });
+      const p = await lastshot.createClipFolder(parent, "New folder");
+      if (!X.samePath(parent, currentDir)) {
+        pushUndo({ label: `New folder “${X.baseName(p)}”`, run: () => recycleSafely([p]) });
+        onToast("ok", "Folder created", p, undefined, undefined, p);
+        return;
+      }
+      pushUndo({ label: `New folder “${X.baseName(p)}”`, run: () => recycleSafely([p]) });
       onSelection([p], p);
       setFocus(p);
       setRenaming({ path: p });
     });
   };
 
-  const recycle = (paths: string[]) => {
+  /** Del: to the Recycle Bin. Shift+Del (or Shift held on the Delete button / menu row): asks, then deletes for good. */
+  const recycle = (paths: string[], permanent = false) => {
+    if (paths.some((p) => X.systemPath(p, true))) return systemOnly("Not deleted");
     const list = paths.filter((p) => !roots.some((r) => X.samePath(r, p)));
-    if (list.length < paths.length) onToast("info", "Linked folders are not deleted", "Use “Remove link” to take a folder out of Lastshot; its files stay.");
+    if (list.length < paths.length) onToast("info", "Added folders are not deleted", "Use “Remove from Clips” to take a folder out of Lastshot; its files stay.");
     if (!list.length) return;
+    if (permanent) return setPermDel(list);
     void run("Could not delete", async () => {
-      const n = await lastshot.recycleItems(list);
-      onSelection([], null);
-      pushUndo({
-        label: `Delete ${plural(n, "item")}`,
-        run: async () => {
-          const back = await fs.restore(list);
-          if (!back.length) throw new Error("They are no longer in the Recycle Bin");
-        },
+      // One safe path: the Recycle Bin, or "delete for good?" for a drive without one.
+      const r = await withShownReleased(list, async () => {
+        const r = await recycleSafely(list);
+        return { r, gone: [...r.recycled, ...r.deleted] };
       });
-      onToast("warn", `Moved ${plural(n, "item")} to the Recycle Bin`, "Ctrl+Z puts them back.");
+      const kept = new Set(r.kept.map((p) => p.toLowerCase()));
+      onSelection(list.filter((p) => kept.has(p.toLowerCase())), null);
+      if (r.recycled.length) {
+        const back0 = r.recycled;
+        pushUndo({
+          label: `Delete ${plural(back0.length, "item")}`,
+          run: async () => {
+            const back = await fs.restore(back0);
+            if (!back.length) throw new Error("They are no longer in the Recycle Bin");
+          },
+        });
+      }
+      const d = describeRecycle(r);
+      onToast(d.tone, d.title, d.body);
     });
+  };
+
+  /**
+   * The viewer's side list deleting the file on show (or a folder holding it):
+   * the viewer lets go of it first (it holds the file open), then moves on like
+   * after its own Delete; if it stays, the viewer takes it back.
+   */
+  const withShownReleased = async <R,>(list: string[], job: () => Promise<{ r: R; gone: string[] }>): Promise<R> => {
+    const cur = side?.current ?? null;
+    const hits = (ps: string[]) => !!cur && ps.some((p) => X.samePath(p, cur) || X.isInside(cur, p));
+    const restore = hits(list) ? side?.release?.() : undefined;
+    let gone: string[] = [];
+    try {
+      const out = await job();
+      gone = out.gone;
+      return out.r;
+    } finally {
+      if (cur && hits(gone)) side?.onGone?.(cur);
+      else restore?.();
+    }
+  };
+
+  /** The confirmed permanent delete: each item reported, failures stay selected. */
+  const deleteForGood = async (list: string[]) => {
+    try {
+      const report = await withShownReleased(list, async () => {
+        const report = await lastshot.deleteItemsPermanently(list);
+        const failed = new Set(report.failed.map((f) => f.path.toLowerCase()));
+        return { r: report, gone: list.filter((p) => !failed.has(p.toLowerCase())) };
+      });
+      const d = describeDelete(list.length, report);
+      onToast(d.tone === "ok" ? "warn" : d.tone, d.title, d.body);
+      onSelection(report.failed.map((f) => f.path), report.failed[0]?.path ?? null);
+    } catch (err) {
+      onToast("err", "Could not delete", friendly(err));
+    }
+    setPermDel(null);
+    refresh();
   };
 
   /** Copy or move into a clips folder, like File Explorer (names never clash). */
   const transfer = (paths: string[], dest: string, mode: "copy" | "move") => {
+    if (X.systemPath(dest)) return systemOnly("That is a Windows folder");
     const list = paths.filter((p) => !X.samePath(p, dest) && !X.isInside(dest, p) && !(mode === "move" && X.samePath(X.parentOf(p), dest)));
     if (!list.length) return;
     void run(mode === "copy" ? "Could not copy" : "Could not move", async () => {
       const pairs = await fs.transfer(list, dest, mode);
       if (!pairs.length) return;
       for (const [from, to] of pairs) repointPin(from, to);
+      if (mode === "move") side?.onMoved?.(pairs);
       pushUndo(
         mode === "move"
-          ? { label: `Move ${plural(pairs.length, "item")}`, run: () => fs.moveBack(pairs) }
-          : { label: `Copy ${plural(pairs.length, "item")}`, run: () => lastshot.recycleItems(pairs.map((p) => p[1])) },
+          ? {
+              label: `Move ${plural(pairs.length, "item")}`,
+              run: async () => {
+                await fs.moveBack(pairs);
+                side?.onMoved?.(pairs.map(([a, b]) => [b, a] as [string, string]));
+              },
+            }
+          : { label: `Copy ${plural(pairs.length, "item")}`, run: () => recycleSafely(pairs.map((p) => p[1])) },
       );
       const tos = pairs.map((p) => p[1]);
       if (X.samePath(dest, currentDir)) onSelection(tos, tos[0]);
-      onToast("ok", `${mode === "copy" ? "Copied" : "Moved"} ${plural(pairs.length, "item")}`, `to ${X.baseName(dest)}`);
+      onToast("ok", `${mode === "copy" ? "Copied" : "Moved"} ${plural(pairs.length, "item")}`, `to ${X.baseName(dest)}`, undefined, undefined, tos.length === 1 ? tos[0] : undefined);
     });
   };
 
   const link = async (dirsToLink: string[]) => {
     const fresh = dirsToLink.filter((d) => !roots.some((r) => X.samePath(r, d)));
     if (!props.onLinkFolders) return onToast("info", "Linking folders works in the app");
-    if (!fresh.length) return onToast("info", "Already in your library", dirsToLink.join("\n"));
+    if (!fresh.length) return onToast("info", "Already in Clips", dirsToLink.join("\n"));
     await props.onLinkFolders(fresh);
     pushUndo({ label: `Link ${plural(fresh.length, "folder")}`, run: async () => void (await Promise.all(fresh.map((d) => props.onUnlinkFolder?.(d)))) });
   };
@@ -624,8 +1038,8 @@ function ClipsExplorer(props: Props) {
     if (!props.onUnlinkFolder) return;
     await props.onUnlinkFolder(dir);
     if (loc.kind === "folder" && (X.samePath(loc.path, dir) || X.isInside(loc.path, dir))) navigate({ kind: "folder", path: saveDir });
-    pushUndo({ label: `Remove link to ${X.baseName(dir)}`, run: async () => void (await props.onLinkFolders?.([dir])) });
-    onToast("ok", `${X.baseName(dir)} is no longer in Clips`, "Nothing was deleted. Ctrl+Z links it again.");
+    pushUndo({ label: `Remove ${X.baseName(dir)}`, run: async () => void (await props.onLinkFolders?.([dir])) });
+    onToast("ok", `${X.baseName(dir)} is no longer in Clips`, "Nothing was deleted. Ctrl+Z adds it again.");
   };
   const pickAndLink = async () => {
     if (!native) return onToast("info", "Browser preview", "Use the installed app to link folders.");
@@ -639,7 +1053,25 @@ function ClipsExplorer(props: Props) {
     }
   };
 
+  /** "Repair a video…": any video on the PC (another app's cut-off MP4, an MKV), not only what Clips lists. */
+  const pickAndRepair = async () => {
+    if (!native) return onToast("info", "Browser preview", "Use the installed app to repair a video.");
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const files = await open({
+        multiple: true,
+        title: "Pick the videos to repair or convert to MP4",
+        filters: [{ name: "Videos", extensions: ["mp4", "m4v", "mkv"] }],
+      });
+      const list = (Array.isArray(files) ? files : files ? [files] : []).filter((f): f is string => typeof f === "string");
+      if (list.length) repair(list);
+    } catch (err) {
+      onToast("err", "Could not open the picker", friendly(err));
+    }
+  };
+
   const startRename = (path: string) => {
+    if (X.systemPath(path, true)) return systemOnly("Not renamed");
     renameDone.current = false;
     setRenaming({ path });
   };
@@ -656,7 +1088,14 @@ function ClipsExplorer(props: Props) {
       try {
         const p = await lastshot.renameLibraryItem(path, v);
         repointPin(path, p);
-        pushUndo({ label: `Rename “${X.baseName(p)}”`, run: () => lastshot.renameLibraryItem(p, old) });
+        side?.onMoved?.([[path, p]]);
+        pushUndo({
+          label: `Rename “${X.baseName(p)}”`,
+          run: async () => {
+            const back = await lastshot.renameLibraryItem(p, old);
+            side?.onMoved?.([[p, back]]);
+          },
+        });
         onSelection([p], p);
         setFocus(p);
         refresh();
@@ -671,6 +1110,7 @@ function ClipsExplorer(props: Props) {
 
   const copySel = (cut: boolean) => {
     if (!selection.length) return;
+    if (cut && selection.some((p) => X.systemPath(p, true))) return systemOnly("Not cut");
     const list = cut ? selection.filter((p) => !roots.some((r) => X.samePath(r, p))) : selection;
     if (!list.length) return;
     if (!native) {
@@ -683,10 +1123,11 @@ function ClipsExplorer(props: Props) {
         setCutPaths(cut ? list : []);
         onToast("ok", `${cut ? "Cut" : "Copied"} ${plural(list.length, "item")}`, cut ? "Ctrl+V in a folder moves them there." : "Paste into Discord, File Explorer, or Ctrl+V in a folder here.");
       })
-      .catch((err) => onToast("err", "Clipboard failed", friendly(err)));
+      .catch((err) => onToast("err", "Could not copy", friendly(err)));
   };
   const paste = () => {
     const dest = currentDir;
+    if (!mine) return systemOnly("Nothing pasted");
     if (!native) {
       if (cutPaths.length) transfer(cutPaths, dest, "move");
       setCutPaths([]);
@@ -704,21 +1145,50 @@ function ClipsExplorer(props: Props) {
 
   const up = () => {
     const u = X.upOf(loc, saveDir, externals);
-    if (u) navigate(u);
+    if (!u) return;
+    // Like File Explorer: going up leaves the folder you came from selected.
+    if (loc.kind === "folder") pendingSelect.current = loc.path;
+    navigate(u);
   };
+  // Ctrl+L, Alt+D, F6 on the window: type into this address bar when it is the window's.
+  const hosted = !!props.addressHost;
+  useEffect(() => {
+    if (!hosted) return;
+    const edit = () => setAddr(X.locText(loc));
+    window.addEventListener("lastshot:edit-address", edit);
+    return () => window.removeEventListener("lastshot:edit-address", edit);
+  }, [hosted, loc]);
   const goAddress = (raw: string) => {
-    const p = raw.trim().replace(/^"|"$/g, "").replace(/[\\/]+$/, "");
+    const typed = raw.trim().replace(/^"|"$/g, "");
     setAddr(null);
     rootRef.current?.focus({ preventScroll: true });
-    if (!p || /^clips$/i.test(p)) return navigate({ kind: "folder", path: saveDir });
+    const p = typed.replace(/[\\/]+$/, "");
+    if (!p) return;
+    if (/^clips$/i.test(p)) return navigate({ kind: "folder", path: saveDir });
     if (/^(all|all clips)$/i.test(p)) return navigate({ kind: "all" });
     if (/^recent$/i.test(p)) return navigate({ kind: "recent" });
-    if (inRoots(p)) return navigate({ kind: "folder", path: p });
-    if (!native) return;
+    if (/^starred$/i.test(p)) return navigate({ kind: "starred" });
+    if (/^(this pc|pc|computer)$/i.test(p)) return navigate({ kind: "pc" });
+    if (p.startsWith("#") && tagList.some((t) => t.tag === p.slice(1))) return navigate({ kind: "tag", tag: p.slice(1) });
+    if (props.onOtherAddress && !/^([a-z]:([\\/]|$)|\\\\|file:)/i.test(p)) return props.onOtherAddress(typed);
+    const full = /^[A-Za-z]:$/.test(p) ? `${p}\\` : p;
+    if (!native) return navigate({ kind: "folder", path: full });
     void fs
-      .listDir(p)
-      .then(() => setLinkAsk(p))
-      .catch((err) => onToast("err", "Can't open that folder", friendly(err)));
+      .listDir(full)
+      .then(() => navigate({ kind: "folder", path: full }))
+      .catch((err) => {
+        // A file: open its folder with the file selected.
+        const parent = X.parentOf(full);
+        void fs
+          .listDir(parent)
+          .then((items) => {
+            const hit = items.find((i) => X.samePath(i.path, full));
+            if (!hit || hit.dir) throw err;
+            pendingSelect.current = hit.path;
+            navigate({ kind: "folder", path: parent });
+          })
+          .catch(() => onToast("err", "Can't open that folder", friendly(err)));
+      });
   };
 
   // ------------------------------------------------------------ keys
@@ -735,6 +1205,8 @@ function ClipsExplorer(props: Props) {
   const keysHere = () => {
     if (picker || modalOpen()) return false;
     const a = document.activeElement;
+    // The viewer's side list answers only while focus is in it (the viewer owns the keys otherwise).
+    if (side) return !!a && !!rootRef.current?.contains(a);
     return !a || a === document.body || !!rootRef.current?.contains(a);
   };
   const onItems = () => keysHere() && !menu && !renaming && !addr && !(document.activeElement instanceof HTMLButtonElement || document.activeElement instanceof HTMLSelectElement);
@@ -749,20 +1221,21 @@ function ClipsExplorer(props: Props) {
   };
   // What each key in CLIPS_KEYS does here (and when it applies).
   const acts: Record<string, [run: () => void, when: () => boolean]> = {
-    back: [() => setHist(X.goBack), keysHere],
-    forward: [() => setHist(X.goForward), keysHere],
     up: [up, onItems],
-    address: [() => setAddr(loc.kind === "folder" ? loc.path : ""), keysHere],
+    address: [() => setAddr(X.locText(loc)), keysHere],
     search: [() => searchRef.current?.focus(), keysHere],
     refresh: [refresh, keysHere],
     "new-folder": [newFolder, keysHere],
-    open: [() => selectedEntries.length === 1 && openEntry(selectedEntries[0]), () => onItems() && selectedEntries.length === 1],
+    open: [() => (selectedEntries.length === 1 ? openEntry(selectedEntries[0]) : onToast("info", "Select one item to open", "Right-click several clips for Add to the playlist.")), () => onItems() && selectedEntries.length > 0],
     "open-default": [() => single && single.kind !== "folder" && openDefault(X.entryPath(single)), () => onItems() && !!single],
-    rename: [() => selection.length === 1 && startRename(selection[0]), () => onItems() && selection.length === 1],
+    rename: [() => (selection.length === 1 ? startRename(selection[0]) : onToast("info", "Select one item to rename")), () => onItems() && selection.length > 0],
     delete: [() => recycle(selection), () => onItems() && selection.length > 0],
+    "delete-permanent": [() => recycle(selection, true), () => onItems() && selection.length > 0],
     copy: [() => copySel(false), () => onItems() && selection.length > 0],
     cut: [() => copySel(true), () => onItems() && selection.length > 0],
-    paste: [paste, () => onItems() && loc.kind === "folder"],
+    paste: [paste, () => onItems() && mine],
+    "move-to": [() => setPicker({ mode: "move", paths: selection }), () => onItems() && selection.length > 0 && !selection.some((p) => X.systemPath(p, true))],
+    "copy-to": [() => setPicker({ mode: "copy", paths: selection }), () => onItems() && selection.length > 0],
     "copy-path": [() => copyPath(selection.length ? selection : [currentDir]), onItems],
     undo: [doUndo, () => onItems() && undo.length > 0],
     properties: [() => properties(single ? X.entryPath(single) : currentDir), () => onItems() && native],
@@ -771,12 +1244,12 @@ function ClipsExplorer(props: Props) {
     menu: [openMenuAtFocus, onItems],
     escape: [
       () => {
-        if (places) setPlaces(false);
-        else if (linkAsk) setLinkAsk(null);
+        if (linkAsk) setLinkAsk(null);
         else if (q) setQuery("");
-        else onSelection([], null);
+        else if (selection.length) onSelection([], null);
+        else side?.onLeave?.();
       },
-      () => keysHere() && !menu && !renaming && !addr && (places || !!linkAsk || !!q || selection.length > 0),
+      () => keysHere() && !menu && !renaming && !addr && (!!linkAsk || !!q || selection.length > 0 || !!side?.onLeave),
     ],
     preview: [() => setPrefs((p) => ({ ...p, preview: !p.preview })), keysHere],
     "view-grid": [() => setPrefs((p) => ({ ...p, view: "grid" })), keysHere],
@@ -791,9 +1264,17 @@ function ClipsExplorer(props: Props) {
     CLIPS_KEYS.map((s) => ({ ...s, run: () => acts[s.id]?.[0](), when: () => !!acts[s.id]?.[1]() })),
   );
   const tip = (label: string, id: string) => withKeys(label, "clips", id);
+  /** The key in effect for a Clips action (menus follow rebinding). */
+  const ck = (id: string) => keyHint("clips", id);
 
   // Type-ahead: typing a name jumps to it (letters the shortcuts don't use).
   const onKeyDown = (e: React.KeyboardEvent) => {
+    // The side list has its own back and forward (the tab's belong to the viewer).
+    if (side && e.altKey && !e.ctrlKey && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !isTextField(e.target)) {
+      e.preventDefault();
+      setHist((h) => (e.key === "ArrowLeft" ? X.goBack(h) : X.goForward(h)));
+      return;
+    }
     if (e.defaultPrevented || isTextField(e.target) || e.ctrlKey || e.altKey || e.metaKey || e.key.length !== 1) return;
     if (!onItems()) return;
     // A key some shortcut uses ("?" for the cheat sheet…) is not type-ahead.
@@ -810,11 +1291,6 @@ function ClipsExplorer(props: Props) {
       ensureVisible(order[i]);
     }
     e.preventDefault();
-  };
-  // Mouse back / forward buttons.
-  const onMouseUp = (e: React.MouseEvent) => {
-    if (e.button === 3) setHist(X.goBack);
-    if (e.button === 4) setHist(X.goForward);
   };
 
   // ------------------------------------------------------------ drag & drop
@@ -853,10 +1329,9 @@ function ClipsExplorer(props: Props) {
     }
     dragOut.current = [];
     if (!items.length) return onToast("err", "Could not read what was dropped", "Try dragging it again, or use Copy and Paste.");
-    // Folders from outside the library are linked, never copied.
-    const outside = items.filter((i) => i.dir && !inRoots(i.path)).map((i) => i.path);
-    const rest = items.filter((i) => !(i.dir && !inRoots(i.path))).map((i) => i.path);
-    if (outside.length) await link(outside);
+    // Like File Explorer: files and folders go into the folder (Linked
+    // folders in the sidebar link a folder without copying it).
+    const rest = items.map((i) => i.path);
     if (rest.length) transfer(rest, dest, dropMode(rest[0], dest, keys));
   };
   const dropProps = (dest: string) => ({
@@ -885,7 +1360,7 @@ function ClipsExplorer(props: Props) {
 
   // ------------------------------------------------------------ rubber band
   const onBgMouseDown = (e: React.MouseEvent) => {
-    if (e.button !== 0 || prefs.view !== "grid" || (e.target as HTMLElement).closest("[data-entry]")) return;
+    if (e.button !== 0 || (e.target as HTMLElement).closest("[data-entry]")) return;
     const el = scrollRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
@@ -901,7 +1376,12 @@ function ClipsExplorer(props: Props) {
       bandedRef.current = true;
       const rect = { x0: s.x, y0: s.y, x1: p.x, y1: p.y };
       setBand(rect);
-      const hit = X.tilesInRect(rect, entries.length, cols, tileW, tileH, GAP).map((i) => order[i]);
+      // Pictures: the tiles in the box. Details: the rows its height reaches.
+      const hit = (
+        prefs.view === "grid"
+          ? X.tilesInRect(rect, entries.length, cols, tileW, tileH, GAP)
+          : X.tilesInRect({ x0: 0, y0: rect.y0 + 8, x1: 1, y1: rect.y1 + 8 }, entries.length, 1, 1, rowH, 0)
+      ).map((i) => order[i]);
       onSelection([...new Set([...base, ...hit])], hit[0] ?? null);
     };
     const upH = () => {
@@ -925,20 +1405,10 @@ function ClipsExplorer(props: Props) {
     setMenu({ x: e.clientX, y: e.clientY, target });
   };
   useEffect(() => {
-    if (!menu && !places) return;
-    const close = () => {
-      setMenu(null);
-      setPlaces(false);
-    };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("blur", close);
-    window.addEventListener("resize", close);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("blur", close);
-      window.removeEventListener("resize", close);
-    };
-  }, [menu, places]);
+    if (!menu) return;
+    return attachDismiss({ close: () => setMenu(null) });
+  }, [menu]);
+  useFitInWindow(menuRef, !!menu, [menu]);
   useEffect(() => {
     if (menu) menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
   }, [menu]);
@@ -967,48 +1437,54 @@ function ClipsExplorer(props: Props) {
     if (!t) {
       const folder = loc.kind === "folder";
       return [
-        { label: "New folder", key: "Ctrl+Shift+N", run: newFolder, off: !folder },
-        { label: cutPaths.length ? "Paste (move here)" : "Paste", key: "Ctrl+V", run: paste, off: !folder },
-        { label: undo.length ? `Undo ${undo[undo.length - 1].label.toLowerCase()}` : "Undo", key: "Ctrl+Z", run: doUndo, off: !undo.length },
-        { label: "Select all", key: "Ctrl+A", run: () => onSelection(order, order[0] ?? null), off: !order.length },
+        { label: "New folder", key: ck("new-folder"), run: newFolder, off: !folder },
+        { label: cutPaths.length ? "Paste (move here)" : "Paste", key: ck("paste"), run: paste, off: !folder },
+        { label: undo.length ? `Undo ${undo[undo.length - 1].label.toLowerCase()}` : "Undo", key: ck("undo"), run: doUndo, off: !undo.length },
+        { label: "Select all", key: ck("select-all"), run: () => onSelection(order, order[0] ?? null), off: !order.length },
         "-",
-        { label: "Link a folder…", run: () => void pickAndLink(), off: !props.onLinkFolders },
-        ...(folder ? [{ label: isPinned(loc.path, pins) ? "Unpin from Places" : "Pin to Places", run: () => togglePin(loc.path) }] : []),
-        ...(folder && isLinkRoot(loc.path) ? [{ label: "Remove link (keeps the files)", run: () => void unlink(loc.path) }] : []),
-        { label: "Show in File Explorer", run: () => props.onReveal(currentDir) },
-        { label: "Copy path", key: "Ctrl+Shift+C", run: () => copyPath([currentDir]) },
-        { label: "Refresh", key: "F5", run: refresh },
+        { label: "Add a folder…", run: () => void pickAndLink(), off: !props.onLinkFolders },
+        { label: "Repair a video…", run: () => void pickAndRepair(), off: !native },
+        ...(folder ? [{ label: isPinned(loc.path, pins) ? "Unpin from Quick access" : "Pin to Quick access", run: () => togglePin(loc.path) }] : []),
+        ...(folder && isLinkRoot(loc.path) ? [{ label: "Remove from Clips (keeps the files)", run: () => void unlink(loc.path) }] : []),
+        { label: "Show in folder", run: () => props.onReveal(currentDir) },
+        { label: "Copy path", key: ck("copy-path"), run: () => copyPath([currentDir]) },
+        { label: "Refresh", key: ck("refresh"), run: refresh },
         "-",
         { label: "Pictures", check: prefs.view === "grid", run: () => setPrefs((p) => ({ ...p, view: "grid" })) },
         { label: "Details", check: prefs.view === "details", run: () => setPrefs((p) => ({ ...p, view: "details" })) },
-        { label: "Preview pane", key: "Alt+P", check: prefs.preview, run: () => setPrefs((p) => ({ ...p, preview: !p.preview })) },
+        { label: "Preview pane", key: ck("preview"), check: prefs.preview, run: () => setPrefs((p) => ({ ...p, preview: !p.preview })) },
         { label: "Play videos on hover", check: prefs.hoverPlay, run: () => setPrefs((p) => ({ ...p, hoverPlay: !p.hoverPlay })) },
-        ...(native ? ["-" as const, { label: "Properties", key: "Alt+Enter", run: () => properties(currentDir) }] : []),
+        ...(native ? ["-" as const, { label: "Properties", key: ck("properties"), run: () => properties(currentDir) }] : []),
       ];
     }
     const path = X.entryPath(t);
     const clip = t.kind === "clip" ? t.clip : null;
     const isRoot = roots.some((r) => X.samePath(r, path));
     const picture = t.kind === "file" && isShowablePicture(t.name);
-    return [
-      { label: t.kind === "folder" ? "Open" : clip ? "Open in editor" : picture ? "Open in a frame" : "Open", key: "Enter", run: () => openEntry(t), off: many > 1 },
+    const playable = t.kind === "clip" || t.kind === "folder" || LISTED.test(t.name);
+    const queued = t && selected.has(path) ? selection : [path];
+    const full: MenuItem[] = [
+      { label: "Open", key: ck("open"), run: () => openEntry(t), off: many > 1 },
+      ...(picture && native ? [{ label: "Pin to screen (on top)", run: () => void popOutPicturePath(path).catch((err) => onToast("err", "Could not open the picture", friendly(err))), off: many > 1 }] : []),
+      ...(clip ? [{ label: "Open in a new tab (middle-click)", run: () => openEntry(t, true), off: many > 1 }] : []),
+      ...(clip && props.onEdit ? [{ label: "Open in editor", run: () => props.onEdit?.(clip), off: many > 1 }] : []),
       ...(clip && props.onAddToEditor ? [{ label: many > 1 ? `Add ${selectedClips.length} clips to the edit` : "Add to the edit", run: () => props.onAddToEditor?.(selectedClips.length ? selectedClips.map((c) => c.path) : [clip.path]) }] : []),
       ...(clip
         ? [
-            { label: "Play", run: () => props.onPlay(clip), off: many > 1 },
-            ...(props.onPopOut ? [{ label: "Pop out (on top, see-through)", run: () => props.onPopOut?.(clip), off: many > 1 }] : []),
+            { label: "Play in the Windows player", run: () => props.onPlay(clip), off: many > 1 },
+            ...(props.onPopOut ? [{ label: "Pin to screen (on top, see-through)", run: () => props.onPopOut?.(clip), off: many > 1 }] : []),
           ]
         : []),
       ...(t.kind !== "folder" && native
         ? [
-            { label: "Open in default app", key: "Ctrl+Enter", run: () => openDefault(path), off: many > 1 },
+            { label: "Open in default app", key: ck("open-default"), run: () => openDefault(path), off: many > 1 },
             { label: "Open with…", run: () => openWith(path), off: many > 1 },
           ]
         : []),
       ...(clip
         ? [
             { label: "Copy for Discord", run: () => props.onCopyForDiscord(selectedClips.map((c) => c.path)) },
-            { label: "Shrink & copy", run: () => props.onShare(clip), off: many > 1 },
+            { label: "Make smaller & copy", run: () => props.onShare(clip), off: many > 1 },
             { label: clip.favorite ? "Unstar" : "Star", run: () => props.onToggleFavorite(clip), off: many > 1 },
           ]
         : []),
@@ -1027,38 +1503,71 @@ function ClipsExplorer(props: Props) {
           ]
         : []),
       "-",
-      { label: "Cut", key: "Ctrl+X", run: () => copySel(true), off: isRoot },
-      { label: "Copy", key: "Ctrl+C", run: () => copySel(false) },
-      { label: "Copy path", key: "Ctrl+Shift+C", run: () => copyPath(selection) },
-      { label: "Rename", key: "F2", run: () => startRename(path), off: many > 1 },
-      { label: "Move to…", run: () => setPicker({ mode: "move", paths: selection }), off: isRoot },
-      { label: "Copy to…", run: () => setPicker({ mode: "copy", paths: selection }) },
-      ...(t.kind === "folder" ? [{ label: isPinned(path, pins) ? "Unpin from Places" : "Pin to Places", run: () => togglePin(path), off: many > 1 }] : []),
-      { label: "Show in File Explorer", run: () => props.onReveal(path) },
+      { label: "Cut", key: ck("cut"), run: () => copySel(true), off: isRoot },
+      { label: "Copy", key: ck("copy"), run: () => copySel(false) },
+      { label: "Copy path", key: ck("copy-path"), run: () => copyPath(selection) },
+      { label: "Rename", key: ck("rename"), run: () => startRename(path), off: many > 1 },
+      { label: "Move to…", key: ck("move-to"), run: () => setPicker({ mode: "move", paths: selection }), off: isRoot },
+      { label: "Copy to…", key: ck("copy-to"), run: () => setPicker({ mode: "copy", paths: selection }) },
+      ...(t.kind === "folder" ? [{ label: isPinned(path, pins) ? "Unpin from Quick access" : "Pin to Quick access", run: () => togglePin(path), off: many > 1 }] : []),
+      { label: "Show in folder", run: () => props.onReveal(path) },
       "-",
       ...(isRoot && isLinkRoot(path)
-        ? [{ label: "Remove link (keeps the files)", run: () => void unlink(path), off: many > 1 }]
-        : [{ label: many > 1 ? `Delete ${many} items` : "Delete", key: "Del", danger: true, run: () => recycle(selection) }]),
-      ...(native ? [{ label: "Properties", key: "Alt+Enter", run: () => properties(path), off: many > 1 }] : []),
+        ? [{ label: "Remove from Clips (keeps the files)", run: () => void unlink(path), off: many > 1 }]
+        : [{ label: (shiftDown ? "Delete permanently" : "Delete") + (many > 1 ? ` ${many} items` : ""), key: ck("delete"), danger: true, run: (ev?: { shiftKey: boolean }) => recycle(selection, !!ev?.shiftKey) }]),
+      ...(native ? [{ label: "Properties", key: ck("properties"), run: () => properties(path), off: many > 1 }] : []),
+    ];
+    // The viewer's side list: show it here, or line it up in the playlist.
+    if (!side || !playable) return full;
+    return [
+      t.kind === "folder" ? full[0] : { label: "Show here", key: ck("open"), run: () => side.onPlay(path), off: many > 1 },
+      { label: "Play next", run: () => side.onQueue(queued, "next") },
+      { label: "Add to the playlist (middle-click)", run: () => side.onQueue(queued, "add") },
+      "-",
+      ...full.slice(1),
     ];
   };
 
   // ------------------------------------------------------------ render
   const crumbs = X.breadcrumb(loc, saveDir, externals);
-  const sizeOf = (e: X.Entry) => (e.kind === "clip" ? e.clip.size_bytes : e.kind === "file" ? e.size : e.bytes);
+  const colDefs = side ? COLS_SIDE : COLS_MAIN;
+  const dcols = visibleColumns(colDefs, lp.cols)
+    .filter((c) => !stacked || c.def.id === "name" || c.def.id === "length")
+    .map((c) => (liveW && liveW.id === c.def.id ? { ...c, width: liveW.w } : c));
+  /** The small second line of a stacked row: what the hidden columns would say. */
+  const rowFacts = (e: X.Entry) =>
+    ["date", "size", "resolution", "game"]
+      .map((id) => colDefs.find((c) => c.id === id)?.text?.(e) ?? "")
+      .filter((t) => t && t !== "—" && t !== "-")
+      .join(" · ");
+  const template = gridTemplate(dcols);
+  const tableW = minRowWidth(dcols, COL_GAP, ROW_PAD);
+  const sizeOf = entrySize;
+  const setCols = (f: (c: typeof lp.cols) => typeof lp.cols) => modulePrefs.setList(listKind, (l) => ({ cols: f(l.cols) }));
+  const fitCol = (id: string) => {
+    const d = colDefs.find((c) => c.id === id);
+    if (!d?.text) return;
+    const extra = id === "name" ? (lp.thumbs === "always" ? Math.round((lp.thumbSize * 16) / 9) : 16) + 28 : 12;
+    const w = fitWidth(entries.slice(0, 3000).map(d.text), scrollRef.current, d.label) + extra;
+    setCols((c) => setWidth(colDefs, c, id, w));
+  };
   const totalBytes = entries.reduce((a, e) => a + sizeOf(e), 0);
   const selBytes = selectedEntries.reduce((a, e) => a + sizeOf(e), 0);
-  const btn = "rounded-md border border-line bg-surface px-2 py-1 text-[11px] text-ink-3 transition-colors hover:border-line-3 hover:text-ink disabled:opacity-35";
   const isVideoEntry = (e: X.Entry) => e.kind === "clip" || (e.kind === "file" && fileKind(e.name) === "video");
 
   const hoverIn = (e: X.Entry) => {
     window.clearTimeout(hoverTimer.current);
+    window.clearTimeout(hotTimer.current);
+    const hp = X.entryPath(e);
+    hotTimer.current = window.setTimeout(() => setHot(hp), 350);
     if (!prefs.hoverPlay || !native || !isVideoEntry(e)) return;
     const p = X.entryPath(e);
     hoverTimer.current = window.setTimeout(() => setHover(p), 450);
   };
   const hoverOut = () => {
     window.clearTimeout(hoverTimer.current);
+    window.clearTimeout(hotTimer.current);
+    setHot(null);
     setHover(null);
   };
 
@@ -1090,11 +1599,9 @@ function ClipsExplorer(props: Props) {
         />
       );
     }
-    return (
-      <span className="truncate" title={path}>
-        {e.kind === "clip" ? X.displayName(e.clip) : e.name}
-      </span>
-    );
+    const name = e.kind === "clip" ? X.displayName(e.clip) : e.name;
+    const shown = !lp.extensions && e.kind === "file" ? splitExt(e.name)[0] : name;
+    return <NameCell text={shown} mode={lp.names} active={(!!hot && X.samePath(hot, path)) || (!!focus && X.samePath(focus, path) && document.activeElement === rootRef.current)} title={shownPath(path)} />;
   };
 
   const picture = (e: X.Entry, small = false) => {
@@ -1106,10 +1613,10 @@ function ClipsExplorer(props: Props) {
           {!small && <div className="absolute inset-0 bg-gradient-to-t from-black/70 to-transparent" />}
         </>
       );
-    if (e.kind === "clip") return <Thumb path={path} have={e.clip.thumbnail} />;
-    if (isShowablePicture(e.name)) return <PictureThumb path={path} />;
+    if (e.kind === "clip") return e.clip.writing ? <SavingBadge clip={e.clip} small={small} /> : <Thumb path={path} have={e.clip.thumbnail} />;
+    if (isShowablePicture(e.name)) return <FileThumb path={path} small={small} />;
     if (fileKind(e.name) === "video") return <Thumb path={path} />;
-    return <KindIcon name={e.name} small={small} />;
+    return <FileThumb path={path} icon small={small} />;
   };
 
   const entryView = (e: X.Entry, i: number) => {
@@ -1118,15 +1625,39 @@ function ClipsExplorer(props: Props) {
     const focused = !!focus && X.samePath(focus, path);
     const isCut = cutPaths.some((p) => X.samePath(p, path));
     const isRenaming = !!renaming && X.samePath(renaming.path, path);
+    const isFresh = e.kind === "clip" && fresh.has(keyOf(path));
     const common = {
       "data-entry": path,
       draggable: !isRenaming,
       onDragStart: (ev: React.DragEvent) => onDragStart(ev, path),
       onClick: (ev: React.MouseEvent) => {
         ev.stopPropagation();
+        // File Explorer: a slow second click on the name of the only selected item renames it.
+        const slow = lastClick.current;
+        const onName = !!(ev.target as HTMLElement).closest("[data-name]");
+        const now = Date.now();
+        lastClick.current = { path, at: now };
+        if (sel && selection.length === 1 && onName && !ev.ctrlKey && !ev.shiftKey && slow && X.samePath(slow.path, path) && now - slow.at > 600 && now - slow.at < 1800 && !X.systemPath(path, true) && !isRenaming) {
+          return startRename(path);
+        }
         select(path, ev);
       },
       onDoubleClick: () => !isRenaming && openEntry(e),
+      // Middle-click: open in a new tab (browser muscle memory).
+      onMouseDown: (ev: React.MouseEvent) => {
+        if (ev.button === 1 && (e.kind === "clip" || (side && e.kind !== "folder"))) ev.preventDefault();
+      },
+      onAuxClick: (ev: React.MouseEvent) => {
+        if (ev.button !== 1 || isRenaming) return;
+        // The side list: middle-click adds to the playlist (a folder: everything in it).
+        if (side && (e.kind === "folder" || e.kind === "clip" || LISTED.test(e.name))) {
+          ev.preventDefault();
+          side.onQueue(sel ? selection : [path], "add");
+        } else if (e.kind === "clip") {
+          ev.preventDefault();
+          openEntry(e, true);
+        }
+      },
       onContextMenu: (ev: React.MouseEvent) => openMenu(ev, e),
       onMouseEnter: () => hoverIn(e),
       onMouseLeave: hoverOut,
@@ -1134,54 +1665,100 @@ function ClipsExplorer(props: Props) {
     };
     if (prefs.view === "details") {
       const c = e.kind === "clip" ? e.clip : null;
-      const typeLabel =
-        e.kind === "clip"
-          ? X.clipGame(e.clip)
-          : e.kind === "folder"
-            ? e.count
-              ? plural(e.count, "clip")
-              : "Folder"
-            : `${splitExt(e.name)[1].slice(1).toUpperCase() || "File"} ${fileKind(e.name) === "other" ? "file" : fileKind(e.name)}`;
-      const date = e.kind === "clip" ? e.clip.created_unix_ms : e.kind === "folder" ? (e.latest?.created_unix_ms ?? 0) : e.modified;
+      const playing = !!side?.current && X.samePath(side.current, path);
+      const thumbH = lp.thumbSize;
+      const thumbW = Math.round((thumbH * 16) / 9);
       return (
         <div
           key={path}
           {...common}
           role="row"
           aria-selected={sel}
-          style={{ position: "absolute", top: (first * perRow + i) * ROW_H, left: 0, right: 0, height: ROW_H, gridTemplateColumns: GRID_TEMPLATE }}
+          aria-current={playing || undefined}
+          style={{ position: "absolute", top: (first * perRow + i) * rowH, left: 0, right: 0, minWidth: tableW, height: rowH, gridTemplateColumns: template, columnGap: COL_GAP }}
           className={cn(
-            "group grid cursor-default select-none items-center gap-3 rounded px-2 text-[11px]",
+            "group grid cursor-default select-none items-center rounded px-2",
+            lp.density === "compact" ? "text-[11px]" : "text-[12px]",
             sel ? "bg-accent/20 text-ink" : "text-ink-2 hover:bg-surface-3",
+            playing && !sel && "bg-accent/10",
+            playing && "font-medium text-accent-fg",
             focused && "outline outline-1 -outline-offset-1 outline-accent/60",
             dropOn === path && "ring-1 ring-accent",
             isCut && "opacity-50",
+            isFresh && "lib-fresh",
           )}
+          data-fresh={isFresh || undefined}
+          data-playing={playing || undefined}
         >
-          <span className="flex min-w-0 items-center gap-2">
-            {e.kind === "folder" ? (
-              <FolderIcon className="h-4 w-8 shrink-0 text-amber-400/90" />
-            ) : (
-              <span className="relative h-[18px] w-8 shrink-0 overflow-hidden rounded-sm">{picture(e, true)}</span>
-            )}
-            {nameEl(e, path)}
-            {repairOf(path) !== undefined && (
-              <span className="shrink-0 font-mono text-[10px] text-accent-fg">{repairText(repairOf(path)!)}</span>
-            )}
-            {c?.favorite && <span className="text-warn">★</span>}
-            {e.kind === "file" && e.readonly && <span className="text-[9px] text-ink-4" title="Read-only">RO</span>}
-            {c && <EditBtn onClick={() => props.onOpen(c)} className="ml-auto opacity-0 group-hover:opacity-100" />}
-          </span>
-          <span className="truncate text-ink-3">{typeLabel}</span>
-          <span className="text-ink-3">{fmtDate(date)}</span>
-          <span className="font-mono text-ink-3">{c ? formatDuration(c.duration_seconds) : ""}</span>
-          <span className="font-mono text-ink-3">{e.kind === "folder" && !e.count ? "" : formatBytes(sizeOf(e))}</span>
-          <span className="font-mono text-ink-3">{c && c.width ? `${c.width}×${c.height}` : ""}</span>
+          {dcols.map(({ def: col }) => {
+            switch (col.id) {
+              case "name":
+                return (
+                  <span key="name" className="flex min-w-0 items-center gap-2">
+                    {playing ? (
+                      <svg viewBox="0 0 10 10" className="h-2.5 w-2.5 shrink-0 fill-current text-accent" aria-label="Showing now">
+                        <path d="M2 1.5v7l6.5-3.5z" />
+                      </svg>
+                    ) : null}
+                    {lp.thumbs === "always" ? (
+                      e.kind === "folder" ? (
+                        <FolderIcon className="shrink-0 text-amber-400/90" style={{ height: Math.max(16, thumbH * 0.8), width: thumbW }} />
+                      ) : (
+                        <span className="relative shrink-0 overflow-hidden rounded-sm bg-surface-3" style={{ height: thumbH, width: thumbW }}>
+                          {picture(e, thumbH < 40)}
+                        </span>
+                      )
+                    ) : e.kind === "folder" ? (
+                      <FolderIcon className="h-4 w-4 shrink-0 text-amber-400/90" />
+                    ) : (
+                      <span className="h-4 w-7 shrink-0 overflow-hidden rounded-sm">
+                        <KindIcon name={X.entryName(e)} small />
+                      </span>
+                    )}
+                    {stacked ? (
+                      <span className="flex min-w-0 flex-1 flex-col justify-center leading-tight">
+                        {nameEl(e, path)}
+                        <span className="truncate text-[10.5px] font-normal text-ink-4" data-testid="side-row-facts">
+                          {rowFacts(e)}
+                        </span>
+                      </span>
+                    ) : (
+                      nameEl(e, path)
+                    )}
+                    {repairOf(path) !== undefined && <span className="shrink-0 font-mono text-[10px] text-accent-fg">{repairText(repairOf(path)!)}</span>}
+                    {c?.favorite && <span className="shrink-0 text-warn">★</span>}
+                    {e.kind === "file" && e.readonly && (
+                      <span className="shrink-0 text-[10px] text-ink-3" title="Read-only: Windows keeps this file from changes">
+                        RO
+                      </span>
+                    )}
+                    {c && !side && (
+                      <span className="ml-auto flex shrink-0 gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+                        <TileBtn kind="open" onClick={() => props.onOpen(c)} />
+                        {props.onEdit && <TileBtn kind="edit" onClick={() => props.onEdit?.(c)} />}
+                      </span>
+                    )}
+                  </span>
+                );
+              case "length":
+                return (
+                  <span key="length" className="truncate text-right font-mono tabular-nums text-ink-3">
+                    {c?.writing ? "Saving…" : col.text?.(e)}
+                  </span>
+                );
+              default:
+                return (
+                  <span key={col.id} className={cn("truncate text-ink-3", col.align === "right" && "text-right font-mono tabular-nums", col.id === "resolution" && "font-mono")}>
+                    {col.text?.(e)}
+                  </span>
+                );
+            }
+          })}
         </div>
       );
     }
     const idx = first * perRow + i;
-    const live = hover && X.samePath(hover, path) && !isRenaming;
+    const live = hover && X.samePath(hover, path) && !isRenaming && !(e.kind === "clip" && e.clip.writing);
     return (
       <div
         key={path}
@@ -1195,7 +1772,9 @@ function ClipsExplorer(props: Props) {
           focused && "outline outline-2 outline-offset-1 outline-accent/50",
           dropOn === path && "ring-2 ring-accent",
           isCut && "opacity-50",
+          isFresh && "lib-fresh",
         )}
+        data-fresh={isFresh || undefined}
       >
         <div className="relative w-full overflow-hidden bg-surface-4" style={{ height: tileH - LABEL_H }}>
           {picture(e)}
@@ -1206,14 +1785,18 @@ function ClipsExplorer(props: Props) {
               <span className="absolute bottom-1.5 left-2 font-mono text-[10px] text-white/90">
                 {e.count ? `${plural(e.count, "clip")} · ${formatBytes(e.bytes)}` : "Folder"}
               </span>
-              {e.external && <span className="absolute right-1.5 top-1.5 rounded bg-black/60 px-1 text-[9px] text-white/80">Linked</span>}
+              {e.external && <span className="absolute right-1.5 top-1.5 rounded bg-black/60 px-1 text-[9px] text-white/80">Added</span>}
               {isPinned(e.path, pins) && <span className="absolute right-1.5 bottom-1.5 text-[10px] text-white/80" title="Pinned">📌</span>}
             </>
           ) : e.kind === "clip" ? (
             <>
-              <span className="absolute bottom-1 right-1 rounded bg-black/70 px-1 font-mono text-[10px] text-white">{formatDuration(e.clip.duration_seconds)}</span>
+              {!e.clip.writing && <span className="absolute bottom-1 right-1 rounded bg-black/70 px-1 font-mono text-[10px] text-white">{formatDuration(e.clip.duration_seconds)}</span>}
+              {!props.shareProgress?.has(e.clip.path) && <SoundBadge clip={e.clip} className="absolute bottom-1 left-1" />}
               {e.clip.favorite && <span className="absolute left-1.5 top-1 text-warn drop-shadow">★</span>}
-              <EditBtn onClick={() => props.onOpen(e.clip)} className="absolute right-1.5 top-1.5 opacity-0 group-hover:opacity-100 focus:opacity-100" />
+              <span className="absolute right-1.5 top-1.5 flex gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100">
+                <TileBtn kind="open" onClick={() => props.onOpen(e.clip)} />
+                {props.onEdit && <TileBtn kind="edit" onClick={() => props.onEdit?.(e.clip)} />}
+              </span>
               {props.shareProgress?.has(e.clip.path) && (
                 <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1 font-mono text-[10px] text-white">
                   {Math.round((props.shareProgress.get(e.clip.path) ?? 0) * 100)}%
@@ -1254,138 +1837,176 @@ function ClipsExplorer(props: Props) {
   };
 
   const shown = single ?? (focus ? find(focus) : undefined) ?? null;
-  const placeList: { label: string; loc: X.Loc; hint?: string }[] = [
-    { label: "Clips", loc: { kind: "folder", path: saveDir }, hint: saveDir },
-    ...externals.map((x) => ({ label: X.baseName(x), loc: { kind: "folder" as const, path: x }, hint: x })),
-    ...pins.map((p) => ({ label: `📌 ${p.name}`, loc: { kind: "folder" as const, path: p.path }, hint: p.path })),
-    { label: "All clips", loc: { kind: "all" } },
-    { label: "Recent", loc: { kind: "recent" } },
-  ];
   const emptyText = props.loading
     ? "Reading your clips…"
     : q
       ? "Nothing found"
       : loc.kind === "recent"
         ? "No clips in the last 7 days"
-        : prefs.kind !== "all"
-          ? "Nothing of this kind here"
-          : "This folder is empty. Drop files or a folder here.";
+        : loc.kind === "starred"
+          ? "No starred clips yet. Star a clip to keep it (starred clips are never auto-deleted)."
+          : loc.kind === "tag"
+            ? "No clips with this tag"
+            : loc.kind === "pc"
+              ? drivesErr
+                ? "Could not read the drives."
+                : "No drives found"
+              : prefs.kind !== "all"
+                ? "Nothing of this kind here"
+                : mine
+                  ? "This folder is empty. Drop files or a folder here."
+                  : "This folder is empty.";
+  const readingFolder = native && !!folderPath && listing?.dir !== folderPath && !shownErr;
+  // EC4: what goes here, and the button that fills it.
+  const showAll: EmptyAction = { label: "Show all clips", run: () => navigate({ kind: "all" }), testid: "empty-show-all" };
+  const emptyActions: EmptyAction[] = props.loading
+    ? []
+    : q
+      ? [{ label: "Clear search", run: () => setQuery(""), testid: "empty-clear-search" }, ...(!everywhere && loc.kind === "folder" ? [{ label: "Search everywhere", run: () => setEverywhere(true) }] : [])]
+      : loc.kind === "recent" || loc.kind === "starred" || loc.kind === "tag"
+        ? [showAll]
+        : prefs.kind !== "all" && loc.kind !== "pc"
+          ? [{ label: "Show all files", run: () => setPrefs((p) => ({ ...p, kind: "all" })), testid: "empty-all-kinds" }]
+          : [];
   const errIsLink = !!shownErr && !!folderPath && externals.some((x) => X.samePath(x, folderPath) || X.isInside(folderPath, x));
 
-  return (
-    <div
-      ref={rootRef}
-      tabIndex={0}
-      onKeyDown={onKeyDown}
-      onMouseUp={onMouseUp}
-      className="flex min-h-0 flex-1 flex-col gap-2 outline-none"
-      data-testid="clips-explorer"
-      aria-label="Clips explorer"
-    >
-      {/* Toolbar: back / forward / up, places, path bar, search */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button type="button" className={btn} title={tip("Back", "back")} aria-label="Back" disabled={!hist.back.length} onClick={() => setHist(X.goBack)}>
-          ←
-        </button>
-        <button type="button" className={btn} title={tip("Forward", "forward")} aria-label="Forward" disabled={!hist.fwd.length} onClick={() => setHist(X.goForward)}>
-          →
-        </button>
-        <button type="button" className={btn} title={tip("Up a folder", "up")} aria-label="Up a folder" disabled={!X.upOf(loc, saveDir, externals)} onClick={up}>
-          ↑
-        </button>
-        <div className="relative">
-          <button
-            type="button"
-            className={btn}
-            title="Places: your clips folders, linked and pinned folders"
-            aria-haspopup="menu"
-            aria-expanded={places}
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={() => setPlaces((v) => !v)}
-          >
-            Places ▾
-          </button>
-          {places && (
-            <div role="menu" onMouseDown={(e) => e.stopPropagation()} className="absolute left-0 top-full z-50 mt-1 w-64 rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl">
-              {placeList.map((p, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  role="menuitem"
-                  title={p.hint}
-                  onClick={() => {
-                    setPlaces(false);
-                    navigate(p.loc);
-                  }}
-                  {...(p.loc.kind === "folder" ? dropProps(p.loc.path) : {})}
-                  className={cn("flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-3", X.sameLoc(p.loc, loc) ? "text-accent-fg" : "text-ink")}
-                >
-                  <span className="truncate">{p.label}</span>
-                </button>
-              ))}
-              <div className="my-1 h-px bg-line" />
-              <button
-                type="button"
-                role="menuitem"
-                disabled={!props.onLinkFolders}
-                onClick={() => {
-                  setPlaces(false);
-                  void pickAndLink();
-                }}
-                className="flex w-full px-3 py-1.5 text-left text-ink hover:bg-surface-3 disabled:opacity-35"
-              >
-                Link a folder…
-              </button>
-            </div>
-          )}
-        </div>
-        {addr !== null ? (
-          <input
-            autoFocus
-            value={addr}
-            aria-label="Folder path"
-            spellCheck={false}
-            onChange={(e) => setAddr(e.target.value)}
-            onFocus={(e) => e.currentTarget.select()}
-            onBlur={() => setAddr(null)}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (e.key === "Enter") goAddress(e.currentTarget.value);
-              if (e.key === "Escape") {
-                setAddr(null);
-                rootRef.current?.focus({ preventScroll: true });
-              }
-            }}
-            className="min-w-0 flex-1 rounded-md border border-accent bg-surface px-2 py-1 font-mono text-[12px] text-ink outline-none"
-          />
-        ) : (
-          <nav
-            className="flex min-w-0 flex-1 cursor-text items-center gap-0.5 overflow-hidden rounded-md border border-line bg-surface px-1.5 py-0.5 text-[12px]"
-            aria-label="Path"
-            title={withKeys("Click empty space to type a path", "clips", "address")}
-            onClick={(e) => e.target === e.currentTarget && setAddr(loc.kind === "folder" ? loc.path : "")}
-          >
-            {crumbs.map((c, i) => (
-              <span key={i} className="flex min-w-0 items-center">
-                {i > 0 && <span className="px-0.5 text-ink-4">›</span>}
-                <button
-                  type="button"
-                  onClick={() => navigate(c.loc)}
-                  {...(c.loc.kind === "folder" ? dropProps(c.loc.path) : {})}
-                  className={cn(
-                    "cursor-default truncate rounded px-1 py-0.5 hover:bg-surface-3",
-                    i === crumbs.length - 1 ? "font-semibold text-ink" : "text-ink-3",
-                    c.loc.kind === "folder" && dropOn === c.loc.path && "ring-1 ring-accent",
-                  )}
-                >
-                  {c.label}
-                </button>
-              </span>
-            ))}
-            <span className="min-w-[24px] flex-1 self-stretch" onClick={() => setAddr(loc.kind === "folder" ? loc.path : "")} />
-          </nav>
+  // ------------------------------------------------------------ command bar
+  const hasSel = selection.length > 0;
+  /** Whether what is selected may be changed (it is inside the library, wherever you are looking at it). */
+  const canChange = hasSel && !selection.some((p) => X.systemPath(p, true));
+  /** A command's words: shown in Files, kept for screen readers in the narrow side list. */
+  const lab = (t: string) => (side ? <span className="sr-only">{t}</span> : t);
+  const iconBtn = "grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink disabled:opacity-30 disabled:hover:bg-transparent";
+  const cmdBtn = "flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink disabled:opacity-30 disabled:hover:bg-transparent";
+  const openCmd = (e: React.MouseEvent<HTMLElement>, id: string) => {
+    e.stopPropagation();
+    if (cmdMenu?.id === id) return setCmdMenu(null);
+    const r = e.currentTarget.getBoundingClientRect();
+    setCmdMenu({ id, x: id === "colmenu" ? e.clientX : r.left, y: id === "colmenu" ? e.clientY : r.bottom + 2 });
+  };
+  const noMouseDown = (e: React.MouseEvent) => e.stopPropagation();
+  const setSort = (col: X.SortCol, desc?: boolean) =>
+    setPrefs((p) => ({ ...p, sort: { col, desc: desc ?? (p.sort.col === col ? p.sort.desc : col === "date" || col === "size") } }));
+  const picSize = (n: number) => setPrefs((p) => ({ ...p, view: "grid", size: n }));
+  const allStarred = selectedClips.length > 0 && selectedClips.every((c) => c.favorite);
+  const KIND_LABEL: Record<X.KindFilter, string> = {
+    all: "All files",
+    videos: "All videos",
+    clips: "Clips (instant replay)",
+    recordings: "Recordings",
+    edits: "Edits",
+    pictures: "Pictures",
+    other: "Other files",
+  };
+  const cmdItems = (id: string): DropItem[] => {
+    switch (id) {
+      case "sort":
+        return [
+          ...COLS.map((c) => ({ label: c.label, check: prefs.sort.col === c.col, run: () => setSort(c.col) })),
+          "-",
+          { label: "Ascending", check: !prefs.sort.desc, run: () => setSort(prefs.sort.col, false) },
+          { label: "Descending", check: prefs.sort.desc, run: () => setSort(prefs.sort.col, true) },
+        ];
+      case "view":
+        return [
+          { label: "Extra large pictures", check: prefs.view === "grid" && prefs.size >= 310, run: () => picSize(360) },
+          { label: "Large pictures", check: prefs.view === "grid" && prefs.size >= 230 && prefs.size < 310, run: () => picSize(260) },
+          { label: "Medium pictures", check: prefs.view === "grid" && prefs.size >= 170 && prefs.size < 230, run: () => picSize(200) },
+          { label: "Small pictures", check: prefs.view === "grid" && prefs.size < 170, run: () => picSize(140) },
+          { label: "Details", key: ck("view-details"), check: prefs.view === "details", run: () => setPrefs((p) => ({ ...p, view: "details" })) },
+          "-",
+          { label: "Navigation pane", check: showNav, run: toggleNav },
+          { label: "Preview pane", key: ck("preview"), check: prefs.preview, run: () => setPrefs((p) => ({ ...p, preview: !p.preview })) },
+          { label: "Play videos on hover", check: prefs.hoverPlay, run: () => setPrefs((p) => ({ ...p, hoverPlay: !p.hoverPlay })) },
+          { label: "Hidden files", check: prefs.showHidden, run: () => setPrefs((p) => ({ ...p, showHidden: !p.showHidden })) },
+        ];
+      case "filter":
+        return X.KIND_FILTERS.map((k) => ({ label: KIND_LABEL[k], check: prefs.kind === k, run: () => setPrefs((p) => ({ ...p, kind: k })) }));
+      case "colmenu":
+        return [
+          ...colDefs
+            .filter((c) => !c.fixed)
+            .map((c) => ({ label: c.label, check: dcols.some((d) => d.def.id === c.id), run: () => setCols((x) => toggleColumn(colDefs, x, c.id)) })),
+          { label: "Fit all columns", run: () => dcols.forEach((d) => fitCol(d.def.id)) },
+          { label: "Reset columns", run: () => setCols(() => emptyColumnPrefs()) },
+          "-",
+          { label: "Pictures on rows", check: lp.thumbs === "always", run: () => modulePrefs.setList(listKind, { thumbs: lp.thumbs === "always" ? "off" : "always" }) },
+          { label: "Compact rows", check: lp.density === "compact", run: () => modulePrefs.setList(listKind, { density: lp.density === "compact" ? "comfortable" : "compact" }) },
+          { label: "File extensions", check: lp.extensions, run: () => modulePrefs.setList(listKind, { extensions: !lp.extensions }) },
+          "-",
+          { label: "Long names: cut the middle", check: lp.names === "middle", run: () => modulePrefs.setList(listKind, { names: "middle" }) },
+          { label: "Long names: cut the end", check: lp.names === "end", run: () => modulePrefs.setList(listKind, { names: "end" }) },
+          { label: "Long names: cut the start", check: lp.names === "start", run: () => modulePrefs.setList(listKind, { names: "start" }) },
+        ];
+      default:
+        return [
+          { label: "Select all", key: ck("select-all"), run: () => onSelection(order, order[0] ?? null), off: !order.length },
+          { label: "Select none", run: () => onSelection([], null), off: !hasSel },
+          { label: "Invert selection", run: () => onSelection(order.filter((p) => !selected.has(p)), null), off: !order.length },
+          "-",
+          { label: allStarred ? "Unstar" : "Star", run: () => props.onStarSelected?.(!allStarred, selectedClips.map((c) => c.path)), off: !selectedClips.length || !props.onStarSelected },
+          { label: "Add a tag…", run: () => (setTagText(""), setTagAsk("add")), off: !selectedClips.length || !props.onTagSelected },
+          { label: "Remove a tag…", run: () => (setTagText(""), setTagAsk("remove")), off: !selectedClips.length || !props.onTagSelected },
+          { label: selectedClips.length > 1 ? `Join ${selectedClips.length} clips into one` : "Join clips (select two or more)", run: () => props.onJoinSelected?.(selectedClips.map((c) => c.path)), off: selectedClips.length < 2 || !props.onJoinSelected || props.shareProgress?.has("join") },
+          "-",
+          { label: "Move to…", key: ck("move-to"), run: () => setPicker({ mode: "move", paths: selection }), off: !canChange },
+          { label: "Copy to…", key: ck("copy-to"), run: () => setPicker({ mode: "copy", paths: selection }), off: !hasSel },
+          { label: "Copy path", key: ck("copy-path"), run: () => copyPath(hasSel ? selection : [currentDir]) },
+          "-",
+          { label: "Add a folder…", run: () => void pickAndLink(), off: !props.onLinkFolders },
+          { label: "Repair a video…", run: () => void pickAndRepair(), off: !native },
+          { label: "Show in folder", run: () => props.onReveal(single ? X.entryPath(single) : currentDir) },
+          { label: "Clips statistics", run: () => setShowStats(true) },
+          ...(native ? [{ label: "Properties", key: ck("properties"), run: () => properties(single ? X.entryPath(single) : currentDir) } as DropItem] : []),
+        ];
+    }
+  };
+  const shareSel = () => {
+    if (selectedClips.length === 1) props.onShare(selectedClips[0]);
+    else if (selectedClips.length > 1) props.onCopyForDiscord(selectedClips.map((c) => c.path));
+  };
+  const placeLabel = crumbs[crumbs.length - 1]?.label ?? "";
+  const recentPlaces = useMemo(() => [...hist.back.slice(-12), ...(hist.fwd.length ? [] : [])].filter((l, i, a) => a.findIndex((m) => X.sameLoc(m, l)) === i), [hist]);
+
+  // Row 1: up / refresh, the address bar and search (back / forward are the
+  // tab's, on the window's toolbar; with a host, this whole row sits there).
+  const addressRow = (
+      <div className={cn("flex items-center gap-1", props.addressHost ? "h-full w-full" : side ? "px-1.5 pb-1 pt-1.5" : "px-2 pb-1 pt-2")} data-testid="explorer-address-row">
+        {side && (
+          <>
+            <button type="button" className={iconBtn} title="Back (Alt+Left, mouse back)" aria-label="Back" disabled={!hist.back.length} onClick={() => setHist((h) => X.goBack(h))}>
+              <Ic name="up" className="-rotate-90" />
+            </button>
+            <button type="button" className={iconBtn} title="Forward (Alt+Right, mouse forward)" aria-label="Forward" disabled={!hist.fwd.length} onClick={() => setHist((h) => X.goForward(h))}>
+              <Ic name="up" className="rotate-90" />
+            </button>
+          </>
         )}
-        <div className="flex items-center gap-1 rounded-md border border-line bg-surface px-1.5">
+        <button type="button" className={iconBtn} title={tip("Up one level", "up")} aria-label="Up a folder" disabled={!X.upOf(loc, saveDir, externals)} onClick={up}>
+          <Ic name="up" />
+        </button>
+        <button type="button" className={iconBtn} title={tip("Refresh", "refresh")} aria-label="Refresh" onClick={refresh}>
+          <Ic name="refresh" />
+        </button>
+        <ExplorerAddress
+          loc={loc}
+          saveDir={saveDir}
+          externals={externals}
+          pins={pins}
+          drives={drives}
+          known={dirs}
+          native={native}
+          recent={recentPlaces}
+          editing={addr}
+          onEditing={setAddr}
+          onGo={navigate}
+          onSubmit={goAddress}
+          dropProps={dropProps}
+          dropOn={dropOn}
+          onFocusList={() => rootRef.current?.focus({ preventScroll: true })}
+        />
+        <div className={cn("flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface px-2 focus-within:border-accent", side ? "w-24 transition-[width] focus-within:w-44" : "w-60")}>
+          <Ic name="search" className="h-3.5 w-3.5 text-ink-3" />
           <input
             ref={searchRef}
             value={query}
@@ -1403,248 +2024,439 @@ function ClipsExplorer(props: Props) {
                 if (order[0]) select(order[0], { ctrlKey: false, shiftKey: false });
               }
             }}
-            placeholder={everywhere || loc.kind !== "folder" ? "Search everything" : `Search ${crumbs[crumbs.length - 1]?.label ?? ""}`}
+            placeholder={everywhere || loc.kind !== "folder" ? "Search everything" : `Search ${placeLabel}`}
             title={tip("Search names, games and tags", "search")}
             aria-label="Search"
-            className="w-44 bg-transparent py-1 text-[11px] text-ink outline-none placeholder:text-ink-3"
+            className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-3"
           />
           {query && (
-            <button type="button" aria-label="Clear search" className="text-[11px] text-ink-3 hover:text-ink" onClick={() => setQuery("")}>
+            <button type="button" aria-label="Clear search" title="Clear the search" className="text-[11px] text-ink-3 hover:text-ink" onClick={() => setQuery("")}>
               ✕
             </button>
           )}
-          <label className="flex items-center gap-1 text-[10px] text-ink-3" title="Search every clips folder, not only this one">
-            <input type="checkbox" checked={everywhere} onChange={(e) => setEverywhere(e.target.checked)} />
-            All
-          </label>
-        </div>
-      </div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {(["folder", "all", "recent"] as const).map((k) => {
-          const on = k === "folder" ? loc.kind === "folder" : loc.kind === k;
-          return (
-            <button
-              key={k}
-              type="button"
-              onClick={() => navigate(k === "folder" ? { kind: "folder", path: saveDir } : { kind: k })}
-              className={cn(btn, on && "border-accent/60 bg-accent/15 text-accent-fg")}
-            >
-              {k === "folder" ? "Folders" : k === "all" ? "All clips" : "Recent"}
-            </button>
-          );
-        })}
-        <span className="mx-1 h-4 w-px bg-line" />
-        <button type="button" className={btn} onClick={newFolder} disabled={loc.kind !== "folder"} title={tip("New folder", "new-folder")}>
-          New folder
-        </button>
-        <button type="button" className={btn} disabled={!selection.length} onClick={() => setPicker({ mode: "move", paths: selection })}>
-          Move to…
-        </button>
-        <button type="button" className={btn} disabled={selection.length !== 1} onClick={() => startRename(selection[0])} title={tip("Rename", "rename")}>
-          Rename
-        </button>
-        <button type="button" className={cn(btn, "hover:text-danger")} disabled={!selection.length} onClick={() => recycle(selection)} title={tip("Delete to the Recycle Bin", "delete")}>
-          Delete
-        </button>
-        <button type="button" className={btn} disabled={!undo.length} onClick={doUndo} title={undo.length ? tip(`Undo ${undo[undo.length - 1].label.toLowerCase()}`, "undo") : "Nothing to undo"}>
-          Undo
-        </button>
-        <div className="flex-1" />
-        <select
-          value={prefs.kind}
-          onChange={(e) => setPrefs((p) => ({ ...p, kind: e.target.value as X.KindFilter }))}
-          className="rounded-md border border-line bg-surface px-1.5 py-1 text-[11px] text-ink"
-          title="Show only one kind of file"
-          aria-label="Kind"
-        >
-          <option value="all">All files</option>
-          <option value="videos">All videos</option>
-          <option value="clips">Clips (instant replay)</option>
-          <option value="recordings">Recordings</option>
-          <option value="edits">Edits</option>
-          <option value="pictures">Pictures</option>
-          <option value="other">Other files</option>
-        </select>
-        {prefs.view === "grid" && (
-          <input
-            type="range"
-            min={120}
-            max={360}
-            step={10}
-            value={prefs.size}
-            onChange={(e) => setPrefs((p) => ({ ...p, size: Number(e.target.value) }))}
-            title="Picture size (Ctrl + mouse wheel)"
-            aria-label="Picture size"
-            className="w-24 accent-[var(--color-accent,#7c5cff)]"
-          />
-        )}
-        <select
-          value={`${prefs.sort.col}:${prefs.sort.desc ? "d" : "a"}`}
-          onChange={(e) => {
-            const [col, d] = e.target.value.split(":");
-            setPrefs((p) => ({ ...p, sort: { col: col as X.SortCol, desc: d === "d" } }));
-          }}
-          className="rounded-md border border-line bg-surface px-1.5 py-1 text-[11px] text-ink"
-          title="Sort"
-          aria-label="Sort"
-        >
-          {COLS.flatMap((c) => [
-            <option key={c.col + "d"} value={`${c.col}:d`}>
-              {c.label} ↓
-            </option>,
-            <option key={c.col + "a"} value={`${c.col}:a`}>
-              {c.label} ↑
-            </option>,
-          ])}
-        </select>
-        <div className="flex overflow-hidden rounded-md border border-line">
-          {(["grid", "details"] as const).map((v) => (
-            <button
-              key={v}
-              type="button"
-              onClick={() => setPrefs((p) => ({ ...p, view: v }))}
-              title={tip(v === "grid" ? "Pictures" : "Details", v === "grid" ? "view-grid" : "view-details")}
-              className={cn("px-2 py-1 text-[11px]", prefs.view === v ? "bg-surface-3 text-ink" : "bg-surface text-ink-3 hover:text-ink")}
-            >
-              {v === "grid" ? "Grid" : "Details"}
-            </button>
-          ))}
-        </div>
-        <button
-          type="button"
-          onClick={() => setPrefs((p) => ({ ...p, preview: !p.preview }))}
-          title={tip("Preview pane", "preview")}
-          aria-pressed={prefs.preview}
-          className={cn(btn, prefs.preview && "border-accent/60 bg-accent/15 text-accent-fg")}
-        >
-          Preview
-        </button>
-      </div>
-
-      {linkAsk && (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-accent/50 bg-accent/10 px-3 py-2 text-[12px] text-ink">
-          <span className="min-w-0 flex-1 truncate">
-            <b>{linkAsk}</b> is not in your clips folders. Link it? (Nothing is copied; removing the link never deletes files.)
-          </span>
           <button
             type="button"
-            className={cn(btn, "border-accent bg-accent text-white hover:text-white")}
-            onClick={() => {
-              const p = linkAsk;
-              setLinkAsk(null);
-              void link([p]).then(() => navigate({ kind: "folder", path: p }));
-            }}
+            aria-pressed={everywhere}
+            onClick={() => setEverywhere((v) => !v)}
+            title="Search all folders in Clips, not only this one"
+            className={cn("shrink-0 rounded px-1 text-[10px]", everywhere ? "bg-accent/20 text-accent-fg" : "text-ink-3 hover:text-ink")}
           >
-            Link folder
-          </button>
-          <button type="button" className={btn} onClick={() => setLinkAsk(null)}>
-            Cancel
+            {side ? "All" : "All folders"}
           </button>
         </div>
-      )}
+      </div>
+  );
 
-      {prefs.view === "details" && (
-        <div style={{ gridTemplateColumns: GRID_TEMPLATE }} className={cn("grid gap-3 border-b border-line px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-ink-3", prefs.preview && "mr-[292px]")}>
-          {COLS.map((c) => (
-            <button
-              key={c.col}
-              type="button"
-              className="text-left hover:text-ink"
-              onClick={() => setPrefs((p) => ({ ...p, sort: { col: c.col, desc: p.sort.col === c.col ? !p.sort.desc : c.col === "date" || c.col === "size" } }))}
-            >
-              {c.label}
-              {prefs.sort.col === c.col ? (prefs.sort.desc ? " ↓" : " ↑") : ""}
-            </button>
-          ))}
-        </div>
-      )}
+  return (
+    <div
+      ref={rootRef}
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+      // After a mouse click on a button (Sort, Refresh, Delete...) the keys (Delete, F2, Ctrl+A, Enter, type-ahead) go back to the list, as in File Explorer. A keyboard activation (detail 0) keeps its focus.
+      onClick={(e) => {
+        if (e.detail === 0 || !(e.target instanceof Element) || !e.target.closest("button") || X.keepsOwnFocus(e.target)) return;
+        setTimeout(() => {
+          const a = document.activeElement;
+          if (a instanceof HTMLButtonElement && rootRef.current?.contains(a)) rootRef.current.focus({ preventScroll: true });
+        }, 0);
+      }}
+      onChange={(e) => {
+        if (e.target instanceof HTMLSelectElement) rootRef.current?.focus({ preventScroll: true });
+      }}
+      className={cn("flex min-h-0 flex-1 flex-col overflow-hidden outline-none explorer-root", side ? "bg-surface" : "rounded-xl border border-line bg-surface-2/30")}
+      onMouseUp={(e) => {
+        if (!side || (e.button !== 3 && e.button !== 4)) return;
+        if (e.button === 3 ? !hist.back.length : !hist.fwd.length) return;
+        // The mouse's back / forward buttons step through this list's folders, not the viewer tab's files.
+        e.preventDefault();
+        e.stopPropagation();
+        setHist((h) => (e.button === 3 ? X.goBack(h) : X.goForward(h)));
+      }}
+      data-testid="clips-explorer"
+      aria-label="Clips"
+    >
+      {props.addressHost ? createPortal(addressRow, props.addressHost) : addressRow}
 
-      <div className="flex min-h-[260px] flex-1 gap-2">
-        <div
-          ref={scrollRef}
-          onScroll={onScroll}
-          onMouseDown={onBgMouseDown}
-          onClick={() => {
-            if (bandedRef.current) bandedRef.current = false;
-            else onSelection([], null);
-          }}
-          onContextMenu={(e) => openMenu(e, null)}
-          {...dropProps(currentDir)}
-          role="listbox"
-          aria-multiselectable
-          aria-label="Files"
-          className={cn(
-            "relative min-h-[260px] min-w-0 flex-1 overflow-y-auto rounded-lg border bg-surface-2/40",
-            dropOn === currentDir ? "border-accent" : "border-line",
-          )}
+      {/* Row 2: the command bar */}
+      <div className="flex flex-wrap items-center gap-0.5 border-b border-line px-2 pb-1.5 pt-0.5" data-testid="explorer-commands" role="toolbar" aria-label="Commands">
+        <button type="button" className={cmdBtn} onClick={newFolder} disabled={!mine} title={mine ? tip("New folder", "new-folder") : "Windows' own folders can't be changed here"}>
+          <Ic name="newfolder" />
+          {lab("New folder")}
+        </button>
+        <span className={cn("mx-1 h-4 w-px bg-line", side && "hidden")} />
+        <button type="button" className={cn(iconBtn, side && "hidden")} aria-label="Cut" title={canChange ? tip("Cut", "cut") : hasSel ? "Windows' own folders can't be changed here" : "Select something to cut"}  disabled={!canChange} onClick={() => copySel(true)}>
+          <Ic name="cut" />
+        </button>
+        <button type="button" className={iconBtn} aria-label="Copy" title={hasSel ? tip("Copy (paste it in Discord or any folder)", "copy") : "Select something to copy"} disabled={!hasSel} onClick={() => copySel(false)}>
+          <Ic name="copy" />
+        </button>
+        <button type="button" className={iconBtn} aria-label="Paste" title={!mine ? "Windows' own folders can't be changed here" : tip(cutPaths.length ? "Paste (moves them here)" : "Paste", "paste")} disabled={!mine} onClick={paste}>
+          <Ic name="paste" />
+        </button>
+        <button type="button" className={iconBtn} aria-label="Rename" title={selection.length !== 1 ? "Select one item to rename" : canChange ? tip("Rename", "rename") : "Windows' own folders can't be changed here"} disabled={selection.length !== 1 || !canChange} onClick={() => startRename(selection[0])}>
+          <Ic name="rename" />
+        </button>
+        <button
+          type="button"
+          // The viewer's narrow side list keeps one row: Share and Cut are in the right-click menu (and Ctrl+X) there.
+          className={cn(iconBtn, side && "hidden")}
+          aria-label="Share"
+          title={!selectedClips.length ? "Select a clip to share" : selectedClips.length > 1 ? "Copy these clips, ready to paste into Discord" : "Share: copy the clip ready to paste (made smaller first only if it is too big)"}
+          disabled={!selectedClips.length}
+          onClick={shareSel}
         >
-          <div style={{ height: rows * pitch + 16, position: "relative" }}>{visible.map(entryView)}</div>
-          {band && (
-            <div
-              className="pointer-events-none absolute border border-accent bg-accent/15"
-              style={{ left: 8 + Math.min(band.x0, band.x1), top: 8 + Math.min(band.y0, band.y1), width: Math.abs(band.x1 - band.x0), height: Math.abs(band.y1 - band.y0) }}
-            />
-          )}
-          {shownErr ? (
-            <div className="absolute inset-0 grid place-items-center p-6 text-center" data-testid="explorer-error">
-              <div className="max-w-sm space-y-3">
-                <p className="text-[13px] font-semibold text-ink">{shownErr}</p>
-                <p className="break-all font-mono text-[10px] text-ink-3">{folderPath}</p>
-                <div className="flex flex-wrap justify-center gap-2">
-                  <button type="button" className={btn} onClick={refresh}>
-                    Try again
-                  </button>
-                  {X.upOf(loc, saveDir, externals) && (
-                    <button type="button" className={btn} onClick={up}>
-                      Go up
-                    </button>
-                  )}
-                  {errIsLink && folderPath && props.onUnlinkFolder && (
-                    <button type="button" className={btn} onClick={() => void unlink(externals.find((x) => X.samePath(x, folderPath) || X.isInside(folderPath, x)) ?? folderPath)}>
-                      Remove link
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          ) : (
-            !entries.length && <div className="pointer-events-none absolute inset-0 grid place-items-center text-[12px] text-ink-3">{emptyText}</div>
-          )}
-        </div>
-        {prefs.preview && (
-          <PreviewPane
-            entry={shown}
-            count={selection.length}
-            bytes={selBytes}
-            native={native}
-            onOpen={(e) => openEntry(e)}
-            onReveal={props.onReveal}
-          />
+          <Ic name="share" />
+        </button>
+        <button type="button" className={cn(iconBtn, "hover:text-danger")} aria-label="Delete" title={!hasSel ? "Select something to delete" : !canChange ? "Windows' own folders can't be changed here" : tip(shiftDown ? "Delete permanently (no Recycle Bin)" : "Delete (to the Recycle Bin). Hold Shift to delete permanently", "delete")} disabled={!canChange} onClick={(e) => recycle(selection, e.shiftKey)}>
+          <Ic name="trash" />
+        </button>
+        <span className={cn("mx-1 h-4 w-px bg-line", side && "hidden")} />
+        <button type="button" className={cmdBtn} aria-haspopup="menu" aria-expanded={cmdMenu?.id === "sort"} onMouseDown={noMouseDown} onClick={(e) => openCmd(e, "sort")} title="Sort by">
+          <Ic name="sort" />
+          {lab("Sort")}
+          {!side && <span className="text-ink-4">{COLS.find((c) => c.col === prefs.sort.col)?.label} {prefs.sort.desc ? "↓" : "↑"}</span>}
+        </button>
+        <button type="button" className={cmdBtn} aria-haspopup="menu" aria-expanded={cmdMenu?.id === "view"} onMouseDown={noMouseDown} onClick={(e) => openCmd(e, "view")} title="Picture size, details, panes">
+          <Ic name={prefs.view === "grid" ? "grid" : "details"} />
+          {lab("View")}
+        </button>
+        <button
+          type="button"
+          className={cn(cmdBtn, prefs.kind !== "all" && "bg-accent/15 text-accent-fg")}
+          aria-haspopup="menu"
+          aria-expanded={cmdMenu?.id === "filter"}
+          onMouseDown={noMouseDown}
+          onClick={(e) => openCmd(e, "filter")}
+          title="Show only one kind of file"
+        >
+          <Ic name="filter" />
+          {side ? lab(prefs.kind === "all" ? "Filter" : KIND_LABEL[prefs.kind]) : prefs.kind === "all" ? "Filter" : KIND_LABEL[prefs.kind]}
+        </button>
+        <button type="button" className={iconBtn} aria-label="More" aria-haspopup="menu" aria-expanded={cmdMenu?.id === "more"} onMouseDown={noMouseDown} onClick={(e) => openCmd(e, "more")} title="More: select, star, tag, join, add a folder, statistics">
+          <Ic name="more" />
+        </button>
+        <div className="flex-1" />
+        <button type="button" className={cn(cmdBtn, side && !undo.length && "hidden")} onClick={doUndo} disabled={!undo.length} title={undo.length ? tip(`Undo ${undo[undo.length - 1].label.toLowerCase()}`, "undo") : "Nothing to undo"}>
+          <Ic name="undo" />
+          {lab("Undo")}
+        </button>
+        <button type="button" className={cn(iconBtn, showNav && "bg-surface-3 text-ink")} aria-label="Navigation pane" aria-pressed={showNav} title="Navigation pane (folders on the left)" onClick={toggleNav}>
+          <Ic name="nav" />
+        </button>
+        {!side && (
+          <button type="button" className={cn(iconBtn, prefs.preview && "bg-surface-3 text-ink")} aria-label="Preview pane" aria-pressed={prefs.preview} title={tip("Preview pane", "preview")} onClick={() => setPrefs((p) => ({ ...p, preview: !p.preview }))}>
+            <Ic name="pane" />
+          </button>
         )}
       </div>
-      <div className="flex flex-wrap justify-between gap-2 font-mono text-[10px] text-ink-3">
-        <span>
-          {plural(entries.length, "item")} · {formatBytes(totalBytes)}
-          {selection.length > 0 && ` · ${selection.length} selected (${formatBytes(selBytes)})`}
+
+      {tagAsk && (
+        <form
+          className="flex flex-wrap items-center gap-2 border-b border-line bg-accent/5 px-3 py-1.5 text-[12px] text-ink"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const t = tagText.trim().replace(/^#/, "");
+            if (t) props.onTagSelected?.(t, tagAsk === "add", selectedClips.map((c) => c.path));
+            setTagAsk(null);
+            rootRef.current?.focus({ preventScroll: true });
+          }}
+        >
+          <span>
+            {tagAsk === "add" ? "Add a tag to" : "Remove a tag from"} {plural(selectedClips.length, "clip")}:
+          </span>
+          <input
+            autoFocus
+            value={tagText}
+            onChange={(e) => setTagText(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape") {
+                setTagAsk(null);
+                rootRef.current?.focus({ preventScroll: true });
+              }
+            }}
+            list="explorer-tags"
+            placeholder="tag"
+            aria-label="Tag"
+            className="w-40 rounded border border-line bg-surface px-2 py-0.5 text-[12px] text-ink outline-none focus:border-accent"
+          />
+          <datalist id="explorer-tags">
+            {tagList.map((t) => (
+              <option key={t.tag} value={t.tag} />
+            ))}
+          </datalist>
+          <button type="submit" className="rounded bg-accent px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-accent-hover">
+            {tagAsk === "add" ? "Add" : "Remove"}
+          </button>
+          <button type="button" className="rounded border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink" onClick={() => setTagAsk(null)}>
+            Cancel
+          </button>
+        </form>
+      )}
+
+      {loc.kind === "folder" && !mine && !shownErr && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-accent/5 px-3 py-1.5 text-[12px] text-ink" data-testid="explorer-readonly">
+          <span className="min-w-0 flex-1 truncate">
+            A Windows folder: look, open and copy from it. Lastshot doesn't change files here (File Explorer can, as administrator).
+          </span>
+          <button type="button" className="shrink-0 rounded-md border border-line px-2 py-0.5 text-[11px] text-ink-2 hover:text-ink" onClick={() => props.onReveal(currentDir)} data-testid="explorer-readonly-reveal">
+            Show in folder
+          </button>
+        </div>
+      )}
+
+      <div className="flex min-h-0 flex-1">
+        {showNav && (
+          <>
+            <div style={{ width: prefs.navW }} className="min-h-0 shrink-0 border-r border-line bg-surface/40">
+              <ExplorerNav
+                loc={loc}
+                saveDir={saveDir}
+                externals={externals}
+                pins={pins}
+                tags={tagList}
+                counts={{ all: clips.length, recent: X.recentClips(clips).length, starred: clips.filter((c) => c.favorite).length }}
+                drives={drives}
+                known={dirs}
+                native={native}
+                tick={tick}
+                disk={props.disk ?? null}
+                clipBytes={clips.reduce((a, c) => a + c.size_bytes, 0)}
+                dropProps={dropProps}
+                dropOn={dropOn}
+                inLibrary={inRoots}
+                onGo={navigate}
+                onLink={() => void pickAndLink()}
+                onUnlink={(d) => void unlink(d)}
+                onTogglePin={(p) => togglePin(p)}
+                onReveal={props.onReveal}
+                onCopyPath={(p) => copyPath([p])}
+                onNewFolder={(parent) => newFolderIn(parent)}
+                onStats={() => setShowStats(true)}
+              />
+            </div>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize the navigation pane"
+              title="Drag to resize (double-click: reset)"
+              className="-ml-1 w-2 shrink-0 cursor-col-resize hover:bg-accent/30"
+              onDoubleClick={() => setPrefs((p) => ({ ...p, navW: DEFAULT_PREFS.navW }))}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                const x0 = e.clientX;
+                const w0 = prefs.navW;
+                const move = (ev: MouseEvent) => setPrefs((p) => ({ ...p, navW: Math.min(420, Math.max(150, w0 + ev.clientX - x0)) }));
+                const upH = () => {
+                  window.removeEventListener("mousemove", move);
+                  window.removeEventListener("mouseup", upH);
+                };
+                window.addEventListener("mousemove", move);
+                window.addEventListener("mouseup", upH);
+              }}
+            />
+          </>
+        )}
+
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {prefs.view === "details" && (
+            <div ref={headRef} className="shrink-0 overflow-hidden">
+              <ListHeader
+                cols={dcols}
+                template={template}
+                minWidth={tableW}
+                gap={COL_GAP}
+                pad={ROW_PAD}
+                sort={prefs.sort}
+                onSort={(col) => setSort(col as X.SortCol, prefs.sort.col === col ? !prefs.sort.desc : undefined)}
+                onResize={(col, w, done) => {
+                  // Drawn live while dragging; written (and sent to other windows) once, on release.
+                  if (!done) return setLiveW({ id: col, w: Math.round(Math.max(40, w)) });
+                  setLiveW(null);
+                  setCols((c) => setWidth(colDefs, c, col, w));
+                }}
+                onFit={fitCol}
+                onMove={(col, before) => setCols((c) => moveColumn(colDefs, c, col, before))}
+                onMenu={(e) => setCmdMenu({ id: "colmenu", x: e.clientX, y: e.clientY })}
+              />
+            </div>
+          )}
+
+          <div className="flex min-h-0 flex-1">
+            <div className="relative flex min-h-0 min-w-0 flex-1">
+            {newAbove.length > 0 && (
+              <button
+                type="button"
+                onClick={jumpToNew}
+                data-testid="new-clips-chip"
+                className="animate-pop absolute left-1/2 top-2 z-20 -translate-x-1/2 rounded-full border border-accent/50 bg-surface-2/95 px-3 py-1 text-[11px] font-medium text-ink shadow-lg hover:bg-accent/20"
+              >
+                ↑ {newAbove.length === 1 ? "1 new clip" : `${newAbove.length} new clips`}
+              </button>
+            )}
+            <div
+              ref={scrollRef}
+              onScroll={onScroll}
+              onMouseDown={onBgMouseDown}
+              onClick={() => {
+                if (bandedRef.current) bandedRef.current = false;
+                else onSelection([], null);
+              }}
+              onContextMenu={(e) => openMenu(e, null)}
+              {...(loc.kind === "folder" ? dropProps(currentDir) : {})}
+              role="listbox"
+              aria-multiselectable
+              aria-label="Clips"
+              className={cn("relative min-h-[200px] min-w-0 flex-1 overflow-y-auto", prefs.view === "details" ? "overflow-x-auto" : "overflow-x-hidden", dropOn === currentDir && "ring-1 ring-inset ring-accent")}
+            >
+              <div style={{ height: rows * pitch + 16, position: "relative", minWidth: prefs.view === "details" ? tableW : undefined }}>{visible.map(entryView)}</div>
+              {band && (
+                <div
+                  className="pointer-events-none absolute border border-accent bg-accent/15"
+                  style={{ left: 8 + Math.min(band.x0, band.x1), top: 8 + Math.min(band.y0, band.y1), width: Math.abs(band.x1 - band.x0), height: Math.abs(band.y1 - band.y0) }}
+                />
+              )}
+              {shownErr ? (
+                <div className={cn("absolute inset-0 grid place-items-center-safe overflow-y-auto", side ? "p-2" : "p-6")} data-testid="explorer-error">
+                  <ErrorCard
+                    title="Could not open this folder"
+                    error={shownErr}
+                    path={folderPath ?? undefined}
+                    compact={!!side}
+                    onRetry={refresh}
+                    actions={[
+                      ...(X.upOf(loc, saveDir, externals) ? [{ label: "Go up", run: up, testid: "explorer-error-up" }] : []),
+                      ...(errIsLink && folderPath && props.onUnlinkFolder
+                        ? [{ label: "Remove from Clips", run: () => void unlink(externals.find((x) => X.samePath(x, folderPath) || X.isInside(folderPath, x)) ?? folderPath), testid: "explorer-error-unlink" }]
+                        : []),
+                    ]}
+                  />
+                </div>
+              ) : (
+                !entries.length &&
+                (loc.kind === "pc" && (drivesErr || drivesBusy) ? (
+                  <div className="absolute inset-0 grid place-items-center-safe overflow-y-auto px-6 text-ink-3" data-testid="explorer-drives-error">
+                    {drivesErr ? (
+                      <ErrorCard title="Could not read the drives" error={drivesErr} compact={!!side} onRetry={() => setDrivesTry((n) => n + 1)} />
+                    ) : (
+                      <LoadState what="Reading the drives…" onRetry={() => setDrivesTry((n) => n + 1)} />
+                    )}
+                  </div>
+                ) : readingFolder ? (
+                  // A folder still being read is not "empty" (a slow drive or share takes a moment).
+                  <div className="absolute inset-0 grid place-items-center px-6 text-ink-3" data-testid="explorer-folder-reading">
+                    <LoadState what="Reading this folder…" onRetry={refresh} />
+                  </div>
+                ) : (
+                  <div className="pointer-events-none absolute inset-0 grid place-items-center">
+                    <EmptyState title={emptyText} compact={!!side} actions={emptyActions} testid="explorer-empty" />
+                  </div>
+                ))
+              )}
+            </div>
+            </div>
+            {prefs.preview && (
+              <PreviewPane
+                entry={shown}
+                count={selection.length}
+                bytes={selBytes}
+                native={native}
+                onOpen={(e) => openEntry(e)}
+                onReveal={props.onReveal}
+                onCopy={hasSel ? () => copySel(false) : undefined}
+                onDelete={canChange ? (shift) => recycle(selection, shift) : undefined}
+              />
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Status bar: counts on the left, size and view on the right */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 border-t border-line px-3 py-1 text-[11px] text-ink-3" data-testid="explorer-status">
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2">
+          <span>{plural(entries.length, "item")}</span>
+          {selection.length > 0 && (
+            <>
+              <span className="text-ink-4">|</span>
+              <span>
+                {selection.length} selected{selBytes ? `  ${formatBytes(selBytes)}` : ""}
+              </span>
+            </>
+          )}
+          {!selection.length && totalBytes > 0 && <span className="text-ink-4">{formatBytes(totalBytes)}</span>}
           {[...repairs].map(([p, v]) => (
             <span key={p} className="text-accent-fg">
-              {" · "}
               {/\.mkv$/i.test(p) ? "Converting" : "Repairing"} {X.baseName(p)} {repairText(v)}
             </span>
           ))}
+          {cutPaths.length > 0 && <span className="text-ink-3">{`${cutPaths.length} to move: ${ck("paste") || "Paste"} in a folder`}</span>}
         </span>
-        <span>
-          {undo.length ? (
-            <button type="button" className="underline-offset-2 hover:text-ink hover:underline" onClick={doUndo}>
-              Undo {undo[undo.length - 1].label.toLowerCase()} (Ctrl+Z)
-            </button>
-          ) : cutPaths.length ? (
-            `${cutPaths.length} to move — Ctrl+V in a folder`
-          ) : (
-            "Drop a folder to link it · Del moves to the Recycle Bin"
+        <span className="flex items-center gap-1">
+          {prefs.view === "grid" && (
+            <input
+              type="range"
+              min={120}
+              max={360}
+              step={10}
+              value={prefs.size}
+              onChange={(e) => setPrefs((p) => ({ ...p, size: Number(e.target.value) }))}
+              title="Picture size (Ctrl + mouse wheel)"
+              aria-label="Picture size"
+              className="mr-1 w-24 accent-[var(--color-accent,#7c5cff)]"
+            />
           )}
+          {(["details", "grid"] as const).map((v) => (
+            <button
+              key={v}
+              type="button"
+              aria-label={v === "grid" ? "Pictures" : "Details"}
+              aria-pressed={prefs.view === v}
+              title={tip(v === "grid" ? "Pictures" : "Details", v === "grid" ? "view-grid" : "view-details")}
+              onClick={() => setPrefs((p) => ({ ...p, view: v }))}
+              className={cn("grid h-6 w-6 place-items-center rounded", prefs.view === v ? "bg-surface-4 text-ink" : "text-ink-3 hover:bg-surface-3 hover:text-ink")}
+            >
+              <Ic name={v} className="h-3.5 w-3.5" />
+            </button>
+          ))}
         </span>
       </div>
+
+      {cmdMenu && (
+        <DropMenu
+          x={cmdMenu.x}
+          y={cmdMenu.y}
+          items={cmdItems(cmdMenu.id)}
+          width={cmdMenu.id === "more" ? 250 : 232}
+          label={cmdMenu.id}
+          onClose={(refocus) => {
+            setCmdMenu(null);
+            if (refocus) rootRef.current?.focus({ preventScroll: true });
+          }}
+        />
+      )}
+
+      {permDel && (
+        <PermanentDelete
+          names={permDel.map((p) => X.baseName(p))}
+          folders={permDel.filter((p) => find(p)?.kind === "folder").length}
+          onConfirm={() => deleteForGood(permDel)}
+          onCancel={() => {
+            setPermDel(null);
+            rootRef.current?.focus({ preventScroll: true });
+          }}
+        />
+      )}
+      {showStats && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-6" role="dialog" aria-modal="true" aria-label="Clips statistics" onMouseDown={() => setShowStats(false)} onKeyDown={(e) => e.key === "Escape" && setShowStats(false)}>
+          <div className="max-h-full w-full max-w-3xl overflow-y-auto rounded-xl border border-line-3 bg-surface-2 p-4 shadow-2xl" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-[14px] font-semibold text-ink">Clips statistics</h3>
+              <CloseX autoFocus onClick={() => setShowStats(false)} />
+            </div>
+            <StatsPanel clips={clips} />
+          </div>
+        </div>
+      )}
 
       {menu && (
         <div
@@ -1652,7 +2464,7 @@ function ClipsExplorer(props: Props) {
           role="menu"
           onMouseDown={(e) => e.stopPropagation()}
           onKeyDown={onMenuKey}
-          style={{ left: Math.max(4, Math.min(menu.x, window.innerWidth - 240)), top: Math.max(4, Math.min(menu.y, window.innerHeight - menuItems().length * 27 - 16)) }}
+          style={{ left: menu.x, top: menu.y }}
           className="fixed z-50 w-56 rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl"
         >
           {menuItems().map((m, i) =>
@@ -1665,9 +2477,9 @@ function ClipsExplorer(props: Props) {
                 role={m.check === undefined ? "menuitem" : "menuitemcheckbox"}
                 aria-checked={m.check}
                 disabled={m.off}
-                onClick={() => {
+                onClick={(e) => {
                   closeMenu();
-                  m.run();
+                  m.run({ shiftKey: e.shiftKey });
                 }}
                 className={cn(
                   "flex w-full items-center justify-between px-3 py-1.5 text-left outline-none hover:bg-surface-3 focus:bg-surface-3 disabled:opacity-35",
@@ -1694,6 +2506,7 @@ function ClipsExplorer(props: Props) {
             setPicker(null);
             rootRef.current?.focus({ preventScroll: true });
           }}
+          onError={(what, err) => onToast("err", what, friendly(err))}
           onPick={(dest) => {
             setPicker(null);
             rootRef.current?.focus({ preventScroll: true });
@@ -1713,6 +2526,8 @@ function PreviewPane({
   native,
   onOpen,
   onReveal,
+  onCopy,
+  onDelete,
 }: {
   entry: X.Entry | null;
   count: number;
@@ -1720,6 +2535,9 @@ function PreviewPane({
   native: boolean;
   onOpen: (e: X.Entry) => void;
   onReveal: (p: string) => void;
+  /** With several selected: the same Copy and Delete as the toolbar. */
+  onCopy?: () => void;
+  onDelete?: (permanent: boolean) => void;
 }) {
   const box = "w-[280px] shrink-0 overflow-y-auto rounded-lg border border-line bg-surface-2/40 p-3 text-[11px] text-ink-2";
   if (count > 1)
@@ -1727,6 +2545,18 @@ function PreviewPane({
       <aside className={box} aria-label="Preview">
         <p className="text-[13px] font-semibold text-ink">{count} items selected</p>
         <p className="mt-1 font-mono text-ink-3">{formatBytes(bytes)}</p>
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {onCopy && (
+            <button type="button" onClick={onCopy} className="rounded border border-line bg-surface-2 px-2.5 py-1 text-[11px] text-ink hover:border-accent">
+              Copy
+            </button>
+          )}
+          {onDelete && (
+            <button type="button" onClick={(e) => onDelete(e.shiftKey)} title="Delete (hold Shift to delete permanently)" className="rounded border border-line bg-surface-2 px-2.5 py-1 text-[11px] text-ink hover:border-danger hover:text-danger">
+              Delete
+            </button>
+          )}
+        </div>
       </aside>
     );
   if (!entry)
@@ -1744,6 +2574,8 @@ function PreviewPane({
         ["Game", X.clipGame(c) || "—"],
         ["Date", fmtDate(c.created_unix_ms)],
         ["Length", formatDuration(c.duration_seconds)],
+        // The clip's own sound check, in full ("The mic was missing until 0:07: ...").
+        ...(c.sound_badge ? ([["Audio", c.sound_note ?? c.sound_badge]] as [string, string][]) : []),
         ["Size", formatBytes(c.size_bytes)],
         ["Resolution", c.width ? `${c.width}×${c.height}${c.fps ? ` · ${Math.round(c.fps)} fps` : ""}` : "—"],
       ]
@@ -1751,7 +2583,7 @@ function PreviewPane({
       ? [
           ["Modified", fmtDate(entry.modified)],
           ["Size", formatBytes(entry.size)],
-          ...(entry.readonly ? ([["", "Read-only"]] as [string, string][]) : []),
+          ...(entry.readonly ? ([["Access", "Read-only"]] as [string, string][]) : []),
         ]
       : entry.kind === "folder"
         ? [
@@ -1763,7 +2595,9 @@ function PreviewPane({
   return (
     <aside className={box} aria-label="Preview" data-testid="explorer-preview">
       <div className="relative mb-3 aspect-video overflow-hidden rounded-md bg-black">
-        {video && native ? (
+        {c?.writing ? (
+          <SavingBadge clip={c} />
+        ) : video && native ? (
           <video key={path} src={assetUrl(path)} controls muted autoPlay loop playsInline className="h-full w-full object-contain" />
         ) : pic && native ? (
           <img src={assetUrl(path)} alt="" className="h-full w-full object-contain" />
@@ -1784,33 +2618,58 @@ function PreviewPane({
           </div>
         ))}
       </dl>
-      <p className="mt-2 break-all font-mono text-[10px] text-ink-4">{path}</p>
+      <p className="mt-2 break-all font-mono text-[10px] text-ink-3">{path}</p>
       <div className="mt-3 flex flex-wrap gap-1.5">
         <button type="button" className="rounded-md border border-line px-2 py-1 text-[11px] text-ink-3 hover:text-ink" onClick={() => onOpen(entry)}>
           Open
         </button>
         <button type="button" className="rounded-md border border-line px-2 py-1 text-[11px] text-ink-3 hover:text-ink" onClick={() => onReveal(path)}>
-          Show in File Explorer
+          Show in folder
         </button>
       </div>
     </aside>
   );
 }
 
-function FolderPicker({ title, saveDir, dirs, onPick, onCancel }: { title: string; saveDir: string; dirs: string[]; onPick: (d: string) => void; onCancel: () => void }) {
+function FolderPicker({ title, saveDir, dirs, onPick, onCancel, onError }: { title: string; saveDir: string; dirs: string[]; onPick: (d: string) => void; onCancel: () => void; onError: (what: string, err: unknown) => void }) {
+  useEscClose(onCancel);
   const [pick, setPick] = useState(saveDir);
+  // Folders made here (New folder) join the tree at once.
+  const [made, setMade] = useState<string[]>([]);
+  const [naming, setNaming] = useState<string | null>(null);
   const list = useMemo(() => {
     const seen = new Set<string>([X.normPath(saveDir)]);
-    const rest = dirs.filter((d) => {
+    const rest = [...dirs, ...made].filter((d) => {
       const k = X.normPath(d);
       if (seen.has(k)) return false;
       seen.add(k);
       return true;
     });
-    return [saveDir, ...rest.sort((a, b) => a.localeCompare(b))];
-  }, [saveDir, dirs]);
-  const label = (d: string) => (X.samePath(d, saveDir) ? "Clips (main folder)" : X.isInside(d, saveDir) ? d.slice(saveDir.replace(/[\\/]+$/, "").length + 1) : d);
+    return [saveDir, ...rest.sort((a, b) => X.normPath(a).localeCompare(X.normPath(b)))];
+  }, [saveDir, dirs, made]);
+  // A tree: a folder sits under every listed folder that holds it.
+  const depth = (d: string) => list.reduce((n, a) => n + (X.isInside(d, a) ? 1 : 0), 0);
+  const label = (d: string) => (X.samePath(d, saveDir) ? "Clips (main folder)" : depth(d) > 0 ? X.baseName(d) : d);
   const at = list.findIndex((d) => X.samePath(d, pick));
+  // Set once the name is made or dropped, so the blur that follows the field going away does nothing.
+  const nameDone = useRef(false);
+  const create = () => {
+    if (nameDone.current) return;
+    nameDone.current = true;
+    const name = (naming ?? "").trim();
+    setNaming(null);
+    if (!name) return;
+    lastshot.createClipFolder(pick, name).then(
+      (p) => {
+        setMade((m) => [...m, p]);
+        setPick(p);
+      },
+      (err) => onError("Could not make a folder", err),
+    );
+  };
+  // Focus once when it opens (an inline ref would pull focus back on every render).
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => boxRef.current?.focus(), []);
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-black/50" onMouseDown={onCancel}>
       <div
@@ -1820,34 +2679,72 @@ function FolderPicker({ title, saveDir, dirs, onPick, onCancel }: { title: strin
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           e.stopPropagation();
+          if (naming !== null) return; // the name field answers Enter and Escape itself
           if (e.key === "Escape") onCancel();
-          else if (e.key === "Enter" && (e.target as HTMLElement).tagName !== "BUTTON") onPick(pick);
+          else if (e.key === "Enter" && ((e.target as HTMLElement).tagName !== "BUTTON" || (e.target as HTMLElement).getAttribute("role") === "treeitem")) onPick(pick);
           else if (e.key === "ArrowDown") setPick(list[Math.min(list.length - 1, at + 1)]);
           else if (e.key === "ArrowUp") setPick(list[Math.max(0, at - 1)]);
           else return;
           e.preventDefault();
         }}
         tabIndex={-1}
-        ref={(el) => el?.focus()}
-        className="w-[420px] max-w-[92vw] rounded-xl border border-line-3 bg-surface-2 p-4 shadow-2xl outline-none"
+        ref={boxRef}
+        className="relative w-[420px] max-w-[92vw] rounded-xl border border-line-3 bg-surface-2 p-4 shadow-2xl outline-none"
       >
-        <h3 className="mb-2 text-[13px] font-semibold text-ink">{title}</h3>
-        <div className="max-h-72 overflow-y-auto rounded-md border border-line">
+        <CloseX corner onClick={onCancel} />
+        <h3 className="mb-2 pr-8 text-[13px] font-semibold text-ink">{title}</h3>
+        <div className="max-h-72 overflow-y-auto rounded-md border border-line" role="tree">
           {list.map((d) => (
             <button
               key={d}
               type="button"
+              role="treeitem"
+              aria-selected={X.samePath(d, pick)}
               onClick={() => setPick(d)}
               onDoubleClick={() => onPick(d)}
-              className={cn("flex w-full items-center gap-2 px-2 py-1.5 text-left text-[12px]", X.samePath(d, pick) ? "bg-accent/20 text-ink" : "text-ink-2 hover:bg-surface-3")}
+              style={{ paddingLeft: 8 + depth(d) * 14 }}
+              title={d}
+              className={cn("flex w-full items-center gap-2 py-1.5 pr-2 text-left text-[12px]", X.samePath(d, pick) ? "bg-accent/20 text-ink" : "text-ink-2 hover:bg-surface-3")}
             >
               <FolderIcon className="h-4 w-4 shrink-0 text-amber-400/90" />
               <span className="truncate">{label(d)}</span>
             </button>
           ))}
         </div>
-        <div className="mt-3 flex justify-end gap-2">
-          <button type="button" onClick={onCancel} className="rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-3 hover:text-ink">
+        {naming !== null && (
+          <input
+            autoFocus
+            value={naming}
+            onChange={(e) => setNaming(e.target.value)}
+            onFocus={(e) => e.currentTarget.select()}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") create();
+              else if (e.key === "Escape") {
+                nameDone.current = true;
+                setNaming(null);
+              }
+            }}
+            // Clicking a tree row keeps the name (the folder is made where it was typed); only Cancel drops it.
+            onBlur={(e) => (e.relatedTarget instanceof Element && e.relatedTarget.hasAttribute("data-cancel") ? ((nameDone.current = true), setNaming(null)) : create())}
+            aria-label={`Name of the new folder in ${label(pick)}`}
+            className="mt-2 w-full rounded-md border border-accent bg-surface px-2 py-1.5 text-[12px] text-ink outline-none"
+          />
+        )}
+        <div className="mt-3 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              nameDone.current = false;
+              setNaming("New folder");
+            }}
+            disabled={X.systemPath(pick)}
+            title={X.systemPath(pick) ? "Windows' own folders can't be changed here" : `Make a folder inside ${label(pick)}`}
+            className="mr-auto rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-3 hover:text-ink disabled:opacity-40"
+          >
+            New folder
+          </button>
+          <button type="button" data-cancel onClick={onCancel} className="rounded-md border border-line px-3 py-1.5 text-[12px] text-ink-3 hover:text-ink">
             Cancel
           </button>
           <button type="button" onClick={() => onPick(pick)} className="rounded-md border border-accent bg-accent px-3 py-1.5 text-[12px] font-semibold text-white">
@@ -1861,7 +2758,29 @@ function FolderPicker({ title, saveDir, dirs, onPick, onCancel }: { title: strin
 
 export default memo(ClipsExplorer);
 
-/** "Open in editor" on a clip row / tile (shows on hover). */
+/** The Open (viewer) and Edit (editor) buttons on a clip, shown on hover. */
+function TileBtn({ kind, onClick }: { kind: "open" | "edit"; onClick: () => void }) {
+  if (kind === "edit") return <EditBtn onClick={onClick} />;
+  return (
+    <button
+      type="button"
+      title="Open: watch it, cut a part, copy or share (double-click, Enter; middle-click for a new tab)"
+      onClick={(ev) => {
+        ev.stopPropagation();
+        onClick();
+      }}
+      onDoubleClick={(ev) => ev.stopPropagation()}
+      className="inline-flex h-5 shrink-0 items-center gap-1 rounded bg-black/70 px-1.5 text-[10px] font-semibold text-white hover:bg-accent"
+      data-testid="tile-open"
+    >
+      <svg viewBox="0 0 16 16" className="h-3 w-3 fill-current">
+        <path d="M4 2.5v11l9-5.5z" />
+      </svg>
+      Open
+    </button>
+  );
+}
+
 function EditBtn({ onClick, className }: { onClick: () => void; className?: string }) {
   return (
     <button

@@ -357,6 +357,10 @@ export class SimEngine {
       audio_mic: false,
       audio_drift_ms: this.running ? (Math.sin(performance.now() / 4200) * 1.4) : 0,
       audio_error: null,
+      audio_sources: {
+        pc: { wanted: true, state: this.running ? "ok" : "off", device: "Speakers (simulated)", scope: "Everything you hear", note: null },
+        mic: { wanted: false, state: "off", device: "", scope: "", note: null },
+      },
       privacy_active: this.privacyGated,
       uptime_seconds: this.running ? (performance.now() - this.startedAt) / 1000 : 0,
       last_error: this.lastError,
@@ -489,6 +493,12 @@ export class SimEngine {
     const target = this.clips.find((c) => c.path === path);
     if (target?.preview_url) URL.revokeObjectURL(target.preview_url);
     this.clips = this.clips.filter((c) => c.path !== path);
+  }
+
+  previewOldClips(days: number): { count: number; bytes: number } {
+    const cutoff = Date.now() - days * 86_400_000;
+    const old = this.clips.filter((c) => c.created_unix_ms < cutoff);
+    return { count: old.length, bytes: old.reduce((n, c) => n + (c.size_bytes ?? 0), 0) };
   }
 
   /** Removes simulated clips older than `days`; returns how many were removed. */

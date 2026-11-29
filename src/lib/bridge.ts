@@ -8,13 +8,20 @@
  */
 
 import { simEngine } from "./simEngine";
+import type { DeleteReport } from "./permDelete";
+import { endDragOut, noteDragOut } from "./dragOut";
+import type { DrawBarCmd, DrawBarState } from "../present/DrawToolbar";
 import type {
+  RecentShot,
+  LibraryDelta,
+  LibrarySnapshot,
   AppSettings,
   AudioDevice,
   CaptureProfile,
   ClipMetadata,
   ClipSavedPayload,
   EngineStats,
+  BackgroundStatus,
   ForegroundGame,
   MonitorInfo,
   CaptureSource,
@@ -28,8 +35,11 @@ import type {
   CropRect,
   PresentInfo,
   SnipCapture,
+  SnipOpen,
   SnipDone,
+  DrawBarInfo,
   SnipKeyAction,
+  SaveKey,
   OcrResult,
   BarState,
   MediaInfo,
@@ -44,6 +54,7 @@ import type {
   FixResult,
   RepairProgress,
   Notice,
+  ProjectFile,
 } from "./types";
 import { DEFAULT_RECORD_NAME, recordNameError, renderRecordName } from "./recordOptions";
 
@@ -64,6 +75,8 @@ type TauriGlobal = {
     getCurrentWindow: () => {
       minimize: () => Promise<void>;
       toggleMaximize: () => Promise<void>;
+      isMaximized?: () => Promise<boolean>;
+      onResized?: (h: () => void) => Promise<() => void>;
       hide: () => Promise<void>;
       show: () => Promise<void>;
       setFocus: () => Promise<void>;
@@ -111,6 +124,42 @@ function tauri(): TauriGlobal {
   return t;
 }
 
+export interface StartupStatus {
+  runKey: boolean;
+  task: boolean;
+  taskCurrent: boolean;
+  watchdog: boolean;
+  starts: { unix: number; kind: string; previousEndedUnexpectedly: boolean }[];
+  uptimeSecs: number;
+  now: number;
+}
+export interface GuardStatus {
+  on: boolean;
+  level: number;
+  lines: string[];
+  ramPct: number;
+  cpuPct: number;
+  gpuPct: number | null;
+  vramPct: number | null;
+  diskFreeGb: number | null;
+  lastAction: string | null;
+}
+/** A Start fresh backup (Settings › App). */
+export interface FreshBackup {
+  name: string;
+  path: string;
+  /** Seconds since 1970, when it was made. */
+  unix: number;
+  /** Why it was made ("Start fresh", "before restoring ..."). */
+  note: string;
+}
+
+export interface RecorderHealth {
+  lastStop: { at: number; totalMs: number; recordingMs: number; soundMs: number; captureMs: number; stuck: string[] } | null;
+  stuckNow: string | null;
+  now: number;
+}
+
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return tauri().core.invoke<T>(cmd, args);
 }
@@ -142,6 +191,12 @@ function emitLocal<T>(channel: string, payload: T) {
   localBus.get(channel)?.forEach((h) => h(payload as unknown));
 }
 
+/** Browser sim: the library's deltas (the native feed's shape). */
+let simSeq = 0;
+function simDelta(d: Partial<LibraryDelta>) {
+  emitLocal<LibraryDelta>(CHANNELS.libraryDelta, { seq: ++simSeq, added: [], changed: [], removed: [], renamed: [], dirs: [], folders: false, shots: false, reset: false, ...d });
+}
+
 function onLocal<T>(channel: string, handler: Handler<T>): () => void {
   const set = localBus.get(channel) ?? new Set();
   set.add(handler as Handler<unknown>);
@@ -169,6 +224,7 @@ export const CHANNELS = {
   recording: "lastshot://recording",
   openFile: "lastshot://open-file",
   libraryChanged: "lastshot://library-changed",
+  libraryDelta: "lastshot://library-delta",
   dragDrop: "tauri://drag-drop",
   notice: "lastshot://notice",
   repairProgress: "lastshot://repair-progress",
@@ -179,13 +235,34 @@ const LATEST_RELEASE_API = "https://api.github.com/repos/5arpy/Lastshot/releases
 
 /** Compares dotted versions ("1.10.0" > "1.9.2"). */
 export function isNewerVersion(candidate: string, current: string): boolean {
-  const parse = (v: string) => v.replace(/^v/i, "").split(/[.-]/).map((p) => parseInt(p, 10) || 0);
-  const a = parse(candidate);
-  const b = parse(current);
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const x = a[i] ?? 0;
-    const y = b[i] ?? 0;
+  // Semver order: 1.2.3 core first; a pre-release ("2.0.0-beta.1") is older
+  // than the same version without one, so a beta user is told when 2.0.0 is out.
+  const split = (v: string) => {
+    const s = v.trim().replace(/^v/i, "").split("+")[0];
+    const dash = s.indexOf("-");
+    const core = (dash < 0 ? s : s.slice(0, dash)).split(".").map((p) => parseInt(p, 10) || 0);
+    const pre = dash < 0 ? [] : s.slice(dash + 1).split(".");
+    return { core, pre };
+  };
+  const a = split(candidate);
+  const b = split(current);
+  for (let i = 0; i < Math.max(a.core.length, b.core.length); i++) {
+    const x = a.core[i] ?? 0;
+    const y = b.core[i] ?? 0;
     if (x !== y) return x > y;
+  }
+  if (!a.pre.length || !b.pre.length) return !a.pre.length && b.pre.length > 0;
+  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+    const x = a.pre[i];
+    const y = b.pre[i];
+    if (x === undefined) return false;
+    if (y === undefined) return true;
+    if (x === y) continue;
+    const nx = /^\d+$/.test(x);
+    const ny = /^\d+$/.test(y);
+    if (nx && ny) return Number(x) > Number(y);
+    if (nx !== ny) return ny; // numbers rank below words
+    return x > y;
   }
   return false;
 }
@@ -205,6 +282,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cqpLevel: 23,
   keyframeSeconds: 1,
   encoderPreset: "auto",
+  audioKbps: 192,
+  audioMono: false,
   encoderBackend: "auto",
   monitorIndex: 0,
   captureSystemAudio: true,
@@ -214,8 +293,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   hotkeyToggle: "Alt+Shift+C",
   openTrimmerAfterSave: true,
   minimizeToTray: true,
+  keepWindowWarm: false,
+  mediaDoubleClick: "none",
   autostartBuffer: true,
   playSaveSound: true,
+  notifySound: false,
+  clipWarn: "both",
+  resourceGuard: true,
+  resourceGuardMode: "protect",
+  replayRamLimitMb: 0,
   alwaysOnTop: false,
   profiles: [
     {
@@ -247,6 +333,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoSwitchProfiles: false,
   launchAtStartup: false,
   autoCleanupDays: 0,
+  cleanupMaxGb: 0,
   organizeByGame: true,
   autosaveOnGameExit: false,
   performanceMode: true,
@@ -260,9 +347,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ecoRamFreeGbs: 4,
   checkUpdatesOnStartup: false,
   shareSizeMb: 10,
-  hotkeySnip: "Alt+S",
+  hotkeySnip: "Ctrl+Alt+S",
   snipSaveToFolder: true,
-  snipScope: "all",
+  snipScope: "auto",
+  snipInFullscreen: "shot",
+  hubOpens: "hub",
+  snipKeepReady: true,
   libraryFolders: [],
   hotkeyRecord: "Alt+R",
   hotkeyPause: "Alt+Shift+R",
@@ -271,6 +361,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   recordCountdown: 0,
   recordMaxMinutes: 0,
   recordMaxGb: 0,
+  recordSplit: false,
+  recordQuality: "balanced",
+  recordOpenFolder: false,
   recordFileName: DEFAULT_RECORD_NAME,
   recordIfExists: "number",
   diskReserveMb: 1024,
@@ -288,6 +381,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   streamerMode: false,
   shortcuts: {},
   uiScale: 1,
+  tabUnloadMinutes: 0,
 };
 
 // Browser preview stand-in for screen recording.
@@ -371,6 +465,15 @@ export const lastshot = {
     return stats;
   },
 
+  /** Restarts the engine with the saved settings; the replay keeps its history. */
+  async restartBuffer(bufferSeconds: number, targetFps: number): Promise<EngineStats> {
+    if (isTauri()) return invoke<EngineStats>("restart_replay_buffer", { bufferSeconds, targetFps });
+    simEngine.stop();
+    const stats = await simEngine.start(bufferSeconds, targetFps);
+    emitLocal(CHANNELS.bufferState, stats);
+    return stats;
+  },
+
   async stopBuffer(): Promise<EngineStats> {
     if (isTauri()) return invoke<EngineStats>("stop_replay_buffer");
     const stats = simEngine.stop();
@@ -381,6 +484,12 @@ export const lastshot = {
   async getStats(): Promise<EngineStats> {
     if (isTauri()) return invoke<EngineStats>("get_engine_stats");
     return simEngine.stats();
+  },
+
+  /** Debug: the recorder's counters (rebuilds per cause, encoder opens, failed encoders, replay memory). */
+  async recorderCounters(): Promise<Record<string, unknown> | null> {
+    if (isTauri()) return invoke<Record<string, unknown>>("recorder_counters");
+    return null;
   },
 
   async setBufferSeconds(seconds: number): Promise<void> {
@@ -410,6 +519,7 @@ export const lastshot = {
       });
     }
     const { clip, flushMs } = await simEngine.save(maxSeconds, gameOverride);
+    simDelta({ added: [clip] });
     emitLocal<ClipSavedPayload>(CHANNELS.clipSaved, { clip, flushMs, triggeredBy });
     return clip;
   },
@@ -417,6 +527,20 @@ export const lastshot = {
   async getClips(withThumbnails = true): Promise<ClipMetadata[]> {
     if (isTauri()) return invoke<ClipMetadata[]>("get_recorded_clips", { withThumbnails });
     return simEngine.list();
+  },
+
+  /** The live library: the whole list (from memory after the first scan) and its `seq`. `rescan` reads the folders again. */
+  async getLibrary(rescan = false): Promise<LibrarySnapshot> {
+    if (isTauri()) return invoke<LibrarySnapshot>("get_library", { rescan });
+    return { seq: simSeq, clips: await simEngine.list() };
+  },
+  /** The live library's changes, batched and numbered. */
+  onLibraryDelta(handler: (d: LibraryDelta) => void): Promise<() => void> {
+    return listen<LibraryDelta>(CHANNELS.libraryDelta, handler);
+  },
+  /** The folders this window shows (folder views, a playlist): changes there arrive as deltas too. */
+  async libraryWatchDirs(dirs: string[]): Promise<void> {
+    if (isTauri()) await invoke("library_watch_dirs", { dirs });
   },
 
   /**
@@ -492,6 +616,7 @@ export const lastshot = {
       return;
     }
     simEngine.delete(path);
+    simDelta({ removed: [path] });
   },
 
   /** Deletes many clips at once; resolves to how many were removed. */
@@ -502,6 +627,7 @@ export const lastshot = {
       simEngine.delete(p);
       n += 1;
     }
+    simDelta({ removed: paths });
     return n;
   },
 
@@ -551,10 +677,10 @@ export const lastshot = {
     return n;
   },
 
-  /** Removes every clip; resolves to the number deleted. */
-  async deleteAllClips(): Promise<number> {
-    if (isTauri()) return invoke<number>("delete_all_clips");
-    return simEngine.clearAll();
+  /** Moves every clip to the Recycle Bin (never for good: clips on a drive without a bin stay and are counted). */
+  async deleteAllClips(): Promise<{ moved: number; noBin: number; failed: number }> {
+    if (isTauri()) return invoke<{ moved: number; noBin: number; failed: number }>("delete_all_clips");
+    return { moved: simEngine.clearAll(), noBin: 0, failed: 0 };
   },
 
   // ------------------------------------------------- library (file manager)
@@ -579,13 +705,33 @@ export const lastshot = {
   /** Renames a clip or folder (never replaces another file). */
   async renameLibraryItem(path: string, newName: string): Promise<string> {
     if (isTauri()) return invoke<string>("rename_library_item", { path, newName });
-    return simEngine.rename(path, newName);
+    const to = await simEngine.rename(path, newName);
+    simDelta({ reset: true });
+    return to;
+  },
+  /** Length and size from each file's header (Files+View columns); at most 400 per call. */
+  async mediaFacts(paths: string[]): Promise<{ path: string; length: number | null; width: number | null; height: number | null; createdMs: number | null }[]> {
+    if (isTauri()) return invoke("media_facts", { paths });
+    return paths.map((path) => ({ path, length: null, width: null, height: null, createdMs: null }));
+  },
+  /** Of these paths, the ones a delete would remove for good (no Recycle Bin on their drive). */
+  async withoutRecycleBin(paths: string[]): Promise<string[]> {
+    if (isTauri()) return invoke<string[]>("fs_without_recycle_bin", { paths });
+    return [];
   },
   /** Clips or folders to the Recycle Bin. */
   async recycleItems(paths: string[]): Promise<number> {
     if (isTauri()) return invoke<number>("recycle_items", { paths });
     for (const p of paths) simEngine.delete(p);
+    simDelta({ removed: paths });
     return paths.length;
+  },
+  /** Clips or folders deleted for good (Shift+Delete, after a confirm): what happened to each. */
+  async deleteItemsPermanently(paths: string[]): Promise<DeleteReport> {
+    if (isTauri()) return invoke<DeleteReport>("delete_items_permanently", { paths });
+    for (const p of paths) simEngine.delete(p);
+    simDelta({ removed: paths });
+    return { deleted: paths.length, failed: [] };
   },
   /** Files or folders changed under the save folder (debounced). */
   /** Whether each global shortcut is ours (test copies register none). */
@@ -607,7 +753,9 @@ export const lastshot = {
   /** Renames a clip file on disk; resolves to the new path. */
   async renameClip(path: string, newName: string): Promise<string> {
     if (isTauri()) return invoke<string>("rename_clip", { path, newName });
-    return simEngine.rename(path, newName);
+    const to = await simEngine.rename(path, newName);
+    simDelta({ reset: true });
+    return to;
   },
 
   /**
@@ -835,6 +983,11 @@ export const lastshot = {
     if (isTauri()) return invoke("toggle_pause_recording");
     await this.pauseRecording(!simRec.pausedAt);
   },
+  /** Stops cutting a stopped recording to its area; the whole screen is kept. */
+  async cancelAreaCrop(): Promise<boolean> {
+    if (isTauri()) return invoke<boolean>("cancel_area_crop");
+    return false;
+  },
   /** Stops the countdown before a recording; the recording does not start. */
   async cancelRecordCountdown(): Promise<void> {
     if (isTauri()) return invoke("cancel_record_countdown");
@@ -850,7 +1003,7 @@ export const lastshot = {
     if (isTauri()) return invoke<string>("preview_record_file_name", { template });
     const err = recordNameError(template);
     if (err) throw new Error(err);
-    return renderRecordName(template, {
+    const name = renderRecordName(template, {
       app: "Roblox",
       at: new Date(),
       width: 1920,
@@ -859,6 +1012,9 @@ export const lastshot = {
       codec: browserSettings.codec,
       ext: browserSettings.recordingFormat,
     });
+    // The whole path, like the app gives it (a template with folders has no game folder added).
+    const own = /[/\\]/.test(template);
+    return `C:\\Users\\You\\Videos\\Lastshot\\${own ? "" : "Roblox\\"}${name.replace(/\//g, "\\")}`;
   },
   /** What this PC can encode (hardware encoders per codec, and software). */
   async encoderCaps(): Promise<EncoderCaps> {
@@ -866,6 +1022,13 @@ export const lastshot = {
     return SIM_CAPS;
   },
   /** Stops the running recording and deletes it. */
+  /** Throws the area recording away and opens the snip on Record with the same area, to pick it again. */
+  async resnipRecording(): Promise<void> {
+    if (isTauri()) await invoke("resnip_recording");
+  },
+  async setAreaLocked(locked: boolean): Promise<void> {
+    if (isTauri()) await invoke("set_area_locked", { locked });
+  },
   async discardRecording(): Promise<void> {
     if (isTauri()) return invoke("discard_recording");
     simRec.on = false;
@@ -892,7 +1055,25 @@ export const lastshot = {
   async setDrawing(on: boolean): Promise<void> {
     if (isTauri()) await invoke("set_drawing", { on });
   },
-  /** Drawings stay but the mouse goes through to the apps below. */
+  /**
+   * Screenshot from the bar: while an area is recorded, that area as it is
+   * now (saved and copied at once); otherwise the snip overlay opens (null).
+   */
+  async snapRecording(): Promise<SnipDone | null> {
+    if (isTauri()) return invoke<SnipDone | null>("snap_recording");
+    return null;
+  },
+  /** The mouse is on the bar's "Saved" card (it stays), or left it. */
+  async keepSavedCard(hold: boolean): Promise<void> {
+    if (isTauri()) await invoke("keep_saved_card", { hold });
+  },
+  async dismissSavedCard(): Promise<void> {
+    if (isTauri()) await invoke("dismiss_saved_card");
+  },
+  /** Opens a clip in Lastshot's own window (a viewer tab shows it). */
+  async openInLastshot(path: string): Promise<void> {
+    if (isTauri()) await invoke("shell_open", { address: path, at: "tab", from: null, after: null });
+  },
   // --------------------------------------------------------------- studio
   async screenSnapshot(): Promise<ScreenShot> {
     if (isTauri()) return invoke<ScreenShot>("screen_snapshot");
@@ -910,23 +1091,14 @@ export const lastshot = {
     if (isTauri()) return invoke<T[] | null>("get_studio_layers");
     return null;
   },
-  /** Loudest PC sound / mic level since the last call, in dBFS (-100 = silence). */
-  async getAudioLevels(): Promise<{ gameDb: number; micDb: number }> {
-    if (isTauri()) return invoke<{ gameDb: number; micDb: number }>("get_audio_levels");
-    return { gameDb: -100, micDb: -100 };
-  },
-  async getScenes<T>(): Promise<T> {
-    if (isTauri()) return invoke<T>("get_scenes");
-    return { active: null, scenes: [] } as T;
-  },
-  async saveScenes<T>(scenes: T): Promise<T> {
-    if (isTauri()) return invoke<T>("save_scenes", { scenes });
-    return scenes;
-  },
-  /** Switches scene; resolves to a note when the source could not change. */
-  async switchScene(id: string): Promise<string | null> {
-    if (isTauri()) return invoke<string | null>("switch_scene", { id });
-    return null;
+  /**
+   * Loudest PC sound / mic level since the last call, in dBFS (-100 = silence),
+   * the mix the clip gets (`clipDb`, after the limiter) and how far the
+   * limiter turned it down (`limitDb`, 0 = not at all).
+   */
+  async getAudioLevels(): Promise<{ gameDb: number; micDb: number; clipDb?: number; limitDb?: number }> {
+    if (isTauri()) return invoke<{ gameDb: number; micDb: number; clipDb?: number; limitDb?: number }>("get_audio_levels");
+    return { gameDb: -100, micDb: -100, clipDb: -100, limitDb: 0 };
   },
   async listCameras(): Promise<CameraInfo[]> {
     if (isTauri()) return invoke<CameraInfo[]>("list_cameras");
@@ -1017,6 +1189,13 @@ export const lastshot = {
   onRepairProgress(handler: Handler<RepairProgress>) {
     return listen<RepairProgress>(CHANNELS.repairProgress, handler);
   },
+  /**
+   * The Audio guard or a remembered rule changed something by itself (payload:
+   * the AutoChange from lib/devices, with its Undo).
+   */
+  onAudioAuto<T>(handler: Handler<T>) {
+    return listen<T>("lastshot://audio-auto", handler);
+  },
   /** Something to tell the user (a recording stopped by itself, an encoder fell back…). */
   onNotice(handler: Handler<Notice>) {
     return listen<Notice>(CHANNELS.notice, handler);
@@ -1044,8 +1223,41 @@ export const lastshot = {
   },
 
   /** Native file drag (call from `dragstart`, after `preventDefault`). */
-  async startClipDrag(path: string): Promise<void> {
-    if (isTauri()) await invoke("start_clip_drag", { paths: [path] });
+  async startClipDrag(path: string | string[]): Promise<void> {
+    if (!isTauri()) return;
+    const paths = Array.isArray(path) ? path : [path];
+    noteDragOut(paths);
+    try {
+      await invoke("start_clip_drag", { paths });
+    } finally {
+      endDragOut();
+    }
+  },
+
+  // ------------------------------------------------------------ projects
+  /** The folder projects are saved in (Videos\Lastshot\Projects). */
+  async projectDir(): Promise<string> {
+    return isTauri() ? invoke<string>("project_dir") : "";
+  },
+  /** Project files in the projects folder, newest first. */
+  async projectList(): Promise<ProjectFile[]> {
+    return isTauri() ? invoke<ProjectFile[]>("project_list") : [];
+  },
+  /** Saves a project file; `path` = its file so far (renamed when the name changed). Returns the path. */
+  async projectWrite(path: string | null, name: string, json: string): Promise<string> {
+    return invoke<string>("project_write", { path, name, json });
+  },
+  async projectRead(path: string): Promise<string> {
+    return invoke<string>("project_read", { path });
+  },
+  /** Moves a project file to the Recycle Bin (its clips stay). */
+  async projectRecycle(path: string): Promise<void> {
+    if (isTauri()) await invoke("project_recycle", { path });
+  },
+
+  /** Stops a running shrink/export (key = clip path or the editor's progress key). */
+  async cancelShrink(key: string): Promise<boolean> {
+    return isTauri() ? invoke<boolean>("cancel_shrink", { key }) : false;
   },
 
   onShrinkProgress(handler: Handler<ShrinkProgress>) {
@@ -1054,7 +1266,7 @@ export const lastshot = {
 
   // ------------------------------------------------------------ snipping
   /** `mode` "rec" opens the snip bar on Record (pick an area to record). */
-  async startSnip(mode: "shot" | "rec" = "shot"): Promise<void> {
+  async startSnip(mode: "shot" | "rec" | "hub" = "shot"): Promise<void> {
     if (isTauri()) {
       await invoke("start_snip", { mode });
       return;
@@ -1067,9 +1279,71 @@ export const lastshot = {
   async snipGetCapture(): Promise<SnipCapture> {
     return invoke<SnipCapture>("snip_get_capture");
   },
+  /** About the hub key `key` on this PC's keyboards (AltGr+S types a letter), or null. */
+  async hubKeyNote(key?: string): Promise<string | null> {
+    if (!isTauri()) return null;
+    return invoke<string | null>("hub_key_note", { key }).catch(() => null);
+  },
+  /** The frozen picture: a BMP file as raw bytes (no encode on the way). */
+  async snipPicture(): Promise<ArrayBuffer> {
+    return invoke<ArrayBuffer>("snip_picture");
+  },
+  /** The layer's page is listening: the open in flight, if any. */
+  async snipReady(): Promise<SnipOpen | null> {
+    return invoke<SnipOpen | null>("snip_ready");
+  },
+  /** The quick bar's Snip, Record, Hub, Copy text or Pick a colour: the layer grows over the screen. */
+  async snipExpand(mode: "shot" | "rec" | "hub" | "text" | "colour" | "free"): Promise<SnipCapture> {
+    return invoke<SnipCapture>("snip_expand", { mode });
+  },
+  /** The quick bar's "Clip last N s" (undefined: all of the buffer); the bar closes first. */
+  async snipClip(seconds?: number): Promise<void> {
+    if (isTauri()) await invoke("snip_clip", { seconds });
+  },
+  /** The live hub (over a full-screen game, without the focus): "clip" the last `seconds` (undefined: all of it), a "shot" of the game's screen, "close". */
+  async snipLive(action: "clip" | "shot" | "close" | "kept", seconds?: number): Promise<void> {
+    if (isTauri()) await invoke("snip_live", { action, seconds: seconds == null ? null : Math.round(seconds) });
+  },
+  /** Where the live hub's widgets and bars are (physical client px: left, top, right, bottom): presses there never reach the game. */
+  async snipLiveAreas(areas: [number, number, number, number][]): Promise<void> {
+    if (isTauri()) await invoke("snip_live_areas", { areas });
+  },
+  /** The live hub's mouse cursor ("pointer", "text", "default"...). */
+  async snipLiveCursor(kind: string): Promise<void> {
+    if (isTauri()) await invoke("snip_live_cursor", { kind });
+  },
+  /** The live hub's mouse, from its input window (client px, physical). */
+  onHubMouse(handler: Handler<{ t: "move" | "down" | "up" | "wheel" | "hwheel" | "leave"; x: number; y: number; b: number; d: number; n?: number }>) {
+    return listen<{ t: "move" | "down" | "up" | "wheel" | "hwheel" | "leave"; x: number; y: number; b: number; d: number; n?: number }>("lastshot://hub-mouse", handler);
+  },
+  /** Esc over the live hub (its key, not the page's: the hub has no focus). Answer with snipLive("kept") or snipLive("close") within 700 ms. */
+  onHubEsc(handler: Handler<null>) {
+    return listen<null>("lastshot://hub-esc", handler);
+  },
+  /** Open `seq` is painted: show the layer (and log the time from the press). */
+  async snipShown(seq: number): Promise<void> {
+    await invoke("snip_shown", { seq });
+  },
+  /** Open `seq` was dropped and the empty page painted: the layer may hide. */
+  async snipCleared(seq: number): Promise<void> {
+    await invoke("snip_cleared", { seq });
+  },
   /** `jpg` (optional) is what gets saved when the format is JPG; `png` goes on the clipboard. */
-  async snipFinish(png: string, copy: boolean, save: boolean, jpg?: string): Promise<SnipDone> {
-    return invoke<SnipDone>("snip_finish", { png, copy, save, jpg: jpg ?? null });
+  /** `stay`: the capture layer goes back to its hub instead of closing. */
+  async snipFinish(png: string, copy: boolean, save: boolean, jpg?: string, stay = false): Promise<SnipDone> {
+    return invoke<SnipDone>("snip_finish", { png, copy, save, jpg: jpg ?? null, stay });
+  },
+  /** Writes a picture to a path chosen in the save dialog (PNG or JPG by its extension); `png` is what goes on the clipboard when `copy`. */
+  async saveImageAs(data: string, path: string, opts: { png?: string | null; copy?: boolean; announce?: boolean } = {}): Promise<string> {
+    return invoke<string>("save_image_as", { data, path, png: opts.png ?? null, copy: !!opts.copy, announce: !!opts.announce });
+  },
+  /** What the Save as dialog starts with: the auto name and the Screenshots folder. */
+  async saveAsDefault(): Promise<{ stem: string; dir: string }> {
+    return invoke<{ stem: string; dir: string }>("save_as_default");
+  },
+  /** A save dialog is open: the quick bar stays although the dialog has the focus. */
+  async saveDialogOpen(on: boolean): Promise<void> {
+    if (isTauri()) await invoke("save_dialog_open", { on }).catch(() => undefined);
   },
   /** Records the picked area (snip picture pixels). */
   async snipRecord(region: { x: number; y: number; w: number; h: number }): Promise<RecordingStatus> {
@@ -1093,13 +1367,45 @@ export const lastshot = {
   async ocrLanguages(): Promise<{ tag: string; name: string }[]> {
     return invoke("ocr_languages");
   },
+  /** Adds a Windows OCR language (Windows asks for admin rights); the languages after it. */
+  async ocrInstallLanguage(tag: string): Promise<{ tag: string; name: string }[]> {
+    return invoke("ocr_install_language", { tag });
+  },
   /** Copies text, closes the snip and shows `title` / `body` as the toast. */
-  async snipCopyText(text: string, title: string, body?: string): Promise<void> {
-    await invoke("snip_copy_text", { text, title, body: body ?? null });
+  async snipCopyText(text: string, title: string, body?: string, stay = false): Promise<void> {
+    await invoke("snip_copy_text", { text, title, body: body ?? null, stay });
+  },
+  /** Scrolling capture of an area (snip picture pixels): it scrolls by itself, or `manual`: the user scrolls. */
+  async snipScroll(region: { x: number; y: number; w: number; h: number }, manual = false): Promise<void> {
+    await invoke("snip_scroll", { region, manual });
+  },
+  /** Ends the running scrolling capture: `keep` the picture (Stop) or drop it (Cancel). */
+  async snipScrollStop(keep: boolean): Promise<void> {
+    await invoke("snip_scroll_stop", { keep });
+  },
+  /** The running scrolling capture: the user scrolls (`on`) or it scrolls by itself. */
+  async snipScrollManual(on: boolean): Promise<void> {
+    await invoke("snip_scroll_manual", { on });
+  },
+  /** How the running scrolling capture is going. */
+  onSnipScroll(handler: Handler<{ height: number; pictures: number; manual: boolean; note: string }>) {
+    return listen<{ height: number; pictures: number; manual: boolean; note: string }>("lastshot://snip-scroll", handler);
   },
   /** Closes the snip and snips again after `secs` seconds. */
   async snipDelay(secs: number, mode: "shot" | "rec"): Promise<void> {
     await invoke("snip_delay", { secs, mode });
+  },
+  /** Extra replay save key `index` (0 or 1): its keys ("" = none), seconds saved (0 = all) and seconds kept after the press. */
+  async setSaveKey(index: number, key: string, seconds: number, after: number): Promise<SaveKey[]> {
+    return invoke<SaveKey[]>("set_save_key", { index, key, seconds, after });
+  },
+  /** Whether Windows itself opens its Snipping Tool on Print Screen (null: unknown). */
+  async printScreenState(): Promise<{ windowsTakesIt: boolean | null }> {
+    return invoke("print_screen_state");
+  },
+  /** Opens Windows' own keyboard page (Lastshot never changes that option itself). */
+  async openWindowsPrintScreenSettings(): Promise<void> {
+    await invoke("open_windows_print_screen_settings");
   },
   /** One of the extra screenshot hotkeys ("" removes it); returns the keys set. */
   async setSnipHotkey(action: SnipKeyAction, hotkey: string): Promise<string> {
@@ -1107,6 +1413,34 @@ export const lastshot = {
   },
   async presentInfo(): Promise<PresentInfo> {
     return invoke<PresentInfo>("present_info");
+  },
+  // The Draw toolbar's own window: the drawing page says what it shows, the
+  // toolbar page says what was clicked.
+  async drawBarInfo(): Promise<DrawBarInfo> {
+    return invoke<DrawBarInfo>("draw_bar_info");
+  },
+  async drawBarState(state: DrawBarState): Promise<void> {
+    if (isTauri()) await invoke("draw_bar_state", { state });
+  },
+  async drawBarGetState(): Promise<DrawBarState | null> {
+    return invoke<DrawBarState | null>("draw_bar_get_state");
+  },
+  async drawBarCmd(cmd: DrawBarCmd): Promise<void> {
+    if (isTauri()) await invoke("draw_bar_cmd", { cmd });
+  },
+  /** Places (and first shows) the toolbar's window; desktop pixels. */
+  async drawBarPlace(x: number, y: number, w: number, h: number): Promise<void> {
+    if (isTauri()) await invoke("draw_bar_place", { x, y, w, h });
+  },
+  /** Resizes the toolbar's window; `up` keeps its bottom edge (menus open upwards). */
+  async drawBarFit(w: number, h: number, up: boolean): Promise<void> {
+    if (isTauri()) await invoke("draw_bar_fit", { w, h, up });
+  },
+  onDrawBarState(handler: Handler<DrawBarState>) {
+    return listen<DrawBarState>("lastshot://draw-state", handler);
+  },
+  onDrawBarCmd(handler: Handler<DrawBarCmd>) {
+    return listen<DrawBarCmd>("lastshot://draw-cmd", handler);
   },
   /** Mouse mode (click-through); `bar` = the toolbar in window physical px, which still takes clicks. */
   async presentThrough(on: boolean, bar: [number, number, number, number] | null): Promise<void> {
@@ -1123,6 +1457,22 @@ export const lastshot = {
   async openScreenshotsFolder(): Promise<void> {
     if (isTauri()) await invoke("open_screenshots_folder");
   },
+  /** The snip shortcut was pressed again while the overlay is open (the hub). */
+  onSnipHub(handler: Handler<null>) {
+    return listen<null>("lastshot://snip-hub", handler);
+  },
+  /** The capture layer opens (its number). */
+  onSnipOpen(handler: Handler<SnipOpen>) {
+    return listen<SnipOpen>("lastshot://snip-open", handler);
+  },
+  /** The capture layer was hidden (the open it closed; 0 = whichever). */
+  onSnipClosed(handler: Handler<number>) {
+    return listen<number>("lastshot://snip-closed", handler);
+  },
+  /** A line for the quick bar (a clip being saved, saved, an error). */
+  onBarNote(handler: Handler<string>) {
+    return listen<string>("lastshot://bar-note", handler);
+  },
   onSnipDone(handler: Handler<SnipDone>) {
     return listen<SnipDone>(CHANNELS.snipDone, handler);
   },
@@ -1135,6 +1485,39 @@ export const lastshot = {
     // Browsers cannot put a file on the OS clipboard; copy the path instead so
     // the interaction still completes end to end.
     await navigator.clipboard?.writeText(path);
+  },
+
+  /** The newest screenshots (Screenshots folder), newest first. */
+  async recentShots(limit = 12): Promise<RecentShot[]> {
+    if (isTauri()) return invoke<RecentShot[]>("recent_shots", { limit });
+    return [];
+  },
+
+  /** Puts a picture file on the clipboard as a picture (PNG directly; other formats drawn here first). */
+  async copyPictureFile(path: string): Promise<void> {
+    if (!isTauri()) return;
+    if (/\.png$/i.test(path)) {
+      try {
+        await invoke("copy_picture_file", { path });
+        return;
+      } catch (e) {
+        if (!/not a PNG/.test(String(e))) throw e;
+      }
+    }
+    const img = new Image();
+    img.src = assetUrl(path);
+    await img.decode();
+    const c = document.createElement("canvas");
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    c.getContext("2d")?.drawImage(img, 0, 0);
+    await invoke("viewer_copy_png", { png: c.toDataURL("image/png") });
+  },
+
+  /** Moves a freshly exported file to the place the user chose; returns where it is. */
+  async exportFileTo(src: string, dest: string): Promise<string> {
+    if (isTauri()) return invoke<string>("export_file_to", { src, dest });
+    return dest;
   },
 
   async revealClip(path: string): Promise<void> {
@@ -1168,9 +1551,77 @@ export const lastshot = {
     }
   },
 
+  /** The exe and its command-line flags (Settings › App). */
+  async cliInfo(): Promise<{ exe: string; flags: { flag: string; what: string }[] }> {
+    if (isTauri()) return invoke("cli_info");
+    return { exe: "Lastshot.exe", flags: [{ flag: "--save-replay", what: "Save the instant replay" }] };
+  },
+  /** Which starters are present and the last starts (Settings > App). */
+  async startupStatus(): Promise<StartupStatus | null> {
+    return isTauri() ? invoke("startup_status") : null;
+  },
+  /** The resource guard's latest reading (Settings > App). */
+  async guardStatus(): Promise<GuardStatus | null> {
+    return isTauri() ? invoke("resource_guard_status") : null;
+  },
+  /** How the recorder's last stop went (Settings > App). */
+  async recorderHealth(): Promise<RecorderHealth | null> {
+    return isTauri() ? invoke("recorder_health") : null;
+  },
+  /** This start's log: its path and last part. */
+  async logView(maxKb?: number): Promise<{ path: string; text: string; cut: boolean }> {
+    if (isTauri()) return invoke("log_view", { maxKb: maxKb ?? null });
+    return { path: "", text: "", cut: false };
+  },
+  async openLogFolder(): Promise<void> {
+    if (isTauri()) await invoke("open_log_folder");
+  },
+  /** Saves the settings as a JSON file. */
+  async settingsExport(path: string): Promise<void> {
+    await invoke("settings_export", { path });
+  },
+  /** Reads and checks a settings file (nothing is applied). */
+  async settingsReadFile(path: string): Promise<AppSettings> {
+    return invoke<AppSettings>("settings_read_file", { path });
+  },
+  /** Windows' own picture of any file (its thumbnail, else its icon) as a data URL; null when there is none. */
+  async fsThumbnail(path: string, size = 256, thumbOnly = false): Promise<string | null> {
+    return isTauri() ? invoke<string | null>("fs_thumbnail", { path, size, thumbOnly }) : null;
+  },
+  /** Lets the preview show the files of a folder opened in the explorer. */
+  async fsAllowPreview(dir: string): Promise<void> {
+    if (isTauri()) await invoke("fs_allow_preview", { dir });
+  },
+  /** Start fresh's backups that can be restored, newest first. */
+  async freshBackups(): Promise<FreshBackup[]> {
+    return isTauri() ? invoke<FreshBackup[]>("fresh_backups") : [];
+  },
+  /** Start fresh: Lastshot quits and opens as on a new install (everything kept moves to a backup). */
+  async freshStart(): Promise<void> {
+    await invoke("fresh_start");
+  },
+  /** Puts a Start fresh backup back: Lastshot quits and opens with it. */
+  async freshRestore(name: string): Promise<void> {
+    await invoke("fresh_restore", { name });
+  },
+  /** What this start did ("ok:..." or "err:..."), once. */
+  async freshResult(): Promise<string | null> {
+    return isTauri() ? invoke<string | null>("fresh_result") : null;
+  },
+  /** The built-in settings. */
+  async settingsDefaults(): Promise<AppSettings> {
+    if (isTauri()) return invoke<AppSettings>("settings_defaults");
+    return { ...browserSettings };
+  },
+
   async getSettings(): Promise<AppSettings> {
     if (isTauri()) return invoke<AppSettings>("get_settings");
     return browserSettings;
+  },
+
+  /** Live engine volume while a slider moves; nothing is saved. */
+  async previewAudioVolumes(v: { game?: number; mic?: number }): Promise<void> {
+    if (isTauri()) await invoke<void>("preview_audio_volumes", v);
   },
 
   async updateSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
@@ -1237,10 +1688,38 @@ export const lastshot = {
     return browserSettings;
   },
 
-  /** Removes clips older than `days`; resolves to the number deleted. */
-  async cleanupOldClips(days: number): Promise<number> {
-    if (isTauri()) return invoke<number>("cleanup_old_clips", { days });
-    return simEngine.cleanupOldClips(days);
+  /** Oldest unstarred clips to the Recycle Bin until the save location fits in `maxGb`; how many went. */
+  async cleanupOverQuota(maxGb: number): Promise<number> {
+    if (isTauri()) return invoke<number>("cleanup_over_quota", { maxGb });
+    return 0;
+  },
+  /** How many clips (and bytes) the age cleanup would move to the Recycle Bin now. */
+  async previewOldClips(days: number): Promise<{ count: number; bytes: number }> {
+    if (isTauri()) {
+      const [count, bytes] = await invoke<[number, number]>("preview_old_clips", { days });
+      return { count, bytes };
+    }
+    return simEngine.previewOldClips(days);
+  },
+  async openRecycleBin(): Promise<void> {
+    if (isTauri()) await invoke("open_recycle_bin");
+  },
+  /** Moves clips older than `days` to the Recycle Bin: how many went, how many were kept (their drive has no bin) and how many failed. */
+  async cleanupOldClips(days: number): Promise<{ moved: number; noBin: number; failed: number }> {
+    if (isTauri()) return invoke<{ moved: number; noBin: number; failed: number }>("cleanup_old_clips", { days });
+    return { moved: simEngine.cleanupOldClips(days), noBin: 0, failed: 0 };
+  },
+  /** Tray Quit asks while a recording or replay would be lost. */
+  onQuitAsk(handler: Handler<void>) {
+    return listen<void>("lastshot://quit-ask", () => handler());
+  },
+  /** True once when Tray Quit asked before this page was listening. */
+  async takeQuitAsk(): Promise<boolean> {
+    return isTauri() ? invoke<boolean>("take_quit_ask") : false;
+  },
+  /** What else a quit would end, as sentences (a module's check: a live stream). Empty when nothing. */
+  async quitReasons(): Promise<string[]> {
+    return isTauri() ? invoke<string[]>("quit_reasons").catch(() => [] as string[]) : [];
   },
 
   /**
@@ -1349,6 +1828,16 @@ export const lastshot = {
     if (isTauri()) await tauri().window?.getCurrentWindow().toggleMaximize();
   },
 
+  /** Follows the window's maximised state (button, Win+Up and double-click all change it). Returns the unsubscribe. */
+  async watchMaximized(h: (maximized: boolean) => void): Promise<() => void> {
+    const w = isTauri() ? tauri().window?.getCurrentWindow() : undefined;
+    if (!w?.isMaximized) return () => undefined;
+    const read = () => void w.isMaximized!().then(h, () => undefined);
+    read();
+    const off = await w.onResized?.(read);
+    return off ?? (() => undefined);
+  },
+
   async hideToTray(): Promise<void> {
     if (isTauri()) {
       await invoke("hide_main_window");
@@ -1377,6 +1866,14 @@ export const lastshot = {
     if (isTauri()) return listen<EngineStats>(CHANNELS.stats, handler);
     const off = simEngine.onStats(handler);
     return Promise.resolve(off);
+  },
+  /** What the engine's game-aware work decided (auto profile, ECO). */
+  async backgroundStatus(): Promise<BackgroundStatus> {
+    if (isTauri()) return invoke<BackgroundStatus>("background_status");
+    return { activeProfileId: null, eco: null };
+  },
+  onBackground(handler: Handler<BackgroundStatus>) {
+    return listen<BackgroundStatus>("lastshot://background", handler);
   },
   /** The settings changed (in any window). */
   onSettings(handler: Handler<AppSettings>) {

@@ -1,7 +1,10 @@
 /** Small building blocks for the editor (theme-aware, compact). */
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { attachDismiss, openerNow } from "../lib/popupDismiss";
 import { createPortal } from "react-dom";
 import { cn } from "../utils/cn";
+import { usePopupLayer } from "../components/Popup";
+import { useMenuKeys } from "../lib/menuKeys";
 
 export function Ico({ d, className }: { d: string; className?: string }) {
   return (
@@ -31,6 +34,7 @@ export const I = {
   crop: "M4 1v11h11M1 4h11v11",
   text: "M3 3h10M8 3v10M6 13h4",
   pen: "M3 13c2-1 3-5 5-6s3 2 5 0",
+  hand: "M5.5 8.5V3.5a1 1 0 0 1 2 0V7M7.5 7V2.5a1 1 0 0 1 2 0V7M9.5 7V3.5a1 1 0 0 1 2 0V8M11.5 8V6a1 1 0 0 1 2 0v3.5c0 3-2 5.5-5 5.5-2 0-3.3-.8-4.3-2.3L2.5 9.8a1 1 0 0 1 1.6-1.2l1.4 1.4",
   camera: "M2 5h3l1-2h4l1 2h3v8H2zM8 7a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
   popout: "M6 3H3v10h10v-3M9 2h5v5M14 2L7 9",
   exportI: "M8 10V2M5 5l3-3 3 3M3 10v4h10v-4",
@@ -58,6 +62,7 @@ export const I = {
   front: "M2 2h8v8H2zM6 6h8v8H6z",
   copy: "M5 5h8v9H5zM3 11V2h8",
   gap: "M2 4v8M14 4v8M5 8h6M7 6l-2 2 2 2M9 6l2 2-2 2",
+  link: "M6.5 9.5l3-3M5.2 7.2L3.8 8.6a2.2 2.2 0 003.1 3.1L8.3 10.3M10.8 8.8l1.4-1.4a2.2 2.2 0 00-3.1-3.1L7.7 5.7",
   keyboard: "M1.5 4h13v8h-13zM4 6.5h.01M6.5 6.5h.01M9 6.5h.01M11.5 6.5h.01M4.5 9.5h7",
 };
 
@@ -67,35 +72,56 @@ export function Btn({
   children,
   on,
   disabled,
+  why,
   className,
   wide,
   tone,
+  onContextMenu,
+  "data-testid": testId,
 }: {
   title: string;
   onClick: (e: React.MouseEvent) => void;
   children: ReactNode;
   on?: boolean;
   disabled?: boolean;
+  /** Why it is off. Shown in the tooltip while disabled (a disabled button keeps its tooltip). */
+  why?: string;
   className?: string;
   wide?: boolean;
   tone?: "accent" | "danger";
+  /** A right-click menu (more actions on the same button). */
+  onContextMenu?: (e: React.MouseEvent) => void;
+  "data-testid"?: string;
 }) {
+  // aria-disabled, not disabled: a disabled button gets no pointer events in
+  // WebView2, so its tooltip (and the reason) would never show.
+  const tip = disabled && why ? `${title} (off: ${why})` : title;
   return (
     <button
       type="button"
-      title={title}
-      aria-label={title}
+      title={tip}
+      aria-label={tip}
       aria-pressed={on}
-      disabled={disabled}
-      onClick={onClick}
+      aria-disabled={disabled || undefined}
+      onClick={(e) => {
+        if (disabled) {
+          e.preventDefault();
+          return;
+        }
+        onClick(e);
+      }}
+      onContextMenu={onContextMenu}
+      data-testid={testId}
       className={cn(
-        "inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md text-[11.5px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-35",
+        "inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md text-[11.5px] font-medium transition-colors aria-disabled:cursor-not-allowed aria-disabled:opacity-35",
         wide ? "px-2.5" : "w-7",
         tone === "accent"
-          ? "bg-accent text-white hover:bg-accent-hover"
+          ? cn("bg-accent text-white", !disabled && "hover:bg-accent-hover")
           : on
             ? "bg-accent/20 text-accent-fg ring-1 ring-accent/40"
-            : tone === "danger"
+            : disabled
+              ? "text-ink-2"
+              : tone === "danger"
               ? "text-ink-2 hover:bg-red-500/15 hover:text-danger"
               : "text-ink-2 hover:bg-surface-4 hover:text-ink",
         className,
@@ -125,6 +151,20 @@ export function Menu({ at, items, onClose, minWidth = 220 }: { at: { x: number; 
   const ref = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState(at);
   const [open, setOpen] = useState<number | null>(null);
+  // A submenu that would run off the screen opens to the left / slides up.
+  const [subAt, setSubAt] = useState({ flip: false, dy: 0 });
+  useLayoutEffect(() => {
+    // Measure from the natural spot, not from the previous flip.
+    setSubAt({ flip: false, dy: 0 });
+    if (open === null) return;
+    const sub = ref.current?.querySelector<HTMLElement>(`[data-menu-row="${open}"]`)?.parentElement?.querySelector<HTMLElement>("[data-submenu]");
+    if (!sub) return;
+    sub.style.top = "0px";
+    sub.classList.remove("right-full");
+    sub.classList.add("left-full");
+    const r = sub.getBoundingClientRect();
+    setSubAt({ flip: r.right > window.innerWidth - 4 && r.left - r.width > 4, dy: Math.min(0, window.innerHeight - 4 - r.bottom) });
+  }, [open]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -134,29 +174,33 @@ export function Menu({ at, items, onClose, minWidth = 220 }: { at: { x: number; 
       y: Math.max(4, Math.min(at.y, window.innerHeight - r.height - 4)),
     });
   }, [at]);
-  useEffect(() => {
-    const down = (e: PointerEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
-    };
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("pointerdown", down, true);
-    window.addEventListener("keydown", key, true);
-    window.addEventListener("blur", onClose);
-    return () => {
-      window.removeEventListener("pointerdown", down, true);
-      window.removeEventListener("keydown", key, true);
-      window.removeEventListener("blur", onClose);
-    };
-  }, [onClose]);
+  // Esc closes one level (a submenu first), focus returns to the opener, the first row takes focus,
+  // arrows / Home / End / Right / Left move (lib/menuKeys.ts, shared with PopMenu and the frame menu).
+  const openRef = useRef(open);
+  openRef.current = open;
+  const leaveSub = () => setOpen(null);
+  usePopupLayer(
+    () => {
+      if (openRef.current !== null) {
+        const k = openRef.current;
+        setOpen(null);
+        ref.current?.querySelector<HTMLElement>(`[data-menu-row="${k}"]`)?.focus({ preventScroll: true });
+      } else onClose();
+    },
+    ref,
+    true,
+    { capture: true },
+  );
+  const menuKeys = useMenuKeys(ref, onClose, leaveSub);
+  // An outside press closes it; a press on the control that opened it only closes (no re-open).
+  const opener = useRef<Element | null>(openerNow());
+  useEffect(() => attachDismiss({ close: onClose, opener: opener.current, inside: (t) => !!ref.current?.contains(t as Node), onResize: false }), [onClose]);
   return createPortal(
     <div
       ref={ref}
       role="menu"
+      data-popup-layer=""
+      onKeyDown={menuKeys}
       className="animate-pop fixed z-[80] rounded-lg border border-line-2 bg-surface py-1 text-[12px] shadow-2xl"
       style={{ left: pos.x, top: pos.y, minWidth }}
       onContextMenu={(e) => e.preventDefault()}
@@ -169,6 +213,10 @@ export function Menu({ at, items, onClose, minWidth = 220 }: { at: { x: number; 
             <button
               type="button"
               role="menuitem"
+              data-menu-row={k}
+              aria-haspopup={it.sub ? "menu" : undefined}
+              aria-expanded={it.sub ? open === k : undefined}
+              onFocus={() => open !== null && open !== k && setOpen(null)}
               disabled={it.disabled}
               title={it.hint}
               onClick={() => {
@@ -177,7 +225,7 @@ export function Menu({ at, items, onClose, minWidth = 220 }: { at: { x: number; 
                 it.run?.();
               }}
               className={cn(
-                "flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-4 disabled:opacity-40",
+                "flex w-full items-center gap-2 px-3 py-1.5 text-left outline-none hover:bg-surface-4 focus-visible:bg-surface-4 disabled:opacity-40",
                 it.danger ? "text-danger" : "text-ink",
               )}
             >
@@ -191,17 +239,19 @@ export function Menu({ at, items, onClose, minWidth = 220 }: { at: { x: number; 
               {it.sub && <span className="text-ink-4">›</span>}
             </button>
             {it.sub && open === k && (
-              <div className="absolute left-full top-0 rounded-lg border border-line-2 bg-surface py-1 shadow-2xl" style={{ minWidth: 200 }}>
+              <div role="menu" data-submenu="" className={cn("absolute top-0 rounded-lg border border-line-2 bg-surface py-1 shadow-2xl", subAt.flip ? "right-full" : "left-full")} style={{ minWidth: 200, top: subAt.dy }}>
                 {it.sub.map((s, j) => (
                   <button
                     key={j}
                     type="button"
+                    role="menuitem"
                     disabled={s.disabled}
+                    title={s.hint}
                     onClick={() => {
                       onClose();
                       s.run?.();
                     }}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ink hover:bg-surface-4 disabled:opacity-40"
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ink outline-none hover:bg-surface-4 focus-visible:bg-surface-4 disabled:opacity-40"
                   >
                     <span className="w-3 text-accent-fg">{s.checked ? "✓" : ""}</span>
                     <span className="flex-1">{s.label}</span>
@@ -246,14 +296,18 @@ export function Slide({
 }) {
   const d = digits ?? (step < 1 ? (step < 0.1 ? 2 : 1) : 0);
   const [draft, setDraft] = useState<string | null>(null);
+  const id = useId();
+  const dirty = useRef(false);
   return (
-    <label className="block" title={title}>
+    <div className="block" title={title}>
       <span className="flex items-center justify-between gap-2 text-[11px] text-ink-3">
-        <span onDoubleClick={() => reset !== undefined && onCommit(reset)} title={reset !== undefined ? "Double-click to reset" : undefined}>
+        {/* The label names the range only (the typed value used to be part of its name). */}
+        <label htmlFor={id} onDoubleClick={() => reset !== undefined && onCommit(reset)} title={reset !== undefined ? "Double-click to reset (Ctrl+0 on the slider)" : undefined}>
           {label}
-        </span>
+        </label>
         <span className="flex items-center gap-0.5">
           <input
+            aria-label={`${label} value`}
             value={draft ?? value.toFixed(d)}
             onChange={(e) => setDraft(e.target.value)}
             onFocus={(e) => e.target.select()}
@@ -271,23 +325,47 @@ export function Slide({
                 (e.target as HTMLInputElement).blur();
               }
             }}
-            className="w-12 rounded border border-transparent bg-transparent px-1 text-right font-mono text-[11px] text-ink-2 hover:border-line focus:border-accent focus:outline-none"
+            className="w-12 rounded border border-transparent bg-transparent px-1 text-right font-mono text-[11px] text-ink-2 hover:border-line focus:border-accent focus:outline-none focus-visible:ring-1 focus-visible:ring-accent"
           />
           {unit && <span className="font-mono text-[10px] text-ink-4">{unit}</span>}
         </span>
       </span>
       <input
+        id={id}
         type="range"
         min={min}
         max={max}
         step={step}
         value={Math.min(max, Math.max(min, value))}
-        onChange={(e) => onChange(Number(e.target.value))}
-        onPointerUp={(e) => onCommit(Number((e.target as HTMLInputElement).value))}
-        onKeyUp={(e) => onCommit(Number((e.target as HTMLInputElement).value))}
+        onChange={(e) => {
+          dirty.current = true;
+          onChange(Number(e.target.value));
+        }}
+        onPointerUp={(e) => {
+          dirty.current = false;
+          onCommit(Number((e.target as HTMLInputElement).value));
+        }}
+        onKeyUp={(e) => {
+          if (e.key === "Tab" || e.key === "Shift") return;
+          dirty.current = false;
+          onCommit(Number((e.target as HTMLInputElement).value));
+        }}
+        // A change that no pointer or key release committed (a touch, a scripted move) lands when focus leaves.
+        onBlur={(e) => {
+          if (!dirty.current) return;
+          dirty.current = false;
+          onCommit(Number(e.target.value));
+        }}
+        onKeyDown={(e) => {
+          if (reset !== undefined && e.ctrlKey && e.key === "0") {
+            e.preventDefault();
+            dirty.current = false;
+            onCommit(reset);
+          }
+        }}
         className="w-full accent-[var(--color-accent)]"
       />
-    </label>
+    </div>
   );
 }
 
@@ -315,9 +393,10 @@ export function Section({ id, title, children, extra, defaultOpen = true }: { id
               /* private */
             }
           }}
+          aria-expanded={open}
           className="flex flex-1 items-center gap-1.5 text-left text-[11px] font-semibold uppercase tracking-wide text-ink-3 hover:text-ink"
         >
-          <span className="w-2.5 text-[9px]">{open ? "▼" : "▶"}</span>
+          <span aria-hidden="true" className="w-2.5 text-[9px]">{open ? "▼" : "▶"}</span>
           {title}
         </button>
         {extra}
@@ -349,16 +428,42 @@ export function Seg<T extends string | number>({ value, options, onChange, title
 }
 
 /** Remembers a small UI state in localStorage (panels open, sizes). */
+const persistBus = new EventTarget();
+
+/** Writes one editor view setting (the same store usePersist reads; Settings > Editor uses it). */
+export function writeEditorUi(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(`lastshot.editor.ui.${key}`, JSON.stringify(value));
+  } catch {
+    /* private */
+  }
+  queueMicrotask(() => persistBus.dispatchEvent(new CustomEvent("change", { detail: key })));
+}
+
 export function usePersist<T>(key: string, init: T): [T, (v: T | ((p: T) => T)) => void] {
   const k = `lastshot.editor.ui.${key}`;
-  const [v, setV] = useState<T>(() => {
+  const read = (): T => {
     try {
       const s = localStorage.getItem(k);
       return s === null ? init : (JSON.parse(s) as T);
     } catch {
       return init;
     }
-  });
+  };
+  const [v, setV] = useState<T>(read);
+  // Another place changed it (Settings > Editor, or another window): follow.
+  useEffect(() => {
+    const again = () => setV((prev) => (JSON.stringify(prev) === JSON.stringify(read()) ? prev : read()));
+    const mine = (e: Event) => (e as CustomEvent<string>).detail === key && again();
+    const other = (e: StorageEvent) => e.key === k && again();
+    persistBus.addEventListener("change", mine);
+    window.addEventListener("storage", other);
+    return () => {
+      persistBus.removeEventListener("change", mine);
+      window.removeEventListener("storage", other);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [k]);
   const set = (x: T | ((p: T) => T)) =>
     setV((prev) => {
       const next = typeof x === "function" ? (x as (p: T) => T)(prev) : x;
@@ -367,6 +472,7 @@ export function usePersist<T>(key: string, init: T): [T, (v: T | ((p: T) => T)) 
       } catch {
         /* private */
       }
+      queueMicrotask(() => persistBus.dispatchEvent(new CustomEvent("change", { detail: key })));
       return next;
     });
   return [v, set];

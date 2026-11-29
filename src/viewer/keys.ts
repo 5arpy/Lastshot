@@ -3,7 +3,7 @@ import { declareShortcuts } from "../lib/shortcuts";
 /** The viewer keys (rebindable in Settings → Shortcuts, listed in the cheat sheet). */
 export const VIEWER_KEYS: { id: string; keys: string; label: string; group: string }[] = [
   { id: "fit", keys: "0", label: "Fit the whole picture", group: "Zoom" },
-  { id: "actual", keys: "1", label: "100 % (one picture pixel per screen pixel)", group: "Zoom" },
+  { id: "actual", keys: "1", label: "100 % (the picture at its own size)", group: "Zoom" },
   { id: "fill", keys: "2", label: "Fill the view", group: "Zoom" },
   { id: "zoom-in", keys: "+ | =", label: "Zoom in", group: "Zoom" },
   { id: "zoom-out", keys: "- | _", label: "Zoom out", group: "Zoom" },
@@ -40,19 +40,21 @@ export const VIEWER_KEYS: { id: string; keys: string; label: string; group: stri
 ];
 /**
  * Mouse gestures (listed, never rebound). Zoom and pan never need the wheel:
- * Ctrl+drag zooms like the editor's ruler, Z+drag and Ctrl+Space+drag like
- * Photoshop. `leftDrag`: only where a plain left drag is the viewer's own
- * (not under the snip's drawing tools).
+ * Ctrl+drag zooms like the editor's ruler and Z+drag like Photoshop; Alt+drag
+ * pans with any tool (Space stays play / pause). `leftDrag`: only where a
+ * plain left drag is the viewer's own (not under the snip's drawing tools).
  */
 export const VIEWER_GESTURES: { id: string; keys: string; label: string; leftDrag?: boolean }[] = [
   { id: "g-wheel", keys: "Wheel", label: "Zoom at the pointer" },
-  { id: "g-ctrl-drag", keys: "Ctrl+drag", label: "Zoom around where you pressed (right or down = closer)", leftDrag: true },
+  { id: "g-ctrl-drag", keys: "Ctrl+drag", label: "Zoom around where you pressed (right or down = closer)" },
   { id: "g-z-drag", keys: "Z+drag", label: "Zoom around where you pressed (hold Z; Z+click zooms in, Z+Alt+click out)" },
-  { id: "g-ctrl-space-drag", keys: "Ctrl+Space+drag", label: "Zoom around where you pressed, with any tool" },
-  { id: "g-drag", keys: "Drag", label: "Pan", leftDrag: true },
-  { id: "g-space-drag", keys: "Space+drag", label: "Pan, with any tool" },
+  { id: "g-drag", keys: "Drag", label: "Nothing moves: a click plays or pauses (moving needs a key, so a slip never moves the picture)" },
+  { id: "g-shift-drag", keys: "Shift+drag", label: "Clips: step through frames by dragging (6 px = 1 frame, the frame number shows)" },
+  { id: "g-bar-fine", keys: "Drag the bar, then away from it", label: "Clips: fine scrub, slower the further you move up or down from the bar" },
+  { id: "g-alt-drag", keys: "Alt+drag", label: "Move around the picture (pan), with any tool" },
   { id: "g-middle-drag", keys: "Middle-drag", label: "Pan" },
   { id: "g-alt-wheel", keys: "Alt+Wheel", label: "Turn freely (Shift: 1°)" },
+  { id: "g-right-click", keys: "Right-click", label: "Menu (fit, zoom, turn, copy the frame); right-click again closes it" },
 ];
 declareShortcuts("viewer", VIEWER_KEYS);
 declareShortcuts(

@@ -286,11 +286,26 @@ export function activeShortcuts(): (ShortcutInfo & { run: () => void })[] {
   return out;
 }
 
+/** The first key in effect for a shortcut ("" when it has none), for menus. */
+export function keyHint(scope: string, id: string): string {
+  const k = known.get(keyOf(scope, id));
+  return keyLabel(splitKeys(overrides[keyOf(scope, id)] ?? k?.defaultKeys ?? "")[0] ?? "");
+}
+
+/**
+ * A combo as people press it: Ctrl+Shift+= types "+" and Ctrl+Shift+- types
+ * "_", so those are stored as "Ctrl++" and "Ctrl+_" but shown as pressed.
+ * Display only: the stored key stays.
+ */
+export function keyLabel(combo: string): string {
+  if (combo === "Ctrl++") return "Ctrl+Shift+=";
+  if (combo === "Ctrl+_") return "Ctrl+Shift+-";
+  return combo;
+}
+
 /** "Rotate (R)": a label with the keys in effect, for tooltips. */
 export function withKeys(label: string, scope: string, id: string): string {
-  const k = known.get(keyOf(scope, id));
-  const keys = overrides[keyOf(scope, id)] ?? k?.defaultKeys ?? "";
-  const first = splitKeys(keys)[0];
+  const first = keyHint(scope, id);
   return first ? `${label} (${first})` : label;
 }
 
@@ -330,6 +345,12 @@ export interface KeyClash {
  * (`appScope`) combo also used in a tab. The same key in two different tabs
  * is fine. Pass defaults (`keys` = built-in) or what is in effect.
  */
+/**
+ * Scopes that live in windows of their own, where app-wide keys never run
+ * (a pop-out frame's Ctrl+W closes the frame; in an app window it closes the tab).
+ */
+export const OWN_WINDOW_SCOPES = new Set(["frame"]);
+
 export function findClashes(list: { scope: string; id: string; label: string; keys: string; context?: string; mouse?: boolean }[], appScope = "global"): KeyClash[] {
   const by = new Map<string, { scope: string; id: string; label: string; context?: string }[]>();
   for (const s of list.filter((x) => !x.mouse))
@@ -346,7 +367,8 @@ export function findClashes(list: { scope: string; id: string; label: string; ke
         if (a.scope === b.scope) {
           if (a.context === b.context) out.push({ combo, a, b, kind: "same-scope" });
         }
-        else if (a.scope === appScope || b.scope === appScope) out.push({ combo, a, b, kind: "app-wide" });
+        else if ((a.scope === appScope && !OWN_WINDOW_SCOPES.has(b.scope)) || (b.scope === appScope && !OWN_WINDOW_SCOPES.has(a.scope)))
+          out.push({ combo, a, b, kind: "app-wide" });
       }
   return out;
 }

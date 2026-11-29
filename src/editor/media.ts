@@ -30,6 +30,8 @@ export class MediaStore {
   /** Queued or running: key -> last time the timeline asked for it. */
   private asked = new Map<string, number>();
   private fails = new Map<string, number>();
+  /** Files whose pictures failed more than the retries: the bar says so. */
+  private noThumbs = new Set<string>();
   private listeners = new Set<Listener>();
   private queue: { path: string; times: number[]; h: number }[] = [];
   private busy = false;
@@ -76,6 +78,16 @@ export class MediaStore {
     return null;
   }
 
+  /** True once the waveform could not be read (a silent or unreadable file). */
+  noPeaks(path: string): boolean {
+    return this.peaks.get(path) === "none";
+  }
+
+  /** True once filmstrip pictures failed repeatedly. */
+  noThumbsFor(path: string): boolean {
+    return this.noThumbs.has(path);
+  }
+
   /** Resolves once the peaks of these items' files are known (for export). */
   async whenPeaks(items: EdItem[]): Promise<void> {
     await Promise.all([...new Set(items.map((i) => i.path).filter((p): p is string => !!p))].map((p) => this.loadPeaks(p)));
@@ -87,7 +99,7 @@ export class MediaStore {
     const p = this.peaksOf(it.path);
     if (!p) return 1;
     const a = Math.max(0, Math.floor(it.srcIn * p.rate));
-    const b = Math.min(p.data.length, Math.ceil((it.srcIn + it.duration) * p.rate));
+    const b = Math.min(p.data.length, Math.ceil((it.srcIn + it.duration * (it.rate ?? 1)) * p.rate));
     let peak = 0;
     for (let k = a; k < b; k++) peak = Math.max(peak, p.data[k]);
     if (peak < 2) return 1;
@@ -142,7 +154,7 @@ export class MediaStore {
       if (!times.length) continue;
       let pics: string[] = [];
       try {
-        pics = await this.api.thumbs(job.path, times, job.h);
+        pics = (await this.api.thumbs(job.path, times, job.h)) ?? [];
       } catch {
         pics = [];
       }
@@ -152,7 +164,11 @@ export class MediaStore {
         if (pics[k]) {
           this.fails.delete(key);
           this.keep(key, pics[k]);
-        } else this.fails.set(key, (this.fails.get(key) ?? 0) + 1);
+        } else {
+          const n = (this.fails.get(key) ?? 0) + 1;
+          this.fails.set(key, n);
+          if (n > RETRIES) this.noThumbs.add(job.path);
+        }
       });
       this.bump();
     }

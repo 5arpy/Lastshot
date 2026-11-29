@@ -8,12 +8,15 @@
  *   items is trimmed, split or removed.
  * - "insert" (Ctrl while dropping): items at and after the drop point move
  *   right to make room.
+ * - "fit" (the default for dragging and nudging): nothing is ever cut or
+ *   pushed. The dropped group slides to the nearest place where it touches
+ *   no other clip (against the edge of the one it was dropped on).
  * A magnetic track (CapCut's main track) is packed back to back after every
  * edit; pass its id as `magnet`.
  */
-import { EPS, MIN_LEN, type Item, type Marker, type Timeline, type Track, end, gapAt, isLocked, newId, round, withLinked } from "./model";
+import { EPS, MIN_LEN, type Item, type Marker, type Timeline, type Track, end, gapAt, headRoom, isLocked, maxLen, newId, rateOf, round, srcSpan, trackItems, withLinked } from "./model";
 
-export type PlaceMode = "overwrite" | "insert";
+export type PlaceMode = "overwrite" | "insert" | "fit";
 
 export interface EditOpts {
   /** Track packed back to back after the edit (magnetic main track). */
@@ -60,7 +63,7 @@ export function clearRange<I extends Item>(items: I[], track: string, a: number,
         cloneItem(i, {
           id: left ? newId() : i.id,
           start: round(b),
-          srcIn: round(i.srcIn + (b - i.start)),
+          srcIn: round(i.srcIn + srcSpan(i, b - i.start)),
           duration: round(e - b),
           link: left ? relink(i.link) : i.link,
         } as Partial<I>),
@@ -80,14 +83,6 @@ export function compact<I extends Item>(items: I[], track: string): I[] {
     t += i.duration;
   }
   return items.map((i) => (moved.has(i.id) && moved.get(i.id) !== i.start ? cloneItem(i, { start: moved.get(i.id)! } as Partial<I>) : i));
-}
-
-/** Shifts items of `track` that start at or after `from` by `dt`. */
-function shiftAfter<I extends Item>(items: I[], track: string, from: number, dt: number, skip?: Set<string>): I[] {
-  if (Math.abs(dt) < EPS) return items;
-  return items.map((i) =>
-    i.track === track && i.start >= from - EPS && !skip?.has(i.id) ? cloneItem(i, { start: round(Math.max(0, i.start + dt)) } as Partial<I>) : i,
-  );
 }
 
 /**
@@ -113,6 +108,13 @@ function shiftBy<I extends Item>(items: I[], delta: Map<string, number>): I[] {
   return to.size ? items.map((i) => (to.has(i.id) ? cloneItem(i, { start: to.get(i.id)! } as Partial<I>) : i)) : items;
 }
 
+/** Shifts items of `track` that start at or after `from` by `dt` (this track only, nothing linked follows). */
+function shiftAfter<I extends Item>(items: I[], track: string, from: number, dt: number, skip?: Set<string>): I[] {
+  if (Math.abs(dt) < EPS) return items;
+  const ids = items.filter((i) => i.track === track && i.start >= from - EPS && !skip?.has(i.id)).map((i) => i.id);
+  return shiftBy(items, new Map(ids.map((k) => [k, dt])));
+}
+
 /** Items linked to any of `ids` (not those themselves). */
 function partners<I extends Item>(items: I[], ids: Iterable<string>): I[] {
   const set = new Set(ids);
@@ -125,7 +127,7 @@ function partners<I extends Item>(items: I[], ids: Iterable<string>): I[] {
  * goes with it: its linked items, and items on other unlocked tracks that
  * start over it (titles, pictures and sound laid on top).
  */
-function packMagnet<I extends Item>(tl: Timeline<I>, items: I[], magnet: string): I[] {
+function packMagnet<I extends Item>(tl: Timeline<I>, items: I[], magnet: string): I[] | null {
   const packed = compact(items, magnet);
   const delta = new Map<string, number>();
   const before = new Map(items.map((i) => [i.id, i]));
@@ -148,7 +150,89 @@ function packMagnet<I extends Item>(tl: Timeline<I>, items: I[], magnet: string)
   }
   // The main track is already packed; move the rest.
   for (const m of main) delta.delete(m.id);
-  return shiftBy(packed, delta);
+  const out = shiftBy(packed, delta);
+  // Sound and titles that belong to a clip must move exactly as far as it
+  // did. If something is in their way they would drift out of sync, so the
+  // whole edit is refused instead (null).
+  return landed(packed, out, delta) ? out : null;
+}
+
+/** True when every item in `delta` landed exactly `delta` seconds from where it was in `before`. */
+function landed<I extends Item>(before: I[], after: I[], delta: Map<string, number>): boolean {
+  const at = new Map(after.map((i) => [i.id, i.start]));
+  for (const i of before) {
+    const d = delta.get(i.id);
+    if (d !== undefined && Math.abs(d) > EPS && Math.abs(at.get(i.id)! - (i.start + d)) > 1e-4) return false;
+  }
+  return true;
+}
+
+/**
+ * Moves the items in `ids` by `dt` together with the items linked to them
+ * (sound stays with its picture). Moving left stops where the first of them
+ * would touch something that stays, so all of them move exactly the same
+ * distance (a smaller one than asked, when something is in the way) and
+ * nothing drifts out of sync or overlaps.
+ */
+function rippleBy<I extends Item>(tl: Timeline<I>, items: I[], ids: Iterable<string>, dt: number): I[] {
+  if (Math.abs(dt) < EPS) return items;
+  const delta = rippleSet(tl, items, ids);
+  const d = rippleLimit(items, delta, dt);
+  if (Math.abs(d) < EPS) return items;
+  return shiftBy(items, new Map([...delta.keys()].map((k) => [k, d])));
+}
+
+/** `ids` plus everything linked to them that may move. */
+function rippleSet<I extends Item>(tl: Timeline<I>, items: I[], ids: Iterable<string>): Set<string> {
+  const set = new Set(ids);
+  for (const x of partners(items, [...set])) if (!isLocked(tl, x.track)) set.add(x.id);
+  return new Set([...set].map((k) => k)) as Set<string>;
+}
+
+/** How far the items in `delta` can move by `dt` before touching something that stays (same sign, never more than asked). */
+function rippleLimit<I extends Item>(items: I[], delta: Set<string>, dt: number): number {
+  let d = dt;
+  const tracks = new Set(items.filter((i) => delta.has(i.id)).map((i) => i.track));
+  for (const tr of tracks) {
+    const on = items.filter((x) => x.track === tr).sort((a, b) => a.start - b.start);
+    if (dt < 0) {
+      let prev = 0;
+      for (const i of on) {
+        if (delta.has(i.id)) d = Math.max(d, -(i.start - prev));
+        else prev = Math.max(prev, end(i));
+      }
+    } else {
+      let lastEnd = -1;
+      for (const i of on) {
+        if (delta.has(i.id)) lastEnd = Math.max(lastEnd, end(i));
+        else if (lastEnd >= 0) d = Math.min(d, Math.max(0, i.start - lastEnd));
+      }
+    }
+  }
+  return round(d);
+}
+
+/** Ripple on one track: items of `track` from `from` on (and what is linked to them) move by `dt`. */
+function rippleShift<I extends Item>(tl: Timeline<I>, items: I[], track: string, from: number, dt: number, skip: Set<string> = new Set()): I[] {
+  return rippleBy(tl, items, items.filter((i) => i.track === track && i.start >= from - EPS && !skip.has(i.id)).map((i) => i.id), dt);
+}
+
+/**
+ * The smallest slide (seconds, either way) after which none of `placed`
+ * touches an item of `items` on its track, and nothing goes before 0.
+ */
+function fitOffset<I extends Item>(items: I[], placed: I[]): number {
+  const minStart = Math.min(...placed.map((p) => p.start));
+  const clash = (d: number) =>
+    placed.some((p) => items.some((i) => i.track === p.track && p.start + d < end(i) - 1e-4 && p.start + d + p.duration > i.start + 1e-4));
+  if (!clash(0)) return 0;
+  const cand = new Set<number>();
+  for (const p of placed) for (const i of items) if (i.track === p.track) {
+    cand.add(round(end(i) - p.start));
+    cand.add(round(i.start - p.duration - p.start));
+  }
+  const ok = [...cand].filter((d) => minStart + d >= -EPS && !clash(d)).sort((a, b) => Math.abs(a) - Math.abs(b));
+  return ok[0] ?? 0;
 }
 
 /**
@@ -160,29 +244,50 @@ export function place<I extends Item>(tl: Timeline<I>, placed: I[], mode: PlaceM
   const ids = new Set(placed.map((p) => p.id));
   let items = tl.items.filter((i) => !ids.has(i.id));
   const fixed = placed.map((p) => cloneItem(p, { start: round(Math.max(0, p.start)), duration: round(Math.max(MIN_LEN, p.duration)) } as Partial<I>));
+  if (mode === "fit") {
+    const d = fitOffset(items, fixed);
+    if (d) for (let k = 0; k < fixed.length; k++) fixed[k] = cloneItem(fixed[k], { start: round(fixed[k].start + d) } as Partial<I>);
+  }
   if (mode === "insert" && opts.magnet) {
     // On the magnetic track a drop never cuts a clip: it goes to the nearest
     // edge of the clip under it.
-    const shift = new Map<string, number>();
+    // The whole dropped group moves by the same amount (sound stays with its picture).
+    let d = 0;
     for (const p of fixed) {
-      if (p.track !== opts.magnet || shift.has(p.track)) continue;
+      if (p.track !== opts.magnet) continue;
       const under = items.find((i) => i.track === p.track && p.start > i.start + EPS && p.start < end(i) - EPS);
-      if (under) shift.set(p.track, (p.start - under.start < under.duration / 2 ? under.start : end(under)) - p.start);
+      if (under) {
+        d = (p.start - under.start < under.duration / 2 ? under.start : end(under)) - p.start;
+        break;
+      }
     }
-    for (let k = 0; k < fixed.length; k++) {
-      const d = shift.get(fixed[k].track);
-      if (d) fixed[k] = cloneItem(fixed[k], { start: round(Math.max(0, fixed[k].start + d)) } as Partial<I>);
-    }
+    d = Math.max(d, -Math.min(...fixed.map((p) => p.start)));
+    if (d) for (let k = 0; k < fixed.length; k++) fixed[k] = cloneItem(fixed[k], { start: round(fixed[k].start + d) } as Partial<I>);
   }
   if (mode === "insert") {
     // A hole from the earliest placed start, as long as the placed span, on
     // every unlocked track (sync lock): linked sound and the titles over the
     // clips after it stay with them. What straddles the hole on the tracks
     // that receive items is cut (with its linked pieces).
-    const at = Math.min(...fixed.map((p) => p.start));
+    let at = Math.min(...fixed.map((p) => p.start));
+    const targets0 = new Set(fixed.map((p) => p.track));
+    // Within MIN_LEN of a clip's edge the cut would leave an unusable sliver
+    // (and the clip would be swallowed): use the edge itself.
+    const at0 = at;
+    // The same goes for what is linked to something that will move: it is cut with it.
+    const moverEarly = new Set(items.filter((i) => !isLocked(tl, i.track) && i.start >= at0 - EPS).map((i) => i.link).filter(Boolean));
+    for (const i of items) {
+      if (isLocked(tl, i.track) || !(targets0.has(i.track) || (i.link && moverEarly.has(i.link)))) continue;
+      // The earliest edge within MIN_LEN wins, so two near edges on different tracks give one answer.
+      if (at0 > i.start + EPS && at0 - i.start < MIN_LEN) at = Math.min(at, i.start);
+      else if (at0 < end(i) - EPS && end(i) - at0 < MIN_LEN && at0 > i.start + EPS) at = Math.min(at, at0);
+    }
     const span = Math.max(...fixed.map((p) => end(p))) - at;
     const targets = new Set(fixed.map((p) => p.track));
-    const straddle = items.filter((i) => targets.has(i.track) && at > i.start + EPS && at < end(i) - EPS).map((i) => i.id);
+    const straddling = (i: I) => at > i.start + EPS && at < end(i) - EPS;
+    // Also what is linked to something that will move (sound under a clip that moves).
+    const mover = new Set(items.filter((i) => !isLocked(tl, i.track) && i.start >= at - EPS).map((i) => i.link).filter(Boolean));
+    const straddle = items.filter((i) => straddling(i) && !isLocked(tl, i.track) && (targets.has(i.track) || (i.link && mover.has(i.link)))).map((i) => i.id);
     if (straddle.length) items = splitAt({ ...tl, items }, at, straddle).tl.items;
     const delta = new Map<string, number>();
     for (const i of items) if (!isLocked(tl, i.track) && i.start >= at - EPS) delta.set(i.id, span);
@@ -193,7 +298,11 @@ export function place<I extends Item>(tl: Timeline<I>, placed: I[], mode: PlaceM
   const relink = relinker();
   for (const p of fixed) items = clearRange(items, p.track, p.start, end(p), relink);
   items = [...items, ...fixed];
-  if (opts.magnet) items = packMagnet(tl, items, opts.magnet);
+  if (opts.magnet) {
+    const packed = packMagnet(tl, items, opts.magnet);
+    if (!packed) return tl;
+    items = packed;
+  }
   return { ...tl, items };
 }
 
@@ -251,39 +360,60 @@ export function trimItem<I extends Item>(tl: Timeline<I>, id: string, edge: "lef
     const neighbours = tl.items.filter((i) => i.track === g.track && i.id !== g.id);
     if (edge === "left") {
       hi = Math.min(hi, end(g) - MIN_LEN);
-      if (bounded) lo = Math.max(lo, g.start - g.srcIn);
+      if (bounded) lo = Math.max(lo, g.start - headRoom(g));
       if (!opts.ripple) {
         lo = Math.max(lo, 0);
         for (const n of neighbours) if (end(n) <= g.start + EPS) lo = Math.max(lo, end(n));
       }
     } else {
       lo = Math.max(lo, g.start + MIN_LEN);
-      if (bounded) hi = Math.min(hi, g.start + (g.srcDuration! - g.srcIn));
+      if (bounded) hi = Math.min(hi, g.start + maxLen(g));
       if (!opts.ripple) for (const n of neighbours) if (n.start >= end(g) - EPS) hi = Math.min(hi, n.start);
     }
   }
-  const t = round(Math.min(hi, Math.max(lo, to)));
+  let t = round(Math.min(hi, Math.max(lo, to)));
+  if (opts.ripple) {
+    // Whatever follows must be able to move as far as the edge does (a linked
+    // clip on another track may be in the way): the edge stops where it can.
+    const inGroup = new Set(group.map((x) => x.id));
+    const ids = tl.items.filter((i) => !inGroup.has(i.id) && group.some((g) => g.track === i.track && i.start >= end(g) - EPS)).map((i) => i.id);
+    const want = edge === "right" ? t - end(it) : -(t - it.start);
+    const rest = tl.items.filter((i) => !inGroup.has(i.id) || ids.includes(i.id));
+    const lim = rippleLimit(rest, rippleSet(tl, rest, ids), want);
+    if (lim !== want) t = round(edge === "right" ? end(it) + lim : it.start - lim);
+  }
   let items = tl.items;
+  const rip: string[] = [];
+  let ripD = 0;
   for (const g of group) {
     const others = new Set(group.map((x) => x.id));
     if (edge === "right") {
       const d = t - end(g);
-      if (opts.ripple) items = shiftAfter(items, g.track, end(g), d, others);
       items = items.map((i) => (i.id === g.id ? cloneItem(i, { duration: round(t - i.start) } as Partial<I>) : i));
+      if (opts.ripple) {
+        rip.push(...items.filter((i) => i.track === g.track && i.start >= end(g) - EPS && !others.has(i.id)).map((i) => i.id));
+        ripD = d;
+      }
     } else {
       const d = t - g.start; // > 0 = shorter
       if (opts.ripple) {
         // The item keeps its place; its head is cut off (or put back) and
         // everything after it follows.
-        items = items.map((i) => (i.id === g.id ? cloneItem(i, { srcIn: i.srcDuration === undefined ? i.srcIn : round(i.srcIn + d), duration: round(i.duration - d) } as Partial<I>) : i));
-        items = shiftAfter(items, g.track, end(g), -d, others);
+        items = items.map((i) => (i.id === g.id ? cloneItem(i, { srcIn: i.srcDuration === undefined ? i.srcIn : round(i.srcIn + srcSpan(i, d)), duration: round(i.duration - d) } as Partial<I>) : i));
+        rip.push(...items.filter((i) => i.track === g.track && i.start >= end(g) - EPS && !others.has(i.id)).map((i) => i.id));
+        ripD = -d;
       } else {
-        items = items.map((i) => (i.id === g.id ? cloneItem(i, { start: t, srcIn: i.srcDuration === undefined ? i.srcIn : round(i.srcIn + d), duration: round(i.duration - d) } as Partial<I>) : i));
+        items = items.map((i) => (i.id === g.id ? cloneItem(i, { start: t, srcIn: i.srcDuration === undefined ? i.srcIn : round(i.srcIn + srcSpan(i, d)), duration: round(i.duration - d) } as Partial<I>) : i));
       }
     }
   }
+  if (rip.length) items = rippleBy(tl, items, rip, ripD);
   let out = { ...tl, items };
-  if (opts.magnet) out = { ...out, items: packMagnet(tl, out.items, opts.magnet) };
+  if (opts.magnet) {
+    const packed = packMagnet(tl, out.items, opts.magnet);
+    if (!packed) return tl;
+    out = { ...out, items: packed };
+  }
   return out;
 }
 
@@ -298,15 +428,17 @@ export function slipItem<I extends Item>(tl: Timeline<I>, id: string, d: number)
   if (!group.length || group.some((g) => isLocked(tl, g.track))) return tl;
   let lo = -Infinity;
   let hi = Infinity;
+  // `d` is in timeline seconds; a clip at another speed moves its source by d x its speed (a freeze by d).
+  const k = (g: I) => rateOf(g) || 1;
   for (const g of group) {
-    lo = Math.max(lo, -g.srcIn);
-    hi = Math.min(hi, g.srcDuration! - g.srcIn - g.duration);
+    lo = Math.max(lo, -g.srcIn / k(g));
+    hi = Math.min(hi, (g.srcDuration! - g.srcIn - srcSpan(g, g.duration)) / k(g));
   }
   if (hi < lo) return tl;
   const dd = round(Math.min(hi, Math.max(lo, d)));
   if (Math.abs(dd) < EPS) return tl;
   const set = new Set(group.map((g) => g.id));
-  return { ...tl, items: tl.items.map((i) => (set.has(i.id) ? cloneItem(i, { srcIn: round(i.srcIn + dd) } as Partial<I>) : i)) };
+  return { ...tl, items: tl.items.map((i) => (set.has(i.id) ? cloneItem(i, { srcIn: round(i.srcIn + dd * k(i)) } as Partial<I>) : i)) };
 }
 
 /**
@@ -318,21 +450,39 @@ export function rollEdit<I extends Item>(tl: Timeline<I>, id: string, edge: "lef
   const it = tl.items.find((i) => i.id === id);
   if (!it || isLocked(tl, it.track)) return tl;
   const cut = edge === "right" ? end(it) : it.start;
-  const other = tl.items.find((i) => i.track === it.track && i.id !== it.id && (edge === "right" ? Math.abs(i.start - cut) < 1e-3 : Math.abs(end(i) - cut) < 1e-3));
+  const neighbour = (x: I): I | undefined => {
+    const c = edge === "right" ? end(x) : x.start;
+    return tl.items.find((i) => i.track === x.track && i.id !== x.id && (edge === "right" ? Math.abs(i.start - c) < 1e-3 : Math.abs(end(i) - c) < 1e-3));
+  };
+  const other = neighbour(it);
   if (!other) return tl;
-  const [a, b] = edge === "right" ? [it, other] : [other, it];
-  let lo = Math.max(a.start + MIN_LEN, b.srcDuration !== undefined ? b.start - b.srcIn : -Infinity);
-  let hi = Math.min(end(b) - MIN_LEN, a.srcDuration !== undefined ? a.start + (a.srcDuration - a.srcIn) : Infinity);
+  // The linked parts of the clip roll with it (the sound follows the picture), when
+  // their neighbour at the same cut belongs to the other clip's group.
+  const pairs: [I, I][] = [edge === "right" ? [it, other] : [other, it]];
+  for (const x of tl.items) {
+    if (x.id === it.id || !it.link || x.link !== it.link || isLocked(tl, x.track)) continue;
+    const y = neighbour(x);
+    if (!y || y.link !== other.link || Math.abs((edge === "right" ? end(x) : x.start) - cut) > 1e-3) continue;
+    pairs.push(edge === "right" ? [x, y] : [y, x]);
+  }
+  let lo = -Infinity;
+  let hi = Infinity;
+  for (const [a, b] of pairs) {
+    lo = Math.max(lo, a.start + MIN_LEN, b.start - headRoom(b));
+    hi = Math.min(hi, end(b) - MIN_LEN, a.start + maxLen(a));
+  }
   if (hi < lo) return tl;
   const t = round(Math.min(hi, Math.max(lo, to)));
   const d = t - cut;
+  const left = new Set(pairs.map(([a]) => a.id));
+  const right = new Set(pairs.map(([, b]) => b.id));
   return {
     ...tl,
     items: tl.items.map((i) =>
-      i.id === a.id
+      left.has(i.id)
         ? cloneItem(i, { duration: round(t - i.start) } as Partial<I>)
-        : i.id === b.id
-          ? cloneItem(i, { start: t, srcIn: i.srcDuration === undefined ? i.srcIn : round(i.srcIn + d), duration: round(i.duration - d) } as Partial<I>)
+        : right.has(i.id)
+          ? cloneItem(i, { start: t, srcIn: i.srcDuration === undefined ? i.srcIn : round(i.srcIn + srcSpan(i, d)), duration: round(i.duration - d) } as Partial<I>)
           : i,
     ),
   };
@@ -362,7 +512,15 @@ export function splitAt<I extends Item>(tl: Timeline<I>, t: number, ids?: Iterab
     }
     const id = newId();
     created.push(id);
-    items.push(cloneItem(i, { id, start: round(t), srcIn: round(i.srcIn + off), duration: round(i.duration - off), link } as Partial<I>));
+    items.push(cloneItem(i, { id, start: round(t), srcIn: round(i.srcIn + srcSpan(i, off)), duration: round(i.duration - off), link } as Partial<I>));
+  }
+  // A linked group is cut in two as well: its members that lie wholly after
+  // the cut join the right-hand link, so they stay with the right-hand pieces.
+  if (created.length && linkMap.size) {
+    for (let k = 0; k < items.length; k++) {
+      const i = items[k];
+      if (i.link && linkMap.has(i.link) && i.start >= t - EPS && !created.includes(i.id)) items[k] = cloneItem(i, { link: linkMap.get(i.link) } as Partial<I>);
+    }
   }
   return { tl: created.length ? { ...tl, items } : tl, created };
 }
@@ -390,14 +548,17 @@ export function removeItems<I extends Item>(tl: Timeline<I>, ids: Iterable<strin
     const order = [...groups.values()].sort((a, b) => Math.max(...b.map((x) => x.start)) - Math.max(...a.map((x) => x.start)));
     for (const grp of order) {
       const dt = Math.min(...grp.map((g) => g.duration));
-      const delta = new Map<string, number>();
-      for (const g of grp) for (const i of items) if (i.track === g.track && i.start >= end(g) - EPS) delta.set(i.id, -dt);
-      for (const x of partners(items, [...delta.keys()])) if (!isLocked(tl, x.track) && !delta.has(x.id)) delta.set(x.id, -dt);
-      items = shiftBy(items, delta);
+      const ids: string[] = [];
+      for (const g of grp) for (const i of items) if (i.track === g.track && i.start >= end(g) - EPS) ids.push(i.id);
+      items = rippleBy(tl, items, ids, -dt);
     }
   }
   let out = { ...tl, items };
-  if (opts.magnet) out = { ...out, items: packMagnet(tl, out.items, opts.magnet) };
+  if (opts.magnet) {
+    const packed = packMagnet(tl, out.items, opts.magnet);
+    if (!packed) return tl;
+    out = { ...out, items: packed };
+  }
   return out;
 }
 
@@ -406,17 +567,35 @@ export function closeGap<I extends Item>(tl: Timeline<I>, track: string, t: numb
   if (isLocked(tl, track)) return tl;
   const g = gapAt(tl, track, t);
   if (!g) return tl;
-  return { ...tl, items: shiftAfter(tl.items, track, g.end, -(g.end - g.start)) };
+  return { ...tl, items: rippleShift(tl, tl.items, track, g.end, -(g.end - g.start)) };
 }
 
-/** Closes every gap on a track (or on every unlocked track). */
+/**
+ * Closes every gap on a track (or on every unlocked track), gap by gap, with
+ * linked items following. A gap that cannot close without pulling a linked
+ * item out of sync stays.
+ */
 export function closeAllGaps<I extends Item>(tl: Timeline<I>, track?: string): Timeline<I> {
-  let items = tl.items;
+  let cur = tl;
   for (const tr of tl.tracks) {
     if ((track && tr.id !== track) || tr.locked) continue;
-    items = compact(items, tr.id);
+    for (let guard = 0; guard < 1000; guard++) {
+      const on = trackItems(cur, tr.id);
+      let prev = 0;
+      let next: Timeline<I> | null = null;
+      for (const i of on) {
+        if (i.start > prev + EPS) {
+          const t = closeGap(cur, tr.id, prev + (i.start - prev) / 2);
+          if (t !== cur) next = t;
+          break;
+        }
+        prev = Math.max(prev, end(i));
+      }
+      if (!next) break;
+      cur = next;
+    }
   }
-  return { ...tl, items };
+  return cur;
 }
 
 /**
@@ -435,13 +614,13 @@ export function rippleTrimToPlayhead<I extends Item>(tl: Timeline<I>, t: number,
     if (!cur) continue;
     if (side === "left") {
       const d = t - cur.start;
-      let items = out.items.map((i) => (i.id === cur.id ? cloneItem(i, { srcIn: round(i.srcIn + d), duration: round(i.duration - d) } as Partial<I>) : i));
+      let items = out.items.map((i) => (i.id === cur.id ? cloneItem(i, { srcIn: round(i.srcIn + srcSpan(i, d)), duration: round(i.duration - d) } as Partial<I>) : i));
       items = shiftAfter(items, cur.track, end(cur), -d, new Set([cur.id]));
       out = { ...out, items };
     } else {
       const d = end(cur) - t;
-      let items = shiftAfter(out.items, cur.track, end(cur), -d, new Set([cur.id]));
-      items = items.map((i) => (i.id === cur.id ? cloneItem(i, { duration: round(t - i.start) } as Partial<I>) : i));
+      let items = out.items.map((i) => (i.id === cur.id ? cloneItem(i, { duration: round(t - i.start) } as Partial<I>) : i));
+      items = shiftAfter(items, cur.track, end(cur), -d, new Set([cur.id]));
       out = { ...out, items };
     }
   }
@@ -575,7 +754,7 @@ export function extractRange<I extends Item>(tl: Timeline<I>, a: number, b: numb
       // Only the part inside the range, moved to 0; slivers go.
       const x = Math.max(s, lo);
       const y = Math.min(e, hi);
-      if (y - x >= MIN_LEN) items.push(cloneItem(i, { start: round(x - lo), srcIn: round(i.srcIn + (x - s)), duration: round(y - x) } as Partial<I>));
+      if (y - x >= MIN_LEN) items.push(cloneItem(i, { start: round(x - lo), srcIn: round(i.srcIn + srcSpan(i, x - s)), duration: round(y - x) } as Partial<I>));
       continue;
     }
     if (e <= lo + EPS) items.push(i);
@@ -585,7 +764,7 @@ export function extractRange<I extends Item>(tl: Timeline<I>, a: number, b: numb
       // piece shorter than the shortest item goes rather than overlap.
       const head = lo - s >= MIN_LEN;
       if (head) items.push(cloneItem(i, { duration: round(lo - s) } as Partial<I>));
-      if (e - hi >= MIN_LEN) items.push(cloneItem(i, { id: head ? newId() : i.id, start: round(lo), srcIn: round(i.srcIn + (hi - s)), duration: round(e - hi), link: head ? relink(i.link) : i.link } as Partial<I>));
+      if (e - hi >= MIN_LEN) items.push(cloneItem(i, { id: head ? newId() : i.id, start: round(lo), srcIn: round(i.srcIn + srcSpan(i, hi - s)), duration: round(e - hi), link: head ? relink(i.link) : i.link } as Partial<I>));
     }
   }
   const markers = keep

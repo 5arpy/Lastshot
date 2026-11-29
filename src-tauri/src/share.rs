@@ -16,6 +16,42 @@ pub const EVT_SHRINK_PROGRESS: &str = "lastshot://shrink-progress";
 struct ShrinkProgress {
     path: String,
     progress: f32,
+    /// Which encode pass (1 = the first; a size target that overshot is encoded again).
+    pass: u32,
+}
+
+/// What a share or export hands back: the finished file, plus what the page
+/// should say beside it.
+#[derive(Serialize)]
+pub struct ShareResult {
+    #[serde(flatten)]
+    pub result: ShrinkResult,
+    /// The file is made but could not be put on the clipboard (another
+    /// program holds the clipboard). The page shows the file with "Show".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_warning: Option<String>,
+    /// Why this took longer than a plain cut (the lossless cut did not fit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Puts the finished file on the clipboard, off the UI thread (the clipboard
+/// can be held by another program for a moment). A failure here never fails
+/// the share: the file exists and is returned with the reason.
+async fn finish(result: ShrinkResult, note: Option<String>, copy: bool) -> ShareResult {
+    let mut copy_warning = None;
+    if copy {
+        let p = PathBuf::from(&result.path);
+        let r = tauri::async_runtime::spawn_blocking(move || clipboard::copy_files(&[p]))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        if let Err(e) = r {
+            log::warn!("[lastshot] share finished but the clipboard copy failed: {e}");
+            copy_warning = Some(format!("The file is ready, but it could not be copied: {e}"));
+        }
+    }
+    ShareResult { result, copy_warning, note }
 }
 
 /// Re-encodes a clip (or the `start..end` part of it) to fit the size limit
@@ -33,7 +69,7 @@ pub async fn shrink_clip(
     end: Option<f32>,
     copy: bool,
     keep: bool,
-) -> Result<ShrinkResult, String> {
+) -> Result<ShareResult, String> {
     let target_mb = state.settings.read().share_size_mb.clamp(1.0, 2000.0);
     let target_bytes = (target_mb as f64 * 1_000_000.0) as u64;
     let source = PathBuf::from(&path);
@@ -42,38 +78,91 @@ pub async fn shrink_clip(
     } else {
         crate::paths::share_temp_dir()
     };
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dest = shrink::output_path(&dir, &source, target_bytes);
 
     let h = app.clone();
     let p = path.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let (result, note) = tauri::async_runtime::spawn_blocking(move || {
+        // The folder and the name are claimed on this thread: a stalled
+        // share must not stall the window, and two shares of one clip
+        // started together must not pick the same name.
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut reserved = shrink::Reserved::new(shrink::reserve_output_path(&dir, &source, target_bytes).map_err(|e| e.to_string())?);
+        let dest = reserved.path().to_path_buf();
+        let _scope = shrink::CancelScope::new(&p);
+        shrink::reset_pass();
         let mut last = -1.0f32;
-        shrink::shrink_to_size(
-            &source,
-            &dest,
-            target_bytes,
-            start.unwrap_or(0.0),
-            end,
-            &mut |progress| {
-                if progress - last >= 0.02 || progress >= 1.0 {
-                    last = progress;
-                    let _ = h.emit(
-                        EVT_SHRINK_PROGRESS,
-                        ShrinkProgress { path: p.clone(), progress },
-                    );
-                }
-            },
-        )
+        let r = share_part(&source, start.unwrap_or(0.0), end, target_bytes, &dest, &mut |progress| {
+            if shrink::should_report(last, progress, 0.02) {
+                last = progress;
+                let _ = h.emit(EVT_SHRINK_PROGRESS, ShrinkProgress { path: p.clone(), progress, pass: shrink::pass() });
+            }
+        });
+        // The reserved file stays only when it holds the result (also cleaned up on a panic).
+        reserved.settle(r.as_ref().map(|(res, _)| Some(std::path::Path::new(&res.path))).map_err(|_| ()));
+        r
     })
     .await
-    .map_err(|e| format!("shrink task failed: {e}"))?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("shrink task failed: {e}"))??;
 
-    if copy {
-        clipboard::copy_files(&[PathBuf::from(&result.path)])?;
+    Ok(finish(result, note, copy).await)
+}
+
+/// Shares `source[start..end]` under `limit` bytes without re-encoding
+/// whatever already fits: the clip itself when it is whole and small
+/// enough, a lossless cut when the part fits, a re-encode only otherwise.
+/// The second value says why it was slower when the lossless cut did not do.
+fn share_part(
+    source: &std::path::Path,
+    start: f32,
+    end: Option<f32>,
+    limit: u64,
+    dest: &std::path::Path,
+    progress: &mut dyn FnMut(f32),
+) -> Result<(ShrinkResult, Option<String>), String> {
+    let t0 = std::time::Instant::now();
+    let probe = crate::media::library::probe(source).map_err(|e| e.to_string())?;
+    let bytes = std::fs::metadata(source).map(|m| m.len()).map_err(|e| e.to_string())?;
+    let result = |path: &std::path::Path, size: u64, secs: f32| ShrinkResult {
+        path: path.to_string_lossy().to_string(),
+        file_name: path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+        size_bytes: size,
+        duration_seconds: secs,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        video_kbps: 0,
+        elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+        attempts: 0,
+        engine: String::new(),
+    };
+    let mut note = None;
+    match shrink::share_route(bytes, probe.duration_seconds as f64, start as f64, end.map(|e| e as f64), limit) {
+        shrink::ShareRoute::AsIs => {
+            progress(1.0);
+            return Ok((result(source, bytes, probe.duration_seconds), None));
+        }
+        shrink::ShareRoute::Trim => {
+            let stop = end.unwrap_or(probe.duration_seconds).min(probe.duration_seconds);
+            match crate::media::library::trim_stream_copy(source, dest, start.max(0.0), stop) {
+                Ok(t) if t.size_bytes <= limit => {
+                    progress(1.0);
+                    return Ok((result(dest, t.size_bytes, t.duration_seconds), None));
+                }
+                Ok(t) => {
+                    log::info!("[lastshot] lossless cut is {} bytes, over {limit}: re-encoding", t.size_bytes);
+                    note = Some("The part did not fit as it is, so it was re-encoded to the size limit, which takes longer.".to_string());
+                }
+                Err(e) => {
+                    log::warn!("[lastshot] lossless cut for sharing failed ({e}): re-encoding");
+                    note = Some("A quick cut was not possible for this clip, so it was re-encoded, which takes longer.".to_string());
+                }
+            }
+            // Empty again, name kept (it is reserved for this job).
+            let _ = std::fs::File::create(dest);
+        }
+        shrink::ShareRoute::Encode => {}
     }
-    Ok(result)
+    shrink::shrink_to_size(source, dest, limit, start, end, progress).map(|r| (r, note)).map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -84,15 +173,19 @@ pub struct SegmentArg {
     end: Option<f32>,
 }
 
-/// `dir/<stem>.mp4`, or `<stem>_2.mp4`, ... if taken.
-fn unique(dir: &std::path::Path, stem: &str) -> PathBuf {
-    let mut p = dir.join(format!("{stem}.mp4"));
-    let mut n = 2;
-    while p.exists() {
-        p = dir.join(format!("{stem}_{n}.mp4"));
-        n += 1;
+/// `dir/<stem>.mp4`, or `<stem>_2.mp4`, ... if taken. The name is taken for
+/// good: an empty file is created with `create_new`, and the encode then
+/// writes over it (so two exports started together get two names).
+fn unique(dir: &std::path::Path, stem: &str) -> std::io::Result<PathBuf> {
+    let mut n = 1;
+    loop {
+        let p = if n == 1 { dir.join(format!("{stem}.mp4")) } else { dir.join(format!("{stem}_{n}.mp4")) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
     }
-    p
 }
 
 /// The clip editor's export: joins `segments` (parts of one clip, or several
@@ -114,7 +207,7 @@ pub async fn export_clip(
     mode: String,
     copy: bool,
     progress_key: Option<String>,
-) -> Result<ShrinkResult, String> {
+) -> Result<ShareResult, String> {
     let first = segments.first().ok_or("nothing to export")?;
     let first_path = PathBuf::from(&first.path);
     let key = progress_key.unwrap_or_else(|| first.path.clone());
@@ -124,65 +217,121 @@ pub async fn export_clip(
         .map(|s| Segment { path: PathBuf::from(&s.path), start: s.start, end: s.end })
         .collect();
 
-    let (target, dest) = match mode.as_str() {
+    // Where it goes is decided here (settings only); the folder and the name
+    // are claimed on the worker thread, so a slow disk or share never holds
+    // up the window, and two exports started together get two names.
+    enum Place {
+        Share { dir: PathBuf, bytes: u64 },
+        Save { dir: PathBuf, stem: String },
+    }
+    let (target, place) = match mode.as_str() {
         "share" => {
             let mb = state.settings.read().share_size_mb.clamp(1.0, 2000.0);
             let bytes = (mb as f64 * 1_000_000.0) as u64;
-            let dir = crate::paths::share_temp_dir();
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            (Target::Size(bytes), shrink::output_path(&dir, &first_path, bytes))
+            (Target::Size(bytes), Place::Share { dir: crate::paths::share_temp_dir(), bytes })
         }
         "save" => {
             if joined {
-                let dir = state.output_dir();
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let stem = format!("Lastshot_{}_joined", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
-                (Target::Quality, unique(&dir, &stem))
+                (Target::Quality, Place::Save { dir: state.output_dir(), stem })
             } else {
-                let dir = state.edit_dir_for(&first_path);
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let stem = first_path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| "clip".into());
-                (Target::Quality, unique(&dir, &format!("{stem}_edit")))
+                (Target::Quality, Place::Save { dir: state.edit_dir_for(&first_path), stem: format!("{stem}_edit") })
             }
         }
         other => return Err(format!("unknown export mode {other}")),
     };
 
+    // One plain part of one clip for sharing: never re-encode what fits.
+    let plain_share = matches!(target, Target::Size(_))
+        && segs.len() == 1
+        && crop.map_or(true, |c| c.w >= 0.999 && c.h >= 0.999);
     let h = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let mut last = -1.0f32;
-        shrink::export(&segs, crop, target, &dest, &mut |progress| {
-            if progress - last >= 0.02 || progress >= 1.0 {
-                last = progress;
-                let _ = h.emit(EVT_SHRINK_PROGRESS, ShrinkProgress { path: key.clone(), progress });
+    let (result, note) = tauri::async_runtime::spawn_blocking(move || {
+        let mut reserved = shrink::Reserved::new(match place {
+            Place::Share { dir, bytes } => {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                shrink::reserve_output_path(&dir, &first_path, bytes).map_err(|e| e.to_string())?
             }
-        })
+            Place::Save { dir, stem } => {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                unique(&dir, &stem).map_err(|e| e.to_string())?
+            }
+        });
+        let dest = reserved.path().to_path_buf();
+        let _scope = shrink::CancelScope::new(&key);
+        shrink::reset_pass();
+        let mut last = -1.0f32;
+        let mut report = |progress: f32| {
+            if shrink::should_report(last, progress, 0.02) {
+                last = progress;
+                let _ = h.emit(EVT_SHRINK_PROGRESS, ShrinkProgress { path: key.clone(), progress, pass: shrink::pass() });
+            }
+        };
+        let r = match (plain_share, target) {
+            (true, Target::Size(limit)) => share_part(&segs[0].path, segs[0].start, segs[0].end, limit, &dest, &mut report),
+            _ => shrink::export(&segs, crop, target, &dest, &mut report).map(|r| (r, None)).map_err(|e| e.to_string()),
+        };
+        // The reserved file stays only when it holds the result (also cleaned up on a panic).
+        reserved.settle(r.as_ref().map(|(res, _)| Some(std::path::Path::new(&res.path))).map_err(|_| ()));
+        r
     })
     .await
-    .map_err(|e| format!("export task failed: {e}"))?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("export task failed: {e}"))??;
 
-    if copy {
-        clipboard::copy_files(&[PathBuf::from(&result.path)])?;
-    }
-    Ok(result)
+    Ok(finish(result, note, copy).await)
 }
 
-/// Starts a native file drag for a clip (the first path), so they can be dropped into
+/// Stops the shrink or export running under `key` (its clip path, or the
+/// editor's progress key). The command then fails with "cancelled".
+#[tauri::command]
+pub fn cancel_shrink(key: String) -> bool {
+    shrink::cancel(&key)
+}
+
+/// How long a network clip may take to answer before a drag gives up.
+const DRAG_CHECK_MS: u64 = 400;
+
+/// Starts a native file drag for one or several clips (all of them go), so they can be dropped into
 /// Discord, a browser upload box, Explorer and so on. Call it from the
 /// webview's `dragstart` (with `preventDefault`) while the button is held.
 #[tauri::command]
-pub fn start_clip_drag(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+pub async fn start_clip_drag(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
+    crate::commands::still_writing_check(&paths)?;
     let files: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    if files.is_empty() || files.iter().any(|f| !f.exists()) {
-        return Err("clip not found".into());
+    if files.is_empty() {
+        return Err("clip not found".to_string());
     }
+    // The drag lives only while the button is held, and every await here can
+    // outlast the press. A clip on a local drive is checked in place (a stat
+    // is microseconds, so the drag starts in the same turn). Only a network
+    // path is looked at off the UI thread, for at most DRAG_CHECK_MS: a share
+    // that does not answer would freeze the window, and a drag that late
+    // would already be over.
+    let local = files.iter().all(|f| !f.starts_with(r"\\"));
+    let files = if local {
+        if files.iter().any(|f| !f.exists()) {
+            return Err("clip not found".to_string());
+        }
+        files
+    } else {
+        let check = tauri::async_runtime::spawn_blocking(move || {
+            if files.iter().any(|f| !f.exists()) {
+                return Err("clip not found".to_string());
+            }
+            Ok(files)
+        });
+        match tokio::time::timeout(std::time::Duration::from_millis(DRAG_CHECK_MS), check).await {
+            Ok(r) => r.map_err(|e| format!("drag check failed: {e}"))??,
+            Err(_) => return Err("The clip's network location is not answering".to_string()),
+        }
+    };
     #[cfg(all(windows, not(feature = "headless-sim")))]
     {
         let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
@@ -204,23 +353,10 @@ pub fn start_clip_drag(app: AppHandle, paths: Vec<String>) -> Result<(), String>
 mod drag {
     use std::path::PathBuf;
 
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::IDataObject;
-    use windows::Win32::System::Ole::{OleInitialize, IDropSource, DROPEFFECT_COPY};
-    use windows::Win32::UI::Shell::{
-        BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop,
-    };
-
+    /// Drags every file (a multi-clip drag carries them all, as one CF_HDROP
+    /// list like File Explorer's), through the same shell data object the
+    /// Files tab uses.
     pub unsafe fn run(hwnd: isize, files: &[PathBuf]) -> windows::core::Result<()> {
-        // The UI thread is already an OLE STA under WebView2; this is a no-op
-        // then, and makes sure of it otherwise.
-        let _ = OleInitialize(None);
-
-        let path = HSTRING::from(files[0].as_os_str());
-        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None)?;
-        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
-        SHDoDragDrop(HWND(hwnd as _), &data, None::<&IDropSource>, DROPEFFECT_COPY)?;
-        Ok(())
+        crate::explorer_fs::drag::run(hwnd, files)
     }
 }

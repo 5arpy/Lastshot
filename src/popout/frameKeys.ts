@@ -9,6 +9,7 @@ export const FRAME_KEYS: { id: string; keys: string; label: string; group: strin
   { id: "through", keys: "X", label: "Click-through (clicks reach the app below)", group: "Frame" },
   { id: "opacity-down", keys: "- | _", label: "Less opaque", group: "Frame" },
   { id: "opacity-up", keys: "= | +", label: "More opaque", group: "Frame" },
+  { id: "bar", keys: "B", label: "Controls in their own window, or back on the frame", group: "Frame" },
   { id: "menu", keys: "Shift+F10", label: "The frame's menu", group: "Frame" },
 ];
 declareShortcuts("frame", FRAME_KEYS);

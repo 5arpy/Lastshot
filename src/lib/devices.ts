@@ -5,6 +5,7 @@
  */
 
 import { isTauri } from "./bridge";
+import { simGuard } from "./simLazy";
 
 export type Policy = "ask" | "restore" | "accept";
 export type Cause = "windows" | "user" | "lastshot" | "guard" | "restore";
@@ -46,6 +47,18 @@ export interface GuardSettings {
   deviceRules: { deviceId: string; policy: Policy }[];
   duck: DuckSettings;
   micMuteHotkey: string;
+  /** Global keys for everyday sound ("" = none): app volume, next output / microphone. */
+  volUpHotkey: string;
+  volDownHotkey: string;
+  volMuteHotkey: string;
+  outNextHotkey: string;
+  inNextHotkey: string;
+  /** The app the volume keys change ("" = the app in front). */
+  volTarget: string;
+  /** Percent per press, 1-25. */
+  volStep: number;
+  /** Switching the default output or microphone also sets the communications one. */
+  switchComms: boolean;
 }
 
 export interface Endpoint {
@@ -62,16 +75,52 @@ export interface SnapDefault {
   name: string;
 }
 
+/** How to put an automatic change back (shown as its Undo). */
+export type Undo =
+  | { kind: "default"; flow: 0 | 1; roles: number[]; id: string; name: string }
+  | { kind: "appDevice"; exe: string; pid: number; render: boolean; id: string | null; name: string }
+  | { kind: "unmute"; exe: string; pid: number }
+  | { kind: "volume"; exe: string; pid: number; volume: number | null; mute: boolean | null };
+
+/** One thing the guard or a remembered rule changed by itself. */
+export interface AutoChange {
+  id: number;
+  time: number;
+  text: string;
+  undo: Undo | null;
+  undone: boolean;
+  /** A rule the user set doing what they asked: listed, no toast. */
+  quiet: boolean;
+}
+
 export interface GuardView {
   settings: GuardSettings;
+  /** Per-app output rules the preview keeps (the app reads them from its own settings). */
+  appOutputs?: { exe: string; deviceId: string; deviceName: string }[];
   status: { tone: "ok" | "warn" | "err" | "info"; text: string };
-  pending: { id: number; text: string }[];
+  /** Open questions; `asked` = ms since 1970. They wait for an answer and never expire. */
+  pending: { id: number; text: string; asked?: number; restore?: string; keep?: string; alwaysRestore?: string; alwaysKeep?: string }[];
   render: Endpoint[];
   capture: Endpoint[];
   defaults: SnapDefault[];
   cableIds: string[];
   micMuted: boolean | null;
   error: string | null;
+  /** Automatic changes of this run, newest first. */
+  changes?: AutoChange[];
+  /** Whether per-app devices work on this PC, and why not. */
+  routing?: { available: boolean; reason: string | null; windowsBuild: number | null };
+  /** Solo: the app heard alone, if on. */
+  solo?: string | null;
+  /** The newest automatic snapshot, for "Back to how it was". */
+  latestAuto?: SnapshotMeta | null;
+}
+
+/** A remembered "this app on that output" rule, as it is right now. */
+export interface RuleStatus {
+  exe: string;
+  state: "ok" | "trying" | "failed" | "notConnected" | "notRunning";
+  text: string;
 }
 
 export interface AppView {
@@ -114,6 +163,8 @@ export interface Change {
 }
 
 export const EVT_GUARD = "lastshot://audio-guard";
+/** One automatic change as it happens (payload: AutoChange). */
+export const EVT_AUDIO_AUTO = "lastshot://audio-auto";
 
 function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const t = window.__TAURI__;
@@ -122,27 +173,41 @@ function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 }
 
 export const guard = {
-  status: (): Promise<GuardView> => invoke("guard_status"),
-  setSettings: (s: GuardSettings): Promise<GuardView> => invoke("guard_set_settings", { settingsNew: s }),
-  setDefault: (flow: 0 | 1, comm: boolean, id: string): Promise<GuardView> => invoke("guard_set_default", { flow, comm, id }),
-  apps: (): Promise<AppView[]> => (isTauri() ? invoke("guard_apps") : Promise.resolve([])),
-  setAppInput: (exe: string, device: DevicePick | null): Promise<void> => invoke("guard_set_app_input", { exe, device }),
+  status: (): Promise<GuardView> => (isTauri() ? invoke("guard_status") : simGuard.status()),
+  setSettings: (s: GuardSettings): Promise<GuardView> => (isTauri() ? invoke("guard_set_settings", { settingsNew: s }) : simGuard.setSettings(s)),
+  /** Saves only these fields: what else changed meanwhile is kept. */
+  patchSettings: (p: Partial<GuardSettings>): Promise<GuardView> => (isTauri() ? invoke("guard_patch_settings", { patch: p }) : simGuard.patchSettings(p)),
+  setDefault: (flow: 0 | 1, comm: boolean, id: string): Promise<GuardView> =>
+    isTauri() ? invoke("guard_set_default", { flow, comm, id }) : simGuard.setDefault(flow, comm, id),
+  apps: (): Promise<AppView[]> => (isTauri() ? invoke("guard_apps") : simGuard.apps()),
+  setAppInput: (exe: string, device: DevicePick | null): Promise<void> => (isTauri() ? invoke("guard_set_app_input", { exe, device }) : simGuard.setAppInput()),
   setAppVolume: (exe: string, volume: number | null, mute: boolean | null, remember: boolean): Promise<number> =>
-    invoke("guard_set_app_volume", { exe, volume, mute, remember }),
+    isTauri() ? invoke("guard_set_app_volume", { exe, volume, mute, remember }) : simGuard.setAppVolume(exe, volume, mute),
   setAppOptions: (exe: string, policy: Policy | null, noDuck: boolean, forgetVolume = false): Promise<GuardView> =>
-    invoke("guard_set_app_options", { exe, policy, noDuck, forgetVolume }),
-  solo: (exe: string | null): Promise<void> => invoke("guard_solo", { exe }),
+    isTauri() ? invoke("guard_set_app_options", { exe, policy, noDuck, forgetVolume }) : simGuard.setAppOptions(exe, policy),
+  solo: (exe: string | null): Promise<void> => (isTauri() ? invoke("guard_solo", { exe }) : simGuard.solo()),
   answer: (id: number, choice: "restore" | "keep" | "alwaysRestore" | "alwaysKeep"): Promise<GuardView> =>
     invoke("guard_answer", { id, choice }),
-  levels: (): Promise<{ output: number; mic: number }> => (isTauri() ? invoke("guard_levels") : Promise.resolve({ output: 0, mic: 0 })),
-  micMute: (mute: boolean): Promise<boolean> => invoke("guard_mic_mute", { mute }),
+  levels: (): Promise<{ output: number; mic: number }> => (isTauri() ? invoke("guard_levels") : Promise.resolve({ output: 0.3, mic: 0.1 })),
+  micMute: (mute: boolean): Promise<boolean> => (isTauri() ? invoke("guard_mic_mute", { mute }) : simGuard.micMute(mute)),
+  /** Windows' master volume (0..1) and mute of the default output (`render`) or microphone; sets what is given and returns what it is now. */
+  master: (render: boolean, volume?: number, mute?: boolean): Promise<[number, boolean]> =>
+    isTauri() ? invoke("guard_master", { render, volume: volume ?? null, mute: mute ?? null }) : simGuard.master(render, volume, mute),
   log: (limit = 500): Promise<LogEntry[]> => (isTauri() ? invoke("guard_log", { limit }) : Promise.resolve([])),
   exportLog: (path: string): Promise<number> => invoke("guard_export_log", { path }),
   snapshots: (): Promise<SnapshotMeta[]> => (isTauri() ? invoke("guard_snapshots") : Promise.resolve([])),
   take: (name: string | null): Promise<SnapshotMeta> => invoke("guard_snapshot_take", { name }),
   preview: (id: string): Promise<Change[]> => invoke("guard_snapshot_preview", { id }),
   restore: (id: string): Promise<Change[]> => invoke("guard_snapshot_restore", { id }),
+  /** Moves it to the bin (kept 30 days); `undelete` brings it back. */
   remove: (id: string): Promise<void> => invoke("guard_snapshot_delete", { id }),
+  undelete: (id: string): Promise<void> => invoke("guard_snapshot_undelete", { id }),
+  /** Puts one automatic change back; the guard does not redo it. */
+  undo: (id: number): Promise<GuardView> => invoke("guard_undo", { id }),
+  /** Open questions only (cheap), for Home. */
+  questions: (): Promise<{ id: number; text: string; asked?: number }[]> => (isTauri() ? invoke("guard_questions") : Promise.resolve([])),
+  /** Each remembered per-app output rule, as it is now. */
+  ruleStatus: (): Promise<RuleStatus[]> => (isTauri() ? invoke("app_output_status") : simGuard.ruleStatus()),
   rename: (id: string, name: string): Promise<void> => invoke("guard_snapshot_rename", { id, name }),
   exportSnapshot: (id: string, path: string): Promise<void> => invoke("guard_snapshot_export", { id, path }),
   importSnapshot: (path: string): Promise<SnapshotMeta> => invoke("guard_snapshot_import", { path }),

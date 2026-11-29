@@ -177,6 +177,21 @@ pub fn remux_target(src: &Path, from_mkv: bool) -> PathBuf {
     p
 }
 
+/// The `free` box our writer keeps right after the fragmented `moov` at `p`
+/// (start, length); `None` when the next box is not one (older files, or a
+/// fragment turned into `free`).
+fn reserve_after(f: &mut File, p: u64) -> Option<(u64, u64)> {
+    let mut h = [0u8; 8];
+    f.seek(SeekFrom::Start(p)).ok()?;
+    f.read_exact(&mut h).ok()?;
+    let at = p + u32::from_be_bytes(h[0..4].try_into().ok()?) as u64;
+    let mut n = [0u8; 16];
+    f.seek(SeekFrom::Start(at)).ok()?;
+    f.read_exact(&mut n).ok()?;
+    let len = u32::from_be_bytes(n[0..4].try_into().ok()?) as u64;
+    (&n[4..8] == b"free" && len >= 16 && &n[12..16] != b"mfhd").then_some((at, len))
+}
+
 /// Finishes one of our recordings that was cut off, in place. Returns the
 /// seconds it now holds.
 pub fn repair_in_place(path: &Path) -> io::Result<f64> {
@@ -226,7 +241,12 @@ pub fn repair_in_place(path: &Path) -> io::Result<f64> {
             let moov = mp4::build_moov(&list);
             // Fragments read from `free` boxes are already free; writing "free" again is harmless.
             let all_moofs: Vec<u64> = info.moofs.clone();
-            mp4::finalize_in_place(&mut f, end, &moov, &all_moofs, info.frag_moov)?;
+            // The room our writer kept after the fragmented moov takes the index
+            // (no extra bytes, moov in front); older files get it appended.
+            let reserve = info.frag_moov.and_then(|p| reserve_after(&mut f, p)).unwrap_or((0, 0));
+            if !mp4::finalize_into_reserve(&mut f, end, &moov, &all_moofs, info.frag_moov, reserve)? {
+                mp4::finalize_in_place(&mut f, end, &moov, &all_moofs, info.frag_moov)?;
+            }
             Ok(tracks.iter().map(|t| t.duration_seconds()).fold(0.0, f64::max))
         }
         _ => Err(io::Error::new(io::ErrorKind::Other, "This file cannot be repaired in place.")),
@@ -318,10 +338,22 @@ fn regrid_aac(t: &mut TrackData) {
 
 /// Copies every sample of `src` (MKV or MP4) into a normal MP4 at `dst`.
 /// Returns the seconds written. `dst` is removed again on failure.
+///
+/// The copy is written under a part name and renamed when it is whole: a crash
+/// or a power cut mid-remux leaves no half-made `clip.mp4` for the library to
+/// list (the part file is not a video name and the next start sweeps it).
 pub fn remux_to_mp4(src: &Path, dst: &Path, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
-    let r = remux_inner(src, dst, progress);
+    let mut name = dst.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    name.push(".lastshot-remux");
+    let part = dst.with_file_name(name);
+    let r = remux_inner(src, &part, progress).and_then(|secs| {
+        std::fs::rename(&part, dst)?;
+        // An index that outgrew its reserve: moov to the front, off this thread.
+        mp4::faststart_hint(dst);
+        Ok(secs)
+    });
     if r.is_err() {
-        let _ = std::fs::remove_file(dst);
+        let _ = std::fs::remove_file(&part);
     }
     r
 }
@@ -352,9 +384,10 @@ fn remux_inner(src: &Path, dst: &Path, progress: &mut dyn FnMut(f32)) -> io::Res
         mp4::fix_durations(&mut t.samples);
     }
     let configs: Vec<TrackConfig> = tracks.iter().map(|t| t.config.clone()).collect();
-    let mut w = Mp4Writer::create(dst, Mode::Plain, configs)?;
-    let mut input = File::open(src)?;
     let total: usize = tracks.iter().map(|t| t.samples.len()).sum();
+    // The index goes in front of the media: its size is known from the samples.
+    let mut w = Mp4Writer::create_with(dst, Mode::Plain, configs, Some(mp4::moov_reserve_for(total as u64)))?;
+    let mut input = File::open(src)?;
     let mut idx = vec![0usize; tracks.len()];
     let mut done = 0usize;
     let mut last_report = 0usize;

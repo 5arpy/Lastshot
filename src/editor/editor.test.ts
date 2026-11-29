@@ -137,7 +137,7 @@ describe("keys", () => {
     for (const [, list] of scopes) {
       const seen = new Map<string, string>();
       for (const s of list) {
-        if (s.when || s.mouse) continue;
+        if (s.when || s.mouse || !s.keys) continue;
         // One key may do different things in different phases (the snip's
         // "pick" and "rec" keys never run while marking up).
         const k = `${normKeys(s.keys)}${s.context && s.context !== "area" ? ` [${s.context}]` : ""}`;

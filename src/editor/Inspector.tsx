@@ -1,12 +1,18 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import StyleControls, { type ArrangeActions } from "../annotate/StyleControls";
+import { editorKey, editorTip } from "./keyTables";
 import type { Shape, Style, Tool } from "../annotate/shapes";
 import { formatBytes } from "../lib/format";
 import { shownPath } from "../lib/pathDisplay";
 import type { ClipMetadata } from "../lib/types";
 import { timecode, parseTime } from "../timeline/view";
 import { cn } from "../utils/cn";
-import { DEFAULT_FX, type AudioFx, type EdItem, type EdProject, type Picture, outputFps, outputSize } from "./project";
+import { DEFAULT_FX, type AudioFx, type Background, type EdItem, type EdProject, type Picture, outputFps, outputSize } from "./project";
+import { rateOf } from "../timeline/model";
+import { MAX_SPEED, MIN_SPEED, SPEED_PRESETS, hasSpeed, speedLabel } from "./speed";
+import NumberField from "../components/NumberField";
+import { baseBox, boxOf, placement, type PicBox } from "./compose";
+import { ANCHORS, MAX_FACTOR, type Anchor, picFromBox, resizeTo } from "./transform";
 import { Ico, I, Section, Seg, Slide } from "./ui";
 
 /**
@@ -14,7 +20,17 @@ import { Ico, I, Section, Seg, Slide } from "./ui";
  * defaults show first; custom values are typed next to every slider.
  */
 
+export interface EditorDefaults {
+  stillSec: number;
+  shapeSec: number;
+  rowSize: string;
+  setStillSec: (n: number) => void;
+  setShapeSec: (n: number) => void;
+  setRowSize: (s: string) => void;
+}
+
 export interface InspectorProps {
+  defaults?: EditorDefaults;
   p: EdProject;
   sel: EdItem[];
   /** commit false = still dragging (one undo step per drag). */
@@ -30,7 +46,16 @@ export interface InspectorProps {
   arrange: ArrangeActions;
   onCrop: (it: EdItem) => void;
   onDetachAudio: () => void;
+  /** Speed of the selected clips (0 = a held frame); what follows moves along. */
+  onSpeed: (rate: number) => void;
+  /** Holds the frame at the playhead. */
+  onFreeze: () => void;
+  /** The edit becomes 9:16 with the blurred background. */
+  onMakeVertical: () => void;
   onAudioExport: () => void;
+  /** A missing file: pick it again / drop its items from the edit. */
+  onRelink: (it: EdItem) => void;
+  onRemoveMissing: (it: EdItem) => void;
   // The clip the project was opened from
   clip: ClipMetadata | null;
   flushMs?: number;
@@ -52,38 +77,119 @@ export interface ClipActions {
   discardNote: string;
 }
 
-const SIZES: { v: string; label: string; w: number; h: number }[] = [
-  { v: "1920x1080", label: "1080p wide", w: 1920, h: 1080 },
-  { v: "1280x720", label: "720p wide", w: 1280, h: 720 },
+const SIZES: { v: string; label: string; w: number; h: number; title?: string }[] = [
+  { v: "1920x1080", label: "1080p", w: 1920, h: 1080 },
+  { v: "1280x720", label: "720p", w: 1280, h: 720 },
   { v: "2560x1440", label: "1440p", w: 2560, h: 1440 },
-  { v: "1080x1920", label: "Vertical 9:16", w: 1080, h: 1920 },
+  { v: "3840x2160", label: "4K", w: 3840, h: 2160 },
+  { v: "1080x1920", label: "Vertical 9:16", w: 1080, h: 1920, title: "Shorts, TikTok, Reels (1080×1920)" },
+  { v: "1080x1350", label: "4:5", w: 1080, h: 1350, title: "Instagram feed (1080×1350)" },
   { v: "1080x1080", label: "Square", w: 1080, h: 1080 },
 ];
 
+/** Speed of the selected clips: presets, a typed value, the pitch, and what it does to the length. */
+function SpeedSection({ items, onSpeed, onFreeze, patch }: { items: EdItem[]; onSpeed: (r: number) => void; onFreeze: () => void; patch: InspectorProps["patchItems"] }) {
+  const r = rateOf(items[0]);
+  const same = items.every((i) => rateOf(i) === r);
+  const sound = items.some((i) => i.kind === "audio" || (i.kind === "video" && i.hasAudio));
+  const pitch = items.some((i) => i.audio?.pitch);
+  // The part of the file it plays, and how long that is at 1x.
+  const span = items[0].duration * (r || 1);
+  return (
+    <Section id="speed" title="Speed" extra={<span className="font-mono text-[10px] text-ink-4">{same ? speedLabel(r) : "mixed"}</span>}>
+      <Seg
+        value={same ? r : -1}
+        onChange={(v) => onSpeed(v)}
+        options={[...SPEED_PRESETS.map((v) => ({ v, label: `${v}x`, title: v === 1 ? "Normal speed" : v < 1 ? "Slow motion" : "Faster" })), { v: 0, label: "Freeze", title: "Holds the first frame for the same length" }]}
+      />
+      <label className="flex items-center gap-2 text-[11px] text-ink-3" title={editorTip("Clip speed", "Type a speed from 0.1x to 10x; 1 is normal")}>
+        Speed
+        <NumberField
+          value={same && r > 0 ? r : 1}
+          min={MIN_SPEED}
+          max={MAX_SPEED}
+          step={0.05}
+          digits={2}
+          onChange={(v) => onSpeed(v)}
+          aria-label="Clip speed (1 = normal)"
+          testid="speed-input"
+          className="w-16 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+        />
+        x
+        {items.length === 1 && r > 0 && <span className="ml-auto font-mono text-[10.5px] text-ink-4" title="How long this part of the file takes at normal speed">{span.toFixed(2)} s at normal speed</span>}
+      </label>
+      {sound && r !== 1 && r > 0 && (
+        <Toggle on={!pitch} onClick={() => patch((it) => (it.kind === "audio" || it.kind === "video" ? { audio: { ...DEFAULT_FX, ...it.audio, pitch: pitch ? undefined : true } } : {}), true, pitch ? "Keep the pitch" : "Pitch follows the speed")} title="On: voices sound normal at any speed. Off: the pitch rises and falls with the speed, like a tape.">
+          Keep the pitch
+        </Toggle>
+      )}
+      <p className="text-[10.5px] leading-snug text-ink-4">
+        The clip plays the same part of the file, faster or slower: what follows moves along, and texts and markers keep to their moment. {r === 0 ? "A held frame has no sound." : r > 4 ? "Past 4x the preview plays it muted." : ""}
+      </p>
+      <button type="button" onClick={onFreeze} className="self-start text-[11px] text-ink-3 underline-offset-2 hover:text-ink hover:underline" title={editorTip("Freeze frame at the playhead", "Hold the frame at the playhead for 2 s")}>
+        Freeze the frame at the playhead
+      </button>
+    </Section>
+  );
+}
+
+/** Fades and the dissolve of a picture (they show over what is under it, or over black). */
+function PictureFades({ items, patch }: { items: EdItem[]; patch: InspectorProps["patchItems"] }) {
+  const q = items[0].pic ?? {};
+  const set = (x: Partial<Picture>, commit: boolean, label: string) => patch((it) => (it.kind === "video" || it.kind === "image" ? { pic: { ...it.pic, ...x } } : {}), commit, label);
+  const max = Math.max(0.1, Math.min(10, items[0].duration / 2));
+  return (
+    <>
+      <Slide label="Fade in" value={q.fadeIn ?? 0} min={0} max={max} step={0.05} unit="s" reset={0} onChange={(v) => set({ fadeIn: v || undefined }, false, "Picture fade in")} onCommit={(v) => set({ fadeIn: v || undefined }, true, "Picture fade in")} />
+      <Slide label="Fade out" value={q.fadeOut ?? 0} min={0} max={max} step={0.05} unit="s" reset={0} onChange={(v) => set({ fadeOut: v || undefined }, false, "Picture fade out")} onCommit={(v) => set({ fadeOut: v || undefined }, true, "Picture fade out")} />
+      <div className="flex flex-wrap items-center gap-1">
+        <Toggle on={!!q.xfade} onClick={() => set({ xfade: q.xfade ? undefined : 0.5 }, true, q.xfade ? "No dissolve" : "Dissolve")} title="Starts showing half a second early, fading in over the clip before it (a cross dissolve). Move the clip so it overlaps the end of the one before it on another track, or keep it back to back.">
+          Dissolve from the previous
+        </Toggle>
+        <Toggle
+          on={!!q.fadeIn && !!q.fadeOut}
+          onClick={() => (q.fadeIn && q.fadeOut ? set({ fadeIn: undefined, fadeOut: undefined }, true, "No fades") : set({ fadeIn: 0.5, fadeOut: 0.5 }, true, "Dip to black"))}
+          title={q.fadeIn && q.fadeOut ? "Fades in and out are on; click to take both off" : "Fades in and out over black, half a second each"}
+        >
+          Dip to black
+        </Toggle>
+      </div>
+      {!!q.xfade && <Slide label="Dissolve" value={q.xfade} min={0.1} max={3} step={0.05} unit="s" reset={0.5} onChange={(v) => set({ xfade: v }, false, "Dissolve")} onCommit={(v) => set({ xfade: v }, true, "Dissolve")} />}
+    </>
+  );
+}
+
 function TimeField({ label, value, fps, onCommit }: { label: string; value: number; fps: number; onCommit: (v: number) => void }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const [bad, setBad] = useState(false);
+  const cancel = useRef(false);
   return (
-    <label className="flex items-center justify-between gap-2 text-[11px] text-ink-3" title="Type a time (1:05.10, 65.2) or +2 / -0.5 to move by that much">
+    <label className="flex items-center justify-between gap-2 text-[11px] text-ink-3" title={bad ? "That was not a time, so it was left as it was. Try 1:05.10, 65.2 or +2" : "Type a time (1:05.10, 65.2) or +2 / -0.5 to move by that much"}>
       {label}
       <input
         value={draft ?? timecode(value, fps)}
-        onChange={(e) => setDraft(e.target.value)}
+        placeholder="1:05.10"
+        onChange={(e) => (setDraft(e.target.value), setBad(false))}
         onFocus={(e) => e.target.select()}
         onBlur={() => {
-          if (draft !== null) {
+          // Esc cancels: the typed text must not be applied.
+          if (draft !== null && !cancel.current) {
             const t = parseTime(draft, value);
             if (t !== null && t >= 0) onCommit(t);
+            else if (draft.trim() && draft !== timecode(value, fps)) setBad(true);
           }
+          cancel.current = false;
           setDraft(null);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter") (e.target as HTMLInputElement).blur();
           if (e.key === "Escape") {
+            cancel.current = true;
             setDraft(null);
             (e.target as HTMLInputElement).blur();
           }
         }}
-        className="w-24 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+        className={cn("w-24 rounded border bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none", bad ? "border-danger" : "border-line")}
       />
     </label>
   );
@@ -108,7 +214,7 @@ function AudioSection({ items, patch, onDetach, onExport }: { items: EdItem[]; p
   const eq = fx.eq ?? [0, 0, 0];
   const db = (v: number) => (v > 0 ? 20 * Math.log10(v) : -Infinity);
   return (
-    <Section id="audio" title="Sound" extra={<span className="font-mono text-[10px] text-ink-4">{fx.muted ? "muted" : `${Math.round(fx.volume * 100)} %`}</span>}>
+    <Section id="audio" title="Audio" extra={<span className="font-mono text-[10px] text-ink-4">{fx.muted ? "muted" : `${Math.round(fx.volume * 100)} %`}</span>}>
       <div className="flex flex-wrap gap-1">
         <Toggle on={!!fx.muted} onClick={() => set({ muted: !fx.muted }, true, "Mute")}>
           {fx.muted ? "Muted" : "Mute"}
@@ -117,7 +223,7 @@ function AudioSection({ items, patch, onDetach, onExport }: { items: EdItem[]; p
           Normalise
         </Toggle>
         {onDetach && (
-          <Toggle on={false} onClick={onDetach} title="Puts the clip's sound on an audio track of its own (Ctrl+Shift+D)">
+          <Toggle on={false} onClick={onDetach} title={editorTip("Detach audio", "Puts the clip's sound on an audio track of its own")}>
             Detach audio
           </Toggle>
         )}
@@ -199,10 +305,34 @@ function AudioSection({ items, patch, onDetach, onExport }: { items: EdItem[]; p
   );
 }
 
-function PictureSection({ items, patch, onCrop }: { items: EdItem[]; patch: InspectorProps["patchItems"]; onCrop: (it: EdItem) => void }) {
+function PictureSection({ p, items, patch, onCrop }: { p: EdProject; items: EdItem[]; patch: InspectorProps["patchItems"]; onCrop: (it: EdItem) => void }) {
   const q: Picture = items[0].pic ?? {};
+  const { w: FW, h: FH } = outputSize(p);
+  const [anchor, setAnchor] = useState<Anchor>("c");
+  const lock = q.lock !== false;
+  const geom = (it: EdItem) => {
+    const nw = it.width || 1920;
+    const nh = it.height || 1080;
+    return { box: boxOf(placement(it, nw, nh, FW, FH)), base: baseBox(it, nw, nh, FW, FH), nw, nh };
+  };
+  const g0 = geom(items[0]);
+  /** Changes the box of every selected picture (each from its own size) and keeps the result as picture fields. */
+  const edit = (fn: (b: PicBox, it: EdItem) => PicBox, commit: boolean, label: string) =>
+    patch(
+      (it) => {
+        if (it.kind !== "video" && it.kind !== "image") return {};
+        const g = geom(it);
+        const f = picFromBox(fn(g.box, it), g.base, FW, FH);
+        return { pic: { ...it.pic, scale: f.scale, scaleY: f.scaleY, angle: f.angle, cx: f.cx, cy: f.cy } };
+      },
+      commit,
+      label,
+    );
+  const maxSide = Math.max(FW, FH) * MAX_FACTOR;
+  const setW = (w: number) => edit((b) => resizeTo(b, w, lock ? (b.h * w) / b.w : b.h, anchor, maxSide), true, "Size");
+  const setH = (h: number) => edit((b) => resizeTo(b, lock ? (b.w * h) / b.h : b.w, h, anchor, maxSide), true, "Size");
   const set = (p: Partial<Picture>, commit: boolean, label: string) => patch((it) => (it.kind === "video" || it.kind === "image" ? { pic: { ...it.pic, ...p } } : {}), commit, label);
-  const changed = !!(q.crop || q.flipH || q.flipV || q.rot90 || (q.scale ?? 1) !== 1 || (q.cx ?? 0.5) !== 0.5 || (q.cy ?? 0.5) !== 0.5 || q.fill);
+  const changed = !!(q.crop || q.flipH || q.flipV || q.rot90 || q.angle || q.scaleY !== undefined || (q.scale ?? 1) !== 1 || (q.cx ?? 0.5) !== 0.5 || (q.cy ?? 0.5) !== 0.5 || q.fill);
   return (
     <Section
       id="picture"
@@ -219,16 +349,16 @@ function PictureSection({ items, patch, onCrop }: { items: EdItem[]; patch: Insp
         <Toggle on={!!q.crop} onClick={() => onCrop(items[0])} title="Crop: 16:9, 9:16, 1:1, 4:3 or free (drag the corners)">
           Crop…
         </Toggle>
-        <Toggle on={false} onClick={() => set({ rot90: (((q.rot90 ?? 0) + 270) % 360) as Picture["rot90"] }, true, "Turn")} title="Turn 90° left (Ctrl+Shift+R)">
+        <Toggle on={false} onClick={() => set({ rot90: (((q.rot90 ?? 0) + 270) % 360) as Picture["rot90"] }, true, "Turn")} title={editorTip("Turn 90° left")}>
           ⟲ 90°
         </Toggle>
-        <Toggle on={false} onClick={() => set({ rot90: (((q.rot90 ?? 0) + 90) % 360) as Picture["rot90"] }, true, "Turn")} title="Turn 90° right (Shift+R)">
+        <Toggle on={false} onClick={() => set({ rot90: (((q.rot90 ?? 0) + 90) % 360) as Picture["rot90"] }, true, "Turn")} title={editorTip("Turn 90° right")}>
           ⟳ 90°
         </Toggle>
-        <Toggle on={!!q.flipH} onClick={() => set({ flipH: !q.flipH }, true, "Flip")} title="Mirror (Shift+H)">
+        <Toggle on={!!q.flipH} onClick={() => set({ flipH: !q.flipH }, true, "Flip")} title={editorTip("Flip horizontally", "Mirror")}>
           Flip ↔
         </Toggle>
-        <Toggle on={!!q.flipV} onClick={() => set({ flipV: !q.flipV }, true, "Flip")} title="Upside down (Shift+V)">
+        <Toggle on={!!q.flipV} onClick={() => set({ flipV: !q.flipV }, true, "Flip")} title={editorTip("Flip vertically", "Upside down")}>
           Flip ↕
         </Toggle>
       </div>
@@ -240,10 +370,81 @@ function PictureSection({ items, patch, onCrop }: { items: EdItem[]; patch: Insp
           { v: "fill", label: "Fill (cut edges)", title: "Fill the frame, cutting what sticks out" },
         ]}
       />
-      <Slide label="Size" value={(q.scale ?? 1) * 100} min={5} max={300} step={1} unit="%" reset={100} onChange={(v) => set({ scale: v / 100 }, false, "Size")} onCommit={(v) => set({ scale: v / 100 }, true, "Size")} title="Below 100 % makes picture in picture. Drag the corners on the picture too." />
-      <div className="grid grid-cols-2 gap-2">
-        <Slide label="X" value={(q.cx ?? 0.5) * 100} min={-50} max={150} step={0.5} unit="%" reset={50} onChange={(v) => set({ cx: v / 100 }, false, "Move")} onCommit={(v) => set({ cx: v / 100 }, true, "Move")} />
-        <Slide label="Y" value={(q.cy ?? 0.5) * 100} min={-50} max={150} step={0.5} unit="%" reset={50} onChange={(v) => set({ cy: v / 100 }, false, "Move")} onCommit={(v) => set({ cy: v / 100 }, true, "Move")} />
+      <div data-testid="pic-transform" className="space-y-1.5 rounded-md border border-line/60 p-1.5">
+        <div className="flex items-end gap-1">
+          <label className="min-w-0 flex-1 text-[10.5px] text-ink-3">
+            Width (px)
+            <NumberField value={Math.round(g0.box.w)} min={8} max={maxSide} step={1} digits={0} onChange={setW} aria-label="Picture width in px" testid="pic-w" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+          </label>
+          <button
+            type="button"
+            aria-pressed={lock}
+            aria-label="Keep proportions"
+            data-testid="pic-lock-inspector"
+            title={lock ? "Width and height change together (click to change them separately)" : "Width and height change separately (click to keep the proportions)"}
+            onClick={() => set({ lock: lock ? false : undefined }, true, "Keep proportions")}
+            className={cn("mb-0.5 grid h-7 w-7 shrink-0 place-items-center rounded border text-[12px]", lock ? "border-accent bg-accent/20 text-ink" : "border-line text-ink-3 hover:text-ink")}
+          >
+            {lock ? "=" : "≠"}
+          </button>
+          <label className="min-w-0 flex-1 text-[10.5px] text-ink-3">
+            Height (px)
+            <NumberField value={Math.round(g0.box.h)} min={8} max={maxSide} step={1} digits={0} onChange={setH} aria-label="Picture height in px" testid="pic-h" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+          </label>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="grid grid-cols-3 gap-px rounded border border-line/70 p-px" role="radiogroup" aria-label="Stays in place when you type a size" title="The point of the picture that stays where it is when you type a width or height">
+            {ANCHORS.map((a) => (
+              <button
+                key={a}
+                type="button"
+                role="radio"
+                aria-checked={anchor === a}
+                aria-label={`Anchor ${a}`}
+                data-testid={`pic-anchor-${a}`}
+                onClick={() => setAnchor(a)}
+                className={cn("h-3.5 w-3.5 rounded-[2px]", anchor === a ? "bg-accent" : "bg-surface-4 hover:bg-line-3")}
+              />
+            ))}
+          </div>
+          <span className="text-[10.5px] leading-tight text-ink-4">stays in place when you type a size</span>
+        </div>
+        <div className="grid grid-cols-3 gap-1">
+          <label className="text-[10.5px] text-ink-3">
+            X (px)
+            <NumberField value={Math.round(g0.box.cx)} min={-FW * 3} max={FW * 4} step={1} digits={0} onChange={(v) => edit((b) => ({ ...b, cx: v }), true, "Move")} aria-label="Picture centre X in px" testid="pic-x" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+          </label>
+          <label className="text-[10.5px] text-ink-3">
+            Y (px)
+            <NumberField value={Math.round(g0.box.cy)} min={-FH * 3} max={FH * 4} step={1} digits={0} onChange={(v) => edit((b) => ({ ...b, cy: v }), true, "Move")} aria-label="Picture centre Y in px" testid="pic-y" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+          </label>
+          <label className="text-[10.5px] text-ink-3">
+            Turn (°)
+            <NumberField value={Math.round((q.angle ?? 0) * 10) / 10} min={-360} max={360} step={1} digits={1} onChange={(v) => set({ angle: v || undefined }, true, "Turn")} aria-label="Picture angle in degrees" testid="pic-angle" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+          </label>
+        </div>
+        <div className="flex flex-wrap gap-1">
+          <Toggle on={false} onClick={() => set({ scale: undefined, scaleY: undefined }, true, "Fit size")} title="Back to the size that fits the frame">
+            Fit size
+          </Toggle>
+          <Toggle
+            on={false}
+            onClick={() =>
+              edit((b, it) => {
+                const w = (it.width || 1920) * (it.pic?.crop?.w ?? 1);
+                const h = (it.height || 1080) * (it.pic?.crop?.h ?? 1);
+                const turned = it.pic?.rot90 === 90 || it.pic?.rot90 === 270;
+                return resizeTo(b, turned ? h : w, turned ? w : h, "c", maxSide);
+              }, true, "Original size")
+            }
+            title="The picture at its own size, not scaled"
+          >
+            Original size
+          </Toggle>
+          <Toggle on={false} onClick={() => set({ scaleY: undefined }, true, "Keep proportions")} title="Make the height follow the width again">
+            Square up
+          </Toggle>
+        </div>
       </div>
       <div className="flex flex-wrap gap-1">
         {(
@@ -269,6 +470,7 @@ function PictureSection({ items, patch, onCrop }: { items: EdItem[]; patch: Insp
           </button>
         ))}
       </div>
+      <PictureFades items={items} patch={patch} />
     </Section>
   );
 }
@@ -332,7 +534,7 @@ function ClipFile({ clip, a, flushMs }: { clip: ClipMetadata; a: ClipActions; fl
         />
       </div>
       <div className="-mx-1.5">
-        <button type="button" className={row} onClick={a.splitFile} title="Cuts the file in two at the playhead, without re-encoding">
+        <button type="button" className={row} onClick={a.splitFile} title="Cuts the file in two at the playhead, instantly and at the same quality">
           <Ico d={I.split} className="h-3.5 w-3.5" /> Split the file in two at the playhead
         </button>
         <button type="button" className={row} onClick={a.copyFile} title="Copies the original file (paste it in Discord or Explorer)">
@@ -369,6 +571,9 @@ function ClipFile({ clip, a, flushMs }: { clip: ClipMetadata; a: ClipActions; fl
   );
 }
 
+/** A long path cut in the middle, so the folder start and the file name both show. */
+const midCut = (t: string, max: number) => (t.length <= max ? t : `${t.slice(0, Math.ceil((max - 1) / 2))}…${t.slice(t.length - Math.floor((max - 1) / 2))}`);
+
 export default function Inspector(P: InspectorProps) {
   const { p, sel } = P;
   const shapes = sel.filter((i) => i.kind === "shape" && i.shape).map((i) => i.shape!) as Shape[];
@@ -396,7 +601,21 @@ export default function Inspector(P: InspectorProps) {
               onCommit={(t) => P.onLength(sel[0].id, t)}
             />
             {sel[0].disabled && <p className="text-[11px] text-amber-300">This item is turned off (D turns it back on).</p>}
-            {sel[0].missing && <p className="text-[11px] text-danger">The file is missing: {sel[0].path}</p>}
+            {sel[0].missing && (
+              <div className="space-y-1.5 rounded border border-danger/40 bg-danger/10 p-2">
+                <p className="text-[11px] text-danger" title={shownPath(sel[0].path)}>
+                  The file is missing: {midCut(shownPath(sel[0].path), 48)}
+                </p>
+                <div className="flex gap-1.5">
+                  <button type="button" onClick={() => P.onRelink(sel[0])} className="rounded bg-accent px-2 py-1 text-[11px] font-medium text-white hover:opacity-90">
+                    Find the file…
+                  </button>
+                  <button type="button" onClick={() => P.onRemoveMissing(sel[0])} className="rounded border border-line px-2 py-1 text-[11px] text-ink-2 hover:bg-surface-2">
+                    Remove from the edit
+                  </button>
+                </div>
+              </div>
+            )}
           </Section>
         )}
         {(shapes.length > 0 || (sel.length === 0 && P.tool !== "select")) && (
@@ -407,11 +626,13 @@ export default function Inspector(P: InspectorProps) {
               onStyle={P.onStyle}
               tool={P.tool}
               arrange={P.arrange}
+              keyFor={(l) => editorKey(l === "Delete" ? "Delete (leaves a gap)" : l)}
               onPatch={(fn, commit, label) => P.patchItems((it) => (it.shape ? { shape: { ...it.shape, ...fn(it.shape) } } : {}), commit, label)}
             />
           </Section>
         )}
-        {pics.length > 0 && <PictureSection items={pics} patch={P.patchItems} onCrop={P.onCrop} />}
+        {pics.length > 0 && <PictureSection p={P.p} items={pics} patch={P.patchItems} onCrop={P.onCrop} />}
+        {sel.some(hasSpeed) && <SpeedSection items={sel.filter(hasSpeed)} onSpeed={P.onSpeed} onFreeze={P.onFreeze} patch={P.patchItems} />}
         {sounds.length > 0 && <AudioSection items={sounds} patch={P.patchItems} onDetach={sounds.some((i) => i.kind === "video") ? P.onDetachAudio : undefined} onExport={P.onAudioExport} />}
         {sel.length === 0 && (
           <>
@@ -428,7 +649,7 @@ export default function Inspector(P: InspectorProps) {
                     P.patchProject({ size: { w: s.w, h: s.h } }, "Output size");
                   }
                 }}
-                options={[{ v: "auto", label: "Auto", title: "The first clip's size (after its crop)" }, ...SIZES.map((s) => ({ v: s.v, label: s.label })), { v: "custom", label: "Custom…" }]}
+                options={[{ v: "auto", label: "Auto", title: "The first clip's size (after its crop)" }, ...SIZES.map((s) => ({ v: s.v, label: s.label, title: s.title })), { v: "custom", label: "Custom…" }]}
               />
               {(customSize || (p.size !== "auto" && !SIZES.some((s) => s.v === sizeKey))) && (
                 <div className="flex items-center gap-1 text-[11px] text-ink-3">
@@ -437,8 +658,29 @@ export default function Inspector(P: InspectorProps) {
                 </div>
               )}
               <div className="font-mono text-[10.5px] text-ink-4">
-                Now {out.w}×{out.h} · {outputFps(p)} fps
+                {p.size === "auto" ? "Source size" : "Now"} {out.w}×{out.h} · {outputFps(p)} fps
               </div>
+              {out.w > out.h && (
+                <button type="button" onClick={P.onMakeVertical} className="self-start rounded border border-line px-2 py-0.5 text-[11px] text-ink-2 hover:text-ink" title="9:16 at 1080×1920 with the picture fitted over a blurred copy of itself (Ctrl+Z undoes it)">
+                  Make it vertical (Shorts, TikTok)
+                </button>
+              )}
+              <div className="text-[11px] text-ink-3">Background</div>
+              <Seg
+                value={p.bg?.kind ?? "black"}
+                onChange={(v) => P.patchProject({ bg: v === "black" ? undefined : ({ kind: v, ...(v === "color" ? { color: p.bg?.color ?? "#1f2430" } : {}) } as Background) }, "Background")}
+                options={[
+                  { v: "black", label: "Black" },
+                  { v: "blur", label: "Blurred", title: "The picture itself, blurred, fills the empty space (the 9:16 look)" },
+                  { v: "color", label: "Colour" },
+                ]}
+              />
+              {p.bg?.kind === "color" && (
+                <label className="flex items-center gap-2 text-[11px] text-ink-3">
+                  <input type="color" value={p.bg.color ?? "#1f2430"} onChange={(e) => P.patchProject({ bg: { kind: "color", color: e.target.value } }, "Background colour")} className="h-6 w-10 cursor-pointer rounded border border-line bg-transparent" aria-label="Background colour" />
+                  <span className="font-mono">{p.bg.color ?? "#1f2430"}</span>
+                </label>
+              )}
               <div className="text-[11px] text-ink-3">Frame rate</div>
               <Seg
                 value={p.fps}
@@ -455,11 +697,29 @@ export default function Inspector(P: InspectorProps) {
               />
             </Section>
             {P.clip && P.clipActions && <ClipFile clip={P.clip} a={P.clipActions} flushMs={P.flushMs} />}
+            {P.defaults && (
+              <Section id="defaults" title="Editor defaults" defaultOpen={false}>
+                <SecIn label="Picture length" value={P.defaults.stillSec} onCommit={P.defaults.setStillSec} title="How long a picture lasts when you add it" />
+                <SecIn label="Object length" value={P.defaults.shapeSec} onCommit={P.defaults.setShapeSec} title="How long text, boxes and arrows show when you draw them" />
+                <div className="text-[11px] text-ink-3">Track height</div>
+                <Seg
+                  value={P.defaults.rowSize}
+                  onChange={P.defaults.setRowSize}
+                  options={[
+                    { v: "compact", label: "Compact" },
+                    { v: "normal", label: "Normal" },
+                    { v: "tall", label: "Tall" },
+                  ]}
+                  title="Tracks you have not resized by hand follow this"
+                />
+                <p className="text-[10.5px] text-ink-4">Drag the edge of the track names on the timeline to make them wider.</p>
+              </Section>
+            )}
             <Section id="tips" title="Tips" defaultOpen={false}>
               <ul className="list-disc space-y-1 pl-4 text-[11px] leading-snug text-ink-3">
                 <li>Drag clips from the media list, your library or Explorer onto the timeline, where you want them.</li>
                 <li>S or C splits at the playhead, Shift+Del closes the gap, Q / W trim to the playhead.</li>
-                <li>Hold Ctrl while dropping or moving to insert (push the rest along) instead of covering.</li>
+                <li>A clip you drag stops against the clip it meets and never cuts it. Hold Ctrl while dropping to insert (the clip under it is cut and the rest moves along).</li>
                 <li>Drag the yellow line on a clip for volume, the dots in its top corners for fades.</li>
                 <li>T text, R box, A arrow, P pen, Shift+B pixelate: draw on the picture.</li>
                 <li>Press ? for every shortcut.</li>
@@ -469,6 +729,30 @@ export default function Inspector(P: InspectorProps) {
         )}
       </div>
     </div>
+  );
+}
+
+function SecIn({ label, value, onCommit, title }: { label: string; value: number; onCommit: (v: number) => void; title: string }) {
+  const [d, setD] = useState<string | null>(null);
+  return (
+    <label className="flex items-center justify-between gap-2 text-[11px] text-ink-3" title={title}>
+      {label}
+      <span className="flex items-center gap-1">
+        <input
+          value={d ?? String(value)}
+          onChange={(e) => setD(e.target.value)}
+          onFocus={(e) => e.target.select()}
+          onBlur={() => {
+            const n = Number(d);
+            if (d !== null && Number.isFinite(n) && n >= 0.5 && n <= 600) onCommit(Math.round(n * 10) / 10);
+            setD(null);
+          }}
+          onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+          className="w-14 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+        />
+        s
+      </span>
+    </label>
   );
 }
 

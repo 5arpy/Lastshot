@@ -88,6 +88,12 @@ pub struct ClipSavedPayload {
     /// would steal focus from a fullscreen-exclusive game).
     #[serde(default)]
     pub open_trimmer: bool,
+    /// The clip's own check found a problem (black picture, no sound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// What a save key with its own length saved ("the last 30 s"); none for the main key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -121,8 +127,49 @@ pub async fn start_replay_buffer(
         .map_err(|e| format!("engine task panicked: {e}"))?
         .map_err(|e| e.to_string())?;
 
+    crate::guard::want_replay(true);
     let _ = app.emit(EVT_BUFFER_STATE, &stats);
     Ok(stats)
+}
+
+/// Applies the engine settings now (Settings > Apply). The engine restarts,
+/// but the replay keeps its history: a Save right after saves the part from
+/// before the restart as its own clip (B-24). A running screen recording is
+/// never stopped for it: the restart waits until the recording stops, and
+/// the answer says so.
+#[tauri::command]
+pub async fn restart_replay_buffer(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    buffer_seconds: u32,
+    target_fps: u32,
+) -> Result<EngineStats, String> {
+    let cfg = {
+        let mut s = state.settings.write();
+        s.buffer_seconds = buffer_seconds.clamp(5, crate::settings::MAX_BUFFER_SECONDS);
+        s.target_fps = target_fps.clamp(24, 240);
+        let _ = s.save();
+        s.to_recorder_config()
+    };
+    if state.engine.recording_status().is_some() || crate::recording::stopping() {
+        // Never cuts a recording off (LESSONS 36): applied when it stops.
+        crate::recording::restart_when_recording_stops();
+        return Err(crate::recording::APPLIES_AFTER_RECORDING.into());
+    }
+    std::fs::create_dir_all(&cfg.output_dir).map_err(|e| e.to_string())?;
+    let engine = Arc::clone(&state.engine);
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        let Some(_g) = crate::recording::BUSY.try_lock_for(crate::recording::BUSY_WAIT) else {
+            return Err("The recorder is still finishing the last recording. Try again in a moment.".to_string());
+        };
+        engine.restart(cfg).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("engine task panicked: {e}"))?;
+    // Wanted either way: a restart that failed is retried by the supervisor.
+    crate::guard::want_replay(true);
+    let _ = app.emit(EVT_BUFFER_STATE, state.engine.stats());
+    stats
 }
 
 #[tauri::command]
@@ -130,10 +177,13 @@ pub async fn stop_replay_buffer(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<EngineStats, String> {
+    // The user turned it off: nothing starts it again.
+    crate::guard::want_replay(false);
     // A running screen recording is finished and added to Clips first.
     if state.engine.recording_status().is_some() {
         crate::recording::stop(&app).await?;
     }
+    crate::hotkeys::save_pending_now(&app);
     let engine = Arc::clone(&state.engine);
     let stats = tauri::async_runtime::spawn_blocking(move || {
         engine.stop();
@@ -149,6 +199,14 @@ pub async fn stop_replay_buffer(
 #[tauri::command]
 pub fn get_engine_stats(state: State<'_, AppState>) -> Result<EngineStats, String> {
     Ok(state.engine.stats())
+}
+
+/// Debug: the recorder's counters (rebuilds per cause, encoder opens and the
+/// encoders left alone with why, replay memory against its ceiling, dropped
+/// frames, the guard step). The same numbers go to the log every 10 min.
+#[tauri::command]
+pub fn recorder_counters(state: State<'_, AppState>) -> serde_json::Value {
+    state.engine.counters()
 }
 
 #[tauri::command]
@@ -249,7 +307,7 @@ pub fn privacy_blocked_message(state: &AppState, game_override: Option<&str>) ->
     }
     if privacy_should_gate() {
         Some(
-            "Privacy mode: nothing recorded — no game is focused. Focus a game to arm the buffer again."
+            "Pause outside games is on: nothing is recorded because no game is in front. Put a game in front to turn the replay back on."
                 .to_string(),
         )
     } else {
@@ -322,27 +380,46 @@ pub async fn save_instant_replay(
 
 #[tauri::command]
 pub async fn get_recorded_clips(
+    app: AppHandle,
     state: State<'_, AppState>,
     with_thumbnails: Option<bool>,
 ) -> Result<Vec<ClipMetadata>, String> {
+    let thumbs = with_thumbnails.unwrap_or(true);
+    if !thumbs {
+        // The live library's list (from memory after the first scan).
+        let app = app.clone();
+        return tauri::async_runtime::spawn_blocking(move || crate::library_feed::snapshot(&app, false).map(|s| s.clips))
+            .await
+            .map_err(|e| format!("scan task panicked: {e}"))?;
+    }
     let dir = state.output_dir();
     let extra: Vec<std::path::PathBuf> = state.settings.read().scan_folders();
-    let thumbs = with_thumbnails.unwrap_or(true);
     let mut clips = tauri::async_runtime::spawn_blocking(move || {
         library::scan_library(&dir, &extra, thumbs).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("scan task panicked: {e}"))??;
-    // Fold in favourites + tags from the sidecar and prune deleted entries.
+    // Fold in favourites + tags from the sidecar (memory only), then let the
+    // disk decide what is really gone, off the lock and off this thread.
     state.clip_meta.lock().merge_into(&mut clips);
+    let live: std::collections::HashSet<String> = clips.iter().map(|c| c.path.clone()).collect();
+    let handle = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        crate::clipmeta::prune_after_scan(&handle.state::<AppState>().clip_meta, &live);
+    })
+    .await;
     Ok(clips)
 }
 
 #[tauri::command]
 pub async fn get_clip_thumbnail(path: String, at_seconds: Option<f32>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        library::extract_thumbnail(Path::new(&path), at_seconds.unwrap_or(1.0))
-            .map_err(|e| e.to_string())
+        // Background work: waits for one of two slots, runs at low priority
+        // and leaves background mode before this pool thread is reused.
+        crate::bg_work::thumbnail_job(|| {
+            library::extract_thumbnail(Path::new(&path), at_seconds.unwrap_or(1.0))
+                .map_err(|e| e.to_string())
+        })
     })
     .await
     .map_err(|e| format!("thumbnail task panicked: {e}"))?
@@ -465,21 +542,27 @@ pub async fn delete_clip(path: String) -> Result<(), String> {
     // `async` + spawn_blocking: a non-async command runs on the main thread,
     // and a slow/network path here would freeze the whole WebView.
     // To the Recycle Bin, never deleted for good.
-    tauri::async_runtime::spawn_blocking(move || crate::library_ops::recycle(&[path]))
-    .await
-    .map_err(|e| format!("delete task panicked: {e}"))?
+    let p = path.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || crate::library_ops::recycle(&[path]))
+        .await
+        .map_err(|e| format!("delete task panicked: {e}"))?;
+    crate::library_feed::touched(&[p]);
+    r
 }
 
 /// Removes every recorded clip from the output folder. Returns how many were
 /// deleted so the UI can toast a precise count.
 #[tauri::command]
-pub async fn delete_all_clips(state: State<'_, AppState>) -> Result<u32, String> {
+pub async fn delete_all_clips(state: State<'_, AppState>) -> Result<CleanupResult, String> {
     let dir = state.output_dir();
     tauri::async_runtime::spawn_blocking(move || {
         let clips = library::scan_directory(&dir, false).map_err(|e| e.to_string())?;
-        let paths: Vec<String> = clips.into_iter().map(|c| c.path).collect();
-        crate::library_ops::recycle(&paths)?;
-        Ok(paths.len() as u32)
+        // Never for good: clips on a drive without a Recycle Bin stay (and are counted).
+        let all: Vec<String> = clips.into_iter().map(|c| c.path).collect();
+        let (victims, kept) = crate::library_ops::partition_by_bin(&all);
+        let (moved, failed) = crate::library_ops::recycle_each(&victims);
+        crate::library_feed::rescan();
+        Ok(CleanupResult { moved, no_bin: kept.len() as u32, failed })
     })
     .await
     .map_err(|e| format!("delete task panicked: {e}"))?
@@ -487,6 +570,7 @@ pub async fn delete_all_clips(state: State<'_, AppState>) -> Result<u32, String>
 
 #[tauri::command]
 pub async fn rename_clip(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
     new_name: String,
@@ -505,7 +589,13 @@ pub async fn rename_clip(
         let dest = src
             .parent()
             .ok_or_else(|| "clip has no parent directory".to_string())?
-            .join(name);
+            .join(&name);
+        // Never replaces another file (std::fs::rename would): a taken name is an error to fix.
+        // The same name in other letter case is fine (Windows names ignore case).
+        let same = dest.to_string_lossy().to_lowercase() == src.to_string_lossy().to_lowercase();
+        if dest.exists() && !same {
+            return Err(format!("There is already something called \"{name}\" here"));
+        }
         std::fs::rename(&src, &dest).map_err(|e| e.to_string())?;
         Ok(dest)
     })
@@ -514,26 +604,49 @@ pub async fn rename_clip(
 
     // Keep favourites/tags attached to the clip across the rename: the sidecar
     // is keyed by path, so the entry moves to the new path.
-    state
-        .clip_meta
-        .lock()
-        .migrate(&path, &dest.to_string_lossy());
+    let saved = state.clip_meta.lock().migrate(&path, &dest.to_string_lossy());
+    crate::clipmeta::report(&app, saved);
+    crate::library_feed::renamed(&path, &dest);
     Ok(dest.to_string_lossy().to_string())
+}
+
+/// A clip the recorder is still finishing goes nowhere: a paste or a drag now
+/// would hand the receiver a half-made file.
+pub(crate) fn still_writing_check(paths: &[String]) -> Result<(), String> {
+    // Our own writer has it open, or the watcher saw it written and it still
+    // is (checked now, not from the last scan). A file another app merely holds
+    // never blocks a copy or a drag.
+    let busy = |p: &String| {
+        let p = std::path::Path::new(p);
+        crate::media::library::is_own_output(p) || (crate::library_feed::is_writing(p) && crate::media::library::being_written(p))
+    };
+    if paths.iter().any(busy) {
+        return Err("This clip is still being saved. Try again in a moment.".into());
+    }
+    Ok(())
 }
 
 /// Puts the clip on the clipboard as a CF_HDROP file drop, which is what
 /// Discord / Explorer / Slack / Teams paste handlers expect for a video.
 #[tauri::command]
-pub fn copy_clip_to_clipboard(path: String) -> Result<(), String> {
-    clipboard::copy_files(&[PathBuf::from(path)])
+pub async fn copy_clip_to_clipboard(path: String) -> Result<(), String> {
+    still_writing_check(&[path.clone()])?;
+    // Off the UI thread: the file is looked at (a share may not answer) and
+    // the clipboard may be held by another program for a moment.
+    tauri::async_runtime::spawn_blocking(move || clipboard::copy_files(&[PathBuf::from(path)]))
+        .await
+        .map_err(|e| format!("copy task failed: {e}"))?
 }
 
 /// Puts several clips on the clipboard as one multi-file CF_HDROP drop
 /// (batch library management — paste the whole selection into Discord).
 #[tauri::command]
-pub fn copy_clips_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+pub async fn copy_clips_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+    still_writing_check(&paths)?;
     let clips: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    clipboard::copy_files(&clips)
+    tauri::async_runtime::spawn_blocking(move || clipboard::copy_files(&clips))
+        .await
+        .map_err(|e| format!("copy task failed: {e}"))?
 }
 
 /// Deletes several clips at once (batch library management). Returns how many
@@ -544,7 +657,9 @@ pub async fn delete_clips(paths: Vec<String>) -> Result<u32, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // To the Recycle Bin, never deleted for good.
         let there: Vec<String> = paths.into_iter().filter(|p| Path::new(p).exists()).collect();
-        crate::library_ops::recycle(&there)?;
+        let r = crate::library_ops::recycle(&there);
+        crate::library_feed::touched(&there);
+        r?;
         Ok(there.len() as u32)
     })
     .await
@@ -554,39 +669,95 @@ pub async fn delete_clips(paths: Vec<String>) -> Result<u32, String> {
 /// Stars / unstars many clips in one sidecar persist. Returns how many
 /// entries actually changed.
 #[tauri::command]
-pub fn set_clips_favorite(
-    state: State<'_, AppState>,
+pub async fn set_clips_favorite(
+    app: AppHandle,
     paths: Vec<String>,
     favorite: bool,
 ) -> Result<u32, String> {
-    Ok(state.clip_meta.lock().set_favorite_many(&paths, favorite))
+    meta_job(app, move |state| {
+        let n = state.clip_meta.lock().set_favorite_many(&paths, favorite)?;
+        crate::library_feed::meta_changed(&paths);
+        Ok(n)
+    })
+    .await
+}
+
+/// Runs a stars-and-tags change on a blocking thread: it writes the store
+/// to disk (a flushed write that an antivirus scan can hold up), which must
+/// never happen on the UI thread.
+async fn meta_job<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&AppState) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || f(&app.state::<AppState>()))
+        .await
+        .map_err(|e| format!("metadata task failed: {e}"))?
 }
 
 /// Adds one tag to many clips (dedup + caps, single persist). Returns how
 /// many clips actually gained the tag.
 #[tauri::command]
-pub fn add_clips_tag(
-    state: State<'_, AppState>,
+pub async fn add_clips_tag(
+    app: AppHandle,
     paths: Vec<String>,
     tag: String,
 ) -> Result<u32, String> {
-    Ok(state.clip_meta.lock().add_tag_many(&paths, &tag))
+    meta_job(app, move |state| {
+        let n = state.clip_meta.lock().add_tag_many(&paths, &tag)?;
+        crate::library_feed::meta_changed(&paths);
+        Ok(n)
+    })
+    .await
 }
 
 /// Removes one tag from many clips (single persist). Returns how many clips
 /// actually lost the tag.
 #[tauri::command]
-pub fn remove_clips_tag(
-    state: State<'_, AppState>,
+pub async fn remove_clips_tag(
+    app: AppHandle,
     paths: Vec<String>,
     tag: String,
 ) -> Result<u32, String> {
-    Ok(state.clip_meta.lock().remove_tag_many(&paths, &tag))
+    meta_job(app, move |state| {
+        let n = state.clip_meta.lock().remove_tag_many(&paths, &tag)?;
+        crate::library_feed::meta_changed(&paths);
+        Ok(n)
+    })
+    .await
+}
+
+/// Moves an exported file to the place the user picked in the save dialog
+/// (copy then remove when it is on another drive). Returns the final path.
+#[tauri::command]
+pub fn export_file_to(src: String, dest: String) -> Result<String, String> {
+    let (s, d) = (std::path::PathBuf::from(&src), std::path::PathBuf::from(&dest));
+    if let Some(dir) = d.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    if s == d {
+        return Ok(dest);
+    }
+    if d.exists() {
+        std::fs::remove_file(&d).map_err(|e| e.to_string())?;
+    }
+    if std::fs::rename(&s, &d).is_err() {
+        std::fs::copy(&s, &d).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&s);
+    }
+    Ok(dest)
 }
 
 #[tauri::command]
 pub fn reveal_clip_in_folder(app: AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
+    let p = std::path::Path::new(&path);
+    if !p.exists() {
+        // Gone (moved, deleted, a drive that is off): open what is left, and say so.
+        return match p.parent().filter(|d| d.is_dir()) {
+            Some(dir) => {
+                let _ = app.opener().open_path(dir.to_string_lossy().to_string(), None::<&str>);
+                Err("That file is not there any more. Its folder is open.".into())
+            }
+            None => Err("That file and its folder are not there any more.".into()),
+        };
+    }
     app.opener()
         .reveal_item_in_dir(&path)
         .map_err(|e| e.to_string())
@@ -664,15 +835,26 @@ pub async fn save_png_snapshot(
         }
         let stem = sanitize_file_stem(&base_name, "snapshot");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        // Never overwrite a previous snapshot: two shots of the same clip used
-        // to resolve to the same name and the first one vanished silently.
+        // Never overwrite a previous snapshot: the name is taken with `create_new`
+        // (two shots in the same moment cannot pick the same one), then the
+        // picture is written whole (temp file + rename), so a crash or a full
+        // disk never leaves a cut-off PNG.
         let mut path = dir.join(format!("{stem}.png"));
         let mut n = 2u32;
-        while path.exists() {
-            path = dir.join(format!("{stem}_{n}.png"));
-            n += 1;
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => {
+                    path = dir.join(format!("{stem}_{n}.png"));
+                    n += 1;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
         }
-        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        if let Err(e) = crate::paths::write_atomic(&path, &bytes) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e.to_string());
+        }
         Ok(path.to_string_lossy().to_string())
     })
     .await
@@ -705,14 +887,26 @@ pub struct SettingsPatch {
     pub output_dir: Option<String>,
     pub open_trimmer_after_save: Option<bool>,
     pub minimize_to_tray: Option<bool>,
+    pub keep_window_warm: Option<bool>,
+    pub media_double_click: Option<String>,
+    pub modules: Option<Vec<String>>,
+    pub start_modules: Option<Vec<String>>,
     pub autostart_buffer: Option<bool>,
     pub play_save_sound: Option<bool>,
+    pub notify_sound: Option<bool>,
+    pub clip_warn: Option<String>,
+    pub resource_guard: Option<bool>,
+    pub resource_guard_mode: Option<String>,
+    pub replay_ram_limit_mb: Option<u32>,
+    pub audio_kbps: Option<u32>,
+    pub audio_mono: Option<bool>,
     pub hotkey_save: Option<String>,
     pub hotkey_toggle: Option<String>,
     pub always_on_top: Option<bool>,
     pub auto_switch_profiles: Option<bool>,
     pub launch_at_startup: Option<bool>,
     pub auto_cleanup_days: Option<u32>,
+    pub cleanup_max_gb: Option<f32>,
     pub organize_by_game: Option<bool>,
     pub autosave_on_game_exit: Option<bool>,
     pub performance_mode: Option<bool>,
@@ -751,6 +945,9 @@ pub struct SettingsPatch {
     pub record_countdown: Option<u32>,
     pub record_max_minutes: Option<f32>,
     pub record_max_gb: Option<f32>,
+    pub record_split: Option<bool>,
+    pub record_quality: Option<String>,
+    pub record_open_folder: Option<bool>,
     pub record_file_name: Option<String>,
     pub record_if_exists: Option<String>,
     pub disk_reserve_mb: Option<u32>,
@@ -758,6 +955,40 @@ pub struct SettingsPatch {
     /// In-app shortcut rebindings (the whole map).
     pub shortcuts: Option<std::collections::BTreeMap<String, String>>,
     pub ui_scale: Option<f64>,
+    /// "hub" or "shot": what the hub key opens (snip.rs reads it).
+    pub hub_opens: Option<String>,
+    /// "auto", "all", "cursor" or "monitor:N".
+    pub snip_scope: Option<String>,
+    pub snip_keep_ready: Option<bool>,
+    /// Minutes before an unused tab is unloaded: 0 (never) or 1 to 240.
+    pub tab_unload_minutes: Option<u32>,
+}
+
+/// What the hub key opens: "hub" or "shot"; an old file's "bar" (the removed
+/// quick bar) means the hub. None = nobody knows it.
+fn hub_opens_value(v: &str) -> Option<&'static str> {
+    match v {
+        "hub" | "bar" => Some("hub"),
+        "shot" => Some("shot"),
+        _ => None,
+    }
+}
+
+/// "auto", "all", "cursor" or "monitor:N" (N a number).
+fn valid_snip_scope(v: &str) -> bool {
+    matches!(v, "auto" | "all" | "cursor")
+        || v.strip_prefix("monitor:").map_or(false, |n| !n.is_empty() && n.len() < 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Live volume while a slider is dragged: the engine gain moves, nothing is
+/// saved (the slider release sends one `update_settings`).
+#[tauri::command]
+pub fn preview_audio_volumes(state: State<'_, AppState>, game: Option<u32>, mic: Option<u32>) {
+    let (g, m) = {
+        let s = state.settings.read();
+        (game.unwrap_or(s.game_volume).min(100), mic.unwrap_or(s.mic_volume).min(100))
+    };
+    state.engine.set_audio_volumes(g, crate::recording::effective_mic_volume(m));
 }
 
 #[tauri::command]
@@ -778,34 +1009,30 @@ pub fn update_settings(
     // another app owns the combo the whole patch fails and nothing is written.
     // Conflicts are rejected up front so one combo can never drive both actions.
     {
-        let save = patch.hotkey_save.as_ref().unwrap_or(&s.hotkey_save);
-        let toggle = patch.hotkey_toggle.as_ref().unwrap_or(&s.hotkey_toggle);
-        let snip = patch.hotkey_snip.as_ref().unwrap_or(&s.hotkey_snip);
-        let record = patch.hotkey_record.as_ref().unwrap_or(&s.hotkey_record);
-        let pause = patch.hotkey_pause.as_ref().unwrap_or(&s.hotkey_pause);
-        let mark = patch.hotkey_mark.as_ref().unwrap_or(&s.hotkey_mark);
-        let recmic = patch.hotkey_rec_mic.as_ref().unwrap_or(&s.hotkey_rec_mic);
-        let keys = [
-            (save, "Save replay"),
-            (toggle, "Instant replay on/off"),
-            (snip, "Screenshot"),
-            (record, "Screen recording"),
-            (pause, "Pause recording"),
-            (mark, "Mark a moment"),
-            (recmic, "Mic in the recording"),
-        ];
-        for (i, (a, an)) in keys.iter().enumerate() {
-            for (b, bn) in keys.iter().skip(i + 1) {
-                if !a.is_empty() && a.eq_ignore_ascii_case(b) {
-                    return Err(format!("'{a}' is used twice: {an} and {bn}"));
+        // The settings as they would be, read through the one key table.
+        let mut eff = s.clone();
+        if let Some(v) = &patch.hotkey_save { eff.hotkey_save = v.clone(); }
+        if let Some(v) = &patch.hotkey_toggle { eff.hotkey_toggle = v.clone(); }
+        if let Some(v) = &patch.hotkey_snip { eff.hotkey_snip = v.clone(); }
+        if let Some(v) = &patch.hotkey_record { eff.hotkey_record = v.clone(); }
+        if let Some(v) = &patch.hotkey_pause { eff.hotkey_pause = v.clone(); }
+        if let Some(v) = &patch.hotkey_mark { eff.hotkey_mark = v.clone(); }
+        if let Some(v) = &patch.hotkey_rec_mic { eff.hotkey_rec_mic = v.clone(); }
+        const OWN: [&str; 7] = ["save", "toggle", "snip", "record", "pause", "mark", "recmic"];
+        let table = eff.key_table();
+        let keys: Vec<_> = table.iter().filter(|k| OWN.contains(&k.id)).collect();
+        for (i, a) in keys.iter().enumerate() {
+            for b in keys.iter().skip(i + 1) {
+                if !a.accel.is_empty() && a.accel.eq_ignore_ascii_case(&b.accel) {
+                    return Err(format!("'{}' is used twice: {} and {}", a.accel, a.name, b.name));
                 }
             }
         }
-        // ...nor the mic-mute or frames click-through shortcut.
+        // ...nor any other Windows-wide shortcut (the mic, the sound keys, frames, screenshots).
+        let own_names: Vec<&str> = keys.iter().map(|k| k.name).collect();
         for changed in [&patch.hotkey_save, &patch.hotkey_toggle, &patch.hotkey_snip, &patch.hotkey_record, &patch.hotkey_pause, &patch.hotkey_mark, &patch.hotkey_rec_mic].into_iter().flatten().filter(|k| !k.is_empty()) {
             // (The seven above are checked against each other already.)
-            let other = crate::hotkeys::used_by(&app, changed, "main")
-                .filter(|n| !["Save replay", "Instant replay on/off", "Screenshot", "Screen recording", "Pause recording", "Mark a moment", "Mic in the recording"].contains(n));
+            let other = crate::hotkeys::used_by(&app, changed, "main").filter(|n| !own_names.contains(n));
             if let Some(name) = other {
                 return Err(format!("'{changed}' is already the shortcut for {name}"));
             }
@@ -872,6 +1099,17 @@ pub fn update_settings(
     if let Some(v) = patch.record_max_minutes {
         s.record_max_minutes = if v.is_finite() { v.clamp(0.0, 100_000.0) } else { 0.0 };
     }
+    if let Some(v) = patch.record_split {
+        s.record_split = v;
+    }
+    if let Some(v) = patch.record_quality.as_deref() {
+        if matches!(v, "small" | "balanced" | "max" | "custom") {
+            s.record_quality = v.to_string();
+        }
+    }
+    if let Some(v) = patch.record_open_folder {
+        s.record_open_folder = v;
+    }
     if let Some(v) = patch.record_max_gb {
         s.record_max_gb = if v.is_finite() { v.clamp(0.0, 100_000.0) } else { 0.0 };
     }
@@ -937,6 +1175,30 @@ pub fn update_settings(
     if let Some(v) = patch.streamer_mode {
         s.streamer_mode = v;
     }
+    // An old or hand-edited file (Settings > Import sends it whole) must not
+    // fail as a whole over one of these: "bar" (the removed quick bar) means
+    // the hub, a number out of range is clamped, and a value nobody knows is
+    // skipped (logged; the setting keeps its value).
+    if let Some(v) = patch.hub_opens.as_ref() {
+        match hub_opens_value(v) {
+            Some(k) => s.hub_opens = k.into(),
+            None => log::warn!("[settings] hubOpens '{v}' is unknown: kept {}", s.hub_opens),
+        }
+    }
+    if let Some(v) = patch.snip_scope.as_ref() {
+        if valid_snip_scope(v) {
+            s.snip_scope = v.clone();
+        } else {
+            log::warn!("[settings] snipScope '{v}' is unknown: kept {}", s.snip_scope);
+        }
+    }
+    let keep_ready_before = s.snip_keep_ready;
+    if let Some(v) = patch.snip_keep_ready {
+        s.snip_keep_ready = v;
+    }
+    if let Some(v) = patch.tab_unload_minutes {
+        s.tab_unload_minutes = v.min(240);
+    }
     if let Some(v) = patch.explorer_open_with {
         crate::files::set_explorer_verb(v)?;
         s.explorer_open_with = v;
@@ -992,11 +1254,50 @@ pub fn update_settings(
     if let Some(v) = patch.minimize_to_tray {
         s.minimize_to_tray = v;
     }
+    if let Some(v) = patch.keep_window_warm {
+        s.keep_window_warm = v;
+    }
+    if let Some(v) = patch.media_double_click {
+        // One of the four choices; anything else keeps the old one.
+        if matches!(v.as_str(), "none" | "fullscreen" | "playpause" | "zoom") {
+            s.media_double_click = v;
+        }
+    }
+    if let Some(v) = patch.modules {
+        s.modules = Some(v.into_iter().filter(|m| !m.is_empty() && m.len() < 32).take(32).collect());
+    }
+    if let Some(v) = patch.start_modules {
+        s.start_modules = Some(v.into_iter().filter(|m| crate::shell::HEAVY.contains(&m.as_str())).collect());
+    }
     if let Some(v) = patch.autostart_buffer {
         s.autostart_buffer = v;
     }
     if let Some(v) = patch.play_save_sound {
         s.play_save_sound = v;
+    }
+    if let Some(v) = patch.notify_sound {
+        s.notify_sound = v;
+    }
+    if let Some(v) = patch.clip_warn {
+        if matches!(v.as_str(), "both" | "app" | "off") {
+            s.clip_warn = v;
+        }
+    }
+    if let Some(v) = patch.resource_guard_mode {
+        s.resource_guard_mode = if v == "warn" { "warn".into() } else { "protect".into() };
+    }
+    if let Some(v) = patch.audio_kbps {
+        s.audio_kbps = crate::media::audio::snap_aac_kbps(v);
+    }
+    if let Some(v) = patch.audio_mono {
+        s.audio_mono = v;
+    }
+    if let Some(v) = patch.replay_ram_limit_mb {
+        // 0 = automatic; a typed limit of at least 256 MB.
+        s.replay_ram_limit_mb = if v == 0 { 0 } else { v.clamp(256, 1 << 20) };
+    }
+    if let Some(v) = patch.resource_guard {
+        s.resource_guard = v;
     }
     if let Some(v) = patch.always_on_top {
         s.always_on_top = v;
@@ -1018,9 +1319,17 @@ pub fn update_settings(
         } else if let Err(e) = app.autolaunch().disable() {
             return Err(format!("could not disable launch at startup: {e}"));
         }
+        if std::env::var_os("LASTSHOT_TEST_INSTANCE").is_none() {
+            std::thread::spawn(move || {
+                crate::startup::sync_task(v);
+            });
+        }
     }
     if let Some(v) = patch.auto_cleanup_days {
         s.auto_cleanup_days = v;
+    }
+    if let Some(v) = patch.cleanup_max_gb {
+        s.cleanup_max_gb = if v.is_finite() { v.clamp(0.0, 100_000.0) } else { 0.0 };
     }
     if let Some(v) = patch.organize_by_game {
         s.organize_by_game = v;
@@ -1088,6 +1397,9 @@ pub fn update_settings(
     s.save()?;
 
     // ---- live side effects, applied only after the patch is durable ----
+    if patch.replay_ram_limit_mb.is_some() {
+        state.engine.set_ram_limit_mb(s.replay_ram_limit_mb);
+    }
     if patch.buffer_seconds.is_some() {
         state.engine.set_buffer_seconds(s.buffer_seconds);
     }
@@ -1142,9 +1454,13 @@ pub fn update_settings(
         crate::shell::apply_scale_all(&app, s.ui_scale);
     }
     // A new source takes effect at once: restart a running engine with it
-    // (off the main thread; the replay buffer starts over).
+    // (off the main thread; the replay keeps its history).
     if source_changed && state.engine.is_running() {
         crate::recording::restart_engine_soon(&app);
+    }
+    // Only when it really changed (Import and Reset send every key).
+    if let Some(v) = patch.snip_keep_ready.filter(|v| *v != keep_ready_before) {
+        crate::snip::keep_ready_changed(&app, v);
     }
     // After the write: the bar reads the new mode and hotkey.
     if patch.studio_layers.is_some() || patch.monitor_index.is_some() {
@@ -1154,6 +1470,9 @@ pub fn update_settings(
         crate::recording::sync_bar(&app);
         crate::recording::emit_state(&app);
     }
+    // Auto profiles, auto-save on exit, privacy pause and ECO run with no
+    // window: start their watcher when one was just turned on.
+    crate::background::sync(&app);
     Ok(s)
 }
 
@@ -1171,28 +1490,38 @@ pub fn get_power_state() -> Result<crate::power::PowerState, String> {
 
 /// Stars / unstars a clip (persisted in the sidecar store).
 #[tauri::command]
-pub fn set_clip_favorite(
-    state: State<'_, AppState>,
+pub async fn set_clip_favorite(
+    app: AppHandle,
     path: String,
     favorite: bool,
 ) -> Result<ClipMetaEntry, String> {
-    if !std::path::Path::new(&path).exists() {
-        return Err(format!("clip not found: {path}"));
-    }
-    state.clip_meta.lock().set_favorite(&path, favorite)
+    meta_job(app, move |state| {
+        if !std::path::Path::new(&path).exists() {
+            return Err(format!("clip not found: {path}"));
+        }
+        let r = state.clip_meta.lock().set_favorite(&path, favorite);
+        crate::library_feed::meta_changed(std::slice::from_ref(&path));
+        r
+    })
+    .await
 }
 
 /// Replaces the custom tags of a clip (persisted in the sidecar store).
 #[tauri::command]
-pub fn set_clip_tags(
-    state: State<'_, AppState>,
+pub async fn set_clip_tags(
+    app: AppHandle,
     path: String,
     tags: Vec<String>,
 ) -> Result<ClipMetaEntry, String> {
-    if !std::path::Path::new(&path).exists() {
-        return Err(format!("clip not found: {path}"));
-    }
-    state.clip_meta.lock().set_tags(&path, tags)
+    meta_job(app, move |state| {
+        if !std::path::Path::new(&path).exists() {
+            return Err(format!("clip not found: {path}"));
+        }
+        let r = state.clip_meta.lock().set_tags(&path, tags);
+        crate::library_feed::meta_changed(std::slice::from_ref(&path));
+        r
+    })
+    .await
 }
 
 /// Privacy mode: tells the engine whether a game is currently focused. When
@@ -1203,10 +1532,9 @@ pub fn set_privacy_gate(state: State<'_, AppState>, gate: bool) -> Result<(), St
     Ok(())
 }
 
-/// Deletes clips older than `days` from the output folder. Returns how many
-/// were removed so the UI can toast an exact count. Runs off the main thread.
-#[tauri::command]
-pub async fn cleanup_old_clips(state: State<'_, AppState>, days: u32) -> Result<u32, String> {
+/// The unstarred clips in the save location that are older than `days`
+/// (path and size). Starred clips are kept forever: that is what starring is for.
+async fn old_clip_victims(state: &AppState, days: u32) -> Result<Vec<(String, u64)>, String> {
     let dir = state.output_dir();
     let days = days.max(1);
     let cutoff = chrono::Utc::now() - chrono::Duration::days(days as i64);
@@ -1214,27 +1542,144 @@ pub async fn cleanup_old_clips(state: State<'_, AppState>, days: u32) -> Result<
         .await
         .map_err(|e| format!("cleanup task panicked: {e}"))?
         .map_err(|e| e.to_string())?;
-    // Starred clips are kept forever: that is what starring is for.
-    let victims: Vec<String> = {
-        let meta = state.clip_meta.lock();
-        clips
-            .into_iter()
-            .filter(|c| {
-                chrono::DateTime::from_timestamp_millis(c.created_unix_ms)
-                    .is_some_and(|created| created < cutoff)
-                    && !meta.get(&c.path).favorite
-            })
-            .map(|c| c.path)
-            .collect()
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        victims
-            .iter()
-            .filter(|p| library::delete_clip(Path::new(p)).is_ok())
-            .count() as u32
+    let meta = state.clip_meta.lock();
+    Ok(clips
+        .into_iter()
+        .filter(|c| {
+            chrono::DateTime::from_timestamp_millis(c.created_unix_ms).is_some_and(|created| created < cutoff)
+                && !meta.get(&c.path).favorite
+        })
+        .map(|c| (c.path, c.size_bytes))
+        .collect())
+}
+
+/// What the age cleanup did: moved to the Recycle Bin, kept because their
+/// drive has no Recycle Bin (a network or removable drive), and failed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupResult {
+    pub moved: u32,
+    pub no_bin: u32,
+    pub failed: u32,
+}
+
+/// Moves clips older than `days` in the save location to the Recycle Bin (never
+/// deleted for good: a clip on a drive without one is kept). Returns what
+/// actually happened, so the UI can say it exactly. Runs off the main thread.
+#[tauri::command]
+pub async fn cleanup_old_clips(state: State<'_, AppState>, days: u32) -> Result<CleanupResult, String> {
+    let all: Vec<String> = old_clip_victims(&state, days).await?.into_iter().map(|v| v.0).collect();
+    let (victims, kept) = crate::library_ops::partition_by_bin(&all);
+    let no_bin = kept.len() as u32;
+    if victims.is_empty() {
+        return Ok(CleanupResult { moved: 0, no_bin, failed: 0 });
+    }
+    let (moved, failed) = tauri::async_runtime::spawn_blocking(move || {
+        let r = crate::library_ops::recycle_each(&victims);
+        crate::library_feed::touched(&victims);
+        r
     })
     .await
-    .map_err(|e| format!("cleanup task panicked: {e}"))
+    .map_err(|e| format!("cleanup task panicked: {e}"))?;
+    Ok(CleanupResult { moved, no_bin, failed })
+}
+
+pub static QUIT_ASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once when Tray Quit asked while no page was listening.
+#[tauri::command]
+pub fn take_quit_ask() -> bool {
+    QUIT_ASK.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// How many clips (and bytes) the age cleanup would move now: shown when the
+/// age is picked, before anything runs.
+#[tauri::command]
+pub async fn preview_old_clips(state: State<'_, AppState>, days: u32) -> Result<(u32, u64), String> {
+    let v = old_clip_victims(&state, days).await?;
+    Ok((v.len() as u32, v.iter().map(|x| x.1).sum()))
+}
+
+/// Opens the Recycle Bin (the cleanup toasts offer it).
+#[tauri::command]
+pub fn open_recycle_bin(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_path("shell:RecycleBinFolder", None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// The clips to remove so the rest fit in `max_bytes`: oldest first, never a
+/// starred one. Each entry: path, created (ms), size, starred.
+pub fn over_quota(mut clips: Vec<(String, i64, u64, bool)>, max_bytes: u64) -> Vec<String> {
+    let mut total: u64 = clips.iter().map(|c| c.2).sum();
+    clips.sort_by_key(|c| c.1);
+    let mut out = Vec::new();
+    for (path, _, size, starred) in clips {
+        if total <= max_bytes {
+            break;
+        }
+        if starred {
+            continue;
+        }
+        total = total.saturating_sub(size);
+        out.push(path);
+    }
+    out
+}
+
+/// "Keep clips under N GB": at launch, the oldest unstarred clips in the save
+/// location go to the Recycle Bin until the rest fit. Returns how many went.
+#[tauri::command]
+pub async fn cleanup_over_quota(state: State<'_, AppState>, max_gb: f32) -> Result<u32, String> {
+    if !(max_gb.is_finite() && max_gb > 0.0) {
+        return Ok(0);
+    }
+    let dir = state.output_dir();
+    let clips = tauri::async_runtime::spawn_blocking(move || library::scan_directory(&dir, false))
+        .await
+        .map_err(|e| format!("cleanup task panicked: {e}"))?
+        .map_err(|e| e.to_string())?;
+    let list: Vec<(String, i64, u64, bool)> = {
+        let meta = state.clip_meta.lock();
+        clips.into_iter().map(|c| { let starred = meta.get(&c.path).favorite; (c.path, c.created_unix_ms, c.size_bytes, starred) }).collect()
+    };
+    let victims = over_quota(list, (max_gb as f64 * 1e9) as u64);
+    if victims.is_empty() {
+        return Ok(0);
+    }
+    // Only to a Recycle Bin: a clip on a drive without one is kept (never deleted for good, never asked in the background).
+    let victims: Vec<String> = crate::library_ops::partition_by_bin(&victims).0;
+    if victims.is_empty() {
+        return Ok(0);
+    }
+    let (moved, _failed) = tauri::async_runtime::spawn_blocking(move || {
+        let r = crate::library_ops::recycle_each(&victims);
+        crate::library_feed::touched(&victims);
+        r
+    })
+    .await
+    .map_err(|e| format!("cleanup task panicked: {e}"))?;
+    Ok(moved)
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::over_quota;
+
+    #[test]
+    fn oldest_unstarred_go_first_until_the_rest_fit() {
+        let gb = 1_000_000_000u64;
+        let clips = vec![
+            ("new".to_string(), 30, 2 * gb, false),
+            ("oldest-starred".to_string(), 10, 2 * gb, true),
+            ("old".to_string(), 20, 2 * gb, false),
+        ];
+        assert_eq!(over_quota(clips.clone(), 4 * gb), vec!["old".to_string()]);
+        assert_eq!(over_quota(clips.clone(), 6 * gb), Vec::<String>::new());
+        // Starred clips are never removed, even when the rest can't fit.
+        assert_eq!(over_quota(clips, gb), vec!["old".to_string(), "new".to_string()]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,6 +1786,7 @@ pub fn set_profile_map(
 /// start (same contract as the APPLY & RESTART ENGINE button).
 #[tauri::command]
 pub fn apply_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<Settings, String> {
@@ -1352,6 +1798,7 @@ pub fn apply_profile(
     s.apply_profile_values(&profile);
     state.engine.set_buffer_seconds(s.buffer_seconds);
     s.save()?;
+    crate::background::set_active_profile(&app, Some(profile_id));
     Ok(s.clone())
 }
 
@@ -1374,19 +1821,17 @@ pub async fn get_audio_input_devices() -> Result<Vec<crate::media::audio::AudioD
 
 #[tauri::command]
 pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
+    // Off the IPC call that came from this very window.
+    tauri::async_runtime::spawn(async move { crate::startup::close_main_to_tray(&app) });
     Ok(())
 }
 
 #[tauri::command]
-pub fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.engine.stop();
-    crate::quit_cleanup(&app);
-    // Removes the tray icon (a plain exit leaves a ghost icon behind).
-    app.cleanup_before_exit();
-    std::process::exit(0);
+pub fn quit_app(app: AppHandle, _state: State<'_, AppState>) -> Result<(), String> {
+    // Only called after the page asked (App and Settings both do): the same exit as the tray's, which
+    // also tells every page to write what it holds first.
+    crate::quit_now(&app);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,20 +1844,40 @@ pub(crate) mod clipboard {
     /// Multi-file CF_HDROP: a double-NUL terminated list of wide paths, each
     /// file its own NUL-terminated string. Discord / Explorer / Teams paste
     /// handlers read exactly this shape.
+    /// Opens the clipboard, trying again for about a third of a second: a
+    /// clipboard manager or the app that was just pasted into often holds it
+    /// for a few milliseconds, and "try again" should not be the user's job.
+    #[cfg(all(windows, not(feature = "headless-sim")))]
+    pub(crate) fn open_with_retry() -> Result<(), String> {
+        use windows::Win32::System::DataExchange::OpenClipboard;
+        let mut last = String::new();
+        for i in 0..7 {
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Ok(()),
+                Err(e) => last = format!("OpenClipboard: {e}"),
+            }
+            if i < 6 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        Err(last)
+    }
+
     #[cfg(all(windows, not(feature = "headless-sim")))]
     pub fn copy_files(paths: &[PathBuf]) -> Result<(), String> {
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+            CloseClipboard, EmptyClipboard, SetClipboardData,
         };
+        use windows::Win32::Foundation::GlobalFree;
         use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
         use windows::Win32::System::Ole::CF_HDROP;
         use windows::Win32::UI::Shell::DROPFILES;
 
         for p in paths {
             if !p.exists() {
-                return Err(format!("clip not found: {}", p.display()));
+                return Err(crate::errors::explain_io(&std::io::Error::from(std::io::ErrorKind::NotFound), Some(p)));
             }
         }
 
@@ -1427,13 +1892,15 @@ pub(crate) mod clipboard {
         let total = header + wide.len() * 2;
 
         unsafe {
-            OpenClipboard(None).map_err(|e| format!("OpenClipboard: {e}"))?;
+            let busy = |e: String| crate::errors::tagged("Windows did not let Lastshot put the files on the clipboard (another app may be using it). Try again.", crate::errors::Kind::InUse, &e);
+            open_with_retry().map_err(busy)?;
             let result = (|| -> Result<(), String> {
                 EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
                 let hmem =
                     GlobalAlloc(GMEM_MOVEABLE, total).map_err(|e| format!("GlobalAlloc: {e}"))?;
                 let ptr = GlobalLock(hmem);
                 if ptr.is_null() {
+                    let _ = GlobalFree(hmem);
                     return Err("GlobalLock returned null".into());
                 }
                 std::ptr::write_bytes(ptr as *mut u8, 0, total);
@@ -1446,12 +1913,16 @@ pub(crate) mod clipboard {
                     wide.len(),
                 );
                 let _ = GlobalUnlock(hmem);
-                SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0))
-                    .map_err(|e| format!("SetClipboardData: {e}"))?;
+                // On success the clipboard owns the memory; on failure it is ours to free.
+                if let Err(e) = SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)) {
+                    let _ = GlobalFree(hmem);
+                    return Err(format!("SetClipboardData: {e}"));
+                }
                 Ok(())
             })();
             let _ = CloseClipboard();
-            result
+            // Another app holding the clipboard is the usual cause: say so, the API name goes to the details.
+            result.map_err(busy)
         }
     }
 
@@ -1482,6 +1953,89 @@ pub fn simulate_device_loss(state: State<'_, AppState>) {
 
 #[cfg(test)]
 mod tests {
+
+    /// Every saved setting has a field in `SettingsPatch` (or is on the short
+    /// list of settings that have their own command). A setting the page
+    /// writes but the patch does not read snaps back on the next refresh
+    /// (hub_opens, snip_scope, snip_keep_ready and tab_unload_minutes did).
+    #[test]
+    fn every_setting_has_a_patch_field_or_its_own_command() {
+        // Settings with their own command, not part of update_settings.
+        const OWN_COMMAND: &[&str] = &[
+            "appOutputs", "audioGuard", "cables", "popoutPlaces", "profileMap", "profiles",
+            "quickBarAt", "shell", "snipKeys", "saveKeys", "snipRule", "startModulesRule",
+            // No page writes it and nothing reads it; old files carry it (kept, see settings.rs).
+            "snipInFullscreen",
+            // Written by the guard itself once it has explained its steps.
+            "guardStepsExplained",
+        ];
+        let src = include_str!("commands.rs");
+        // From the struct's name to its first closing brace at line start
+        // (spacing around the name or the brace does not matter).
+        let start = src.find("pub struct SettingsPatch").expect("SettingsPatch");
+        let body = &src[start..];
+        let body = &body[body.find('{').expect("struct body")..];
+        let body = &body[..body.find("
+}").expect("end of struct")];
+        let camel = |snake: &str| {
+            let mut out = String::new();
+            let mut up = false;
+            for c in snake.chars() {
+                if c == '_' {
+                    up = true;
+                } else if up {
+                    out.push(c.to_ascii_uppercase());
+                    up = false;
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        let patch: Vec<String> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub "))
+            .filter_map(|l| l.split(':').next())
+            .map(camel)
+            .collect();
+        assert!(patch.len() > 50, "the patch field scan broke");
+        let v = serde_json::to_value(crate::settings::Settings::default()).unwrap();
+        let missing: Vec<&String> = v
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| !patch.contains(k) && !OWN_COMMAND.contains(&k.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "settings with no SettingsPatch field: {missing:?}");
+    }
+
+    #[test]
+    fn an_old_files_hub_opens_still_imports() {
+        use super::hub_opens_value;
+        assert_eq!(hub_opens_value("bar"), Some("hub"));
+        assert_eq!(hub_opens_value("hub"), Some("hub"));
+        assert_eq!(hub_opens_value("shot"), Some("shot"));
+        assert_eq!(hub_opens_value("nonsense"), None);
+    }
+
+    #[test]
+    fn only_local_drive_letters_have_a_recycle_bin() {
+        use crate::library_ops::has_recycle_bin;
+        assert!(!has_recycle_bin(r"\\server\share\a.mp4"));
+        assert!(!has_recycle_bin("relative.mp4"));
+        assert!(!has_recycle_bin(r"\\?\C:\a.mp4"));
+    }
+
+    #[test]
+    fn snip_scope_values() {
+        use super::valid_snip_scope;
+        for ok in ["auto", "all", "cursor", "monitor:0", "monitor:12"] {
+            assert!(valid_snip_scope(ok), "{ok}");
+        }
+        for bad in ["", "monitor:", "monitor:x", "monitor:-1", "screen", "monitor:12345"] {
+            assert!(!valid_snip_scope(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn edits_of_outside_clips_go_to_the_save_folder() {

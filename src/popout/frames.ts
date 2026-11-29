@@ -1,5 +1,5 @@
 /**
- * Pop-out frames: the frontend side of `src-tauri/src/frames.rs`.
+ * Pinned pictures: the frontend side of `src-tauri/src/frames.rs`.
  * A frame is a borderless window (`frame-<id>`) showing a picture, a clip
  * frame, a playing clip (or, in Lastshot Pro, a reference board or a live
  * view). These helpers open, list and change frames from any window.
@@ -33,7 +33,7 @@ export interface Frame {
   createdMs: number;
   /** How many things the user put in it (a board's pictures); null = never reported. */
   items?: number | null;
-  /** Short view flags for the Pop-outs panel ("gray", "grid", "flipH", "flipV"). */
+  /** Short view flags for Pinned pictures ("gray", "grid", "flipH", "flipV"). */
   badges?: string[];
   /** Background, outline and edge shadow (older builds send none: the default). */
   look?: FrameLook;
@@ -146,12 +146,90 @@ export const EVT_NOTICE = "lastshot://frames-notice";
 /** To one frame: Alt+F4 was pressed and the frame holds things, so it asks. */
 export const EVT_ASK_CLOSE = "lastshot://frame-ask-close";
 export const LABEL_PREFIX = "frame-";
-/** The Pop-outs panel drives a frame's view: `{ id, cmd }`. */
+/** The Pinned pictures drives a frame's view: `{ id, cmd }`. */
 export const EVT_CMD = "lastshot://frame-cmd";
 /** To one frame: its content size (physical px) and where its tools are. */
 export const EVT_CONTENT = "lastshot://frame-content";
 /** To one frame: Ctrl+Alt held over it made it clickable for now (true), or that ended. */
 export const EVT_PEEK = "lastshot://frame-peek";
+
+/** A frame's clip state, sent by its window for the control bar and Pinned pictures. */
+export const EVT_VSTATE = "lastshot://frame-vstate";
+/** To one frame window: a clip or control-bar command from its bar or Pinned pictures. */
+export const EVT_VCTL = "lastshot://frame-vctl";
+/** Where a frame's controls are: attached under it (the default) or in their own small window. */
+export const BAR_KEY = "lastshot.frame.bar";
+export const barDetached = (): boolean => {
+  try {
+    return localStorage.getItem(BAR_KEY) === "detached";
+  } catch {
+    return false;
+  }
+};
+export const saveBarDetached = (on: boolean): void => {
+  try {
+    localStorage.setItem(BAR_KEY, on ? "detached" : "attached");
+  } catch {
+    /* a preference only */
+  }
+};
+/**
+ * The click-through reminder drawn on the picture. A pop-out frame exists to sit
+ * over other apps (tracing), so by default nothing is written on it: the reminder
+ * shows ONCE, the first time click-through is ever turned on, and then never
+ * again. The way back always lives off the picture too (Pinned pictures
+ * banner, the tray, Ctrl+Alt over the frame). "1" = the user asked for it every
+ * time; "0" or "seen" = off.
+ */
+export const HINT_KEY = "lastshot.frame.hint";
+/** Whether to draw the reminder now, and what to store so the next time is quiet. Pure. */
+export function hintDecision(stored: string | null): { show: boolean; next: string | null } {
+  if (stored === null) return { show: true, next: "seen" };
+  return { show: stored === "1", next: null };
+}
+/** True when the user turned the reminder on for every time. */
+export const hintAlways = (): boolean => {
+  try {
+    return localStorage.getItem(HINT_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+export const saveHintAlways = (on: boolean): void => {
+  try {
+    localStorage.setItem(HINT_KEY, on ? "1" : "0");
+  } catch {
+    /* a preference only */
+  }
+};
+/** Draws the reminder now? (Marks the first time as used.) */
+export const takeHint = (): boolean => {
+  try {
+    const d = hintDecision(localStorage.getItem(HINT_KEY));
+    if (d.next !== null) localStorage.setItem(HINT_KEY, d.next);
+    return d.show;
+  } catch {
+    return false;
+  }
+};
+
+export interface VState {
+  id: string;
+  t: number;
+  d: number;
+  playing: boolean;
+  muted: boolean;
+}
+export type VCtl =
+  | { op: "playPause" }
+  | { op: "mute" }
+  | { op: "seek"; t: number }
+  | { op: "detach" }
+  | { op: "attach" }
+  /** A live frame: freeze or resume, the frame rate, pick the part again. */
+  | { op: "liveFreeze" }
+  | { op: "liveFps"; fps: number }
+  | { op: "liveRepick" };
 
 export interface ContentInfo {
   w: number;
@@ -160,12 +238,12 @@ export interface ContentInfo {
   chrome: number;
 }
 
-/** What the Pop-outs panel can ask a frame's viewer to do. */
+/** What Pinned pictures can ask a frame's viewer to do. */
 export type FrameCmd = "zoomIn" | "zoomOut" | "fit" | "actual" | "flipH" | "flipV" | "gray" | "grid" | "reset";
 
 function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const t = window.__TAURI__;
-  if (!t) return Promise.reject(new Error("Pop-out frames work in the desktop app"));
+  if (!t) return Promise.reject(new Error("Pinned pictures work in the desktop app"));
   return t.core.invoke<T>(cmd, args);
 }
 
@@ -230,6 +308,30 @@ export const frames = {
       if (e.payload?.id === id) handler(e.payload.cmd);
     });
   },
+  /** Shows (true) or closes the frame's control bar as its own small window. */
+  bar: (id: string, on: boolean) => invoke<void>("frame_bar", { id, on }),
+  /** A clip frame tells the world where it is (its bar and the panel listen). */
+  sendState(s: VState): Promise<void> {
+    const t = window.__TAURI__;
+    return t?.event.emit ? t.event.emit(EVT_VSTATE, s) : Promise.resolve();
+  },
+  onState(handler: (s: VState) => void): Promise<() => void> {
+    const t = window.__TAURI__;
+    if (!t) return Promise.resolve(() => undefined);
+    return t.event.listen<VState>(EVT_VSTATE, (e) => handler(e.payload));
+  },
+  /** The bar or the panel drives one frame window. */
+  control(id: string, ctl: VCtl): Promise<void> {
+    const t = window.__TAURI__;
+    return t ? t.event.emitTo(LABEL_PREFIX + id, EVT_VCTL, { id, ...ctl }) : Promise.resolve();
+  },
+  onControl(id: string, handler: (c: VCtl) => void): Promise<() => void> {
+    const t = window.__TAURI__;
+    if (!t) return Promise.resolve(() => undefined);
+    return t.event.listen<VCtl & { id: string }>(EVT_VCTL, (e) => {
+      if (e.payload?.id === id) handler(e.payload);
+    });
+  },
   onPanel(handler: () => void): Promise<() => void> {
     const t = window.__TAURI__;
     if (!t) return Promise.resolve(() => undefined);
@@ -284,6 +386,12 @@ export function pickEcho<T>(local: T, remote: T, localAt: number, now: number, m
 }
 
 /** The frame id of this window (`frame-<id>`), or `?frame=<id>` in a browser. */
+/** The frame id of a detached control bar window (`framebar-<id>`), or `?framebar=<id>` in a browser. */
+export function barIdOf(label: string | null, search: string): string | null {
+  if (label?.startsWith("framebar-")) return label.slice("framebar-".length) || null;
+  return new URLSearchParams(search).get("framebar") || null;
+}
+
 export function frameIdOf(label: string | null, search: string): string | null {
   if (label?.startsWith(LABEL_PREFIX)) return label.slice(LABEL_PREFIX.length) || null;
   const q = new URLSearchParams(search).get("frame");

@@ -3,7 +3,7 @@
  * screen recording options (Screen recording › More options). The best
  * choice is the default and the main control; every value can be typed.
  */
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { lastshot } from "../lib/bridge";
 import type { AppSettings, EncoderBackend, EncoderCaps, EncoderPreset, EngineStats, RateControl, VideoCodec } from "../lib/types";
 import { formatBytes } from "../lib/format";
@@ -16,11 +16,16 @@ import {
   codecSupport,
   hardwareEncoders,
   insertToken,
+  QUALITY_LEVELS,
+  qualityPatch,
+  type QualityContext,
 } from "../lib/recordOptions";
 import { cn } from "../utils/cn";
-import { AdvancedButton, Choice, Row, Toggle, useAdvanced } from "./ui";
+import { AdvancedButton, Choice, Row, SearchBlock, SettingsSearch, Toggle, useAdvanced } from "./ui";
 import NumberField from "./NumberField";
+import RangeField from "./RangeField";
 import PresetOrCustom from "./PresetOrCustom";
+import { errSentence } from "../lib/errors";
 
 type Patch = (patch: Partial<AppSettings>) => void;
 
@@ -28,7 +33,7 @@ const SELECT = "rounded border border-line bg-app px-2 py-1 text-[11px] text-ink
 const FIELD = "w-16 rounded border border-line bg-app px-2 py-1 text-right font-mono text-[12px] text-ink outline-none focus:border-accent";
 
 /** A plain-words error from a rejected command. */
-const plainError = (e: unknown) => String(e).replace(/^Error:\s*/, "");
+const plainError = (e: unknown) => errSentence(e);
 
 // ------------------------------------------------------------ video quality
 
@@ -62,7 +67,10 @@ const MAX_MBIT = 150;
  * Codec, bitrate mode, bitrate or quality level, keyframes and speed /
  * quality, plus the encoder hardware behind its own Advanced button.
  */
-export function VideoQualityRows({ settings, stats, onChange }: { settings: AppSettings; stats: EngineStats; onChange: Patch }) {
+export function VideoQualityRows({ settings, stats, onChange: patchRaw }: { settings: AppSettings; stats: EngineStats; onChange: Patch }) {
+  // A value typed below makes the Quality choice "Custom"; picking a level sets them again.
+  const onChange: Patch = (p) =>
+    patchRaw("bitrateKbps" in p || "encoderPreset" in p || "rateControl" in p || "cqpLevel" in p ? { ...p, recordQuality: "custom" } : p);
   const [caps, setCaps] = useState<EncoderCaps | null>(null);
   useEffect(() => {
     let alive = true;
@@ -75,11 +83,12 @@ export function VideoQualityRows({ settings, stats, onChange }: { settings: AppS
     };
   }, []);
   const [hwOpen, toggleHw] = useAdvanced("encoder-hardware");
+  // A search opens the hardware part too, so "gpu" or "nvenc" finds its row.
+  const searching = useContext(SettingsSearch).words.length > 0;
 
   // The slider moves live; the setting changes when it is let go.
   const [bitrate, setBitrate] = useState(settings.bitrateKbps);
   useEffect(() => setBitrate(settings.bitrateKbps), [settings.bitrateKbps]);
-  const commitBitrate = () => bitrate !== settings.bitrateKbps && onChange({ bitrateKbps: bitrate });
   const projectedRam = ((settings.bufferSeconds * bitrate * 1000) / 8) * 1.6;
 
   const codec = settings.codec;
@@ -92,10 +101,40 @@ export function VideoQualityRows({ settings, stats, onChange }: { settings: AppS
   const found = hardwareEncoders(caps);
   const backendOk = backendFound(caps, settings.encoderBackend);
 
+  // The picture the choice is made for: what the engine runs now, else a 1080p60 screen.
+  const gentle =
+    !!caps && codecSupport(caps, codec) === "software"
+      ? true
+      : live && (!stats.encoder.hardware || (/intel/i.test(stats.encoder.friendly_name) && !/arc/i.test(stats.encoder.friendly_name)));
+  const qctx: QualityContext = {
+    width: live ? stats.width : 0,
+    height: live ? stats.height : 0,
+    fps: live && stats.target_fps ? stats.target_fps : settings.targetFps,
+    codec,
+    lightRecording: settings.performanceMode,
+    gentle,
+  };
+  // The level the user picked, not a guess from the numbers: it does not flip with the picture.
+  const quality = settings.recordQuality === "custom" ? null : settings.recordQuality;
+
   return (
     <>
       <Row
-        label="Video codec"
+        label="Quality"
+        hint={
+          quality
+            ? `${QUALITY_LEVELS.find((q) => q.value === quality)!.hint}. Sets the bitrate and the encoder preset for this PC; every value can still be typed below. The resolution stays 1080p while "light recording for games" is on.`
+            : "Custom: your own bitrate or preset below. Pick one to set them for this PC again. The resolution stays 1080p while \"light recording for games\" is on."
+        }
+      >
+        <Choice
+          options={QUALITY_LEVELS.map((q) => ({ value: q.value, label: q.label, title: q.hint }))}
+          value={quality ?? ("custom" as never)}
+          onPick={(q) => patchRaw({ ...qualityPatch(q, qctx, settings.rateControl), recordQuality: q })}
+        />
+      </Row>
+      <Row
+        label="Video format"
         hint={
           <>
             H.264 plays everywhere. HEVC and AV1 make smaller files at the same quality, but some apps and phones can't play them.
@@ -153,21 +192,20 @@ export function VideoQualityRows({ settings, stats, onChange }: { settings: AppS
       ) : (
         <Row
           label={settings.rateControl === "vbr" ? "Bitrate (average)" : "Bitrate"}
-          hint={`Memory used by the buffer: about ${formatBytes(projectedRam)}. Up to ${MAX_MBIT} Mbit/s typed.`}
+          hint={`Memory the Instant replay uses: about ${formatBytes(stats.ring_ceiling_bytes ? Math.min(projectedRam, stats.ring_ceiling_bytes) : projectedRam)}${stats.ring_ceiling_bytes && projectedRam > stats.ring_ceiling_bytes ? ` (capped at ${formatBytes(stats.ring_ceiling_bytes)}, so the replay comes out shorter than set)` : ""}. Up to ${MAX_MBIT} Mbit/s typed.`}
         >
           <div className="flex items-center gap-2">
-            <input
-              type="range"
+            <RangeField
               className="cf-range w-36"
               min={1000}
               max={SLIDER_MAX_MBIT * 1000}
               step={1000}
-              value={Math.min(bitrate, SLIDER_MAX_MBIT * 1000)}
+              fineStep={500}
+              value={settings.bitrateKbps}
+              defaultValue={12000}
               aria-label="Bitrate"
-              onChange={(e) => setBitrate(Number(e.target.value))}
-              onPointerUp={commitBitrate}
-              onKeyUp={commitBitrate}
-              onBlur={commitBitrate}
+              onLive={setBitrate}
+              onCommit={(v) => onChange({ bitrateKbps: v })}
             />
             <span className="flex items-center gap-1 text-[12px] text-ink-3">
               <NumberField
@@ -209,16 +247,16 @@ export function VideoQualityRows({ settings, stats, onChange }: { settings: AppS
         />
       </Row>
       <Row
-        label="Speed or quality"
+        label="Encoder preset"
         hint={
           settings.encoderPreset === "auto"
-            ? `Follows Game Mode: Speed while it is on${settings.performanceMode ? " (it is on now)" : ""}, so your game keeps its frames.`
+            ? `Follows light recording for games: Speed while it is on${settings.performanceMode ? " (it is on now)" : ""}, so your game keeps its frames.`
             : PRESET_HINT[settings.encoderPreset]
         }
       >
         <Choice
           options={[
-            { value: "auto" as const, label: "Auto", title: "Speed while Game Mode is on (Default)" },
+            { value: "auto" as const, label: "Auto", title: "Speed while light recording for games is on (Default)" },
             { value: "speed" as const, label: "Speed", title: PRESET_HINT.speed },
             { value: "balanced" as const, label: "Balanced", title: PRESET_HINT.balanced },
             { value: "quality" as const, label: "Quality", title: PRESET_HINT.quality },
@@ -227,11 +265,11 @@ export function VideoQualityRows({ settings, stats, onChange }: { settings: AppS
           onPick={(p) => onChange({ encoderPreset: p })}
         />
       </Row>
-      <div className="flex items-center justify-between gap-2 border-b border-line py-2.5">
-        <span className="text-[12px] text-ink-3">Which chip encodes the video</span>
+      <SearchBlock className="flex items-center justify-between gap-2 border-b border-line py-2.5">
+        <span className="text-[12px] text-ink-3">Which chip encodes the video (graphics card or CPU)</span>
         <AdvancedButton open={hwOpen} onClick={toggleHw} label="Encoder hardware" />
-      </div>
-      {hwOpen && (
+      </SearchBlock>
+      {(hwOpen || searching) && (
         <Row
           label="Encode with"
           hint={
@@ -261,6 +299,7 @@ export function VideoQualityRows({ settings, stats, onChange }: { settings: AppS
           />
         </Row>
       )}
+      <AudioQualityRows settings={settings} onChange={onChange} />
     </>
   );
 }
@@ -356,12 +395,12 @@ export function RecordFileNameRow({ value, format, onCommit }: { value: string; 
 
   const custom = draft.trim() !== DEFAULT_RECORD_NAME;
   return (
-    <div className="border-b border-line py-3.5">
+    <SearchBlock className="border-b border-line py-3.5">
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="text-[13px] font-medium text-ink">File name</div>
           <div className="mt-0.5 text-[12px] leading-normal text-ink-3">
-            Click a token to put it at the cursor. Enter saves, Escape undoes.
+            Click a token to put it at the cursor. A / makes a folder: {"{game}"}/{"{date}"} sorts recordings by game, then day. Enter saves, Escape undoes.
           </div>
         </div>
         {(value !== DEFAULT_RECORD_NAME || draft !== value) && (
@@ -420,7 +459,7 @@ export function RecordFileNameRow({ value, format, onCommit }: { value: string; 
           <span className="text-danger">{preview.err}</span>
         ) : preview ? (
           <span className="block truncate text-ink-3" title={preview.name}>
-            Gives: <span className="font-mono text-ink-2">{preview.name}</span>
+            Saves as: <span className="font-mono text-ink-2">{preview.name}</span>
           </span>
         ) : null}
       </div>
@@ -444,7 +483,7 @@ export function RecordFileNameRow({ value, format, onCommit }: { value: string; 
           With your own pattern, Clips may show less about a recording: it reads the app and the kind from names like the default one.
         </p>
       )}
-    </div>
+    </SearchBlock>
   );
 }
 
@@ -457,6 +496,7 @@ export function RecordFileNameRow({ value, format, onCommit }: { value: string; 
  */
 export function ScreenRecordingMore({ settings, onChange, top }: { settings: AppSettings; onChange: Patch; top?: ReactNode }) {
   const [advOpen, toggleAdv] = useAdvanced("screen-disk");
+  const searching = useContext(SettingsSearch).words.length > 0;
   const mkv = settings.recordingFormat === "mkv";
   return (
     <>
@@ -465,7 +505,7 @@ export function ScreenRecordingMore({ settings, onChange, top }: { settings: App
         label="File format"
         hint={
           mkv
-            ? "MKV, for OBS habits. Some players and editors can't open it."
+            ? "Some players and editors cannot open MKV. It is kept for OBS habits; MP4 plays everywhere."
             : "MP4 plays everywhere, and a crash or power cut still leaves a playable file."
         }
       >
@@ -569,14 +609,39 @@ export function ScreenRecordingMore({ settings, onChange, top }: { settings: App
           fieldClassName={FIELD}
         />
       </Row>
-      <div className="flex items-center justify-between gap-2 border-b border-line py-2.5 last:border-0">
+      {(settings.recordMaxMinutes > 0 || settings.recordMaxGb > 0) && (
+        <Row
+          label="At a limit"
+          hint={
+            settings.recordSplit
+              ? "The recording goes on in a new file (Name (part 2).mp4) on the next key frame, with nothing lost between them. The limits count for each file."
+              : "The recording stops and is saved."
+          }
+        >
+          <Choice
+            options={[
+              { value: "stop" as const, label: "Stop" },
+              { value: "split" as const, label: "Start a new file" },
+            ]}
+            value={settings.recordSplit ? "split" : "stop"}
+            onPick={(v) => onChange({ recordSplit: v === "split" })}
+          />
+        </Row>
+      )}
+      <Row
+        label="Open the folder after recording"
+        hint="Shows the saved file in File Explorer when a recording ends. Never while a full-screen game is in front, so it can't take the focus from it."
+      >
+        <Toggle on={settings.recordOpenFolder} onClick={() => onChange({ recordOpenFolder: !settings.recordOpenFolder })} label="Open the folder after recording" />
+      </Row>
+      <SearchBlock className="flex items-center justify-between gap-2 border-b border-line py-2.5 last:border-0">
         <span className="text-[12px] text-ink-3">Free space Lastshot keeps on the drive</span>
         <AdvancedButton open={advOpen} onClick={toggleAdv} />
-      </div>
-      {advOpen && (
+      </SearchBlock>
+      {(advOpen || searching) && (
         <Row
           label="Keep free on the drive"
-          hint="The recording stops, and keeps what it has, when the drive's free space drops below this, so Windows and your games still have room. A warning shows before that."
+          hint="A recording stops and saves when the drive's free space drops below this, so Windows and your games keep room."
         >
           <PresetOrCustom
             value={settings.diskReserveMb}
@@ -634,5 +699,51 @@ export function CountdownRow({ value, onChange }: { value: number; onChange: (v:
         fieldClassName={FIELD}
       />
     </Row>
+  );
+}
+
+// ------------------------------------------------------------ sound quality
+
+/** The bit rates the Windows AAC encoder takes at 48 kHz. */
+export const AUDIO_KBPS = [96, 128, 160, 192] as const;
+
+/** A saved value as the nearest allowed bit rate (same rule as the engine). */
+export function snapKbps(v: number | undefined): number {
+  if (!v) return 192;
+  return AUDIO_KBPS.find((k) => k >= v) ?? 192;
+}
+
+/** Sound of recordings and the replay: bit rate and channels. */
+export function AudioQualityRows({ settings, onChange }: { settings: AppSettings; onChange: Patch }) {
+  const kbps = snapKbps(settings.audioKbps);
+  const mono = !!settings.audioMono;
+  // About the size of one hour of sound.
+  const mb = Math.round((kbps * 1000 * 3600) / 8 / 1e6);
+  return (
+    <>
+      <Row
+        label="Sound quality"
+        hint={`Bit rate of the sound in recordings and the replay: about ${mb} MB per hour. 192 is the default; 128 is still clean for games; 96 for voice. Takes effect the next time the replay starts (Apply restarts it).`}
+      >
+        <Choice
+          options={AUDIO_KBPS.map((k) => ({ value: k, label: `${k}`, title: k === 192 ? "192 kbit/s (Default)" : `${k} kbit/s` }))}
+          value={kbps}
+          onPick={(k) => onChange({ audioKbps: k })}
+        />
+      </Row>
+      <Row
+        label="Sound channels"
+        hint={`Stereo keeps the left/right picture of the game (default). Mono mixes both sides into one: about half the sound data, good for voice. The sample rate is always 48 kHz, the same as Windows and the video.`}
+      >
+        <Choice
+          options={[
+            { value: "stereo", label: "Stereo", title: "Two channels (Default)" },
+            { value: "mono", label: "Mono", title: "One channel" },
+          ]}
+          value={mono ? "mono" : "stereo"}
+          onPick={(v) => onChange({ audioMono: v === "mono" })}
+        />
+      </Row>
+    </>
   );
 }

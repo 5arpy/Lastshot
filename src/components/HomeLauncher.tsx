@@ -80,6 +80,22 @@ export default function HomeLauncher({
             </span>
           </button>
         ))}
+        {pages.some((p) => p.kind === "explorer") && (
+          <button
+            type="button"
+            onClick={() => onPage("lastshot://clips/pc")}
+            data-testid="home-go-files"
+            data-kind="button"
+            title="Browse every drive and folder on the PC, with your clips and shots as places"
+            className={tile}
+          >
+            <TabIcon kind="folder" className="mt-0.5 h-[18px] w-[18px] shrink-0 text-ink-3 group-hover:text-accent-fg" />
+            <span className="min-w-0">
+              <span className="block text-[13px] font-semibold text-ink">Files</span>
+              <span className="block text-[11px] leading-snug text-ink-3">Every drive and folder on the PC</span>
+            </span>
+          </button>
+        )}
         <button type="button" onClick={onOpenFile} data-testid="home-open-file" title="Open a video, song or picture in the viewer" className={tile}>
           <TabIcon kind="viewer" className="mt-0.5 h-[18px] w-[18px] shrink-0 text-ink-3 group-hover:text-accent-fg" />
           <span className="min-w-0">

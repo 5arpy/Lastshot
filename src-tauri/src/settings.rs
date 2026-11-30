@@ -96,6 +96,8 @@ pub struct SnipKeys {
     pub hub: String,
     /// Pin live: drag a box, it is mirrored live in a frame (none by default).
     pub live: String,
+    /// Collapse or expand the floating bars (the recording bar): a tiny button and back. Works over a game, takes no focus.
+    pub bars: String,
 }
 
 impl SnipKeys {
@@ -110,6 +112,7 @@ impl SnipKeys {
             "rec" => Some(&self.rec),
             "hub" => Some(&self.hub),
             "live" => Some(&self.live),
+            "bars" => Some(&self.bars),
             _ => None,
         }
     }
@@ -124,11 +127,12 @@ impl SnipKeys {
             "rec" => Some(&mut self.rec),
             "hub" => Some(&mut self.hub),
             "live" => Some(&mut self.live),
+            "bars" => Some(&mut self.bars),
             _ => None,
         }
     }
     /// (action, what it does, keys) for every action.
-    pub fn all(&self) -> [(&'static str, &'static str, String); 9] {
+    pub fn all(&self) -> [(&'static str, &'static str, String); 10] {
         [
             ("area", crate::actions::label("area"), self.area.clone()),
             ("draw", crate::actions::label("draw"), self.draw.clone()),
@@ -139,6 +143,7 @@ impl SnipKeys {
             ("rec", crate::actions::label("rec"), self.rec.clone()),
             ("hub", crate::actions::label("hub"), self.hub.clone()),
             ("live", crate::actions::label("live"), self.live.clone()),
+            ("bars", crate::actions::label("bars"), self.bars.clone()),
         ]
     }
 }
@@ -147,7 +152,7 @@ impl Default for SnipKeys {
     fn default() -> Self {
         // Snip an area has its own key from the start (the capture hub's
         // key opens the hub); the others are set in Settings.
-        SnipKeys { area: "Alt+Shift+S".into(), draw: String::new(), text: String::new(), colour: String::new(), last: String::new(), window: String::new(), rec: String::new(), hub: String::new(), live: String::new() }
+        SnipKeys { area: "Alt+Shift+S".into(), draw: String::new(), text: String::new(), colour: String::new(), last: String::new(), window: String::new(), rec: String::new(), hub: String::new(), live: String::new(), bars: "Ctrl+Alt+B".into() }
     }
 }
 
@@ -203,10 +208,16 @@ pub struct Settings {
     /// Our Windows notifications make Windows' ding (off by default: silent).
     #[serde(default)]
     pub notify_sound: bool,
+    /// Our bars, frames and overlays are drawn into screenshots and recordings (off by default: they are left out).
+    #[serde(default)]
+    pub show_ui_in_captures: bool,
     /// A black or silent clip is said "both" (in Lastshot and as a Windows
     /// notification), "app" (in Lastshot only) or "off".
     #[serde(default = "default_clip_warn")]
     pub clip_warn: String,
+    /// The live hub over the desktop closes itself after this many idle minutes (0 = never).
+    #[serde(default = "default_idle_hub")]
+    pub idle_hub_minutes: u32,
     /// Resource guard: warns near 90% of RAM / video memory / drive and
     /// saves and stops a recording near 98% (see guard.rs).
     pub resource_guard: bool,
@@ -481,6 +492,10 @@ fn default_guard_mode() -> String {
     "protect".into()
 }
 
+fn default_idle_hub() -> u32 {
+    2
+}
+
 fn default_clip_warn() -> String {
     "both".into()
 }
@@ -572,7 +587,7 @@ impl Settings {
             return;
         }
         let k = &self.snip_keys;
-        let others = [&k.draw, &k.text, &k.colour, &k.last, &k.window, &k.rec, &k.hub, &k.live, &self.hotkey_save, &self.hotkey_toggle, &self.hotkey_snip, &self.hotkey_record, &self.hotkey_pause, &self.hotkey_mark, &self.hotkey_rec_mic];
+        let others = [&k.draw, &k.text, &k.colour, &k.last, &k.window, &k.rec, &k.hub, &k.live, &k.bars, &self.hotkey_save, &self.hotkey_toggle, &self.hotkey_snip, &self.hotkey_record, &self.hotkey_pause, &self.hotkey_mark, &self.hotkey_rec_mic];
         if others.iter().any(|o| o.trim().to_ascii_lowercase() == a) {
             self.snip_keys.area.clear();
         }
@@ -623,7 +638,9 @@ impl Default for Settings {
             autostart_buffer: true,
             play_save_sound: true,
             notify_sound: false,
+            show_ui_in_captures: false,
             clip_warn: default_clip_warn(),
+            idle_hub_minutes: default_idle_hub(),
             resource_guard: true,
             resource_guard_mode: default_guard_mode(),
             guard_steps_explained: true,

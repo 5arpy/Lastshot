@@ -3,6 +3,7 @@ import { Banner } from "./Popup";
 import type { EngineStats } from "../lib/types";
 import { formatBytes, formatDuration } from "../lib/format";
 import { cn } from "../utils/cn";
+import { replayStatus } from "../lib/replayState";
 
 interface Props {
   stats: EngineStats;
@@ -26,7 +27,7 @@ export default function PipelinePanel({
   onRestartEngine,
 }: Props) {
   const [showDetails, setShowDetails] = useState(false);
-  const armed = stats.state === "buffering" || stats.state === "flushing";
+  const armed = replayStatus(stats).switch_on;
   const pendingRestart = stats.performance_mode !== performanceMode;
   const resolution =
     stats.width > 0 ? `${stats.width} × ${stats.height}` : "Native display";

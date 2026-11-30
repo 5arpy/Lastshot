@@ -2557,8 +2557,16 @@ export default function ClipViewer(props: ClipViewerProps) {
     }
     return [
       { label: `Subtitles off${sub.active ? "" : "  ✓"}`, key: kh("subs"), run: () => sub.setActive(null) },
-      ...sub.tracks.map((t) => ({ label: `${t.label}${sub.active?.id === t.id ? "  ✓" : ""}`, run: () => sub.setActive(t.id) }) as PopMenuItem),
+      ...sub.tracks.map(
+        (t) =>
+          ({
+            label: t.image ? `${t.label}  (picture subtitles, not supported yet)` : `${t.label}  ·  ${sub.sourceText[t.source]}${sub.active?.id === t.id ? "  ✓" : ""}`,
+            run: () => sub.setActive(t.id),
+            off: !!t.image,
+          }) as PopMenuItem,
+      ),
       { label: "Load a subtitle file (.srt, .vtt, .ass)…", run: () => void sub.pick() },
+      { label: `Show subtitles when a video has them${sub.showByDefault ? "  ✓" : ""}`, run: () => sub.setShowByDefault(!sub.showByDefault) },
       "-",
       { label: `Subtitles earlier by 0.1 s${sub.delay ? `  (now ${sub.delay > 0 ? "+" : ""}${sub.delay.toFixed(1)} s)` : ""}`, key: kh("sub-earlier"), run: () => sub.bumpDelay(-0.1), off: !sub.active },
       { label: "Subtitles later by 0.1 s", key: kh("sub-later"), run: () => sub.bumpDelay(0.1), off: !sub.active },

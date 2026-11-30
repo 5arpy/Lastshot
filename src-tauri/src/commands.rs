@@ -894,7 +894,9 @@ pub struct SettingsPatch {
     pub autostart_buffer: Option<bool>,
     pub play_save_sound: Option<bool>,
     pub notify_sound: Option<bool>,
+    pub show_ui_in_captures: Option<bool>,
     pub clip_warn: Option<String>,
+    pub idle_hub_minutes: Option<u32>,
     pub resource_guard: Option<bool>,
     pub resource_guard_mode: Option<String>,
     pub replay_ram_limit_mb: Option<u32>,
@@ -1277,6 +1279,15 @@ pub fn update_settings(
     }
     if let Some(v) = patch.notify_sound {
         s.notify_sound = v;
+    }
+    if let Some(v) = patch.show_ui_in_captures {
+        s.show_ui_in_captures = v;
+        crate::floating::set_shown(&app, v);
+    }
+    if let Some(v) = patch.idle_hub_minutes {
+        if matches!(v, 0 | 1 | 2 | 5) {
+            s.idle_hub_minutes = v;
+        }
     }
     if let Some(v) = patch.clip_warn {
         if matches!(v.as_str(), "both" | "app" | "off") {

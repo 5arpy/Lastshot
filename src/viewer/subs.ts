@@ -97,13 +97,20 @@ export function activeCues(cues: Cue[], t: number, delay = 0): Cue[] {
 export interface SubFile {
   path: string;
   label: string;
+  /** True for movie.srt itself: the exact name beats the other sources. */
+  exact?: boolean;
 }
 
 const SUB_EXT = /\.(srt|vtt|ass|ssa)$/i;
 
+/** Where a track comes from, as the menu says it. */
+export type SubSource = "file" | "next" | "added";
+export const SOURCE_TEXT: Record<SubSource, string> = { file: "In the file", next: "Next to it", added: "Added" };
+
 /**
  * Subtitle files in the video's folder that belong to it: "movie.srt",
- * "movie.en.srt", "movie.English.vtt". The exact name comes first.
+ * "movie.en.srt", "movie.English.vtt", "movie_en.srt", "movie - French.srt".
+ * The exact name comes first.
  */
 export function subtitlesNextTo(videoPath: string, names: { name: string; path: string }[]): SubFile[] {
   const stem = stemOf(videoPath).toLowerCase();
@@ -112,10 +119,90 @@ export function subtitlesNextTo(videoPath: string, names: { name: string; path: 
     if (!SUB_EXT.test(n.name)) continue;
     const s = n.name.replace(SUB_EXT, "");
     const sl = s.toLowerCase();
-    if (sl === stem) found.push({ path: n.path, label: "Subtitles", rank: 0 });
-    else if (sl.startsWith(stem + ".")) found.push({ path: n.path, label: s.slice(stem.length + 1), rank: 1 });
+    if (sl === stem) found.push({ path: n.path, label: "Subtitles", exact: true, rank: 0 });
+    else if (sl.startsWith(stem) && /^[.\s_-]/.test(sl.slice(stem.length))) {
+      const label = s.slice(stem.length).replace(/^[.\s_-]+/, "");
+      if (label) found.push({ path: n.path, label, rank: 1 });
+    }
   }
-  return found.sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label)).map(({ path, label }) => ({ path, label }));
+  return found.sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label)).map(({ path, label, exact }) => ({ path, label, ...(exact ? { exact } : {}) }));
+}
+
+/** Folder names players and release groups use for subtitles. */
+export const SUB_FOLDER = /^(subs?|subtitles?)$/i;
+
+/**
+ * Files of a Subs / Subtitles folder that belong to the video: named after it,
+ * or any subtitle file when the folder sits beside a single video (`singleVideo`).
+ */
+export function subtitlesInFolder(videoPath: string, names: { name: string; path: string }[], singleVideo: boolean): SubFile[] {
+  const named = subtitlesNextTo(videoPath, names).map((f) => ({ ...f, exact: false }));
+  if (named.length || !singleVideo) return named;
+  return names
+    .filter((n) => SUB_EXT.test(n.name))
+    .map((n) => ({ path: n.path, label: n.name.replace(SUB_EXT, "") }))
+    .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
+}
+
+const LANGS: Record<string, string> = {
+  eng: "English", en: "English", spa: "Spanish", es: "Spanish", fre: "French", fra: "French", fr: "French", ger: "German", deu: "German", de: "German",
+  ita: "Italian", it: "Italian", por: "Portuguese", pt: "Portuguese", rus: "Russian", ru: "Russian", jpn: "Japanese", ja: "Japanese", kor: "Korean", ko: "Korean",
+  chi: "Chinese", zho: "Chinese", zh: "Chinese", ara: "Arabic", ar: "Arabic", hin: "Hindi", hi: "Hindi", dut: "Dutch", nld: "Dutch", nl: "Dutch", pol: "Polish",
+  pl: "Polish", tur: "Turkish", tr: "Turkish", swe: "Swedish", sv: "Swedish", nor: "Norwegian", nob: "Norwegian", nb: "Norwegian", dan: "Danish", da: "Danish",
+  fin: "Finnish", fi: "Finnish", ron: "Romanian", rum: "Romanian", ro: "Romanian", ukr: "Ukrainian", uk: "Ukrainian", cze: "Czech", ces: "Czech", cs: "Czech",
+  hun: "Hungarian", hu: "Hungarian", gre: "Greek", ell: "Greek", el: "Greek", heb: "Hebrew", he: "Hebrew", tha: "Thai", th: "Thai", vie: "Vietnamese", vi: "Vietnamese",
+  ind: "Indonesian", id: "Indonesian", bul: "Bulgarian", bg: "Bulgarian", hrv: "Croatian", hr: "Croatian", srp: "Serbian", sr: "Serbian",
+};
+
+/** The language as people say it ("eng" -> "English"); the code itself when it is not known; "" for none. */
+export function languageName(code: string): string {
+  const c = code.trim().toLowerCase();
+  if (!c) return "";
+  return LANGS[c] ?? LANGS[c.split("-")[0]] ?? c.toUpperCase();
+}
+
+export interface EmbeddedTrack {
+  index: number;
+  language: string;
+  name: string;
+  default: boolean;
+  forced: boolean;
+  image: boolean;
+  codec: string;
+  cues: Cue[];
+}
+
+/** "English", "English (forced)", "English - Commentary", "Track 3". */
+export function embeddedLabel(t: Pick<EmbeddedTrack, "index" | "language" | "name" | "forced">): string {
+  const lang = languageName(t.language);
+  const base = lang || t.name.trim() || `Track ${t.index + 1}`;
+  const extra = lang && t.name.trim() && t.name.trim().toLowerCase() !== lang.toLowerCase() ? ` - ${t.name.trim()}` : "";
+  return `${base}${extra}${t.forced ? " (forced)" : ""}`;
+}
+
+export interface Pickable {
+  id: string;
+  source: SubSource;
+  exact?: boolean;
+  default?: boolean;
+  forced?: boolean;
+  image?: boolean;
+}
+
+/**
+ * The track shown at once: a sidecar with the video's own name, else the
+ * track the file marks default, else a forced one, else the first text track,
+ * else the first file next to the video. Picture tracks are never chosen.
+ */
+export function chooseTrack(tracks: Pickable[]): string | null {
+  const ok = tracks.filter((t) => !t.image);
+  const pick =
+    ok.find((t) => t.source === "next" && t.exact) ??
+    ok.find((t) => t.source === "file" && t.default) ??
+    ok.find((t) => t.source === "file" && t.forced) ??
+    ok.find((t) => t.source === "file") ??
+    ok.find((t) => t.source === "next");
+  return pick?.id ?? null;
 }
 
 export const SUB_SIZES = [50, 75, 100, 125, 150, 200, 300];

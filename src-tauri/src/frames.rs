@@ -716,6 +716,8 @@ pub fn frame_bar(app: AppHandle, id: String, on: bool) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     crate::recording::hide_from_alt_tab(&win);
+    // The bar is a tool of ours: never in a capture.
+    crate::floating::exclude(&win);
     crate::frame_quiet::install(&win);
     let scale = win.scale_factor().unwrap_or(1.0);
     let (bw, bh) = (((420.0 * scale) as u32).min(f.w.max(300)), (36.0 * scale) as u32);

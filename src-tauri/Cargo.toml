@@ -1,6 +1,6 @@
 [package]
 name = "lastshot"
-version = "2.0.0-beta.1"
+version = "2.0.0-beta.2"
 description = "Lastshot - free instant replay & snipping tool for Windows. No account, fully local."
 authors = ["5arpy", "jaimitus", "drexjgobgt"]
 license = "MIT"

@@ -53,9 +53,12 @@ pub enum Cause {
     EncoderBack,
     /// Asked for (the device-loss test command).
     Requested,
+    /// Duplication sent no new picture without any error (a silent stall,
+    /// [`StallWatch`]), or the PC's screens changed under it.
+    Stalled,
 }
 
-pub const CAUSES: usize = 9;
+pub const CAUSES: usize = 10;
 
 impl Cause {
     pub const ALL: [Cause; CAUSES] = [
@@ -68,6 +71,7 @@ impl Cause {
         Cause::MethodSwitch,
         Cause::EncoderBack,
         Cause::Requested,
+        Cause::Stalled,
     ];
 
     fn idx(self) -> usize {
@@ -86,6 +90,7 @@ impl Cause {
             Cause::MethodSwitch => "method switch",
             Cause::EncoderBack => "encoder back",
             Cause::Requested => "requested",
+            Cause::Stalled => "silent stall",
         }
     }
 }
@@ -530,6 +535,227 @@ impl NoPicture {
     }
 }
 
+// ------------------------------------- going back to desktop duplication
+
+/// Automatic capture left desktop duplication for Graphics Capture on a
+/// screen (it kept failing): when to try duplication again, remembered for
+/// the whole Lastshot session (beta 1, 2026-11-30). The old rule tried every
+/// 20 s, judged "works" by `DuplicateOutput` alone and forgot everything at
+/// each switch; in a VM `DuplicateOutput` works and every frame after it
+/// fails (0x887A0001), so it went back and forth about every 90 s forever
+/// and a 26 s recording kept 4 s of picture.
+///
+/// Now:
+/// - a try counts only when the duplication hands over a real frame (the
+///   caller's probe; [`tried`](Self::tried));
+/// - every failed try, and every flap (duplication taken back that fails
+///   again within [`FLAP_WINDOW`]), waits longer: 20 s, 1, 5, then 15 min;
+/// - a minute of clean duplication forgets it all ([`clean`](Self::clean));
+/// - it outlives the engine run, so a restart (settings, the supervisor)
+///   starts straight on Graphics Capture where duplication flapped.
+#[derive(Debug, Clone, Default)]
+pub struct DupProbe {
+    /// Failed tries plus flaps since duplication last ran clean.
+    misses: u32,
+    /// On the fallback since this run of it began (None: on duplication).
+    on_fallback: bool,
+    next_try: Option<Instant>,
+    /// When duplication was taken back after a good try (to judge a flap).
+    back_at: Option<Instant>,
+    /// How many times it fell back this session (for the health line).
+    pub fallbacks: u32,
+}
+
+/// The waits between tries, by misses so far: 20 s, 1, 5, then 15 min.
+pub const PROBE_WAITS: [u64; 4] = [20, 60, 300, 900];
+/// Duplication taken back that fails again within this was a flap.
+pub const FLAP_WINDOW: Duration = Duration::from_secs(120);
+/// Duplication that runs clean this long after being taken back is trusted.
+pub const DUP_TRUSTED_AFTER: Duration = Duration::from_secs(60);
+
+impl DupProbe {
+    fn wait(&self) -> Duration {
+        Duration::from_secs(PROBE_WAITS[(self.misses as usize).min(PROBE_WAITS.len() - 1)])
+    }
+
+    /// The capture runs on Graphics Capture because duplication failed.
+    /// Called at every set-up on the fallback; only the first of a stretch
+    /// counts (a rebuild on the fallback is no new fall).
+    pub fn fell_back(&mut self, now: Instant) {
+        if self.on_fallback {
+            if self.next_try.is_none() {
+                self.next_try = Some(now + self.wait());
+            }
+            return;
+        }
+        self.on_fallback = true;
+        self.fallbacks = self.fallbacks.saturating_add(1);
+        if self.back_at.take().is_some_and(|t| now.saturating_duration_since(t) < FLAP_WINDOW) {
+            self.misses = self.misses.saturating_add(1);
+        }
+        self.next_try = Some(now + self.wait());
+    }
+
+    /// Time to try duplication again.
+    pub fn due(&self, now: Instant) -> bool {
+        self.on_fallback && self.next_try.is_some_and(|t| now >= t)
+    }
+
+    /// The try's result: `delivered` = the new duplication gave a frame. On
+    /// true the caller goes back to duplication; on false the next try
+    /// waits longer.
+    pub fn tried(&mut self, now: Instant, delivered: bool) {
+        if delivered {
+            self.on_fallback = false;
+            self.next_try = None;
+            self.back_at = Some(now);
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            self.next_try = Some(now + self.wait());
+        }
+    }
+
+    /// The secure screen (or anything else that makes a try meaningless):
+    /// asked again after the same wait, without counting a miss.
+    pub fn put_off(&mut self, now: Instant) {
+        if self.on_fallback {
+            self.next_try = Some(now + self.wait());
+        }
+    }
+
+    /// Duplication runs clean at `now`. A minute after it was taken back,
+    /// the screen is trusted again: the misses are forgotten.
+    pub fn clean(&mut self, now: Instant) {
+        if self.on_fallback {
+            return;
+        }
+        match self.back_at {
+            Some(t) if now.saturating_duration_since(t) >= DUP_TRUSTED_AFTER => {
+                self.back_at = None;
+                self.misses = 0;
+            }
+            None => self.misses = 0,
+            _ => {}
+        }
+    }
+
+    /// A new engine run on this screen starts straight on Graphics Capture
+    /// (duplication failed here before and was never trusted again).
+    pub fn start_on_fallback(&self) -> bool {
+        self.on_fallback
+    }
+
+    /// Seconds to the next try (None: not on the fallback).
+    pub fn next_in(&self, now: Instant) -> Option<u64> {
+        if !self.on_fallback {
+            return None;
+        }
+        self.next_try.map(|t| t.saturating_duration_since(now).as_secs())
+    }
+
+    pub fn misses(&self) -> u32 {
+        self.misses
+    }
+}
+
+// ------------------------------------------------------- silent stalls
+
+/// A desktop duplication that stops sending pictures without any error:
+/// every acquire says "nothing changed", so the error counts never move
+/// and the replay keeps the last picture for minutes (the ClipFlow Alt+Tab
+/// freeze). The idea and the two thresholds are from KAGE Studio (MIT,
+/// `media/recorder.rs` ~3595-3640, "proactive duplication refresh"):
+/// - the window in front changed and no new picture came in 450 ms (an
+///   Alt+Tab always redraws the screen);
+/// - a full-screen app is in front and no new picture came in 2.5 s (games
+///   draw all the time).
+///
+/// Ours adds what KAGE lacks: a full-screen app that really is still (a
+/// paused video, a slide) is refreshed less often each time (2.5, 5, 10 ...
+/// 40 s) instead of every 2.5 s forever, and the first picture of a
+/// refreshed duplication does not count as the screen moving (every new
+/// duplication hands the screen over once).
+#[derive(Debug, Clone)]
+pub struct StallWatch {
+    last_present: Instant,
+    fg_changed_at: Option<Instant>,
+    fs_wait: Duration,
+    last_refresh: Option<Instant>,
+    fresh_session: bool,
+}
+
+pub const FG_STALL: Duration = Duration::from_millis(450);
+pub const FS_STALL_FIRST: Duration = Duration::from_millis(2500);
+pub const FS_STALL_MAX: Duration = Duration::from_secs(40);
+
+/// Why a still duplication is refreshed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stall {
+    /// The window in front changed, and no picture followed.
+    Foreground,
+    /// A full-screen app is in front, and no picture came for a while.
+    FullScreen,
+}
+
+impl Stall {
+    pub fn key(self) -> &'static str {
+        match self {
+            Stall::Foreground => "no picture after the window in front changed",
+            Stall::FullScreen => "no picture from a full-screen app",
+        }
+    }
+}
+
+impl StallWatch {
+    pub fn new(now: Instant) -> Self {
+        Self { last_present: now, fg_changed_at: None, fs_wait: FS_STALL_FIRST, last_refresh: None, fresh_session: false }
+    }
+
+    /// A presented frame came (the screen changed).
+    pub fn present(&mut self, now: Instant) {
+        self.last_present = now;
+        self.fg_changed_at = None;
+        if std::mem::take(&mut self.fresh_session) {
+            return;
+        }
+        self.fs_wait = FS_STALL_FIRST;
+    }
+
+    /// The window in front changed (to one on this screen).
+    pub fn foreground_changed(&mut self, now: Instant) {
+        self.fg_changed_at = Some(now);
+    }
+
+    /// Is the duplication stalled? `fullscreen` is asked only when it may
+    /// matter (it costs a shell call), so it is a closure.
+    pub fn check(&self, now: Instant, fullscreen: impl FnOnce() -> bool) -> Option<Stall> {
+        if self.fg_changed_at.is_some_and(|t| now.saturating_duration_since(t) >= FG_STALL && self.last_present < t) {
+            return Some(Stall::Foreground);
+        }
+        let quiet = now.saturating_duration_since(self.last_present);
+        let since_refresh = self.last_refresh.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+        if quiet >= self.fs_wait && since_refresh >= self.fs_wait && fullscreen() {
+            return Some(Stall::FullScreen);
+        }
+        None
+    }
+
+    /// How long no picture came.
+    pub fn quiet_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_present)
+    }
+
+    /// The duplication was refreshed for `why`.
+    pub fn refreshed(&mut self, now: Instant, why: Stall) {
+        self.fg_changed_at = None;
+        self.last_refresh = Some(now);
+        self.fresh_session = true;
+        if why == Stall::FullScreen {
+            self.fs_wait = (self.fs_wait * 2).min(FS_STALL_MAX);
+        }
+    }
+}
+
 /// What Home shows while the screen gives no picture.
 pub const NO_PICTURE_NOTICE: &str = "No picture from the screen right now (a game may be changing its display mode, or a screen was plugged in or out). Lastshot keeps trying and sets the capture up again if it stays.";
 
@@ -744,6 +970,128 @@ mod tests {
         assert!(!s.tick(t0 + Duration::from_secs(15), false), "asked again only after the interval");
         assert!(s.tick(t0 + Duration::from_secs(20), false));
         assert_eq!(s.interval(), Duration::from_secs(20));
+    }
+
+    /// The beta-1 VM: duplication sets up, then every frame fails. Each try
+    /// that gives no frame waits longer; it never goes back at all.
+    #[test]
+    fn a_screen_where_duplication_never_gives_a_frame_is_tried_less_often_and_never_left() {
+        let t0 = Instant::now();
+        let s = |x: u64| t0 + Duration::from_secs(x);
+        let mut p = DupProbe::default();
+        p.fell_back(s(0));
+        assert!(p.start_on_fallback());
+        let mut tries = Vec::new();
+        for sec in 0..3_000u64 {
+            if p.due(s(sec)) {
+                tries.push(sec);
+                p.tried(s(sec), false);
+            }
+            // A rebuild on the fallback (the encoder came back) is no new fall.
+            if sec == 500 {
+                p.fell_back(s(sec));
+            }
+        }
+        assert_eq!(tries, vec![20, 80, 380, 1280, 2180], "20 s, 1, 5, 15, 15 min");
+        assert!(p.start_on_fallback(), "a new engine run starts on Graphics Capture");
+        assert_eq!(p.fallbacks, 1);
+    }
+
+    /// The flap itself: the try gives a frame, duplication is taken back
+    /// and fails again a few seconds later. Each flap waits longer.
+    #[test]
+    fn each_flap_waits_longer_and_a_clean_minute_forgets_it() {
+        let t0 = Instant::now();
+        let s = |x: u64| t0 + Duration::from_secs(x);
+        let mut p = DupProbe::default();
+        p.fell_back(s(0));
+        assert_eq!(p.next_in(s(0)), Some(20));
+        assert!(p.due(s(20)));
+        p.tried(s(20), true);
+        assert!(!p.start_on_fallback() && p.next_in(s(20)).is_none());
+        // Fails again 5 s later: a flap.
+        p.fell_back(s(25));
+        assert_eq!(p.misses(), 1);
+        assert_eq!(p.next_in(s(25)), Some(60));
+        p.tried(s(85), true);
+        p.fell_back(s(90));
+        assert_eq!(p.next_in(s(90)), Some(300));
+        p.tried(s(390), true);
+        p.fell_back(s(391));
+        assert_eq!(p.next_in(s(391)), Some(900));
+        // Now it works and stays clean for a minute: trusted again.
+        p.tried(s(1291), true);
+        p.clean(s(1300));
+        assert_eq!(p.misses(), 3, "not yet a minute");
+        p.clean(s(1351));
+        assert_eq!(p.misses(), 0);
+        // A failure much later is a fresh fall: 20 s again.
+        p.fell_back(s(5000));
+        assert_eq!(p.next_in(s(5000)), Some(20));
+        assert_eq!(p.fallbacks, 5);
+    }
+
+    #[test]
+    fn a_fall_long_after_going_back_is_not_a_flap() {
+        let t0 = Instant::now();
+        let s = |x: u64| t0 + Duration::from_secs(x);
+        let mut p = DupProbe::default();
+        p.fell_back(s(0));
+        p.tried(s(20), true);
+        // 3 minutes later (clean was never reported, e.g. a still screen).
+        p.fell_back(s(200));
+        assert_eq!(p.misses(), 0);
+        assert_eq!(p.next_in(s(200)), Some(20));
+        // The secure screen puts a try off without a miss.
+        p.put_off(s(220));
+        assert_eq!(p.misses(), 0);
+        assert!(!p.due(s(239)) && p.due(s(240)));
+    }
+
+    #[test]
+    fn alt_tab_with_no_picture_after_it_is_a_stall_once() {
+        let t0 = Instant::now();
+        let ms = |x: u64| t0 + Duration::from_millis(x);
+        let mut w = StallWatch::new(t0);
+        w.present(ms(100));
+        w.foreground_changed(ms(1_000));
+        assert_eq!(w.check(ms(1_400), || false), None, "450 ms not over");
+        assert_eq!(w.check(ms(1_450), || false), Some(Stall::Foreground));
+        w.refreshed(ms(1_450), Stall::Foreground);
+        assert_eq!(w.check(ms(1_900), || false), None, "one refresh per change");
+        // A change that is followed by a picture is no stall.
+        w.foreground_changed(ms(5_000));
+        w.present(ms(5_050));
+        assert_eq!(w.check(ms(6_000), || false), None);
+    }
+
+    #[test]
+    fn a_still_full_screen_app_is_refreshed_less_often_and_a_real_picture_starts_over() {
+        let t0 = Instant::now();
+        let ms = |x: u64| t0 + Duration::from_millis(x);
+        let mut w = StallWatch::new(t0);
+        assert_eq!(w.check(ms(3_000), || false), None, "not full screen: never");
+        let mut at = Vec::new();
+        let mut first_frame_due = false;
+        for t in (0..120_000).step_by(100) {
+            if first_frame_due {
+                // Every refreshed duplication hands the screen over once.
+                w.present(ms(t));
+                first_frame_due = false;
+            }
+            if let Some(why) = w.check(ms(t), || true) {
+                assert_eq!(why, Stall::FullScreen);
+                at.push(t / 100);
+                w.refreshed(ms(t), why);
+                first_frame_due = true;
+            }
+        }
+        // In tenths of a second: 2.5, then 5, 10, 20, 40, 40 s apart.
+        assert_eq!(at, vec![25, 76, 177, 378, 779, 1180]);
+        // A game that draws again: a second picture after a refresh.
+        w.present(ms(120_000));
+        assert_eq!(w.check(ms(122_000), || true), None);
+        assert_eq!(w.check(ms(122_500), || true), Some(Stall::FullScreen), "back to 2.5 s");
     }
 
     #[test]

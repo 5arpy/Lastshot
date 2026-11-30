@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod appname;
 mod area_frame;
+mod floating;
 mod countdown_overlay;
 mod browser_keys;
 pub mod audio_guard;
@@ -239,6 +240,7 @@ pub fn run() {
                 });
             }
 
+            floating::init(handle.state::<AppState>().settings.read().show_ui_in_captures);
             let (save_key, toggle_key, snip_key, record_key, autostart, cfg) = {
                 let state = handle.state::<AppState>();
                 let s = state.settings.read();
@@ -597,6 +599,7 @@ pub fn run() {
             snip::snip_record,
             editor::media_info,
             editor::allow_media,
+            editor::embedded_subtitles,
             viewer_io::viewer_read_text,
             viewer_io::viewer_write_text,
             viewer_io::viewer_real_ts,
@@ -659,6 +662,10 @@ pub fn run() {
             snip::open_screenshots_folder,
             snip::recent_shots,
             recording::reset_bar_position,
+            recording::set_bar_mode,
+            recording::get_bar_mode,
+            recording::toggle_bar_collapsed_cmd,
+            recording::set_bar_locked,
             recording::set_area_locked,
             recording::resnip_recording,
             snip::copy_picture_file,
@@ -985,8 +992,12 @@ fn refresh_tray_labels(app: &tauri::AppHandle) {
     };
     let rec = state.engine.recording_status();
     let paused = rec.as_ref().is_some_and(|r| r.paused);
-    let on = state.engine.is_running();
+    // The one replay status every surface reads (replay_status).
+    let replay = state.engine.stats().replay;
+    let on = replay.switch_on;
     let _ = items.save.set_text(with_key("Save replay", &save));
+    // Only when a Save writes a clip (nothing is offered while it recovers or starts with nothing held).
+    let _ = items.save.set_enabled(replay.can_save);
     // "Save replay" saves the whole replay; each extra length the user set shows as its own item after it.
     {
         let keys = state.settings.read().save_keys.clone();
@@ -1018,10 +1029,16 @@ fn refresh_tray_labels(app: &tauri::AppHandle) {
             "Lastshot - recording paused"
         } else if rec.is_some() {
             "Lastshot - recording"
-        } else if on {
-            "Lastshot - instant replay on"
         } else {
-            "Lastshot - instant replay off"
+            use crate::media::replay_status::ReplayPhase::*;
+            match replay.phase {
+                On => "Lastshot - instant replay on",
+                Starting => "Lastshot - instant replay starting",
+                Paused => "Lastshot - instant replay paused",
+                Recovering => "Lastshot - instant replay recovering (it keeps trying)",
+                Failed => "Lastshot - instant replay could not start",
+                Off => "Lastshot - instant replay off",
+            }
         };
         let _ = tray.set_tooltip(Some(tip));
     }

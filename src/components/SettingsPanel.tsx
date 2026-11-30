@@ -43,6 +43,7 @@ import { CountdownRow, ScreenRecordingMore, VideoQualityRows } from "./Recording
 import ViewerRows from "./ViewerRows";
 import EditorRows from "./EditorRows";
 import { UI_SCALE_STEPS, uiScaleShown } from "../lib/uiScale";
+import { replayStatus } from "../lib/replayState";
 
 interface Props {
   settings: AppSettings;
@@ -210,6 +211,7 @@ const SNIP_KEY_ROWS: { action: SnipKeyAction; label: string; hint: string; sugge
     ["window", "Alt+Shift+W"],
     ["rec", "Alt+Shift+A"],
     ["live", "Alt+Shift+P"],
+    ["bars", "Ctrl+Alt+B"],
   ] as const
 ).map(([action, suggest]) => ({ action, label: ACTIONS[action].label, hint: ACTIONS[action].about, suggest }));
 /** An older second key for the hub: listed only while it is set, so it can be cleared. */
@@ -902,7 +904,8 @@ export default function SettingsPanel({
       /* ask by the replay alone */
     }
     const others = await lastshot.quitReasons();
-    const q = quitQuestion(recording, stats.state === "buffering" ? stats.buffered_seconds : 0, others);
+    const r = replayStatus(stats);
+    const q = quitQuestion(recording, r.can_save ? r.held_seconds : 0, others);
     if (!q) return void lastshot.quit();
     setQuitAsk(q);
   };
@@ -1209,6 +1212,9 @@ export default function SettingsPanel({
     const bad = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
     setSnipKeyErr(bad.length ? `Undo: ${bad.length} screenshot key${bad.length === 1 ? "" : "s"} could not be put back: ${String(bad[0].reason)}` : null);
   };
+  // The recording options never see a missing field (a backend from before they existed).
+  // Declared before keysChanged reads it (a later const crashed every Settings open, 2026-11-30).
+  const withDefaults = useMemo(() => ({ ...DEFAULT_SETTINGS, ...settings }), [settings]);
   const keysChanged =
     OS_HOTKEYS.filter((o) => withDefaults[o.field] !== DEFAULT_SETTINGS[o.field]).length + Object.values(settings.snipKeys ?? {}).filter(Boolean).length;
 
@@ -1251,8 +1257,6 @@ export default function SettingsPanel({
     );
   };
 
-  // The recording options never see a missing field (a backend from before they existed).
-  const withDefaults = useMemo(() => ({ ...DEFAULT_SETTINGS, ...settings }), [settings]);
   // "Changed" dots, row resets and "Reset this section" read the defaults.
   const defKey = (k: string) => k as keyof AppSettings;
   const isChanged = (k: string) => JSON.stringify((withDefaults as AppSettings)[defKey(k)]) !== JSON.stringify(DEFAULT_SETTINGS[defKey(k)]);
@@ -2201,10 +2205,28 @@ export default function SettingsPanel({
             onClick={() => onChange({ playSaveSound: !settings.playSaveSound })}
           />
         </Row>
+        <Row label="Show Lastshot's bars and frames in screenshots and recordings" hint="Off (best for games and everyday use): the control bar, frames, countdown and drawing tools are left out of every capture. On: they are drawn in too, so a tutorial can show Lastshot itself, and the Windows Snipping Tool can capture them. Applies at once. (Windows' own notifications are drawn by Windows and can't be left out; Lastshot holds them while you record.)">
+          <Toggle
+            on={settings.showUiInCaptures ?? false}
+            onClick={() => onChange({ showUiInCaptures: !(settings.showUiInCaptures ?? false) })}
+          />
+        </Row>
         <Row label="Windows notifications make a sound" hint="Off: Lastshot's notifications (clip saved, a problem found, a shortcut taken) are silent. On: they play the Windows notification ding.">
           <Toggle
             on={settings.notifySound ?? false}
             onClick={() => onChange({ notifySound: !(settings.notifySound ?? false) })}
+          />
+        </Row>
+        <Row label="Close an idle hub after" hint="The capture hub over the desktop closes itself, with a fade, after this long with no mouse or key and nothing in use (a tool, a pinned panel, a locked bar). Never while you use it.">
+          <Choice
+            options={[
+              { value: 1, label: "1 min" },
+              { value: 2, label: "2 min" },
+              { value: 5, label: "5 min" },
+              { value: 0, label: "Never" },
+            ]}
+            value={settings.idleHubMinutes ?? 2}
+            onPick={(v) => onChange({ idleHubMinutes: v })}
           />
         </Row>
         <Row label="Warn about black or silent clips" hint="After a save Lastshot checks the clip for a black or stuck picture or a missing sound track. “No sound” alone is information, never a Windows notification.">

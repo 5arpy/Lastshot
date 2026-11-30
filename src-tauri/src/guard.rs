@@ -48,8 +48,22 @@ pub fn wait_if_pressed(max: Duration) {
 /// supervisor starts it again.
 static WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The supervisor tried five times and stopped (cleared when the user turns
+/// the replay on or off, or it runs again).
+static GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn want_replay(on: bool) {
     WANTED.store(on, Ordering::Release);
+    GAVE_UP.store(false, Ordering::Release);
+}
+
+/// The user wants the replay on (for the one replay status, `replay_status`).
+pub fn replay_wanted() -> bool {
+    WANTED.load(Ordering::Acquire)
+}
+
+pub fn replay_gave_up() -> bool {
+    GAVE_UP.load(Ordering::Acquire)
 }
 
 #[derive(Default)]
@@ -114,6 +128,9 @@ fn supervise(app: &AppHandle, now: f64, sup: &mut Sup, toasted: &mut bool) {
     // An engine in Error that still retries on its own backoff is left to it
     // (one retry owner, round 2).
     let down = wanted && engine.recording_status().is_none() && (!engine.is_running() || (st_err && !engine.retrying()));
+    if !down && engine.is_running() {
+        GAVE_UP.store(false, Ordering::Release);
+    }
     if wanted && !down && *toasted && engine.is_running() && !st_err {
         *toasted = false;
         toast(app, "Lastshot", "Instant replay is running again.");
@@ -157,8 +174,12 @@ fn supervise(app: &AppHandle, now: f64, sup: &mut Sup, toasted: &mut bool) {
         }
         Step::GiveUp => {
             log::error!("[lastshot] the instant replay could not be started again after 5 tries");
-            // What a failed restart kept in memory goes now (it is minutes old).
-            if engine.holds_history() && !engine.is_running() {
+            GAVE_UP.store(true, Ordering::Release);
+            // What a failed restart kept in memory goes now (it is minutes old),
+            // and an engine still running in Error stops too: the status says
+            // "stopped" and the toggle starts it again (review, replay_status).
+            // `down` above means no recording runs.
+            if engine.holds_history() || engine.is_running() {
                 engine.stop();
             }
             toast(app, "Lastshot", "Instant replay could not start. Open Lastshot to see why, or turn it on again there.");

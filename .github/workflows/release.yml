@@ -92,5 +92,6 @@ jobs:
 
             See CHANGELOG.md for what changed.
           releaseDraft: false
-          prerelease: false
+          # A tag with a suffix (v2.0.0-beta.1, -rc.1) is a pre-release, so it never becomes "Latest".
+          prerelease: ${{ contains(github.ref_name, '-') }}
           uploadPlainBinary: true

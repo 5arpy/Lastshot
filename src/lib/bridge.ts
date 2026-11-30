@@ -43,6 +43,7 @@ import type {
   OcrResult,
   BarState,
   MediaInfo,
+  EmbeddedSubtitleTrack,
   RenderProject,
   ScreenShot,
   DiskInfo,
@@ -212,6 +213,12 @@ async function listen<T>(channel: string, handler: Handler<T>): Promise<() => vo
   return onLocal(channel, handler);
 }
 
+/** How much of the recording bar shows (0 full, 1 timer only, 2 one tiny button) and whether it is locked. */
+export interface BarMode {
+  mode: number;
+  locked: boolean;
+}
+
 export const CHANNELS = {
   renderProgress: "lastshot://render-progress",
   clipSaved: "lastshot://clip-saved",
@@ -222,6 +229,7 @@ export const CHANNELS = {
   shrinkProgress: "lastshot://shrink-progress",
   snipDone: "lastshot://snip-done",
   recording: "lastshot://recording",
+  barMode: "lastshot://bar-mode",
   openFile: "lastshot://open-file",
   libraryChanged: "lastshot://library-changed",
   libraryDelta: "lastshot://library-delta",
@@ -298,6 +306,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autostartBuffer: true,
   playSaveSound: true,
   notifySound: false,
+  idleHubMinutes: 2,
+  showUiInCaptures: false,
   clipWarn: "both",
   resourceGuard: true,
   resourceGuardMode: "protect",
@@ -1051,6 +1061,24 @@ export const lastshot = {
   async setBarCompact(compact: boolean): Promise<void> {
     if (isTauri()) await invoke("set_bar_compact", { compact });
   },
+  /** What the recording bar shows: 0 full, 1 timer only, 2 one tiny button; and whether it is locked in place. */
+  async getBarMode(): Promise<BarMode> {
+    if (isTauri()) return invoke<BarMode>("get_bar_mode");
+    return { mode: 0, locked: false };
+  },
+  async setBarMode(mode: 0 | 1 | 2): Promise<void> {
+    if (isTauri()) await invoke("set_bar_mode", { mode });
+  },
+  async setBarLocked(locked: boolean): Promise<void> {
+    if (isTauri()) await invoke("set_bar_locked", { locked });
+  },
+  /** The collapse key's action: tiny button <-> what the bar was. */
+  async toggleBarCollapsed(): Promise<void> {
+    if (isTauri()) await invoke("toggle_bar_collapsed_cmd");
+  },
+  onBarMode(handler: Handler<BarMode>) {
+    return listen<BarMode>(CHANNELS.barMode, handler);
+  },
   /** Drawing on the recorded screen (the drawings are in the recording). */
   async setDrawing(on: boolean): Promise<void> {
     if (isTauri()) await invoke("set_drawing", { on });
@@ -1127,6 +1155,11 @@ export const lastshot = {
   /** Lets the window show pictures picked from anywhere. */
   async allowMedia(paths: string[]): Promise<void> {
     if (isTauri()) await invoke("allow_media", { paths });
+  },
+  /** Text subtitle tracks stored inside a video file (MKV, WebM, MP4); picture tracks come with `image: true`. */
+  async embeddedSubtitles(path: string): Promise<EmbeddedSubtitleTrack[]> {
+    if (isTauri()) return invoke<EmbeddedSubtitleTrack[]>("embedded_subtitles", { path });
+    return [];
   },
   /** Renders the timeline into a new clip (lands in Clips). */
   async renderProject(project: RenderProject): Promise<ClipMetadata> {

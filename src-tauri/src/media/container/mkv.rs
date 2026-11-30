@@ -72,7 +72,7 @@ const CHAPTERS: u32 = 0x1043_A770;
 const ATTACHMENTS: u32 = 0x1941_A469;
 
 /// IDs that end an unknown-size Cluster: the next Segment child (or file).
-const TOP_LEVEL: [u32; 10] = [CLUSTER, CUES, TAGS, SEEK_HEAD, INFO, TRACKS, CHAPTERS, ATTACHMENTS, EBML, SEGMENT];
+pub(super) const TOP_LEVEL: [u32; 10] = [CLUSTER, CUES, TAGS, SEEK_HEAD, INFO, TRACKS, CHAPTERS, ATTACHMENTS, EBML, SEGMENT];
 
 /// "Size unknown" in its 8-byte form (the Segment size until `finish`).
 const UNKNOWN_SIZE: [u8; 8] = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
@@ -580,13 +580,13 @@ const MAX_CODEC_PRIVATE: usize = 16 << 20;
 /// Placeholder for "duration not known" while blocks are collected.
 const UNKNOWN_DUR: u32 = u32::MAX;
 
-fn eof() -> io::Error {
+pub(super) fn eof() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "file ends inside an element")
 }
 
 /// Value of an EBML variable size integer at the start of `d`: (value
 /// without the length marker, length, all value bits set = "unknown").
-fn vint(d: &[u8]) -> Option<(u64, usize, bool)> {
+pub(super) fn vint(d: &[u8]) -> Option<(u64, usize, bool)> {
     let first = *d.first()?;
     let len = first.leading_zeros() as usize + 1;
     if len > 8 || d.len() < len {
@@ -597,7 +597,7 @@ fn vint(d: &[u8]) -> Option<(u64, usize, bool)> {
 }
 
 /// Element ID (marker bits kept, as the IDs are written) and its length.
-fn id_at(d: &[u8]) -> Option<(u32, usize)> {
+pub(super) fn id_at(d: &[u8]) -> Option<(u32, usize)> {
     let len = d.first()?.leading_zeros() as usize + 1;
     if len > 4 || d.len() < len {
         return None;
@@ -606,7 +606,7 @@ fn id_at(d: &[u8]) -> Option<(u32, usize)> {
 }
 
 /// Children of an in-memory master element; stops at the first broken one.
-fn elems<'a>(mut d: &'a [u8]) -> impl Iterator<Item = (u32, &'a [u8])> + 'a {
+pub(super) fn elems<'a>(mut d: &'a [u8]) -> impl Iterator<Item = (u32, &'a [u8])> + 'a {
     std::iter::from_fn(move || {
         let (id, a) = id_at(d)?;
         let (n, b, unknown) = vint(&d[a..])?;
@@ -618,11 +618,11 @@ fn elems<'a>(mut d: &'a [u8]) -> impl Iterator<Item = (u32, &'a [u8])> + 'a {
     })
 }
 
-fn uint(v: &[u8]) -> Option<u64> {
+pub(super) fn uint(v: &[u8]) -> Option<u64> {
     (v.len() <= 8).then(|| v.iter().fold(0, |a, &b| a << 8 | b as u64))
 }
 
-fn float(v: &[u8]) -> Option<f64> {
+pub(super) fn float(v: &[u8]) -> Option<f64> {
     match v.len() {
         4 => Some(f32::from_be_bytes(v.try_into().ok()?) as f64),
         8 => Some(f64::from_be_bytes(v.try_into().ok()?)),
@@ -630,19 +630,19 @@ fn float(v: &[u8]) -> Option<f64> {
     }
 }
 
-fn string(v: &[u8]) -> String {
+pub(super) fn string(v: &[u8]) -> String {
     String::from_utf8_lossy(v).trim_end_matches('\0').to_string()
 }
 
 /// Buffered reading with the position kept, bounded by the file length.
-struct Src<R> {
-    r: BufReader<R>,
-    pos: u64,
-    len: u64,
+pub(super) struct Src<R> {
+    pub(super) r: BufReader<R>,
+    pub(super) pos: u64,
+    pub(super) len: u64,
 }
 
 impl<R: Read + Seek> Src<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<()> {
+    pub(super) fn read(&mut self, buf: &mut [u8]) -> io::Result<()> {
         if self.pos + buf.len() as u64 > self.len {
             return Err(eof());
         }
@@ -651,13 +651,13 @@ impl<R: Read + Seek> Src<R> {
         Ok(())
     }
 
-    fn u8(&mut self) -> io::Result<u8> {
+    pub(super) fn u8(&mut self) -> io::Result<u8> {
         let mut b = [0];
         self.read(&mut b)?;
         Ok(b[0])
     }
 
-    fn vint(&mut self) -> io::Result<(u64, usize, bool)> {
+    pub(super) fn vint(&mut self) -> io::Result<(u64, usize, bool)> {
         let mut b = [0u8; 8];
         b[0] = self.u8()?;
         let len = b[0].leading_zeros() as usize + 1;
@@ -668,7 +668,7 @@ impl<R: Read + Seek> Src<R> {
         vint(&b[..len]).ok_or_else(|| bad("broken EBML number"))
     }
 
-    fn id(&mut self) -> io::Result<u32> {
+    pub(super) fn id(&mut self) -> io::Result<u32> {
         let mut b = [0u8; 4];
         b[0] = self.u8()?;
         let len = b[0].leading_zeros() as usize + 1;
@@ -680,23 +680,23 @@ impl<R: Read + Seek> Src<R> {
     }
 
     /// Element size; None = unknown.
-    fn size(&mut self) -> io::Result<Option<u64>> {
+    pub(super) fn size(&mut self) -> io::Result<Option<u64>> {
         let (v, _, unknown) = self.vint()?;
         Ok((!unknown).then_some(v))
     }
 
-    fn known_size(&mut self) -> io::Result<u64> {
+    pub(super) fn known_size(&mut self) -> io::Result<u64> {
         self.size()?.ok_or_else(|| bad("unknown size where it is not allowed"))
     }
 
-    fn skip(&mut self, n: u64) -> io::Result<()> {
+    pub(super) fn skip(&mut self, n: u64) -> io::Result<()> {
         let to = self.pos.checked_add(n).filter(|&t| t <= self.len).ok_or_else(eof)?;
         self.r.seek_relative(i64::try_from(n).map_err(|_| eof())?)?;
         self.pos = to;
         Ok(())
     }
 
-    fn bytes(&mut self, n: u64, cap: u64) -> io::Result<Vec<u8>> {
+    pub(super) fn bytes(&mut self, n: u64, cap: u64) -> io::Result<Vec<u8>> {
         if n > cap {
             return Err(bad("element too large"));
         }
@@ -708,7 +708,7 @@ impl<R: Read + Seek> Src<R> {
         Ok(v)
     }
 
-    fn uint(&mut self, n: u64) -> io::Result<u64> {
+    pub(super) fn uint(&mut self, n: u64) -> io::Result<u64> {
         if n > 8 {
             return Err(bad("integer longer than 8 bytes"));
         }

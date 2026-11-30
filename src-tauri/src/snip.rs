@@ -1709,13 +1709,7 @@ async fn ready_window(app: &AppHandle, rect: (i32, i32, u32, u32)) -> tauri::Res
     let cold = built || !READY.load(Ordering::Acquire);
     // Never in a capture: the replay (and a "Save replay" from the hub) keeps
     // the live screen, not a frozen, dimmed copy with the hub on it.
-    #[cfg(windows)]
-    if let Ok(h) = win.hwnd() {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
-        let affinity = if crate::area_frame::shown_in_captures() { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
-        let _ = unsafe { SetWindowDisplayAffinity(HWND(h.0 as _), affinity) };
-    }
+    crate::floating::exclude(&win);
     memory_low(&win, false);
     // Test copies keep it far off screen (it shows a made-up desktop).
     let (x, y, w, h) = rect;
@@ -2332,13 +2326,14 @@ pub struct BarReplay {
 }
 
 fn bar_replay(app: &AppHandle) -> Option<BarReplay> {
-    use crate::media::recorder::EngineState;
     let st = app.try_state::<AppState>()?;
     let s = st.engine.stats();
     Some(BarReplay {
         // While the capture recovers (a game changing its display mode) the
         // replay keeps its history: its clip keys stay.
-        on: matches!(s.state, EngineState::Buffering | EngineState::Flushing) || (matches!(s.state, EngineState::Recovering | EngineState::Starting) && s.buffered_seconds > 1.0),
+        // The one replay status (replay_status): the clip keys stay while a
+        // Save writes a clip (also while it recovers), never with nothing held.
+        on: s.replay.can_save,
         buffer_seconds: s.buffer_seconds as f32,
         buffered_seconds: s.buffered_seconds as f32,
     })
@@ -2750,6 +2745,8 @@ pub fn on_hotkey(app: &AppHandle, shortcut: &tauri_plugin_global_shortcut::Short
         "window" => begin_with(app.clone(), false, "window"),
         "rec" => begin_with(app.clone(), false, "rec"),
         "live" => begin_with(app.clone(), false, "live"),
+        // Not a capture: the floating bars collapse to a tiny button and back (no focus taken).
+        "bars" => crate::recording::toggle_bar_collapsed(app),
         // Its own key: the full hub, whatever the main key opens.
         "hub" => begin_with(app.clone(), false, "hub-full"),
         _ => return false,

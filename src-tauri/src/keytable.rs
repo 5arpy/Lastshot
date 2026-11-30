@@ -34,6 +34,7 @@ fn snip_id(action: &str) -> &'static str {
         "window" => "snip-window",
         "rec" => "snip-rec",
         "live" => "snip-live",
+        "bars" => "snip-bars",
         _ => "snip-hub",
     }
 }

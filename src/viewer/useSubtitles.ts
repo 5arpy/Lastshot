@@ -1,15 +1,17 @@
 /**
- * Subtitles and tracks for the viewer: .srt / .vtt next to the file are
- * loaded by name, others by drop or the picker; delay and size are kept.
- * Embedded tracks show only where the WebView exposes them (audio tracks,
- * for instance). Nothing here decodes video: Lastshot ships no ffmpeg.
+ * Subtitles and tracks for the viewer: .srt / .vtt / .ass next to the
+ * file (or in a Subs folder) and the text tracks stored inside MKV / MP4 are
+ * found by themselves and shown at once, like VLC; others come by drop or the
+ * picker. Off is per video; delay and size are kept. Picture subtitles are
+ * listed but not drawn. Nothing here decodes video: Lastshot ships no ffmpeg.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fs as files } from "../lib/files";
 import { lastshot } from "../lib/bridge";
 import { pickMedia, readText } from "./io";
 import { baseName, dirOf, stemOf } from "./playlist";
-import { activeCues, parseSubs, stepSize, subtitlesNextTo, type Cue } from "./subs";
+import { activeCues, chooseTrack, embeddedLabel, parseSubs, SOURCE_TEXT, stepSize, SUB_FOLDER, subtitlesInFolder, subtitlesNextTo, type Cue, type SubFile, type SubSource } from "./subs";
+import { isViewable, kindOf } from "./playlist";
 import { errText } from "../lib/errors";
 
 export interface SubTrack {
@@ -17,13 +19,23 @@ export interface SubTrack {
   label: string;
   path: string;
   cues: Cue[];
+  source: SubSource;
+  /** The video's own name (movie.srt): chosen before the tracks in the file. */
+  exact?: boolean;
+  default?: boolean;
+  forced?: boolean;
+  /** Picture subtitles: listed, but not drawn. */
+  image?: boolean;
 }
+
+/** Videos whose subtitles were turned off (V): off is per video, for this session. */
+const offFor = new Set<string>();
 
 const KEY = "lastshot.viewer.subs";
 function readPrefs(): { size: number; on: boolean } {
   try {
     const o = JSON.parse(localStorage.getItem(KEY) ?? "null");
-    if (o) return { size: typeof o.size === "number" ? o.size : 100, on: o.on !== false };
+    if (o) return { size: typeof o.size === "number" ? o.size : 100, on: o.show !== false };
   } catch {
     /* none */
   }
@@ -44,7 +56,7 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
     prefsRef.current = p;
     setPrefs(p);
     try {
-      localStorage.setItem(KEY, JSON.stringify(p));
+      localStorage.setItem(KEY, JSON.stringify({ size: p.size, show: p.on }));
     } catch {
       /* none */
     }
@@ -58,21 +70,38 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
     setDelayState(0);
     if (!enabled || !path) return;
     void (async () => {
-      const names = await files.listDir(dirOf(path)).catch(() => []);
-      const found = subtitlesNextTo(path, names.filter((e) => !e.dir));
+      const dir = dirOf(path);
+      const names = await files.listDir(dir).catch(() => []);
+      const plain = names.filter((e) => !e.dir);
       const loaded: SubTrack[] = [];
-      for (const f of found) {
+      const addFile = async (f: SubFile) => {
         try {
           await lastshot.allowMedia([f.path]).catch(() => undefined);
           const cues = parseSubs(await readText(f.path));
-          if (cues.length) loaded.push({ id: f.path, label: f.label, path: f.path, cues });
+          if (cues.length) loaded.push({ id: f.path, label: f.label, path: f.path, cues, source: "next", exact: f.exact });
         } catch {
           /* a subtitle that cannot be read is skipped */
         }
+      };
+      for (const f of subtitlesNextTo(path, plain)) await addFile(f);
+      // A Subs / Subtitles folder beside the video.
+      const folder = names.find((e) => e.dir && SUB_FOLDER.test(e.name));
+      if (folder) {
+        const inside = await files.listDir(folder.path).catch(() => []);
+        const single = plain.filter((e) => isViewable(e.name) && kindOf(e.name) === "video").length <= 1;
+        for (const f of subtitlesInFolder(path, inside.filter((e) => !e.dir), single)) if (!loaded.some((l) => l.id === f.path)) await addFile(f);
+      }
+      // Tracks stored in the file (MKV, WebM, MP4).
+      const inFile = await lastshot.embeddedSubtitles(path).catch(() => []);
+      for (const t of inFile) {
+        const label = embeddedLabel(t);
+        if (t.image) loaded.push({ id: `file:${t.index}`, label, path, cues: [], source: "file", image: true, default: t.default, forced: t.forced });
+        else if (t.cues.length) loaded.push({ id: `file:${t.index}`, label, path, cues: t.cues, source: "file", default: t.default, forced: t.forced });
       }
       if (mine !== token.current || !loaded.length) return;
       setTracks(loaded);
-      if (prefsRef.current.on) setActiveId(loaded[0].id);
+      const first = chooseTrack(loaded);
+      if (first && prefsRef.current.on && !offFor.has(path)) setActiveId(first);
     })();
   }, [path, enabled]);
 
@@ -82,10 +111,10 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
         const cues = parseSubs(await readText(file));
         if (!cues.length) return onToast("warn", "No subtitles in that file", `${baseName(file)} has no lines Lastshot can read (it reads .srt, .vtt, .ass and .ssa).`);
         const label = stemOf(file) === stemOf(path) ? "Subtitles" : stemOf(file).replace(stemOf(path), "").replace(/^[. _-]+/, "") || baseName(file);
-        setTracks((t) => [...t.filter((x) => x.path !== file), { id: file, label, path: file, cues }]);
+        setTracks((t) => [...t.filter((x) => x.id !== file), { id: file, label, path: file, cues, source: "added" }]);
         if (activate) {
           setActiveId(file);
-          savePrefs({ ...prefsRef.current, on: true });
+          offFor.delete(path);
         }
         say(`Subtitles: ${label}`);
       } catch (e) {
@@ -105,7 +134,8 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
 
   const setActive = (id: string | null) => {
     setActiveId(id);
-    savePrefs({ ...prefsRef.current, on: id !== null });
+    if (id === null) offFor.add(path);
+    else offFor.delete(path);
   };
   /** Several dropped files: all become tracks, the first is shown. */
   const loadMany = async (list: string[]) => {
@@ -128,9 +158,13 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
   /** V: on / off (the first track when turning on). */
   const toggle = () => {
     if (!tracks.length) return void pick();
-    if (activeId) setActive(null);
-    else setActive(tracks[0].id);
+    if (activeId) return setActive(null);
+    const first = chooseTrack(tracks) ?? tracks.find((t) => !t.image)?.id;
+    if (first) setActive(first);
+    else onToast("info", "Only picture subtitles", "This file's subtitles are pictures (PGS or VobSub), which Lastshot cannot show yet.");
   };
+  /** The setting behind it all: show subtitles at once when a video has them (on by default). V and the menu still turn them off per video. */
+  const setShowByDefault = (on: boolean) => savePrefs({ ...prefsRef.current, on });
 
-  return { tracks, active, lines, delay, size: prefs.size, setActive, loadFile, loadMany, pick, bumpDelay, resetDelay, bumpSize, toggle };
+  return { tracks, active, lines, delay, size: prefs.size, showByDefault: prefs.on, setShowByDefault, sourceText: SOURCE_TEXT, setActive, loadFile, loadMany, pick, bumpDelay, resetDelay, bumpSize, toggle };
 }

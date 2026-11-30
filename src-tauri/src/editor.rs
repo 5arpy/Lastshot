@@ -31,6 +31,14 @@ pub fn allow_media(app: AppHandle, paths: Vec<String>) -> Vec<String> {
     crate::editor_media::missing_paths(&paths)
 }
 
+/// Text subtitle tracks stored inside a video file (MKV, WebM, MP4), for the Viewer.
+#[tauri::command]
+pub async fn embedded_subtitles(path: String) -> Result<Vec<crate::media::container::subtitles::EmbeddedTrack>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::media::container::subtitles::read(std::path::Path::new(&path)).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// What `render_project` gives back: the new clip (save) or the shared file
 /// (share, same shape as `shrink_clip`).
 #[derive(Debug, Clone, Serialize)]

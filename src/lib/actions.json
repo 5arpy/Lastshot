@@ -73,5 +73,10 @@
     "name": "Pin live",
     "label": "Pin a part of the screen, live",
     "about": "Drag a box (or click a window): it is mirrored live in a frame you can zoom, draw on and keep on top."
+  },
+  "bars": {
+    "name": "Floating bars",
+    "label": "Collapse or expand the floating bar",
+    "about": "The recording bar shrinks to a tiny button so it never covers what you need, and back. Works over a game and takes no focus; in the capture layer the same key is Q."
   }
 }

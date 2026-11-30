@@ -1117,47 +1117,47 @@ pub fn is_mp4(head: &[u8]) -> bool {
     head.len() >= 8 && matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"moof" | b"styp")
 }
 
-struct Rd<'a> {
-    d: &'a [u8],
-    p: usize,
+pub(super) struct Rd<'a> {
+    pub(super) d: &'a [u8],
+    pub(super) p: usize,
 }
 
 impl<'a> Rd<'a> {
-    fn new(d: &'a [u8]) -> Self {
+    pub(super) fn new(d: &'a [u8]) -> Self {
         Self { d, p: 0 }
     }
-    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+    pub(super) fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
         let s = self.d.get(self.p..self.p.checked_add(n).ok_or_else(|| bad("bad size"))?).ok_or_else(|| bad("box too short"))?;
         self.p += n;
         Ok(s)
     }
-    fn u8(&mut self) -> io::Result<u8> {
+    pub(super) fn u8(&mut self) -> io::Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn u32(&mut self) -> io::Result<u32> {
+    pub(super) fn u32(&mut self) -> io::Result<u32> {
         let s = self.take(4)?;
         Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
     }
-    fn u64(&mut self) -> io::Result<u64> {
+    pub(super) fn u64(&mut self) -> io::Result<u64> {
         let s = self.take(8)?;
         Ok(u64::from_be_bytes(s.try_into().expect("8 bytes")))
     }
-    fn skip(&mut self, n: usize) -> io::Result<()> {
+    pub(super) fn skip(&mut self, n: usize) -> io::Result<()> {
         self.take(n).map(|_| ())
     }
-    fn rest(&mut self) -> &'a [u8] {
+    pub(super) fn rest(&mut self) -> &'a [u8] {
         let s = &self.d[self.p.min(self.d.len())..];
         self.p = self.d.len();
         s
     }
-    fn full(&mut self) -> io::Result<(u8, u32)> {
+    pub(super) fn full(&mut self) -> io::Result<(u8, u32)> {
         let v = self.u32()?;
         Ok(((v >> 24) as u8, v & 0x00FF_FFFF))
     }
 }
 
 /// Child boxes of a box body: (type, body).
-fn children(d: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+pub(super) fn children(d: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut p = 0usize;
     std::iter::from_fn(move || {
         if p + 8 > d.len() {
@@ -1184,7 +1184,7 @@ fn children(d: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     })
 }
 
-fn child<'a>(d: &'a [u8], t: &[u8; 4]) -> Option<&'a [u8]> {
+pub(super) fn child<'a>(d: &'a [u8], t: &[u8; 4]) -> Option<&'a [u8]> {
     children(d).find(|(x, _)| x == t).map(|(_, b)| b)
 }
 

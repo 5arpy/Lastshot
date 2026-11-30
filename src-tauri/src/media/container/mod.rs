@@ -18,6 +18,7 @@ pub mod mkv;
 pub mod mp4;
 pub mod remux;
 pub mod stream;
+pub mod subtitles;
 
 /// Hand-made H.264 + silent AAC: tests, and the picture of the headless sim.
 #[cfg(any(test, not(windows), feature = "headless-sim"))]

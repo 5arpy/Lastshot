@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { dirOf, findByTyping, isViewable, kindOf, sortItems, uniq, SUBTITLE_FILE } from "./playlist";
 import { resumePoint } from "./resume";
-import { activeCues, neighbourCue, parseAss, parseSubs, subtitlesNextTo } from "./subs";
+import { activeCues, chooseTrack, embeddedLabel, languageName, neighbourCue, parseAss, parseSubs, subtitlesInFolder, subtitlesNextTo } from "./subs";
 import { DEFAULT_PREFS, clearRecent, pushRecent, readPrefs, readRecent, writePrefs } from "./prefs";
 import { playError } from "./ClipViewer";
 
@@ -130,5 +130,39 @@ describe("why a file would not play", () => {
     expect(playError(4, "C:\\a\\movie.avi", 1000, false)).toMatch(/Windows player/);
     expect(playError(undefined, "C:\\a\\x.mp4", 0, false)).toMatch(/empty/);
     expect(playError(3, "C:\\a\\x.mp4", 10, false)).toMatch(/damaged/);
+  });
+});
+
+describe("soft subtitles: track choice and sidecar matching", () => {
+  const t = (id: string, source: "file" | "next" | "added", extra: object = {}) => ({ id, source, ...extra });
+  it("a file with the video's own name beats the tracks in the file", () => {
+    expect(chooseTrack([t("a", "file", { default: true }), t("b", "next", { exact: true })])).toBe("b");
+  });
+  it("default track, else forced, else first; picture tracks are skipped", () => {
+    expect(chooseTrack([t("a", "file"), t("b", "file", { default: true })])).toBe("b");
+    expect(chooseTrack([t("a", "file"), t("b", "file", { forced: true })])).toBe("b");
+    expect(chooseTrack([t("pic", "file", { image: true, default: true }), t("a", "file")])).toBe("a");
+    expect(chooseTrack([t("pic", "file", { image: true })])).toBeNull();
+    expect(chooseTrack([t("x", "next")])).toBe("x");
+    expect(chooseTrack([])).toBeNull();
+  });
+  it("labels from language and name", () => {
+    expect(embeddedLabel({ index: 0, language: "eng", name: "", forced: false })).toBe("English");
+    expect(embeddedLabel({ index: 0, language: "eng", name: "", forced: true })).toBe("English (forced)");
+    expect(embeddedLabel({ index: 1, language: "spa", name: "Latin America", forced: false })).toBe("Spanish - Latin America");
+    expect(embeddedLabel({ index: 2, language: "", name: "", forced: false })).toBe("Track 3");
+    expect(languageName("xyz")).toBe("XYZ");
+  });
+  it("finds movie.English.srt, movie_en.srt and movie - fr.srt, not another movie's", () => {
+    const names = ["film.srt", "film.English.srt", "film_en.srt", "film - fr.srt", "film2.srt", "other.srt"].map((n) => ({ name: n, path: "D:/v/" + n }));
+    const f = subtitlesNextTo("D:/v/film.mkv", names);
+    expect(f.map((x) => x.label)).toEqual(["Subtitles", "en", "English", "fr"]);
+    expect(f[0].exact).toBe(true);
+  });
+  it("a Subs folder: files named after the video, or every file when it is the only video", () => {
+    const names = ["2_English.srt", "3_French.srt", "movie.en.srt"].map((n) => ({ name: n, path: "D:/v/Subs/" + n }));
+    expect(subtitlesInFolder("D:/v/movie.mkv", names, true).map((x) => x.label)).toEqual(["en"]);
+    expect(subtitlesInFolder("D:/v/other.mkv", names, true).map((x) => x.label)).toEqual(["2_English", "3_French", "movie.en"]);
+    expect(subtitlesInFolder("D:/v/other.mkv", names, false)).toEqual([]);
   });
 });

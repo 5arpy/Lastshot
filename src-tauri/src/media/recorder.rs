@@ -598,6 +598,10 @@ pub struct EngineStats {
     pub rebuilds: u32,
     #[serde(default)]
     pub repairs: u32,
+    /// One truth for the replay's state (pill, Home, Save, tray, hub):
+    /// `replay_status`.
+    #[serde(default)]
+    pub replay: crate::media::replay_status::ReplayStatus,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1189,6 +1193,8 @@ struct SharedState {
     last_save_start_hns: AtomicI64,
     started_at: Mutex<Option<Instant>>,
     state: RwLock<EngineState>,
+    /// When `state` last changed (a "Starting" that lasts is said as such).
+    state_at: Mutex<Instant>,
     last_error: RwLock<Option<String>>,
     encoder: RwLock<EncoderInfo>,
     dimensions: RwLock<(u32, u32)>,
@@ -1417,6 +1423,7 @@ impl SharedState {
             last_save_start_hns: AtomicI64::new(0),
             started_at: Mutex::new(None),
             state: RwLock::new(EngineState::Idle),
+            state_at: Mutex::new(Instant::now()),
             last_error: RwLock::new(None),
             encoder: RwLock::new(EncoderInfo::default()),
             dimensions: RwLock::new((0, 0)),
@@ -1448,7 +1455,11 @@ impl SharedState {
     }
 
     fn set_state(&self, s: EngineState) {
-        *self.state.write() = s;
+        let mut st = self.state.write();
+        if *st != s {
+            *st = s;
+            *self.state_at.lock() = Instant::now();
+        }
     }
 
     fn fail(&self, msg: impl Into<String>) {
@@ -1633,6 +1644,7 @@ fn perf_name(c: crate::media::rebuild::Cause) -> &'static str {
         MethodSwitch => "rb_method",
         EncoderBack => "rb_enc_back",
         Requested => "rb_requested",
+        Stalled => "rb_stalled",
     }
 }
 
@@ -1957,7 +1969,7 @@ impl CaptureEngine {
         let frames = self.shared.frames_encoded.load(Ordering::Relaxed).max(1);
         let (w, h) = *self.shared.dimensions.read();
 
-        EngineStats {
+        let mut st = EngineStats {
             state: *self.shared.state.read(),
             encoder: self.shared.encoder.read().clone(),
             width: w,
@@ -2022,7 +2034,26 @@ impl CaptureEngine {
             memory_paused: gate & GATE_MEMORY != 0,
             rebuilds: counters.full_total,
             repairs: counters.in_place_total,
-        }
+            replay: Default::default(),
+        };
+        drop(ring);
+        st.replay = crate::media::replay_status::status(&crate::media::replay_status::Inputs {
+            state: Some(st.state),
+            running: self.is_running(),
+            wanted: crate::guard::replay_wanted(),
+            gave_up: crate::guard::replay_gave_up(),
+            holds_history: self.holds_history(),
+            ring_frames: st.ring_frames,
+            buffered_seconds: st.buffered_seconds,
+            privacy_active: st.privacy_active,
+            replay_paused: st.replay_paused,
+            memory_paused: st.memory_paused,
+            state_seconds: self.shared.state_at.lock().elapsed().as_secs(),
+            last_error: st.last_error.clone(),
+            notice: st.notice.clone(),
+            retry_line: platform::dup_probe_line(cfg.monitor_index),
+        });
+        st
     }
 
     /// The resource guard's step (0 = nothing turned down, 1 = half the
@@ -3402,6 +3433,10 @@ mod win {
         /// The screen is on a software adapter (VM, remote session) and is
         /// captured with Graphics Capture on another GPU.
         pub cross_adapter: bool,
+        /// The factory the screen was found with: when it is no longer
+        /// current, the adapters or outputs changed (a screen plugged in or
+        /// out, a GPU switch on a laptop).
+        pub factory: Option<IDXGIFactory1>,
     }
 
     impl GraphicsStack {
@@ -3411,6 +3446,10 @@ mod win {
                 if mode == ScreenMode::Synthetic {
                     return Self::build_synthetic(&factory);
                 }
+                let keep = |mut s: Self| {
+                    s.factory = Some(factory.clone());
+                    s
+                };
 
                 // Walk adapters/outputs to find the requested monitor. Index is
                 // flattened across adapters (as in the monitor list) so a
@@ -3433,13 +3472,13 @@ mod win {
                         };
                         if flat == monitor_index {
                             if !software {
-                                return Self::build(&adapter, &adesc, &output, mode, cursor);
+                                return Self::build(&adapter, &adesc, &output, mode, cursor).map(keep);
                             }
                             // No graphics card drives this screen (a virtual
                             // machine, a remote session, the basic display
                             // driver): Graphics Capture on the first real GPU,
                             // which works across adapters.
-                            return Self::build_cross(&factory, &output, mode, cursor);
+                            return Self::build_cross(&factory, &output, mode, cursor).map(keep);
                         }
                         flat += 1;
                         output_idx += 1;
@@ -3501,6 +3540,7 @@ mod win {
                     vram_mb: (adesc.DedicatedVideoMemory / (1024 * 1024)) as u64,
                     synth: Some(synth),
                     cross_adapter: false,
+                    factory: None,
                 });
             }
             Err(RecorderError::Other("no graphics card for the test picture".into()))
@@ -3650,6 +3690,7 @@ mod win {
                 vram_mb: (adesc.DedicatedVideoMemory / (1024 * 1024)) as u64,
                 synth: None,
                 cross_adapter: false,
+                factory: None,
             })
         }
 
@@ -3724,10 +3765,60 @@ mod win {
 
         /// Desktop duplication of this screen works (again): tried once and
         /// let go at once. Used while Automatic runs on Graphics Capture.
-        pub fn duplication_available(&self) -> bool {
-            match self.output.as_ref() {
-                Some(o) => unsafe { o.DuplicateOutput(&self.device) }.is_ok(),
-                None => false,
+        /// Desktop duplication works on this screen again: a new one is set
+        /// up and must hand over a real frame (and fail on none of up to
+        /// three acquires), then it is let go. `DuplicateOutput` alone is no
+        /// proof: in a VM it works and every frame after it fails
+        /// (0x887A0001), which made Automatic flap (beta 1). Costs at most
+        /// about 100 ms on the capture thread, and runs every 20 s at most.
+        pub fn duplication_delivers(&self) -> bool {
+            let Some(o) = self.output.as_ref() else { return false };
+            let Ok(d) = (unsafe { o.DuplicateOutput(&self.device) }) else { return false };
+            let mut frames = 0u32;
+            for _ in 0..3 {
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut res: Option<IDXGIResource> = None;
+                match unsafe { d.AcquireNextFrame(30, &mut info, &mut res) } {
+                    Ok(()) => {
+                        let _ = unsafe { d.ReleaseFrame() };
+                        if res.is_some() {
+                            frames += 1;
+                        }
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        // Nothing changed: fine once a frame came.
+                        if frames > 0 {
+                            break;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+            frames > 0
+        }
+
+        /// The screen's own name (DISPLAY1 and so on), which outlives a change
+        /// of the monitor's number in the list.
+        pub fn screen_name(&self) -> String {
+            self.output
+                .as_ref()
+                .and_then(|o| unsafe { o.GetDesc() }.ok())
+                .map(|d| {
+                    let n = d.DeviceName.iter().position(|&c| c == 0).unwrap_or(d.DeviceName.len());
+                    String::from_utf16_lossy(&d.DeviceName[..n])
+                })
+                .unwrap_or_default()
+        }
+
+        /// The factory no longer matches the PC's adapters and outputs.
+        pub fn factory_stale(&self) -> bool {
+            self.factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool())
+        }
+
+        /// Takes a fresh factory (after a change that did not touch this screen).
+        pub fn refresh_factory(&mut self) {
+            if let Ok(f) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+                self.factory = Some(f);
             }
         }
 
@@ -5318,9 +5409,47 @@ mod win {
 
     /// Duplication failures in a row before Automatic uses Graphics Capture.
     const DUP_FAILURES_TO_FALL_BACK: u32 = 3;
-    /// While Automatic runs on Graphics Capture, desktop duplication is tried
-    /// again this often (one DuplicateOutput call, let go at once).
-    const DUP_RETRY_SECS: u64 = 20;
+
+    /// Per screen, for the whole Lastshot session: Automatic fell back to
+    /// Graphics Capture there, and when to try duplication again
+    /// (`rebuild::DupProbe`: 20 s, 1, 5, 15 min, a real frame needed). Keyed
+    /// by the monitor's number, checked against the screen's name so a
+    /// renumbered list never carries one screen's memory to another.
+    static DUP_PROBES: Mutex<Vec<(u32, String, crate::media::rebuild::DupProbe)>> = Mutex::new(Vec::new());
+
+    fn with_probe<R>(monitor: u32, name: Option<&str>, f: impl FnOnce(&mut crate::media::rebuild::DupProbe) -> R) -> R {
+        let mut list = DUP_PROBES.lock();
+        if let Some(name) = name {
+            // Another screen has this number now: its memory starts over.
+            list.retain(|(m, n, _)| *m != monitor || n.is_empty() || n == name);
+        }
+        let i = match list.iter().position(|(m, _, _)| *m == monitor) {
+            Some(i) => i,
+            None => {
+                list.push((monitor, String::new(), Default::default()));
+                list.len() - 1
+            }
+        };
+        if let Some(name) = name {
+            list[i].1 = name.to_string();
+        }
+        f(&mut list[i].2)
+    }
+
+    /// What Recorder health and the log say about the fallback, if any.
+    pub(crate) fn dup_probe_line(monitor: u32) -> Option<String> {
+        let now = Instant::now();
+        DUP_PROBES.lock().iter().find(|(m, _, _)| *m == monitor).and_then(|(_, _, p)| {
+            p.next_in(now).map(|s| {
+                format!(
+                    "Desktop duplication failed on this screen {} time{}; Graphics Capture is used, duplication is tried again in {}",
+                    p.fallbacks.max(1),
+                    if p.fallbacks > 1 { "s" } else { "" },
+                    if s >= 60 { format!("{} min", s.div_ceil(60)) } else { format!("{s} s") }
+                )
+            })
+        })
+    }
     /// Bytes of the replay a memory squeeze lets go per frame: about 2 GB
     /// a second at 60 FPS, each slice well under a millisecond of work.
     const TRIM_SLICE: usize = 32 * 1024 * 1024;
@@ -5366,6 +5495,20 @@ mod win {
     /// fill its screen never gets an encoder opened next to it (round 2).
     fn no_game_in_front() -> bool {
         !crate::frames::d3d_exclusive() && crate::frames::fullscreen_app().is_none() && crate::commands::privacy_should_gate()
+    }
+
+    /// The window in front, when it is on this screen (the stall watch only
+    /// cares about changes it can see).
+    fn foreground_on(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<isize> {
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        unsafe {
+            let h = GetForegroundWindow();
+            if h.is_invalid() || MonitorFromWindow(h, MONITOR_DEFAULTTONULL) != monitor {
+                return None;
+            }
+            Some(h.0 as isize)
+        }
     }
 
     /// A notice that stays over a setup until frames come again (a driver
@@ -5886,6 +6029,14 @@ mod win {
         // A second of clean frames clears the count.
         let mut dup_failures = 0u32;
         let mut dup_why = String::new();
+        // Duplication already failed on this screen this session and was
+        // never trusted again: this run starts on Graphics Capture (no
+        // second flap per restart), and its probe goes on where it was.
+        let auto_display = matches!(cfg.source, CaptureSource::Display) && cfg.display_method == DisplayMethod::Auto;
+        if auto_display && !super::synthetic_source() && with_probe(cfg.monitor_index, None, |p| p.start_on_fallback()) {
+            dup_failures = DUP_FAILURES_TO_FALL_BACK;
+            dup_why = "it failed on this screen earlier in this session".into();
+        }
         // A game in exclusive full screen holds the display: duplication only
         // fails until it lets go. It is repaired in place on the backoff
         // (never a new device or encoder for it), and the replay says why it
@@ -6226,7 +6377,23 @@ mod win {
                 && !gfx.cross_adapter
                 && cfg.display_method == DisplayMethod::Auto
                 && matches!(cfg.source, CaptureSource::Display);
-            let mut dup_retry_at = Instant::now() + Duration::from_secs(DUP_RETRY_SECS);
+            // When to try duplication again lives in the session's memory
+            // (DupProbe: 20 s, 1, 5, 15 min; a real frame needed), so a flap
+            // can never loop; a black picture asks for a try at once.
+            let screen_name = gfx.screen_name();
+            if wgc_watch {
+                with_probe(monitor_index, Some(&screen_name), |p| p.fell_back(Instant::now()));
+            }
+            let mut probe_now = false;
+            let mut probe_checked = Instant::now();
+            // Silent stalls of duplication (KAGE, MIT): checked every 200 ms.
+            let mut stall = crate::media::rebuild::StallWatch::new(Instant::now());
+            let mut stall_checked = Instant::now();
+            let mut fg_seen = if synthetic { None } else { foreground_on(gfx.monitor) };
+            // "A full-screen app is in front of this screen" (not exclusive:
+            // the error path owns that), read at most once a second.
+            let mut fs_cache: (Option<Instant>, bool) = (None, false);
+            let screen_rect = (gfx.desktop.left, gfx.desktop.top, gfx.desktop.right, gfx.desktop.bottom);
             // A black Graphics Capture picture starts the session again at
             // most this often; a session that sends nothing backs off (L-09).
             let mut wgc_restarted_at = Instant::now();
@@ -6424,6 +6591,53 @@ mod win {
                 let mut screen: Option<ID3D11Texture2D> = None;
                 let mut acquired = false;
                 if needs_screen {
+                    // ---- silent stalls and changed screens (every 200 ms)
+                    if !synthetic && gfx.duplication.is_some() && stall_checked.elapsed() >= Duration::from_millis(200) {
+                        let now = Instant::now();
+                        stall_checked = now;
+                        let fg = foreground_on(gfx.monitor);
+                        if fg != fg_seen {
+                            fg_seen = fg;
+                            if fg.is_some() {
+                                stall.foreground_changed(now);
+                            }
+                        }
+                        if gfx.factory_stale() {
+                            // Screens or graphics cards changed (plugged in or
+                            // out, a laptop switched GPUs). Only a duplication
+                            // that is failing (errors, or waiting for a picture
+                            // after a loss) is set up again, never while a game
+                            // holds exclusive full screen; an idle desktop that
+                            // sends nothing just takes a fresh factory (review:
+                            // a hot-plug rebuilt the encoder for nothing).
+                            if (dup_errs > 0 || no_pic.waiting()) && !crate::frames::d3d_exclusive() {
+                                log::info!("[lastshot] the PC's screens or graphics cards changed and this screen's duplication is failing; setting capture up again");
+                                shared.set_state(EngineState::Recovering);
+                                encoder.flush();
+                                COUNTERS.full(Cause::Stalled);
+                                rebuild_wait = full_backoff.lock().fail(now);
+                                continue 'outer;
+                            }
+                            log::info!("[lastshot] the PC's screens or graphics cards changed; this screen's duplication is fine, capture goes on");
+                            gfx.refresh_factory();
+                        }
+                        let why = stall.check(now, || {
+                            if fs_cache.0.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+                                let full = crate::frames::fullscreen_app().is_some_and(|(r, _)| r == screen_rect) && !crate::frames::d3d_exclusive();
+                                fs_cache = (Some(now), full);
+                            }
+                            fs_cache.1
+                        });
+                        if let Some(why) = why {
+                            log::info!("[lastshot] desktop duplication may be stalled ({}); setting it up again on the same device", why.key());
+                            stall.refreshed(now, why);
+                            COUNTERS.in_place(Cause::Stalled);
+                            gfx.duplication = None;
+                            if redup_at.is_none() {
+                                redup_at = Some((now, Cause::Stalled));
+                            }
+                        }
+                    }
                     // ---- a lost duplication is set up again in place (R2)
                     if let Some((at, cause)) = redup_at {
                         let now = Instant::now();
@@ -6546,6 +6760,7 @@ mod win {
                                 // exclusive) says nothing.
                                 if let Some(ok) = super::dup_signal(true, frame_info.LastPresentTime) {
                                     super::dup_saw(ok);
+                                    stall.present(Instant::now());
                                 }
                                 dup_clean(&mut dup_ok, &mut dup_errs, &mut dup_failures);
                                 if let Some(c) = cursor.as_mut() {
@@ -6612,7 +6827,10 @@ mod win {
                                     shared.set_state(EngineState::Recovering);
                                     encoder.flush();
                                     COUNTERS.full(cause);
-                                    rebuild_wait = full_backoff.lock().fail(now);
+                                    // Going to Graphics Capture is no failure
+                                    // of the device: no wait (the session's
+                                    // DupProbe keeps it from looping).
+                                    rebuild_wait = if cause == Cause::MethodSwitch { Duration::ZERO } else { full_backoff.lock().fail(now) };
                                     continue 'outer;
                                 }
                                 // DXGI_ERROR_ACCESS_LOST ("The keyed mutex was
@@ -6668,7 +6886,7 @@ mod win {
                                         shared.set_state(EngineState::Recovering);
                                         encoder.flush();
                                         COUNTERS.full(Cause::MethodSwitch);
-                                        rebuild_wait = full_backoff.lock().fail(now);
+                                        rebuild_wait = Duration::ZERO;
                                         continue 'outer;
                                     }
                                     let wait = cheap_backoff.fail(now);
@@ -6733,17 +6951,44 @@ mod win {
                                 }
                             }
                         }
-                        if wgc_watch && Instant::now() >= dup_retry_at {
-                            dup_retry_at = Instant::now() + Duration::from_secs(DUP_RETRY_SECS);
-                            if !secure_desktop_active() && gfx.duplication_available() {
-                                log::info!("[lastshot] desktop duplication works again on this screen; leaving Graphics Capture");
-                                dup_failures = 0;
-                                dup_fallback_said = false;
-                                shared.set_state(EngineState::Recovering);
-                                encoder.flush();
-                                COUNTERS.full(Cause::MethodSwitch);
-                                rebuild_wait = full_backoff.lock().fail(Instant::now());
-                                continue 'outer;
+                        // Asked at most every 250 ms (the memory is behind a lock).
+                        if wgc_watch && (probe_now || probe_checked.elapsed() >= Duration::from_millis(250)) {
+                            probe_checked = Instant::now();
+                            let now = Instant::now();
+                            let due = std::mem::take(&mut probe_now) || with_probe(monitor_index, None, |p| p.due(now));
+                            // A game in full screen (exclusive or not): no try
+                            // (a new duplication can knock it out of
+                            // independent flip, and an exclusive game makes
+                            // every try fail), and no miss counted (review).
+                            let busy = due && (secure_desktop_active() || crate::frames::d3d_exclusive() || crate::frames::fullscreen_app().is_some());
+                            if busy {
+                                with_probe(monitor_index, None, |p| p.put_off(now));
+                            } else if due {
+                                CAPTURE_AT.set("trying desktop duplication again");
+                                let delivered = gfx.duplication_delivers();
+                                let misses = with_probe(monitor_index, None, |p| {
+                                    p.tried(Instant::now(), delivered);
+                                    p.misses()
+                                });
+                                // The try took a moment: no burst of catch-up frames.
+                                next_deadline = Instant::now() + frame_interval;
+                                if delivered {
+                                    log::info!("[lastshot] desktop duplication gives frames again on this screen; leaving Graphics Capture (one more failure goes straight back)");
+                                    // One failure, not three, takes it back to
+                                    // Graphics Capture: a flap costs a moment.
+                                    dup_failures = DUP_FAILURES_TO_FALL_BACK - 1;
+                                    dup_why = "it failed again right after Graphics Capture was left".into();
+                                    dup_fallback_said = false;
+                                    shared.set_state(EngineState::Recovering);
+                                    encoder.flush();
+                                    COUNTERS.full(Cause::MethodSwitch);
+                                    // A method switch is no failure: no wait.
+                                    rebuild_wait = Duration::ZERO;
+                                    continue 'outer;
+                                }
+                                if let Some(line) = dup_probe_line(monitor_index) {
+                                    log::info!("[lastshot] desktop duplication still gives no frame (try {misses}). {line}");
+                                }
                             }
                         }
                     }
@@ -6856,7 +7101,7 @@ mod win {
                                         // duplication now, and give the
                                         // session a fresh start meanwhile.
                                         log::warn!("[lastshot] Graphics Capture gives black frames; trying desktop duplication and a new capture session");
-                                        dup_retry_at = Instant::now();
+                                        probe_now = true;
                                         if wgc_restarted_at.elapsed() >= Duration::from_secs(WGC_STALE_SECS) {
                                             wgc_restarted_at = Instant::now();
                                             gfx.restart_wgc(cfg.capture_cursor);
@@ -7042,6 +7287,11 @@ mod win {
                     if fps_frames > 0 {
                         full_backoff.lock().good(now);
                         cheap_backoff.good(now);
+                        // Duplication that runs clean a minute after it was
+                        // taken back is trusted again on this screen.
+                        if auto_display && gfx.duplication.is_some() && dup_ok >= DUP_HEALTHY_ACQUIRES {
+                            with_probe(monitor_index, None, |p| p.clean(now));
+                        }
                         if !no_pic.waiting() && sticky_notice(&shared) {
                             *shared.notice.write() = encoder.info.notice.clone();
                         }
@@ -7171,6 +7421,10 @@ mod sim {
     }
 
     pub(super) fn boost_thread(_performance_mode: bool) {}
+
+    pub(crate) fn dup_probe_line(_monitor: u32) -> Option<String> {
+        None
+    }
 
     pub(crate) fn hardware_sessions() -> u32 {
         0

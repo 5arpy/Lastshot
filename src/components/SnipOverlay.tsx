@@ -54,6 +54,7 @@ import { openPage } from "../lib/shell";
 import { LIVE_CSS, startHubMouse } from "../lib/hubMouse";
 import { addPoint, clampPts, cutOut, outlineBox, sameBox, usableOutline, type Box, type Pt } from "./snipFree";
 import { onWhite, saveCanvasAs } from "../lib/snipSave";
+import { overlaps, useFloatingBar } from "../lib/floatingBar";
 
 /**
  * Full-screen snipping overlay. It runs in its own borderless window that
@@ -1344,6 +1345,14 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       if (busy && e.key !== "Escape") return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+      // Q: the bar collapses to a tiny button and back; Shift+Q locks it (it can cover exactly what you need).
+      if (e.code === "KeyQ" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.shiftKey) fbRef.current.toggleLocked();
+        else fbRef.current.toggleCollapsed();
+        return;
+      }
       // Space held: a drag moves the box being drawn, or the picked area. Never a pan key, never a zoom key.
       if (e.code === "Space" && !e.ctrlKey && !e.altKey && !e.metaKey && phase !== "rec" && !e.repeat) {
         spaceHeld.current = true;
@@ -1584,6 +1593,37 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     const m = mons[sel ? monitorAt(mons, sel.x + sel.w / 2, sel.y + sel.h / 2) : home] ?? { x: 0, y: 0, w: view.w * scale, h: view.h * scale };
     return { x: m.x / scale, y: m.y / scale, w: m.w / scale, h: m.h / scale };
   }, [mons, sel, home, scale, view]);
+  // The pick bar: moves, collapses to a tiny button (Q), locks (Shift+Q), remembered per monitor.
+  const fb = useFloatingBar("snip-bar", work);
+  const fbRef = useRef(fb);
+  fbRef.current = fb;
+  // The live hub over the desktop closes itself when idle (Settings: Close an idle hub after): never mid-use.
+  const idleMin = appSettings?.idleHubMinutes ?? 2;
+  const idleOk = capture?.start_mode === "bar" && !noFocus && idleMin > 0 && !sel && !drag && !hub && !editing && !busy && pick === "area" && !fb.locked && !sheet && !pop && pinnedWidgets().length === 0;
+  const [fade, setFade] = useState(false);
+  useEffect(() => {
+    setFade(false);
+    if (!idleOk || !isTauri()) return;
+    let t = 0;
+    let t2 = 0;
+    const arm = () => {
+      window.clearTimeout(t);
+      window.clearTimeout(t2);
+      setFade(false);
+      t = window.setTimeout(() => {
+        setFade(true);
+        t2 = window.setTimeout(() => cancel(), 600);
+      }, idleMin * 60000);
+    };
+    arm();
+    const ev = ["pointermove", "pointerdown", "keydown", "wheel"];
+    ev.forEach((e) => window.addEventListener(e, arm, true));
+    return () => {
+      window.clearTimeout(t);
+      window.clearTimeout(t2);
+      ev.forEach((e) => window.removeEventListener(e, arm, true));
+    };
+  }, [idleOk, idleMin, cancel]);
   // The mark bar's real height (it wraps on a narrow screen), so the placement never lets it cover the area's size label or the edge.
   const markBar = useRef<HTMLDivElement | null>(null);
   const [barH, setBarH] = useState(44);
@@ -1845,13 +1885,46 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
           ))}
         </div>
       )}
-      {!drag && !hub && (
+      {!drag && !hub && fb.collapsed && (
+        <button
+          ref={fb.ref as React.RefObject<HTMLButtonElement>}
+          type="button"
+          {...fb.grip}
+          onKeyDown={(e) => e.key === "Enter" && fb.toggleCollapsed()}
+          className="absolute z-20 grid h-8 w-8 touch-none place-items-center rounded-lg border border-white/15 bg-[#1c1e25]/95 text-white/80 shadow-2xl hover:text-white"
+          style={fb.style}
+          title={tipOf("Show the capture bar (click). Drag to move it, double-click: back to the top", "Collapse the bar to a tiny button, and back")}
+          aria-label="Show the capture bar"
+          data-testid="snip-bar-mini"
+        >
+          <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round">
+            <path d="M2.5 4h11M2.5 8h11M2.5 12h7" />
+          </svg>
+        </button>
+      )}
+      {!drag && !hub && !fb.collapsed && (
         <div
-          className="absolute z-20 flex w-max -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-xl border border-white/10 bg-[#1c1e25]/95 p-1.5 text-[12px] text-white shadow-2xl"
-          style={{ left: work.x + work.w / 2, top: work.y + 16, maxWidth: work.w - 16 }}
+          ref={fb.ref as React.RefObject<HTMLDivElement>}
+          className={cn(
+            "absolute z-20 flex w-max flex-wrap items-center justify-center gap-1 rounded-xl border border-white/10 bg-[#1c1e25]/95 p-1.5 text-[12px] text-white shadow-2xl transition-opacity duration-500",
+            fade && "!opacity-0",
+            // Over the area you picked it steps back (full again under the mouse), so it never hides what you capture.
+            sel && overlaps(fb.box, cssRect(sel)) && "opacity-40 hover:opacity-100",
+          )}
+          style={{ ...fb.style, maxWidth: work.w - 16 }}
           data-testid="snip-bar"
           onPointerDown={(e) => e.stopPropagation()}
         >
+          <div
+            {...fb.grip}
+            className={cn("grid h-7 w-4 shrink-0 touch-none place-items-center text-white/35", fb.locked ? "cursor-not-allowed" : "cursor-grab hover:text-white/80")}
+            title={fb.locked ? tipOf("The bar is locked", "Lock the bar where it is, or unlock it") : "Drag to move the bar (it stays there on this screen) · double-click: back to the top"}
+            data-testid="snip-bar-grip"
+          >
+            <svg viewBox="0 0 6 14" className="h-3.5 w-1.5 fill-current">
+              <circle cx="1.5" cy="2" r="1" /><circle cx="4.5" cy="2" r="1" /><circle cx="1.5" cy="7" r="1" /><circle cx="4.5" cy="7" r="1" /><circle cx="1.5" cy="12" r="1" /><circle cx="4.5" cy="12" r="1" />
+            </svg>
+          </div>
           <button
             type="button"
             title={`Capture hub: recent clips, save replay, quick settings, Home (Tab${capture.hub_key ? `, or ${capture.hub_key} again` : ""})`}
@@ -2143,6 +2216,20 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                     ))}
                   </div>
                   <div className="px-2 pb-1 pt-0.5 pl-7 text-[10.5px] leading-snug text-white/40">While dragging: Shift keeps a square, Ctrl makes 16:9, Ctrl+Shift makes 4:3, Alt draws from the centre.</div>
+                  <button
+                    type="button"
+                    className={menuItem}
+                    title="Draw Lastshot's own bars, frames and overlays into screenshots and recordings (for tutorials). Off by default."
+                    onClick={() =>
+                      void lastshot
+                        .updateSettings({ showUiInCaptures: !appSettings?.showUiInCaptures })
+                        .then(setAppSettings)
+                        .catch((e) => say(errSentence(e)))
+                    }
+                    data-testid="snip-ui-in-captures"
+                  >
+                    {check(!!appSettings?.showUiInCaptures)}Show Lastshot's bars in captures
+                  </button>
                   <button type="button" className={menuItem} onClick={() => setHints(!hints)}>
                     {check(hints)}Key hints at the bottom{menuKey(keyText("Key hints on / off"))}
                   </button>
@@ -2168,6 +2255,32 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
               Re-pick
             </button>
           )}
+          <button
+            type="button"
+            title={tipOf(fb.locked ? "Unlock the bar so it can be moved" : "Lock the bar where it is", "Lock the bar where it is, or unlock it")}
+            aria-label={fb.locked ? "Unlock the bar" : "Lock the bar"}
+            aria-pressed={fb.locked}
+            onClick={fb.toggleLocked}
+            className={cn("grid h-7 w-7 place-items-center rounded-lg text-white/70 hover:bg-white/10 hover:text-white", fb.locked && "bg-white/15 text-white")}
+            data-testid="snip-bar-lock"
+          >
+            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round">
+              <rect x="3.5" y="7" width="9" height="6.5" rx="1.3" />
+              <path d={fb.locked ? "M5.5 7V5a2.5 2.5 0 0 1 5 0v2" : "M5.5 7V5a2.5 2.5 0 0 1 4.9-.7"} />
+            </svg>
+          </button>
+          <button
+            type="button"
+            title={tipOf("Collapse the bar to a tiny button: it covers nothing, one click or the key brings it back", "Collapse the bar to a tiny button, and back")}
+            aria-label="Collapse the bar"
+            onClick={fb.toggleCollapsed}
+            className="grid h-7 w-7 place-items-center rounded-lg text-white/70 hover:bg-white/10 hover:text-white"
+            data-testid="snip-bar-collapse"
+          >
+            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round">
+              <path d="M3.5 8h9" />
+            </svg>
+          </button>
           <button
             type="button"
             title={`All keys for this screen (${sheetKey} or ?)`}

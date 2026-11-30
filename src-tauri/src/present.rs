@@ -316,15 +316,8 @@ fn open_bar(app: &AppHandle, owner: &tauri::WebviewWindow) -> tauri::Result<()> 
         .parent(owner)?
         .build()?;
     crate::recording::hide_from_alt_tab(&win);
-    #[cfg(windows)]
-    if let Ok(hwnd) = win.hwnd() {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
-        if !crate::area_frame::shown_in_captures() {
-            if let Err(e) = unsafe { SetWindowDisplayAffinity(HWND(hwnd.0 as _), WDA_EXCLUDEFROMCAPTURE) } {
-                log::warn!("[present] the toolbar could not be kept out of captures: {e}");
-            }
-        }
+    if !crate::floating::exclude(&win) {
+        log::warn!("[present] the toolbar could not be kept out of captures");
     }
     Ok(())
 }

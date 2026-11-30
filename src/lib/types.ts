@@ -89,6 +89,23 @@ export interface EngineStats {
   /** Full capture restarts and in-place repairs since the app started. */
   rebuilds?: number;
   repairs?: number;
+  /** One truth for the replay's state (pill, Home, Save, tray, hub); `replayStatus()` reads it. */
+  replay?: ReplayStatus;
+}
+
+/** What the replay is doing, in the words every surface uses (media/replay_status.rs). */
+export type ReplayPhase = "off" | "starting" | "on" | "paused" | "recovering" | "failed";
+
+export interface ReplayStatus {
+  phase: ReplayPhase;
+  /** The switch shows on: the user wants it and Lastshot is on it. */
+  switch_on: boolean;
+  /** A Save writes a clip now (also while it recovers). */
+  can_save: boolean;
+  held_seconds: number;
+  reason: string | null;
+  next: string | null;
+  since_seconds: number;
 }
 
 /** One sound source of the clip (PC sound or mic), as the engine sees it now. */
@@ -321,7 +338,7 @@ export interface OcrResult {
   language: string;
 }
 
-export type SnipKeyAction = "area" | "draw" | "text" | "colour" | "last" | "window" | "rec" | "hub" | "live";
+export type SnipKeyAction = "area" | "draw" | "text" | "colour" | "last" | "window" | "rec" | "hub" | "live" | "bars";
 /** The extra screenshot hotkeys ("" = none). */
 export type SnipKeys = Record<SnipKeyAction, string>;
 /** An extra replay save key with its own length (seconds, 0 = the whole replay) and an optional wait after the press. */
@@ -455,6 +472,10 @@ export interface AppSettings {
   playSaveSound: boolean;
   /** Windows notifications make Windows' ding (default off). */
   notifySound?: boolean;
+  /** The live hub over the desktop closes itself after this many idle minutes (0 = never; default 2). */
+  idleHubMinutes?: number;
+  /** Our bars, frames and overlays appear in screenshots and recordings (default off). */
+  showUiInCaptures?: boolean;
   /** Warn about black or silent clips: in Lastshot and as a notification, in Lastshot only, or off. */
   clipWarn?: "both" | "app" | "off";
   resourceGuard: boolean;
@@ -635,6 +656,8 @@ export interface BarState {
   hotkeySnip: string;
   hotkeyMark: string;
   hotkeyRecMic: string;
+  /** The key that collapses the bar to a tiny button and back. */
+  hotkeyBars?: string;
   /** Size of the recorded area ("1280×720"); null = whole screen. */
   area?: string | null;
   /** The bar sits at the recorded area and uses its short layout. */
@@ -702,6 +725,18 @@ export interface ScreenShot {
   width: number;
   height: number;
   name: string;
+}
+
+/** A subtitle track stored inside a video file (the Rust `embedded_subtitles` command). */
+export interface EmbeddedSubtitleTrack {
+  index: number;
+  language: string;
+  name: string;
+  default: boolean;
+  forced: boolean;
+  image: boolean;
+  codec: string;
+  cues: { start: number; end: number; text: string; italic: boolean }[];
 }
 
 /** A file added to the Editor: what it is. */

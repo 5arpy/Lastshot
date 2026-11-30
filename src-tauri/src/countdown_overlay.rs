@@ -17,6 +17,10 @@ use tauri::AppHandle;
 
 /// The overlay's window (0 = none).
 static WIN: AtomicIsize = AtomicIsize::new(0);
+/// The overlay's window (0 = none), for the capture setting.
+pub fn hwnd() -> isize {
+    WIN.load(Ordering::Relaxed)
+}
 /// The number it shows.
 static NUMBER: AtomicU32 = AtomicU32::new(0);
 
@@ -100,8 +104,8 @@ mod imp {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, ShowWindow, HTTRANSPARENT,
-        LWA_ALPHA, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetLayeredWindowAttributes, ShowWindow, HTTRANSPARENT,
+        LWA_ALPHA, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
@@ -223,7 +227,7 @@ mod imp {
             SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, side + 1, side + 1, corner, corner), true);
             WIN.store(hwnd.0 as isize, Ordering::Relaxed);
             // Never in the recording that starts right after it.
-            if !crate::area_frame::shown_in_captures() && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
+            if !crate::floating::exclude_hwnd(hwnd.0 as isize) {
                 // Windows before 2004 can't leave a window out of captures: no overlay then.
                 let _ = DestroyWindow(hwnd);
                 WIN.store(0, Ordering::Relaxed);

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { CloseX } from "./Popup";
 import { lastshot } from "../lib/bridge";
 import type { BarState } from "../lib/types";
+import type { BarMode } from "../lib/bridge";
 import { timeLeftText } from "../lib/recordOptions";
 import { useCountdown } from "../lib/useCountdown";
 import { errSentence } from "../lib/errors";
@@ -77,7 +78,11 @@ export default function ControlBar() {
   const [pollFails, setPollFails] = useState(0);
   const [flash, setFlash] = useState<string | null>(null);
   const [flashShot, setFlashShot] = useState<string | null>(null);
-  const [compact, setCompact] = useState(false);
+  // How much of the bar shows (0 full, 1 timer only, 2 one tiny button) and whether it is locked: the backend owns both (the collapse key works over a game).
+  const [barMode, setBarModeState] = useState<BarMode>({ mode: 0, locked: false });
+  const compact = barMode.mode === 1;
+  const mini = barMode.mode === 2;
+  const locked = barMode.locked;
   // Local clock between backend updates: seconds at `at`.
   const base = useRef({ seconds: 0, at: Date.now() });
   const [, tick] = useState(0);
@@ -93,11 +98,14 @@ export default function ControlBar() {
     const poll = () => void lastshot.getBarState().then(apply).catch(() => setPollFails((n) => n + 1));
     poll();
     const off = lastshot.onRecording(apply);
+    void lastshot.getBarMode().then(setBarModeState, () => undefined);
+    const offMode = lastshot.onBarMode((m) => setBarModeState(m));
     // Re-sync now and then: the backend count is the truth.
     const sync = setInterval(poll, 3000);
     const t = setInterval(() => tick((n) => n + 1), 250);
     return () => {
       void off.then((f) => f());
+      void offMode.then((f) => f());
       clearInterval(sync);
       clearInterval(t);
     };
@@ -122,11 +130,17 @@ export default function ControlBar() {
   useEffect(() => setCopied(false), [saved?.path]);
   // The saved card needs the whole bar.
   useEffect(() => {
-    if (saved && compact) {
-      setCompact(false);
-      void lastshot.setBarCompact(false);
-    }
-  }, [saved, compact]);
+    if (saved && (compact || mini)) void lastshot.setBarMode(0);
+  }, [saved, compact, mini]);
+  // Locked: the bar cannot be dragged (every drag handle of the page stops here).
+  useEffect(() => {
+    if (!locked) return;
+    const stop = (e: MouseEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.("[data-tauri-drag-region]")) e.stopPropagation();
+    };
+    window.addEventListener("mousedown", stop, true);
+    return () => window.removeEventListener("mousedown", stop, true);
+  }, [locked]);
   useEffect(() => {
     if (!armed) return;
     const t = setTimeout(() => setArmed(false), 3500);
@@ -151,10 +165,45 @@ export default function ControlBar() {
   // Draw on screen over the recorded screen (its own toolbar and keys).
   const drawing = !!state?.drawing;
   const toggleDrawing = () => void run(() => lastshot.setDrawing(!drawing));
-  const toggleCompact = (on: boolean) => {
-    setCompact(on);
-    void lastshot.setBarCompact(on);
-  };
+  const toggleCompact = (on: boolean) => void lastshot.setBarMode(on ? 1 : 0);
+  const keyTitle = (t: string) => withKey(t, state?.hotkeyBars);
+  const lockBtn = (
+    <Btn
+      title={locked ? "Unlock the bar so it can be moved" : "Lock the bar where it is (no accidental drag)"}
+      tone={locked ? "on" : "plain"}
+      onClick={() => void lastshot.setBarLocked(!locked)}
+    >
+      <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+        <rect x="3.5" y="7" width="9" height="6.5" rx="1.3" />
+        <path d={locked ? "M5.5 7V5a2.5 2.5 0 0 1 5 0v2" : "M5.5 7V5a2.5 2.5 0 0 1 4.9-.7"} strokeLinecap="round" />
+      </svg>
+    </Btn>
+  );
+  const [uiInCaptures, setUiInCaptures] = useState(false);
+  useEffect(() => {
+    void lastshot.getSettings().then((s) => setUiInCaptures(!!s.showUiInCaptures), () => undefined);
+  }, []);
+  const capBtn = (
+    <Btn
+      title={uiInCaptures ? "Lastshot's bars are drawn into screenshots and recordings (click: leave them out)" : "Lastshot's bars are left out of screenshots and recordings (click: draw them in, for a tutorial)"}
+      tone={uiInCaptures ? "on" : "plain"}
+      onClick={() => void lastshot.updateSettings({ showUiInCaptures: !uiInCaptures }).then((s) => setUiInCaptures(!!s.showUiInCaptures), () => undefined)}
+    >
+      <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+        <path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z" strokeLinejoin="round" />
+        <circle cx="8" cy="8" r="1.8" />
+        {!uiInCaptures && <path d="M2.5 13.5l11-11" strokeLinecap="round" />}
+      </svg>
+    </Btn>
+  );
+  const miniBtn = (
+    <Btn title={keyTitle("Collapse to a tiny button (it covers nothing; click it to bring the bar back)")} onClick={() => void lastshot.setBarMode(2)}>
+      <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+        <rect x="9" y="9" width="5" height="5" rx="1.2" />
+        <path d="M2.5 2.5l4 4M2.5 2.5v3M2.5 2.5h3" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </Btn>
+  );
   // At a recorded area the bar is short: Stop first, then what is used while recording.
   const atArea = !!state?.atArea;
   const snap = () =>
@@ -165,6 +214,30 @@ export default function ControlBar() {
         setTimeout(() => setFlashShot(null), 1400);
       }
     });
+
+  if (mini) {
+    // One tiny button: the recording's dot (or the bar's mark); a click brings the whole bar back, the border drags it.
+    return (
+      <div data-tauri-drag-region className="grid h-screen w-screen select-none place-items-center overflow-hidden bg-[rgb(24,26,32)]">
+        <button
+          type="button"
+          title={keyTitle(rec ? `Recording ${clockTime(seconds)}: show the whole bar` : "Show the whole bar")}
+          aria-label="Show the whole bar"
+          onClick={() => void lastshot.toggleBarCollapsed()}
+          className="grid h-[26px] w-[30px] place-items-center rounded-md text-white/85 hover:bg-white/10"
+          data-testid="bar-mini"
+        >
+          {rec ? (
+            <span className={`h-3 w-3 rounded-full ${rec.paused ? "bg-amber-400" : "animate-pulse bg-red-500"}`} />
+          ) : (
+            <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
+              <path d="M3 5.5h10M3 8h10M3 10.5h6" strokeLinecap="round" />
+            </svg>
+          )}
+        </button>
+      </div>
+    );
+  }
 
   if (compact) {
     return (
@@ -553,6 +626,9 @@ Drag it into a chat or a folder`}
 
       {!saved && <span data-tauri-drag-region className="flex-1 self-stretch" />}
 
+      {!saved && capBtn}
+      {!saved && lockBtn}
+      {!saved && miniBtn}
       {atArea && !saved && (
         <Btn title="Make the bar small (timer only)" onClick={() => toggleCompact(true)}>
           <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">

@@ -521,6 +521,8 @@ export function snipKeymap(a: SnipActions): Shortcut[] {
     ...SNIP_GESTURES.map((m) => ({ ...m, group: "Mouse", run: () => undefined, mouse: true })),
     // Fixed keys of the overlay itself (not rebindable), listed so the sheet is whole.
     { keys: "Tab", label: "The capture hub, and back", group: "Hub", run: () => undefined, mouse: true },
+    { keys: "Q", label: "Collapse the bar to a tiny button, and back", group: "Hub", run: () => undefined, mouse: true },
+    { keys: "Shift+Q", label: "Lock the bar where it is, or unlock it", group: "Hub", run: () => undefined, mouse: true },
     { keys: "Alt+Esc | Shift+Esc", label: "Straight back to the hub from any depth (Esc alone steps back one layer)", group: "Hub", run: () => undefined, mouse: true },
   ]);
 }

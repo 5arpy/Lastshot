@@ -17,6 +17,7 @@ import PipelinePanel from "./components/PipelinePanel";
 import ToastCard, { type Toast, type ToastTone } from "./components/ToastCard";
 import { capToasts, mergeToast, toastWords, visibleToasts } from "./lib/toasts";
 import { recordNotice } from "./lib/notices";
+import { replayPill, replayStatus, replayWhy } from "./lib/replayState";
 import NotificationsButton from "./components/NotificationsButton";
 import { layerCount } from "./lib/focusTrap";
 import { errSentence, errText, type ErrContext } from "./lib/errors";
@@ -580,7 +581,7 @@ export default function App() {
   askQuitRef.current = async () => {
     const st = statsRef.current;
     const others = await lastshot.quitReasons();
-    const q = quitQuestion(barStateRef.current?.recording ? barStateRef.current.recording.seconds : null, st.state === "buffering" ? st.buffered_seconds : 0, others);
+    const q = quitQuestion(barStateRef.current?.recording ? barStateRef.current.recording.seconds : null, replayStatus(st).can_save ? replayStatus(st).held_seconds : 0, others);
     if (!q) return void lastshot.quit();
     void askChoice("Quit Lastshot?", q.body, [
       ...(q.canSave ? [{ label: "Save replay, then quit", value: "save", tone: "primary" as const }] : []),
@@ -989,7 +990,8 @@ export default function App() {
 
   const handleToggle = useCallback(async () => {
     setBusy(true);
-    const armed = stats.state === "buffering" || stats.state === "flushing" || stats.state === "recovering";
+    // The switch's own truth (replayStatus): a replay that recovers is on, and this turns it off.
+    const armed = replayStatus(statsRef.current).switch_on;
     try {
       const next = armed
         ? await lastshot.stopBuffer()
@@ -1014,7 +1016,7 @@ export default function App() {
     const before = addedModules(settingsRef.current);
     const replay = picked.includes("replay");
     await patchSettings({ modules: picked, autostartBuffer: replay });
-    const armedNow = stats.state === "buffering" || stats.state === "flushing";
+    const armedNow = replayStatus(stats).switch_on;
     if (replay !== armedNow && (replay || before.includes("replay"))) await handleToggle();
     if (!lastshot.isTauri()) return;
     const l = layoutRef.current;
@@ -1775,7 +1777,8 @@ export default function App() {
 
 
   // ---------------------------------------------------------------- derived
-  const armed = stats.state === "buffering" || stats.state === "flushing";
+  const replay = replayStatus(stats);
+  const pill = replayPill(replay);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     // A persisted game/tag filter may point at a game or tag that no longer
@@ -3042,16 +3045,28 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => goHome()}
-                  title={(armed ? `Instant replay is on: ${withKey("save", settings.hotkeySave)}` : "Instant replay is off: nothing is kept. Turn it on in Home") + (foreground ? ` · in front: ${foreground.title || foreground.exe}` : "")}
+                  title={
+                    (replay.phase === "on"
+                      ? `Instant replay is on: ${withKey("save", settings.hotkeySave)}`
+                      : replay.phase === "off"
+                        ? "Instant replay is off: nothing is kept. Turn it on in Home"
+                        : `${pill.text}. ${replayWhy(replay) ?? ""}${replay.can_save ? ` ${withKey("save", settings.hotkeySave)} still saves what it holds.` : ""}`.trim()) +
+                    (foreground ? ` · in front: ${foreground.title || foreground.exe}` : "")
+                  }
                   className={cn(
                     "flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors",
-                    armed ? "border border-emerald-500/30 bg-emerald-500/10 text-ok hover:bg-emerald-500/15" : "border border-line text-ink-4 hover:text-ink-2",
+                    pill.tone === "on"
+                      ? "border border-emerald-500/30 bg-emerald-500/10 text-ok hover:bg-emerald-500/15"
+                      : pill.tone === "warn"
+                        ? "border border-amber-500/30 bg-amber-500/10 text-warn hover:bg-amber-500/15"
+                        : "border border-line text-ink-4 hover:text-ink-2",
                   )}
                   data-testid="titlebar-replay"
+                  data-phase={replay.phase}
                 >
-                  <span className={cn("h-1.5 w-1.5 rounded-full", armed ? "animate-rec bg-emerald-400" : "bg-ink-5")} />
-                  <span className="max-[1100px]:hidden">{armed ? "Instant replay on" : "Instant replay off"}</span>
-                  <span className="min-[1101px]:hidden">{armed ? "On" : "Off"}</span>
+                  <span className={cn("h-1.5 w-1.5 rounded-full", pill.tone === "on" ? "animate-rec bg-emerald-400" : pill.tone === "warn" ? "animate-rec bg-amber-400" : "bg-ink-5")} />
+                  <span className="max-[1100px]:hidden">{pill.text}</span>
+                  <span className="min-[1101px]:hidden">{pill.short}</span>
                 </button>
                 {!native && <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-warn max-[1000px]:hidden">PREVIEW</span>}
             <JobsButton onShow={(j) => j.tab && goTab(j.tab)} />

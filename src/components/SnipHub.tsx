@@ -5,6 +5,7 @@ import { attachDismiss, fitInWindow } from "../lib/popupDismiss";
 import { assetUrl, lastshot } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { lengthText } from "../lib/quality";
+import { replayStatus } from "../lib/replayState";
 import type { AppSettings, ClipMetadata, EngineStats, MonitorInfo, RecentShot } from "../lib/types";
 import { cn } from "../utils/cn";
 import { keyOf, library, useLibrary, useLibraryDelta, FRESH_MS } from "../lib/libraryStore";
@@ -877,7 +878,8 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
       .catch(() => undefined);
   };
 
-  const replayOn = stats?.state === "buffering" || stats?.state === "flushing";
+  // The one replay status: Save only when it writes a clip (also while it recovers).
+  const replayOn = replayStatus(stats).can_save;
   // Clips and screenshots together, newest first (what you just made is first).
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();

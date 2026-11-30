@@ -682,11 +682,14 @@ pub fn trigger_toggle(app: AppHandle) {
         let engine = Arc::clone(&state.engine);
         let cfg = state.settings.read().to_recorder_config();
         let app2 = app.clone();
-        // Off by the user stays off; on is kept on.
-        crate::guard::want_replay(!engine.is_running());
-
+        // Off by the user stays off; on is kept on. "On" is what every
+        // surface shows (replay_status): a replay that recovers, or that the
+        // supervisor is about to start again, is on, and the key turns it off.
+        // stats() takes the ring lock: read it on the blocking thread, not here.
         let stats = tauri::async_runtime::spawn_blocking(move || {
-            if engine.is_running() {
+            let on = engine.stats().replay.switch_on;
+            crate::guard::want_replay(!on);
+            if on {
                 crate::hotkeys::save_pending_now(&app2);
                 engine.stop();
             } else if let Err(e) = engine.start(cfg) {

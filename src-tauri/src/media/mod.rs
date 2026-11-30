@@ -14,6 +14,7 @@ pub mod preview;
 pub mod procaudio;
 pub mod rebuild;
 pub mod recorder;
+pub mod replay_status;
 pub mod ring_budget;
 pub mod selfcheck;
 pub mod shrink;

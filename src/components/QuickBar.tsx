@@ -6,6 +6,7 @@ import { lengthText } from "../lib/quality";
 import type { AppSettings, BarKeys, EngineStats, SnipOpen } from "../lib/types";
 import { cn } from "../utils/cn";
 import { errSentence } from "../lib/errors";
+import { replayStatus } from "../lib/replayState";
 
 /**
  * The quick bar: what the hub key opens by default. A small bar over the
@@ -111,7 +112,8 @@ export default function QuickBar({ seq, replay, onExpand }: Props) {
   // Fresh numbers win; until they come, the ones sent with the open, else
   // the last open's.
   const sent = !fetched.current && replay ? replay : null;
-  const replayOn = sent ? sent.on : stats?.state === "buffering" || stats?.state === "flushing";
+  // Clip keys only when a Save writes a clip (the one replay status).
+  const replayOn = sent ? sent.on : replayStatus(stats).can_save;
   const buffer = (sent ? sent.buffer_seconds : stats?.buffer_seconds) ?? settings?.bufferSeconds ?? 60;
   const kept = Math.min(buffer, (sent ? sent.buffered_seconds : stats?.buffered_seconds) ?? buffer);
   const lengths = barLengths(buffer);

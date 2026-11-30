@@ -24,6 +24,11 @@ use crate::snip_geo::MonRect;
 static FRAME: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
+/// The ring's window (0 = none), for the full-screen watcher.
+pub fn hwnd() -> isize {
+    FRAME.load(Ordering::Relaxed)
+}
+
 /// Outline thickness at 100 % scaling.
 const THICKNESS: i32 = 3;
 
@@ -129,8 +134,8 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, LoadCursorW, RegisterClassW, SetCursor,
-        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, HTCAPTION, HTTRANSPARENT, IDC_SIZEALL,
-        LWA_ALPHA, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVING, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, HTCAPTION, HTTRANSPARENT, IDC_SIZEALL,
+        LWA_ALPHA, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVING, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
         WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
@@ -323,10 +328,10 @@ mod imp {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             FRAME.store(hwnd.0 as isize, Ordering::Relaxed);
             set_region(hwnd, &geo);
-            // Never in a recording, replay or screenshot.
-            if !super::shown_in_captures() {
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            }
+            // Never in a recording, replay or screenshot; out of the way of a
+            // full-screen app on its screen (independent flip).
+            crate::floating::exclude_hwnd(hwnd.0 as isize);
+            crate::floating::watch("area ring", super::hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }

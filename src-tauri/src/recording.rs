@@ -217,6 +217,8 @@ pub struct BarState {
     /// Optional keys (empty = none) for Mark and the recording's mic mute.
     pub hotkey_mark: String,
     pub hotkey_rec_mic: String,
+    /// The key that collapses the bar to a tiny button and back.
+    pub hotkey_bars: String,
     /// Seconds left before a counted-down recording starts.
     pub countdown: Option<u32>,
     /// Size of the recorded area ("1280×720"), None for the whole screen.
@@ -275,6 +277,7 @@ fn bar_state(state: &AppState) -> BarState {
         hotkey_snip: s.hotkey_snip.clone(),
         hotkey_mark: s.hotkey_mark.clone(),
         hotkey_rec_mic: s.hotkey_rec_mic.clone(),
+        hotkey_bars: s.snip_keys.bars.clone(),
         countdown: *COUNTDOWN.lock(),
     }
 }
@@ -1174,29 +1177,109 @@ pub fn show_bar(app: AppHandle) {
 /// keeping its centre where it is.
 #[tauri::command]
 pub fn set_bar_compact(app: AppHandle, compact: bool) -> Result<(), String> {
-    let w = app.get_webview_window(BAR_LABEL).ok_or("no bar")?;
+    set_bar_mode(app, if compact { BAR_COMPACT } else { BAR_FULL })
+}
+
+/// How much of the bar shows: everything, the timer only, or one tiny button.
+pub const BAR_FULL: u8 = 0;
+pub const BAR_COMPACT: u8 = 1;
+pub const BAR_MINI: u8 = 2;
+static BAR_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BAR_FULL);
+/// The mode the tiny button goes back to.
+static BAR_BEFORE_MINI: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BAR_FULL);
+static BAR_LOCKED: AtomicBool = AtomicBool::new(false);
+pub const EVT_BAR_MODE: &str = "lastshot://bar-mode";
+
+#[derive(Clone, Serialize)]
+pub struct BarMode {
+    pub mode: u8,
+    pub locked: bool,
+}
+
+fn bar_mode_now() -> BarMode {
+    BarMode { mode: BAR_MODE.load(Ordering::Relaxed), locked: BAR_LOCKED.load(Ordering::Relaxed) }
+}
+
+/// What the bar's page shows now (it asks when it opens).
+#[tauri::command]
+pub fn get_bar_mode() -> BarMode {
+    bar_mode_now()
+}
+
+/// The bar's size in logical pixels for a mode.
+fn bar_dims(mode: u8, at_area: bool) -> (f64, f64) {
+    match mode {
+        BAR_MINI => (BAR_MINI_W, BAR_MINI_H),
+        BAR_COMPACT => (BAR_COMPACT_W, BAR_H),
+        _ if at_area => (BAR_AREA_W, BAR_H),
+        _ => (BAR_W, BAR_H),
+    }
+}
+
+/// Shows less or more of the bar (full, timer only, one tiny button), keeping
+/// its centre where it is and the whole bar on its screen. Remembered.
+#[tauri::command]
+pub fn set_bar_mode(app: AppHandle, mode: u8) -> Result<(), String> {
+    let mode = mode.min(BAR_MINI);
+    let old = BAR_MODE.swap(mode, Ordering::Relaxed);
+    if mode == BAR_MINI && old != BAR_MINI {
+        BAR_BEFORE_MINI.store(old, Ordering::Relaxed);
+    }
+    let saved = bar_mode_now();
+    with_places(|p| (p.mini, p.locked) = (mode == BAR_MINI, saved.locked));
+    let _ = app.emit(EVT_BAR_MODE, saved);
+    let Some(w) = app.get_webview_window(BAR_LABEL) else { return Ok(()) };
     let scale = w.scale_factor().map_err(|e| e.to_string())?;
     let pos = w.outer_position().map_err(|e| e.to_string())?;
     let size = w.outer_size().map_err(|e| e.to_string())?;
-    let new_w = if compact {
-        BAR_COMPACT_W
-    } else if BAR_AT.lock().is_some() {
-        BAR_AREA_W
-    } else {
-        BAR_W
+    let (nw, nh) = bar_dims(mode, BAR_AT.lock().is_some());
+    let (npx, nhpx) = ((nw * scale).round() as i32, (nh * scale).round() as i32);
+    let cx = pos.x + size.width as i32 / 2;
+    let cy = pos.y + size.height as i32 / 2;
+    let want = (cx - npx / 2, cy - nhpx / 2);
+    let at = match work_area_of((pos.x, pos.y, size.width as i32, size.height as i32)) {
+        Some(work) => crate::floating::clamp_into(want, (npx, nhpx), work),
+        None => want,
     };
-    let new_px = (new_w * scale) as i32;
-    let x = pos.x + (size.width as i32 - new_px) / 2;
-    w.set_size(tauri::LogicalSize::new(new_w, BAR_H)).map_err(|e| e.to_string())?;
-    set_bar_at(&w, x, pos.y);
+    w.set_size(tauri::LogicalSize::new(nw, nh)).map_err(|e| e.to_string())?;
+    set_bar_at(&w, at.0, at.1);
     Ok(())
 }
 
-const BAR_W: f64 = 600.0;
+/// Locks the bar where it is (no accidental drag), or unlocks it.
+#[tauri::command]
+pub fn set_bar_locked(app: AppHandle, locked: bool) {
+    BAR_LOCKED.store(locked, Ordering::Relaxed);
+    with_places(|p| p.locked = locked);
+    let _ = app.emit(EVT_BAR_MODE, bar_mode_now());
+}
+
+/// The collapse key: the bar shrinks to a tiny button, and back to what it
+/// was. With no bar on screen it brings the bar up (the same key, both ways).
+/// Takes no focus: it is a global key, pressed over a game.
+pub fn toggle_bar_collapsed(app: &AppHandle) {
+    toggle_bar_collapsed_cmd(app.clone());
+}
+
+/// The tiny button's click: back to the bar as it was.
+#[tauri::command]
+pub fn toggle_bar_collapsed_cmd(app: AppHandle) {
+    let app = &app;
+    if app.get_webview_window(BAR_LABEL).is_none() {
+        show_bar(app.clone());
+        return;
+    }
+    let next = if BAR_MODE.load(Ordering::Relaxed) == BAR_MINI { BAR_BEFORE_MINI.load(Ordering::Relaxed) } else { BAR_MINI };
+    let _ = set_bar_mode(app.clone(), next);
+}
+
+const BAR_W: f64 = 692.0;
 const BAR_H: f64 = 46.0;
 const BAR_COMPACT_W: f64 = 150.0;
+const BAR_MINI_W: f64 = 40.0;
+const BAR_MINI_H: f64 = 34.0;
 /// The bar's short layout, at a recorded area.
-const BAR_AREA_W: f64 = 524.0;
+const BAR_AREA_W: f64 = 616.0;
 
 /// The area the bar was last put at (None = its usual place).
 static BAR_AT: parking_lot::Mutex<Option<(i32, i32, i32, i32)>> = parking_lot::Mutex::new(None);
@@ -1241,9 +1324,9 @@ pub fn corner_place(area: Option<(i32, i32, i32, i32)>, work: (i32, i32, i32, i3
     corners.iter().copied().find(|c| clear(*c)).unwrap_or(corners[0])
 }
 
-/// Where the user last dragged the bar (desktop pixels, top left), kept
-/// across recordings and restarts. None = its corner.
-static BAR_USER: parking_lot::Mutex<Option<Option<(i32, i32)>>> = parking_lot::Mutex::new(None);
+/// Where the user put the bar, per monitor (desktop pixels, top left), and
+/// whether it is collapsed or locked: kept across recordings and restarts.
+static BAR_PLACES: parking_lot::Mutex<Option<crate::floating::Places>> = parking_lot::Mutex::new(None);
 /// The last place Lastshot itself put the bar, and when (a move to it is
 /// not the user's).
 static BAR_SET: parking_lot::Mutex<Option<((i32, i32), std::time::Instant)>> = parking_lot::Mutex::new(None);
@@ -1252,16 +1335,34 @@ fn bar_pos_file() -> PathBuf {
     crate::paths::app_file("bar_position.json")
 }
 
-fn bar_user() -> Option<(i32, i32)> {
-    *BAR_USER.lock().get_or_insert_with(|| {
-        crate::paths::load_state(&bar_pos_file(), |raw| serde_json::from_str::<(i32, i32)>(raw).ok())
-    })
+/// Reads (once) and changes what is remembered about the bar, and saves it.
+fn with_places<R>(f: impl FnOnce(&mut crate::floating::Places) -> R) -> R {
+    let mut g = BAR_PLACES.lock();
+    let first = g.is_none();
+    let p = g.get_or_insert_with(|| crate::paths::load_state(&bar_pos_file(), |raw| crate::floating::Places::parse(raw)).unwrap_or_default());
+    if first {
+        BAR_MODE.store(if p.mini { BAR_MINI } else { BAR_FULL }, Ordering::Relaxed);
+        BAR_LOCKED.store(p.locked, Ordering::Relaxed);
+    }
+    let r = f(p);
+    if !crate::startup::test_offscreen() {
+        if let Ok(json) = serde_json::to_string(&*p) {
+            let _ = crate::paths::save_state(&bar_pos_file(), json.as_bytes());
+        }
+    }
+    r
+}
+
+/// The monitor (x, y, w, h) a desktop point is on.
+fn monitor_at(app: &AppHandle, x: i32, y: i32) -> Option<(i32, i32, u32, u32)> {
+    let m = app.monitor_from_point(x as f64, y as f64).ok().flatten()?;
+    Some((m.position().x, m.position().y, m.size().width, m.size().height))
 }
 
 /// The bar window moved. A move Lastshot did not make is the user's drag:
-/// remembered, so the bar opens there from now on.
+/// remembered for that monitor, so the bar opens there from now on.
 pub fn on_bar_moved(app: &AppHandle, x: i32, y: i32) {
-    if crate::startup::test_offscreen() || x <= -20000 {
+    if crate::startup::test_offscreen() || x <= -20000 || BAR_LOCKED.load(Ordering::Relaxed) {
         return;
     }
     if let Some((at, when)) = *BAR_SET.lock() {
@@ -1270,21 +1371,19 @@ pub fn on_bar_moved(app: &AppHandle, x: i32, y: i32) {
         }
     }
     // Only a place that is on a screen.
-    if app.monitor_from_point(x as f64 + 20.0, y as f64 + 10.0).ok().flatten().is_none() {
-        return;
-    }
-    *BAR_USER.lock() = Some(Some((x, y)));
-    if let Ok(json) = serde_json::to_string(&(x, y)) {
-        let _ = crate::paths::save_state(&bar_pos_file(), json.as_bytes());
-    }
+    let Some(mon) = monitor_at(app, x + 20, y + 10) else { return };
+    with_places(|p| p.moved(mon, (x, y)));
 }
 
 /// Puts the bar back in its corner (its menu, a double-click on its grip).
 #[tauri::command]
 pub fn reset_bar_position(app: AppHandle) {
-    *BAR_USER.lock() = Some(None);
-    let _ = std::fs::remove_file(bar_pos_file());
     if let Some(w) = app.get_webview_window(BAR_LABEL) {
+        if let Ok(p) = w.outer_position() {
+            if let Some(mon) = monitor_at(&app, p.x + 20, p.y + 10) {
+                with_places(|pl| pl.reset(mon));
+            }
+        }
         place_bar(&app, &w, true);
     }
 }
@@ -1319,6 +1418,8 @@ fn work_area_of(_r: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
 /// recorded screen, clear of a recorded area (short layout at an area).
 /// Only moves it when the area changes, so a bar the user dragged stays put.
 fn place_bar(app: &AppHandle, win: &tauri::WebviewWindow, fresh: bool) {
+    // Reads what is remembered (the mode too) before it is used.
+    with_places(|_| ());
     let area = AREA.lock().as_ref().map(|a| a.desk);
     {
         let mut at = BAR_AT.lock();
@@ -1329,18 +1430,24 @@ fn place_bar(app: &AppHandle, win: &tauri::WebviewWindow, fresh: bool) {
         *at = area;
     }
     let offscreen = crate::startup::test_offscreen();
+    let mode = BAR_MODE.load(Ordering::Relaxed);
+    // The saved card needs the whole bar.
+    let mode = if SAVED.lock().is_some() && mode == BAR_MINI { BAR_FULL } else { mode };
     match area {
         Some(desk) => {
+            let mon = monitor_at(app, desk.0 + desk.2 / 2, desk.1 + desk.3 / 2);
             let scale = app
                 .monitor_from_point((desk.0 + desk.2 / 2) as f64, (desk.1 + desk.3 / 2) as f64)
                 .ok()
                 .flatten()
                 .map(|m| m.scale_factor())
                 .unwrap_or(1.0);
-            let (bw, bh) = ((BAR_AREA_W * scale).round() as i32, (BAR_H * scale).round() as i32);
+            let (lw, lh) = bar_dims(mode, true);
+            let (bw, bh) = ((lw * scale).round() as i32, (lh * scale).round() as i32);
             let work = work_area_of(desk).unwrap_or((desk.0 - bw, desk.1 - 4 * bh, desk.2 + 2 * bw, desk.3 + 8 * bh));
-            let (x, y) = bar_user().unwrap_or_else(|| corner_place(Some(desk), work, (bw, bh), (12.0 * scale).round() as i32));
-            let (x, y) = if offscreen { (-30000, 500) } else { (x, y) };
+            let user = mon.and_then(|m| with_places(|p| p.place_on(m)));
+            let (x, y) = user.unwrap_or_else(|| corner_place(Some(desk), work, (bw, bh), (12.0 * scale).round() as i32));
+            let (x, y) = if offscreen { (-30000, 500) } else { crate::floating::clamp_into((x, y), (bw, bh), work) };
             // Twice: landing on a screen with another scaling resizes it.
             for _ in 0..2 {
                 set_bar_at(win, x, y);
@@ -1348,17 +1455,20 @@ fn place_bar(app: &AppHandle, win: &tauri::WebviewWindow, fresh: bool) {
             }
         }
         None => {
-            let _ = win.set_size(tauri::LogicalSize::new(BAR_W, BAR_H));
+            let (lw, lh) = bar_dims(mode, false);
+            let _ = win.set_size(tauri::LogicalSize::new(lw, lh));
             if offscreen {
                 set_bar_at(win, -30000, 500);
-            } else if let Some((x, y)) = bar_user() {
-                set_bar_at(win, x, y);
             } else if let Ok(Some(m)) = win.primary_monitor() {
                 let scale = m.scale_factor();
-                let (bw, bh) = ((BAR_W * scale).round() as i32, (BAR_H * scale).round() as i32);
+                let (bw, bh) = ((lw * scale).round() as i32, (lh * scale).round() as i32);
                 let mr = (m.position().x, m.position().y, m.size().width as i32, m.size().height as i32);
                 let work = work_area_of(mr).unwrap_or(mr);
-                let (x, y) = corner_place(None, work, (bw, bh), (12.0 * scale).round() as i32);
+                let user = with_places(|p| p.place_on((mr.0, mr.1, mr.2 as u32, mr.3 as u32)));
+                let (x, y) = match user {
+                    Some(u) => crate::floating::clamp_into(u, (bw, bh), work),
+                    None => corner_place(None, work, (bw, bh), (12.0 * scale).round() as i32),
+                };
                 set_bar_at(win, x, y);
             }
         }
@@ -1789,14 +1899,12 @@ fn open_bar(app: &AppHandle) -> tauri::Result<()> {
     if let Ok(hwnd) = win.hwnd() {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowDisplayAffinity, ShowWindow, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+            ShowWindow, SW_SHOWNOACTIVATE,
         };
         let h = HWND(hwnd.0 as _);
         unsafe {
             // Never in a capture; shown without taking focus from a game.
-            if !crate::area_frame::shown_in_captures() {
-                let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
-            }
+            crate::floating::exclude_hwnd(h.0 as isize);
             // Over a full-screen app on its screen it is not shown at all
             // (the watcher shows it once the app leaves the front).
             let mut r = windows::Win32::Foundation::RECT::default();

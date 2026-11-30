@@ -15,6 +15,7 @@ import { useCountdown } from "../lib/useCountdown";
 import { ACTIONS } from "../lib/actions";
 import { lastshot } from "../lib/bridge";
 import { errSentence } from "../lib/errors";
+import { replayStatus } from "../lib/replayState";
 import pro from "lastshot-pro";
 
 interface Props {
@@ -205,12 +206,16 @@ export default function HomeDashboard({
   onOpenAudio,
 }: Props) {
   const questions = useGuardQuestions();
-  const on = stats.state === "buffering" || stats.state === "flushing";
-  // "recovering" can last (capture keeps failing): the switch stays usable so
-  // the user can turn it off, and Record stays open (beta test, 2026-11-30).
-  const recovering = stats.state === "recovering";
-  const starting = stats.state === "starting" || recovering;
-  const justStarting = stats.state === "starting";
+  // One truth with the top pill, the tray and the hub (replayStatus): a
+  // replay that recovers stays on, the switch can turn it off, Record stays
+  // open, and Save still saves what it holds (beta test, 2026-11-30).
+  const replay = replayStatus(stats);
+  const on = replay.phase === "on" || replay.phase === "paused";
+  const recovering = replay.phase === "recovering";
+  const starting = replay.phase === "starting" || recovering;
+  const justStarting = replay.phase === "starting";
+  const failed = replay.phase === "failed";
+  const held = replay.held_seconds;
   const rec = bar?.recording ?? null;
   const countdown = useCountdown(rec ? null : bar?.countdown);
   const pauseKey = bar?.hotkeyPause || settings.hotkeyPause;
@@ -236,14 +241,14 @@ export default function HomeDashboard({
 
   const status = stats.privacy_active
     ? { dot: "bg-amber-400", text: "Instant replay is paused: no game in front (Pause outside games)" }
-    : stats.state === "error"
-      ? { dot: "bg-red-400", text: stats.last_error ? errSentence(stats.last_error) : "Recording is unavailable" }
+    : failed
+      ? { dot: "bg-red-400", text: `Instant replay stopped: ${errSentence(replay.reason ?? "it could not start")} Turn it on again to retry.` }
       : recovering
         ? {
             dot: "bg-amber-400 animate-rec",
-            text: stats.last_error
-              ? `Capture stopped working, trying again: ${errSentence(stats.last_error)}`
-              : "Capture stopped working, trying again…",
+            text: replay.reason
+              ? `Capture stopped working, Lastshot keeps trying: ${errSentence(replay.reason)}`
+              : "Capture stopped working, Lastshot keeps trying…",
           }
         : starting
         ? { dot: "bg-blue-400 animate-rec", text: "Starting…" }
@@ -329,10 +334,19 @@ export default function HomeDashboard({
           <button
             type="button"
             onClick={onSaveReplay}
-            disabled={!on || busy}
+            disabled={!(on || replay.can_save) || busy}
+            title={!on && replay.can_save ? `The replay is ${recovering ? "recovering" : "stopped"}; this saves the ${lengthOf(held)} it still holds.` : undefined}
             className="w-full rounded-lg bg-accent px-3 py-2.5 text-[13px] font-semibold text-white shadow-sm transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-ink-3 disabled:shadow-none"
           >
-            {busy ? "Saving…" : on ? `Save the last ${stats.buffer_seconds >= 60 ? `${stats.buffer_seconds / 60} min` : `${stats.buffer_seconds} s`}` : "Turn on instant replay first"}
+            {busy
+              ? "Saving…"
+              : on
+                ? `Save the last ${stats.buffer_seconds >= 60 ? `${stats.buffer_seconds / 60} min` : `${stats.buffer_seconds} s`}`
+                : replay.can_save
+                  ? `Save what it holds (${lengthOf(held)})`
+                  : starting
+                    ? "Nothing kept yet"
+                    : "Turn on instant replay first"}
           </button>
           <LengthChips seconds={settings.bufferSeconds} onSelect={onSelectDuration} />
         </ActionCard>

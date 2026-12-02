@@ -20,17 +20,19 @@ pub struct Peaks {
     pub rate: f64,
     /// Peak per bucket, 0-255 (linear).
     pub data: Vec<u8>,
+    /// Loudness (RMS) per bucket, 0-255 (linear), same length as `data`.
+    pub rms: Vec<u8>,
 }
 
-type PeakKey = (PathBuf, u128, u64);
+pub type PeakKey = (PathBuf, u128, u64);
 
-fn peak_cache() -> &'static Mutex<HashMap<PeakKey, Arc<Peaks>>> {
+pub fn peak_cache() -> &'static Mutex<HashMap<PeakKey, Arc<Peaks>>> {
     static C: OnceLock<Mutex<HashMap<PeakKey, Arc<Peaks>>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Viewer wave requests that were cancelled (the viewer moved on or closed).
-fn cancelled() -> &'static Mutex<std::collections::HashSet<u64>> {
+pub fn cancelled() -> &'static Mutex<std::collections::HashSet<u64>> {
     static C: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
@@ -67,20 +69,20 @@ pub async fn audio_peaks(path: String, ticket: Option<u64>) -> Result<Peaks, Str
     if let Some(hit) = peak_cache().lock().get(&key) {
         return Ok((**hit).clone());
     }
-    let (rate, data) = tauri::async_runtime::spawn_blocking(move || {
+    let (rate, data, rms) = tauri::async_runtime::spawn_blocking(move || {
         crate::guard::wait_if_pressed(std::time::Duration::from_secs(15));
-        let Some(t) = ticket else { return compose::audio_peaks(&p) };
+        let Some(t) = ticket else { return compose::audio_wave_until(&p, &|| false) };
         let stop = move || cancelled().lock().contains(&t);
         // Background work: a game in front always goes first. A cancelled ask
         // that is still waiting for a slot never starts.
-        let out = crate::bg_work::wave_job(|| if stop() { Err(crate::media::recorder::RecorderError::Other("cancelled".into())) } else { compose::audio_peaks_until(&p, &stop) });
+        let out = crate::bg_work::wave_job(|| if stop() { Err(crate::media::recorder::RecorderError::Other("cancelled".into())) } else { compose::audio_wave_until(&p, &stop) });
         cancelled().lock().remove(&t);
         out
     })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-    let peaks = Peaks { rate, data };
+    let peaks = Peaks { rate, data, rms };
     let mut c = peak_cache().lock();
     if c.len() >= 48 {
         c.clear();

@@ -25,9 +25,11 @@ function Btn({
   children,
   tone = "plain",
   disabled,
+  onContextMenu,
 }: {
   title: string;
   onClick: () => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
   children: React.ReactNode;
   tone?: "plain" | "red" | "on" | "main";
   disabled?: boolean;
@@ -45,6 +47,7 @@ function Btn({
       aria-label={title}
       disabled={disabled}
       onClick={onClick}
+      onContextMenu={onContextMenu}
       className={`flex h-8 min-w-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[12px] font-medium transition-colors disabled:opacity-40 ${tones[tone]}`}
     >
       {children}
@@ -85,6 +88,8 @@ export default function ControlBar() {
   const locked = barMode.locked;
   // Local clock between backend updates: seconds at `at`.
   const base = useRef({ seconds: 0, at: Date.now() });
+  // Nothing to count when nothing is recording: the bar then does not re-render four times a second.
+  const counting = useRef(false);
   const [, tick] = useState(0);
 
   useEffect(() => {
@@ -94,6 +99,7 @@ export default function ControlBar() {
       setPollFails(0);
       setState(s);
       base.current = { seconds: s.recording?.seconds ?? 0, at: Date.now() };
+      counting.current = !!s.recording;
     };
     const poll = () => void lastshot.getBarState().then(apply).catch(() => setPollFails((n) => n + 1));
     poll();
@@ -101,8 +107,12 @@ export default function ControlBar() {
     void lastshot.getBarMode().then(setBarModeState, () => undefined);
     const offMode = lastshot.onBarMode((m) => setBarModeState(m));
     // Re-sync now and then: the backend count is the truth.
-    const sync = setInterval(poll, 3000);
-    const t = setInterval(() => tick((n) => n + 1), 250);
+    const sync = setInterval(() => {
+      if (!document.hidden) poll();
+    }, 3000);
+    const t = setInterval(() => {
+      if (counting.current) tick((n) => n + 1);
+    }, 250);
     return () => {
       void off.then((f) => f());
       void offMode.then((f) => f());
@@ -150,6 +160,15 @@ export default function ControlBar() {
     if (!rec) setArmed(false);
   }, [rec]);
 
+  const unmark = (e: React.MouseEvent) => {
+    e.preventDefault();
+    void run(async () => {
+      if (await lastshot.undoMark()) {
+        setFlash("Mark removed");
+        setTimeout(() => setFlash(null), 1200);
+      }
+    });
+  };
   const mark = () =>
     void run(async () => {
       const n = await lastshot.addMarker();
@@ -317,6 +336,7 @@ export default function ControlBar() {
                   setPollFails(0);
                   setState(s);
                   base.current = { seconds: s.recording?.seconds ?? 0, at: Date.now() };
+                  counting.current = !!s.recording;
                 })
                 .catch(() => undefined)
             }
@@ -383,7 +403,7 @@ Drag it into a chat or a folder`}
               <path d="M2 4.5h4l1.5 1.5H14v6.5H2z" strokeLinejoin="round" />
             </svg>
           </Btn>
-          <Btn title="Close (Esc)" onClick={() => void lastshot.dismissSavedCard()}>
+          <Btn title="Close" onClick={() => void lastshot.dismissSavedCard()}>
             <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
               <path d="M4 4l8 8M12 4l-8 8" strokeLinecap="round" />
             </svg>
@@ -506,7 +526,7 @@ Drag it into a chat or a folder`}
               </svg>
             )}
           </Btn>
-          <Btn title={withKey("Mark this moment (it shows on the editor timeline)", state?.hotkeyMark)} onClick={mark} disabled={busy}>
+          <Btn title={withKey("Mark this moment (right-click takes back the last mark)", state?.hotkeyMark)} onClick={mark} onContextMenu={unmark} disabled={busy}>
             <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
               <path d="M4 14V2.5M4 3h8l-2 3 2 3H4" strokeLinejoin="round" />
             </svg>
@@ -560,7 +580,7 @@ Drag it into a chat or a folder`}
               <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current"><path d="M4.5 3h2.5v10H4.5zM9 3h2.5v10H9z" /></svg>
             )}
           </Btn>
-          <Btn title={withKey("Mark this moment (it shows on the editor timeline)", state?.hotkeyMark)} onClick={mark} disabled={busy}>
+          <Btn title={withKey("Mark this moment (right-click takes back the last mark)", state?.hotkeyMark)} onClick={mark} onContextMenu={unmark} disabled={busy}>
             <svg viewBox="0 0 16 16" className={ICON} strokeWidth="1.5">
               <path d="M4 14V2.5M4 3h8l-2 3 2 3H4" strokeLinejoin="round" />
             </svg>

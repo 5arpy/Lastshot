@@ -20,8 +20,8 @@ pub struct Entry {
 
 /// The ids the shortcut guard registers (see `hotkey_guard::set`), apart from
 /// "snip-*" and "save-N" which come from lists.
-pub const REGISTERED: [&str; 14] = [
-    "save", "toggle", "snip", "record", "pause", "mark", "recmic", "mic", "vol-up", "vol-down", "vol-mute", "out-next", "in-next", "frames",
+pub const REGISTERED: [&str; 18] = [
+    "save", "toggle", "snip", "record", "pause", "mark", "unmark", "recmic", "lastopen", "lastdelete", "cardhide", "mic", "vol-up", "vol-down", "vol-mute", "out-next", "in-next", "frames",
 ];
 
 fn snip_id(action: &str) -> &'static str {
@@ -35,6 +35,7 @@ fn snip_id(action: &str) -> &'static str {
         "rec" => "snip-rec",
         "live" => "snip-live",
         "bars" => "snip-bars",
+        "delay" => "snip-delay",
         _ => "snip-hub",
     }
 }
@@ -63,7 +64,11 @@ impl Settings {
             e("record", crate::actions::label("record"), &self.hotkey_record),
             e("pause", crate::actions::label("pause"), &self.hotkey_pause),
             e("mark", crate::actions::label("mark"), &self.hotkey_mark),
+            e("unmark", crate::actions::label("unmark"), &self.hotkey_unmark),
             e("recmic", crate::actions::label("recmic"), &self.hotkey_rec_mic),
+            e("lastopen", crate::actions::label("lastopen"), &self.hotkey_last_open),
+            e("lastdelete", crate::actions::label("lastdelete"), &self.hotkey_last_delete),
+            e("cardhide", crate::actions::label("cardhide"), &self.hotkey_card_hide),
             e("mic", "Mute microphone", &g.mic_mute_hotkey),
         ];
         for (id, name, accel) in crate::audio_guard::keys::set_keys(g) {

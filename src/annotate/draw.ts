@@ -3,7 +3,8 @@
  * preview, the PNGs sent to the video render, and the screenshot export, so
  * what you see is what you get.
  */
-import { IS_LINE, type Pt, type Shape, TEXT_PAD, calloutGeom, calloutInk, centre, drawnBounds, fontOf, stepLabel } from "./shapes";
+import { IS_LINE, type Pt, type Shape, TEXT_PAD, calloutGeom, calloutInk, centre, curveCtrl, drawnBounds, elbowPts, fontOf, stepLabel } from "./shapes";
+import { hatch, rng, roughCurve, roughEllipse, roughPoly, roughPolyline, seedOf } from "./rough";
 
 export interface DrawEnv {
   /** Loaded picture for an image shape (null while loading). */
@@ -100,6 +101,73 @@ function censor(g: CanvasRenderingContext2D, s: Shape) {
   g.restore();
 }
 
+/**
+ * Fills and strokes the outline already in the path. Sketchy: the fill is
+ * solid or hatched inside that path, then `rough` draws the hand-made edge.
+ */
+function outline(g: CanvasRenderingContext2D, s: Shape, r: (() => number) | null, rough: () => void) {
+  if (s.fill) {
+    g.fillStyle = s.fill;
+    if (r && s.hatch !== false) {
+      g.save();
+      g.clip();
+      g.strokeStyle = s.fill;
+      hatch(g, s.x, s.y, s.w, s.h, r, s.width);
+      g.restore();
+    } else g.fill();
+  }
+  if (s.width <= 0) return;
+  if (!r) {
+    g.stroke();
+    return;
+  }
+  g.beginPath();
+  rough();
+  g.stroke();
+}
+
+/** The magnifier: what is already drawn under its middle, enlarged inside a round lens with a rim. */
+function lens(g: CanvasRenderingContext2D, s: Shape) {
+  const zoom = Math.max(1.2, Math.min(8, s.zoom ?? 2));
+  const [cx, cy] = centre(s);
+  const m = g.getTransform();
+  const k = Math.abs(m.a) || 1;
+  // The device rectangle of the lens, and of the smaller part it enlarges (same middle).
+  const dw = s.w * k;
+  const dh = s.h * k;
+  const dcx = m.a * cx + m.e;
+  const dcy = m.d * cy + m.f;
+  const sw = dw / zoom;
+  const sh = dh / zoom;
+  const sx = Math.max(0, Math.floor(dcx - sw / 2));
+  const sy = Math.max(0, Math.floor(dcy - sh / 2));
+  const cw = Math.min(g.canvas.width - sx, Math.ceil(sw));
+  const ch = Math.min(g.canvas.height - sy, Math.ceil(sh));
+  if (cw >= 1 && ch >= 1) {
+    const t = tmp(cw, ch);
+    t.drawImage(g.canvas, sx, sy, cw, ch, 0, 0, cw, ch);
+    g.save();
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.beginPath();
+    g.ellipse(dcx, dcy, dw / 2, dh / 2, 0, 0, Math.PI * 2);
+    g.clip();
+    g.imageSmoothingEnabled = zoom < 3;
+    const left = dcx - dw / 2 + (sx - (dcx - sw / 2)) * zoom;
+    const top = dcy - dh / 2 + (sy - (dcy - sh / 2)) * zoom;
+    g.drawImage(t.canvas, 0, 0, cw, ch, left, top, cw * zoom, ch * zoom);
+    g.restore();
+  }
+  g.beginPath();
+  g.ellipse(cx, cy, Math.max(0.5, s.w / 2), Math.max(0.5, s.h / 2), 0, 0, Math.PI * 2);
+  if (s.width > 0) {
+    g.save();
+    g.shadowColor = "rgba(0,0,0,0.45)";
+    g.shadowBlur = Math.max(4, s.width * 1.5);
+    g.stroke();
+    g.restore();
+  }
+}
+
 /** Draws one shape in content pixels (the caller sets the scale). */
 export function drawShape(g: CanvasRenderingContext2D, s: Shape, env: DrawEnv = {}) {
   if (s.hidden) return;
@@ -114,25 +182,52 @@ export function drawShape(g: CanvasRenderingContext2D, s: Shape, env: DrawEnv = 
   g.strokeStyle = s.color;
   g.fillStyle = s.color;
   g.lineWidth = s.width;
-  if (s.dash) g.setLineDash([s.width * 2.5, s.width * 2]);
+  if (s.dot) g.setLineDash([0.01, s.width * 2]);
+  else if (s.dash) g.setLineDash([s.width * 2.5, s.width * 2]);
+  const r = s.sketch ? rng(seedOf(s.id)) : null;
 
   if (IS_LINE(s.kind) && s.pts) {
     const [a, b] = s.pts;
     const head = Math.max(10, s.width * 3.5);
-    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
     const hk = s.head ?? "filled";
-    const back = s.kind === "arrow" && hk === "filled" ? Math.min(head * 0.6, len / 2) : 0;
-    const ux = (b[0] - a[0]) / len;
-    const uy = (b[1] - a[1]) / len;
+    // Where each end's head points from: the curve's control point, the elbow's last corner, or the other end.
+    const path = s.elbow ? elbowPts(a, b) : null;
+    const ctrl = !path && s.curve ? curveCtrl(s) : null;
+    const fromB: Pt = path ? path[path.length - 2] : ctrl ?? a;
+    const fromA: Pt = path ? path[1] : ctrl ?? b;
+    const pull = (end: Pt, from: Pt): Pt => {
+      if (s.kind !== "arrow" || hk !== "filled") return end;
+      const d = Math.hypot(end[0] - from[0], end[1] - from[1]) || 1;
+      const back = Math.min(head * 0.6, d / 2);
+      return [end[0] - ((end[0] - from[0]) / d) * back, end[1] - ((end[1] - from[1]) / d) * back];
+    };
+    const b2 = pull(b, fromB);
+    const a2 = s.double ? pull(a, fromA) : a;
     g.beginPath();
-    g.moveTo(a[0] + (s.double ? ux * back : 0), a[1] + (s.double ? uy * back : 0));
-    g.lineTo(b[0] - ux * back, b[1] - uy * back);
+    if (path) {
+      const pts = [a2, ...path.slice(1, -1), b2];
+      if (r) roughPolyline(g, pts, r, s.width);
+      else {
+        g.moveTo(pts[0][0], pts[0][1]);
+        for (const q of pts.slice(1)) g.lineTo(q[0], q[1]);
+      }
+    } else if (ctrl) {
+      if (r) roughCurve(g, a2, ctrl, b2, r, s.width);
+      else {
+        g.moveTo(a2[0], a2[1]);
+        g.quadraticCurveTo(ctrl[0], ctrl[1], b2[0], b2[1]);
+      }
+    } else if (r) roughPolyline(g, [a2, b2], r, s.width);
+    else {
+      g.moveTo(a2[0], a2[1]);
+      g.lineTo(b2[0], b2[1]);
+    }
     g.stroke();
     g.setLineDash([]);
     if (s.kind === "arrow") {
       const tip = hk === "open" ? openHead : hk === "dot" ? dotHead : arrowHead;
-      tip(g, a, b, head, s.width);
-      if (s.double) tip(g, b, a, head, s.width);
+      tip(g, fromB, b, head, s.width);
+      if (s.double) tip(g, fromA, a, head, s.width);
     }
     g.restore();
     return;
@@ -160,29 +255,60 @@ export function drawShape(g: CanvasRenderingContext2D, s: Shape, env: DrawEnv = 
     case "rect":
     case "redact": {
       g.beginPath();
-      const r = Math.min(s.radius ?? 0, s.w / 2, s.h / 2);
-      if (r > 0) g.roundRect(s.x, s.y, s.w, s.h, r);
+      const rad = Math.min(s.radius ?? 0, s.w / 2, s.h / 2);
+      if (rad > 0) g.roundRect(s.x, s.y, s.w, s.h, rad);
       else g.rect(s.x, s.y, s.w, s.h);
       if (s.kind === "redact") {
         g.fillStyle = s.fill ?? s.color ?? "#000";
         g.fill();
         break;
       }
-      if (s.fill) {
-        g.fillStyle = s.fill;
-        g.fill();
-      }
-      if (s.width > 0) g.stroke();
+      outline(g, s, r, () => {
+        const k = rad;
+        const box: Pt[] =
+          k > 0
+            ? [
+                [s.x + k, s.y],
+                [s.x + s.w - k, s.y],
+                [s.x + s.w, s.y + k],
+                [s.x + s.w, s.y + s.h - k],
+                [s.x + s.w - k, s.y + s.h],
+                [s.x + k, s.y + s.h],
+                [s.x, s.y + s.h - k],
+                [s.x, s.y + k],
+              ]
+            : [
+                [s.x, s.y],
+                [s.x + s.w, s.y],
+                [s.x + s.w, s.y + s.h],
+                [s.x, s.y + s.h],
+              ];
+        roughPoly(g, box, r!, s.width);
+      });
       break;
     }
     case "ellipse": {
       g.beginPath();
       g.ellipse(cx, cy, Math.max(0.5, s.w / 2), Math.max(0.5, s.h / 2), 0, 0, Math.PI * 2);
-      if (s.fill) {
-        g.fillStyle = s.fill;
-        g.fill();
-      }
-      if (s.width > 0) g.stroke();
+      outline(g, s, r, () => roughEllipse(g, cx, cy, Math.max(0.5, s.w / 2), Math.max(0.5, s.h / 2), r!, s.width));
+      break;
+    }
+    case "diamond": {
+      const pts: Pt[] = [
+        [cx, s.y],
+        [s.x + s.w, cy],
+        [cx, s.y + s.h],
+        [s.x, cy],
+      ];
+      g.beginPath();
+      g.moveTo(pts[0][0], pts[0][1]);
+      for (const q of pts.slice(1)) g.lineTo(q[0], q[1]);
+      g.closePath();
+      outline(g, s, r, () => roughPoly(g, pts, r!, s.width));
+      break;
+    }
+    case "magnifier": {
+      lens(g, s);
       break;
     }
     case "pen":

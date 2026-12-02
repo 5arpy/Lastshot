@@ -3,10 +3,13 @@ import type { ItemGeom } from "../timeline/TimelineView";
 import { rateOf, type Track } from "../timeline/model";
 import { cn } from "../utils/cn";
 import { media } from "./media";
+import { readPrefs } from "../viewer/prefs";
+import { waveBars } from "../viewer/wave";
 import { urlOf } from "./store";
 import { DEFAULT_FX, type AudioFx, type EdItem } from "./project";
 import { Ico, I } from "./ui";
 import { editorTip } from "./keyTables";
+import { Slider } from "../components/ValueControl";
 
 /**
  * What a timeline bar shows: filmstrip pictures, the waveform, the volume
@@ -33,20 +36,23 @@ function Waveform({ it, g, height, vol }: { it: EdItem; g: ItemGeom; height: num
     x.setTransform(dpr, 0, 0, dpr, 0, 0);
     x.clearRect(0, 0, w, height);
     if (!peaks) return;
-    x.fillStyle = "rgba(255,255,255,0.55)";
     const mid = height / 2;
+    const outline = readPrefs().waveOutline;
+    const gain = Math.max(0, vol);
     // At another speed a timeline pixel covers more (or less) of the file.
     const r = rateOf(it);
     const src0 = it.srcIn + (g.t0 - it.start) * r;
     const secPerPx = r / g.pxPerSec;
-    for (let px = 0; px < w; px++) {
-      const a = Math.floor((src0 + px * secPerPx) * peaks.rate);
-      const b = Math.max(a + 1, Math.floor((src0 + (px + 1) * secPerPx) * peaks.rate));
-      let m = 0;
-      for (let k = Math.max(0, a); k < Math.min(peaks.data.length, b); k++) m = Math.max(m, peaks.data[k]);
-      const amp = Math.min(1, (m / 255) * vol) * mid;
-      if (amp > 0.3) x.fillRect(px, mid - amp, 1, amp * 2);
-    }
+    // The file's own level fills the height; the volume scales it. A faint peak outline under a solid loudness body.
+    const { body, peak, pending } = waveBars(peaks, src0, src0 + secPerPx * w, w, gain);
+    // Behind the body only a hint of the peaks, and only where one clearly sticks out of it.
+    x.fillStyle = "rgba(255,255,255,0.1)";
+    for (let px = 0; px < w; px++) if (outline && peak[px] * mid > 0.3 && peak[px] - body[px] >= 0.1) x.fillRect(px, mid - peak[px] * mid, 1, peak[px] * mid * 2);
+    x.fillStyle = "rgba(255,255,255,0.6)";
+    for (let px = 0; px < w; px++) if (body[px] * mid > 0.3) x.fillRect(px, mid - body[px] * mid, 1, body[px] * mid * 2);
+    // Parts of the file not read yet: a faint dotted line, so the lane is there while it fills.
+    x.fillStyle = "rgba(255,255,255,0.22)";
+    for (let px = 0; px < w; px++) if (pending[px]) x.fillRect(px, mid - 0.5, 1, 1);
   }, [it.path, it.srcIn, it.start, it.rate, g.t0, g.w, g.pxPerSec, height, vol, ver]);
   return <canvas ref={ref} className="pointer-events-none absolute left-0" style={{ width: g.w, height, bottom: 0 }} />;
 }
@@ -278,15 +284,19 @@ export function TrackHeader({
         </button>
       </div>
       {sound && (
-        <input
-          type="range"
+        <Slider
           min={0}
           max={200}
+          unit=" %"
+          readout="none"
+          origin={0}
           value={Math.round((track.volume ?? 1) * 100)}
-          title={`Track volume ${Math.round((track.volume ?? 1) * 100)} % (double-click: 100 %)`}
-          onChange={(e) => onPatch({ volume: Number(e.target.value) / 100 }, "Track volume")}
-          onDoubleClick={() => onPatch({ volume: 1 }, "Track volume")}
-          className="h-3 w-full accent-[var(--color-accent)]"
+          defaultValue={100}
+          aria-label="Track volume"
+          loudness="percent"
+          title="Track volume. Drag, Shift for fine, double-click: 100 %, right-click: type a value."
+          onChange={(v) => onPatch({ volume: v / 100 }, "Track volume")}
+          className="w-full"
         />
       )}
     </div>

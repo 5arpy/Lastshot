@@ -223,7 +223,8 @@ describe("video helpers", () => {
   it("speeds go 0.1× to 4×", () => {
     expect(nextSpeed(1, 1)).toBe(1.25);
     expect(nextSpeed(4, 1)).toBe(6);
-    expect(nextSpeed(8, 1)).toBe(8);
+    expect(nextSpeed(8, 1)).toBe(12);
+    expect(nextSpeed(16, 1)).toBe(16);
     expect(nextSpeed(0.1, -1)).toBe(0.1);
     expect(nextSpeed(1, -1)).toBe(0.75);
   });

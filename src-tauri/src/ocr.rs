@@ -358,9 +358,10 @@ mod tests {
         assert!(decode_qr(&rgb, 400, Area { x: 0, y: 0, w: 110, h: 300 }).is_empty());
     }
 
-    /// Windows' OCR on text drawn in memory (GDI, never the screen). Skipped
+    /// Windows' OCR on text drawn in memory (GDI, never the screen; the text
+    /// renderer is Studio's, so this runs in the Plus/Pro build). Skipped
     /// where Windows has no OCR language (Windows Sandbox).
-    #[cfg(all(windows, not(feature = "headless-sim")))]
+    #[cfg(all(windows, feature = "pro", not(feature = "headless-sim")))]
     #[test]
     fn reads_text_drawn_in_memory() {
         if languages().is_empty() {

@@ -21,6 +21,7 @@ import "../components/clipsKeys";
 import "../viewer/keys";
 import "../popout/frameKeys";
 import "../editor/keyTables";
+import "../annotate/markupKeys";
 import { DRAW_TOOL_KEYS, EDITOR_TOOL_LABELS, HUB_LABEL, SNIP_TOOL_KEYS } from "../editor/keys";
 
 const SRC = join(__dirname, "..");
@@ -40,13 +41,14 @@ const UI: Record<string, RegExp> = {
   clipview: /^viewer\/ClipViewer\.tsx$/,
   editor: /^(editor|timeline)\/|^annotate\/StyleControls\.tsx$/,
   snip: /^components\/SnipOverlay\.tsx$|^annotate\/StyleControls\.tsx$/,
+  markup: /^annotate\/(PictureEditor|StyleControls)\.tsx$/,
   draw: /^present\//,
   hub: /^components\/SnipHub\.tsx$/,
   frame: /^popout\//,
 };
 
 /** Calls that read a key from the registry; their string arguments count as covered. */
-const HELPERS = /\b(k|kl|mi|t|tip|tipOf|keyText|keyOf|keyFor|editorTip|editorKey|snipKey|hubKey|hk|ck|keyHint|withKeys|keyTip|keyOfLabel|keyName)\(/g;
+const HELPERS = /\b(k|kl|mi|t|tip|tipOf|keyText|keyOf|keyFor|editorTip|editorKey|snipKey|hubKey|hk|ck|keyHint|withKeys|keyTip|keyOfLabel|keyName|markupTip|markupKey|row)\(/g;
 
 /** String literals passed to registry helpers in `src`. */
 function coveredIn(src0: string): Set<string> {
@@ -124,6 +126,7 @@ const KEYBOARD_ONLY: Record<string, string> = {
   "global:go-clips": "click the tab",
   "global:go-editor": "click the tab",
   "global:go-studio": "click the tab",
+  "global:go-notes": "click the tab",
   "global:go-audio": "click the tab",
   "global:go-settings": "click the tab",
   // Snip and Draw
@@ -155,7 +158,7 @@ for (const d of ["narrower", "wider", "shorter", "taller"]) {
 }
 for (const scope of ["editor", "snip", "draw"])
   for (let n = 0; n <= 9; n++) KEYBOARD_ONLY[`${scope}:Opacity ${n === 0 ? 100 : n * 10} %`] = "the Opacity slider";
-for (const scope of ["snip", "draw"])
+for (const scope of ["snip", "draw", "markup"])
   for (const d of ["left", "right", "up", "down"]) {
     KEYBOARD_ONLY[`${scope}:Nudge ${d} 1 px`] = "drag the object";
     KEYBOARD_ONLY[`${scope}:Nudge ${d} 10 px`] = "drag the object";
@@ -172,6 +175,7 @@ describe("every keyboard action has a mouse path", () => {
   if (text("editor/EditorView.tsx").includes("EDITOR_TOOL_LABELS[")) Object.values(EDITOR_TOOL_LABELS).forEach((l) => byScope.get("editor")!.add(l));
   if (/keyOf\(id\)|keyOf\(t\.id\)/.test(text("components/SnipOverlay.tsx"))) SNIP_TOOL_KEYS.forEach((t) => byScope.get("snip")!.add(t.label));
   if (text("present/DrawToolbar.tsx").includes("DRAW_TOOL_KEYS")) DRAW_TOOL_KEYS.forEach((t) => byScope.get("draw")!.add(t.label));
+  if (text("annotate/PictureEditor.tsx").includes("SNIP_TOOL_KEYS.find((x) => x.tool === t)")) SNIP_TOOL_KEYS.forEach((t) => byScope.get("markup")!.add(t.label));
 
   for (const scope of Object.keys(UI)) {
     it(`scope ${scope}`, () => {
@@ -189,6 +193,8 @@ describe("every keyboard action has a mouse path", () => {
 /** Hard-coded keys that are fixed on purpose (no registry owns them). */
 const FIXED_KEYS: Record<string, string> = {
   "editor/Preview.tsx:(Enter)": "the crop box's own Done key (Enter or Esc close it)",
+  "annotate/CropBox.tsx:(Enter)": "the crop box's own Apply key (Enter applies, Esc cancels)",
+  "annotate/CropBox.tsx:(Esc)": "the crop box's own Cancel key (Enter applies, Esc cancels)",
   "components/SettingsPanel.tsx:(Esc)": "Esc empties the settings search box (a text field's own key)",
   "App.tsx:(Esc)": "Esc closes any panel (universal)",
   "popout/FramesPanel.tsx:(Esc)": "Esc closes the panel (universal)",

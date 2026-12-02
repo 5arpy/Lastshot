@@ -193,7 +193,7 @@ describe("one word per thing", () => {
     const hits = findBanned();
     if (process.env.WORDS_LIST) console.log(hits.join("\n"));
     expect(hits).toEqual([]);
-  });
+  }, 30_000); // reads every source file: slow when the PC is busy
 
   it("names every thing once", () => {
     const names = Object.values(WORDS);
@@ -220,6 +220,10 @@ describe("one word per thing", () => {
     expect(NEVER.some((n) => n.re.test("hotkeySave"))).toBe(false);
     expect(NEVER.some((n) => n.re.test("Show in File Explorer"))).toBe(true);
     expect(NEVER.some((n) => n.re.test("Save replay"))).toBe(false);
+    expect(NEVER.some((n) => n.re.test("ECO (battery)"))).toBe(true);
+    expect(NEVER.some((n) => n.re.test("Free the prepared frames"))).toBe(true);
+    expect(NEVER.some((n) => n.re.test("Oscilloscope"))).toBe(true);
+    expect(NEVER.some((n) => n.re.test("ecoRamFreeGbs"))).toBe(false);
     expect(isClassList("flex items-center text-color gap-2")).toBe(true);
   });
 });

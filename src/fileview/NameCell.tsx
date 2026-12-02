@@ -9,6 +9,26 @@
 import { memo, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "../utils/cn";
 import type { NameMode } from "./prefs";
+import type { SearchQuery } from "../lib/explorer";
+import { splitMarks } from "../lib/fileSearch";
+
+/** The name with the searched words marked (works on a cut name too: the visible parts are marked). */
+function Marked({ text, marks }: { text: string; marks?: SearchQuery | null }) {
+  if (!marks) return <>{text}</>;
+  return (
+    <>
+      {splitMarks(text, marks).map((p, i) =>
+        p.hit ? (
+          <mark key={i} className="rounded-[2px] bg-amber-300/45 text-inherit" data-hit="">
+            {p.t}
+          </mark>
+        ) : (
+          <span key={i}>{p.t}</span>
+        ),
+      )}
+    </>
+  );
+}
 
 // One ResizeObserver for every name on screen (a column resize re-measures them all).
 const listeners = new WeakMap<Element, () => void>();
@@ -69,9 +89,11 @@ export interface NameCellProps {
   active?: boolean;
   className?: string;
   title?: string;
+  /** A search: its words are marked in the name. */
+  marks?: SearchQuery | null;
 }
 
-function NameCellImpl({ text, mode, active, className, title }: NameCellProps) {
+function NameCellImpl({ text, mode, active, className, title, marks }: NameCellProps) {
   const box = useRef<HTMLSpanElement | null>(null);
   const full = useRef<HTMLSpanElement | null>(null);
   const [width, setWidth] = useState(0);
@@ -129,14 +151,16 @@ function NameCellImpl({ text, mode, active, className, title }: NameCellProps) {
           className="block overflow-hidden text-ellipsis whitespace-nowrap text-left"
           style={{ direction: "rtl" }}
         >
-          <bdi dir="ltr">{text}</bdi>
+          <bdi dir="ltr">
+            <Marked text={text} marks={marks} />
+          </bdi>
         </span>
       ) : (
         <span
           ref={full}
           className="block overflow-hidden text-ellipsis whitespace-nowrap"
         >
-          {mode === "middle" ? shown : text}
+          <Marked text={mode === "middle" ? shown : text} marks={marks} />
         </span>
       )}
       {/* Measures the full name for the glide even while it is shown cut. */}

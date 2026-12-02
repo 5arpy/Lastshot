@@ -35,12 +35,12 @@ Change any of them in **Settings › Shortcuts**.
 
 ## Private by design
 
-Everything stays on your PC: clips in `Videos\Lastshot`, settings in `%APPDATA%\Lastshot`. No account, no telemetry, no uploads. **Privacy mode** pauses recording while a chat or browser is in front.
+Everything stays on your PC: clips in `Videos\Lastshot`, settings in `%APPDATA%\Lastshot`. No account, no telemetry, no uploads. **Privacy mode** pauses recording while a chat or browser is in front. The only network requests are the optional update check and, when you click Update, the download, both from GitHub. The optional Discord status talks only to the Discord app on your PC and shows only the name of the game in front.
 
 <details>
 <summary><b>Install, and the "Windows protected your PC" message</b></summary>
 
-Download the portable `lastshot_windows_x64.exe` (runs as is) or the installer from [Releases](https://github.com/5arpy/Lastshot/releases). You need Windows 10 or 11 (64-bit) and any NVIDIA, AMD or Intel GPU from the last ten years.
+From [Releases](https://github.com/5arpy/Lastshot/releases), most people want the installer, `Lastshot_…_x64-setup.exe`: it installs Lastshot in `C:\Program Files\Lastshot` and adds it to the Start menu, so Windows search finds it. If you'd rather not install anything, take `lastshot_windows_x64.exe`: one file that runs from wherever you put it (keep it somewhere you'll find again; it is not added to the Start menu). Clips go to `Videos\Lastshot` either way. You need Windows 10 or 11 (64-bit) and any NVIDIA, AMD or Intel GPU from the last ten years.
 
 The exe isn't code-signed (signing costs money every year), so SmartScreen warns the first time. Click **More info › Run anyway**.
 </details>

@@ -24,11 +24,11 @@ import { StatusPill } from "../components/Popup";
 import SoundBadge from "../components/SoundBadge";
 import ErrorCard from "../components/ErrorCard";
 import { errText, explainError, type ErrKind } from "../lib/errors";
-import { frameDragTime, scrubFactor, scrubSeek, sweepTime } from "../lib/scrub";
-import { LISTED, PICTURE, SOUND, VIEWABLE } from "./viewable";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { frameDragTime, onScrubLanded, scrubFactor, scrubIdle, scrubSeek, sweepTime } from "../lib/scrub";
+import { DECODABLE, LISTED, PICTURE, SOUND, VIEWABLE } from "./viewable";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Viewer, { DEFAULT_SETTINGS, type ViewerApi, type ViewerSettings } from "./Viewer";
-import { assetUrl, lastshot } from "../lib/bridge";
+import { assetUrl, lastshot, mediaServed } from "../lib/bridge";
 import { dblHandler, useMediaDoubleClick } from "../lib/dblclick";
 import { formatBytes, formatDuration } from "../lib/format";
 import { runJob, JobCancelled, shrinkEvent } from "../lib/jobs";
@@ -45,9 +45,11 @@ import { keyOf, useLibraryDelta, useWatchDir } from "../lib/libraryStore";
 
 import { CLIPVIEW_SCOPE, ck } from "./clipKeys";
 import { clock as plainClock, clockMs, parseClock } from "../lib/timefmt";
-import PlaylistPanel from "./PlaylistPanel";
+import { trackLookFromHeader } from "./subTrackLook";
+import PlaylistPanel, { SLIDE_PAUSED_TIP } from "./PlaylistPanel";
 import { popOutCanvas } from "../popout/frames";
 import SidePanel from "./SidePanel";
+import { useBarFit } from "./barFit";
 import { afterDeleteStep, keysElsewhere } from "./viewerGate";
 import { modulePrefs, useModulePrefs } from "../fileview/prefs";
 import { useQueue } from "./useQueue";
@@ -55,21 +57,46 @@ import { useSubtitles } from "./useSubtitles";
 import { useResume } from "./useResume";
 import { droppedPaths, dragHasFiles } from "../lib/files";
 import { PLAYLIST_FILE, SUBTITLE_FILE, baseName, dirOf, parseInterval, type Repeat } from "./playlist";
-import ControlsMenu, { type MenuSection } from "./ControlsMenu";
+import { type MenuRow, type MenuRow as MenuRowC, type MenuSection } from "./ControlsMenu";
+import { buildClipMenuTree, clipLabel, clipRow, subjectOf, type ClipActionId, type ClipHandlers, type Subject } from "../lib/clipActions";
+import { sharedHandlers } from "../lib/clipOps";
 import { neighbourCue } from "./subs";
-import { pushRecent, readRecent, useViewerPrefs } from "./prefs";
-import { SPEEDS, nextSpeed } from "./math";
+import { PRERENDER_MB, PRERENDER_MODES, pushRecent, readPrefs as readPrefsNow, readRecent, useViewerPrefs } from "./prefs";
+import { SPEEDS, nextSpeed, NO_ADJUST, isNeutral as adjustNeutral, type Adjust } from "./math";
+import MediaPanel, { type PanelTab } from "./MediaPanel";
+import { useAudioFx } from "./useAudioFx";
+import { useMediaInfo } from "./useMediaInfo";
+import { useMediaSession } from "./useMediaSession";
+import { onSubStyleChange, pictureRect, readSubStyle, writeSubStyle, type SubStyle } from "./subStyle";
+import { aspectLabel, audioLabel, audioTracks, chapterAt, chapterJump, fpsLabel, infoRows, nextAspect } from "./mediaFacts";
+import type { FileTrack } from "../lib/types";
 import { copyText, savePng, stampName, withoutSourceTs } from "./io";
 import { RESUME_MIN_DURATION, type ResumeMode } from "./resume";
-import { LOUD_PREROLL, cancelWave, loadWave, loudFrom, moveWave, nextLoud, waveNow, type Wave } from "./wave";
+import { LOUD_PREROLL, cancelWave, loadWave, loudFrom, moveWave, firstUnread, nextLoud, waveNow, waveSoFar, wantWaveAt, type Wave } from "./wave";
 import WaveCanvas from "./WaveCanvas";
 import { usePreparedFrames } from "./usePreparedFrames";
-import { fmtMB, forgetIndex } from "./frameCache";
+import { fmtMB, forgetIndex, frameIndexAt, framePts, planSize } from "./frameCache";
 import { stepTime } from "./math";
+import { FrameStepper, holdStep, keyIsRepeating } from "./frameStep";
 import { wheelNotches } from "./wheel";
 import { takeQueue } from "./handoff";
 import { cacheThumbnail, getCachedThumbnail } from "../lib/thumbCache";
 import { findMoved, movedPath, type Known } from "./identity";
+import { docksHidden as docksHiddenBy, isSilent, mediaShown, muteToggled, playlistShown } from "./toggleState";
+import { Knob, Slider } from "../components/ValueControl";
+import AnimBar from "./AnimBar";
+import { ShareButton } from "../components/ShareMenu";
+import { shareInput, shareOps, type ShareSubject } from "../lib/shareOps";
+import { shareSettingsMb, shareVerbHandlers } from "../lib/shareHub";
+import { openCompare } from "../lib/compareUi";
+import { clearCover, coverOf, setCover } from "../lib/covers";
+import { library as libraryStore } from "../lib/libraryStore";
+import Visualizer from "./Visualizer";
+import { useReplayGain } from "./useReplayGain";
+import { crossfadeStart, playTail } from "./crossfade";
+import { VIZ_NAMES, nextViz } from "./vizMath";
+import { openAnimated, type AnimVideo } from "./anim";
+import { listenSeek } from "../notes/seekBus";
 
 /** Why a file would not play, in words: the codec case names the format and points to the Windows player. */
 export function playError(code: number | undefined, path: string, size: number | undefined, sound: boolean): string {
@@ -94,6 +121,9 @@ const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base"
 
 /** A plain drag on a paused picture: px of travel per frame (1 px is too twitchy to stop on a frame). */
 const DRAG_PX_PER_FRAME = 2;
+const ZEN_MSG = "Everything hidden: Ctrl+H or Esc brings it back";
+/** The steps of "hide the bars after" (seconds; 0 = they stay). */
+const BAR_DELAYS = [1, 2, 3, 5, 10, 0];
 
 /** m:ss, or m:ss.mmm when `withMs` (paused, scrubbing). */
 function clock(s: number, withMs = false, _fps = 60): string {
@@ -124,13 +154,14 @@ export interface ClipViewerProps {
   /** Shows another clip in this tab. */
   onPath: (path: string) => void;
   onToast: (tone: "ok" | "info" | "warn" | "err", title: string, body?: string, action?: undefined, more?: undefined, file?: string) => void;
-  onShare: (clip: ClipMetadata, range?: { start: number; end: number }) => Promise<void> | void;
+  /** `limitMb`: the size limit chosen in the Share menu (default: Settings). */
+  onShare: (clip: ClipMetadata, range?: { start: number; end: number }, limitMb?: number) => Promise<void> | void;
   onCopy: (clip: ClipMetadata) => Promise<void> | void;
   onToggleFavorite: (clip: ClipMetadata) => Promise<void> | void;
   onReveal: (path: string) => void;
   onPopOut?: (clip: ClipMetadata) => void;
-  /** "add": into the editor's media bin; "open": a new project with it. */
-  onEditor: (paths: string[], mode: "add" | "open") => void;
+  /** "add": into the editor's media bin; "open": a new project with it (`range`: only that part; `intent`: Make vertical short, or the Export panel). */
+  onEditor: (paths: string[], mode: "add" | "open", opts?: { range?: { start: number; end: number }; intent?: "vertical" | "export" }) => void;
   onChanged: () => void;
   onNewWindow?: () => void;
   onClose: () => void;
@@ -161,6 +192,14 @@ export interface SideBrowserArgs {
   onMoved: (pairs: [string, string][]) => void;
 }
 
+// Its keys are listed in Settings → Shortcuts before it is first opened.
+import "../annotate/markupKeys";
+/** The picture editor (marks, crop, turn): loaded the first time it is opened. */
+const PictureEditor = lazy(() => import("../annotate/PictureEditor"));
+const SubOverlay = lazy(() => import("./SubOverlay"));
+import type { SubGeo } from "./SubOverlay";
+const SubStylePanel = lazy(() => import("./SubStylePanel"));
+
 export default function ClipViewer(props: ClipViewerProps) {
   const { path, active, clips, fullscreen } = props;
   const [meta, setMeta] = useState<ClipMetadata | null>(() => clips.find((c) => c.path === path) ?? null);
@@ -172,10 +211,11 @@ export default function ClipViewer(props: ClipViewerProps) {
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
   const [picture, setPicture] = useState<HTMLImageElement | null>(null);
   const isPicture = PICTURE.test(path);
-  const isSound = SOUND.test(path);
+  /** A sound file (mp3, flac...), by its name. `isSound` below also counts a video played as sound only. */
+  const fileSound = SOUND.test(path);
   // Files from anywhere (Open with, the address bar): let the window read
   // this one first. Library files are readable already, so they start at once.
-  const [readable, setReadable] = useState<string | null>(() => (clips.some((c) => c.path === path) ? path : null));
+  const [readable, setReadable] = useState<string | null>(() => (clips.some((c) => c.path === path) && mediaServed() ? path : null));
   useEffect(() => {
     if (readable === path) return;
     let alive = true;
@@ -200,8 +240,15 @@ export default function ClipViewer(props: ClipViewerProps) {
   const [dur, setDur] = useState(0);
   const [vol, setVol] = useState(readVolume);
   const [cut, setCut] = useState<{ a: number | null; b: number | null }>({ a: null, b: null });
-  const [clean, setClean] = useState(false);
+  // Clean view (the bars float) is remembered per kind: a picture and a video each keep their own choice.
+  const [clean, setCleanRaw] = useState(() => {
+    const p = readPrefsNow();
+    return PICTURE.test(path) ? p.cleanPicture : p.cleanVideo;
+  });
   const [barsShown, setBarsShown] = useState(true);
+  const [topShown, setTopShown] = useState(true);
+  const [idle, setIdle] = useState(false);
+  const [zen, setZen] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number; kind: "more" | "speed" | "pic" | "subs" | "open" } | null>(null);
   // The big menu (every control and its key) opens from its own button, above or below it.
   const [bigMenu, setBigMenu] = useState<{ right: number; top: number; bottom: number } | null>(null);
@@ -216,6 +263,23 @@ export default function ClipViewer(props: ClipViewerProps) {
   // Clean view / full screen: where the view tools bar goes (inside the floating top bars).
   const [toolsSlot, setToolsSlot] = useState<HTMLDivElement | null>(null);
   const [prefs, setPrefs] = useViewerPrefs();
+  const isSound = fileSound || (!isPicture && prefs.audioOnly);
+  const setClean = (v: boolean | ((c: boolean) => boolean)) => {
+    const on = typeof v === "function" ? v(cleanRef.current) : v;
+    cleanRef.current = on;
+    setCleanRaw(on);
+    setPrefs(isPicture ? { cleanPicture: on } : { cleanVideo: on });
+  };
+  const cleanRef = useRef(clean);
+  cleanRef.current = clean;
+  // Moving from a picture to a video (or back): the new kind's own choice comes with it.
+  const kindShown = useRef(isPicture);
+  useEffect(() => {
+    if (kindShown.current === isPicture) return;
+    kindShown.current = isPicture;
+    const p = readPrefsNow();
+    setCleanRaw(isPicture ? p.cleanPicture : p.cleanVideo);
+  }, [isPicture]);
   const [estFps, setEstFps] = useState<number | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [permDel, setPermDel] = useState(false);
@@ -237,6 +301,10 @@ export default function ClipViewer(props: ClipViewerProps) {
   const narrowRef = useRef(false);
   narrowRef.current = narrow;
   const panel = narrow ? peek : sideP.open;
+  // The floating peek belongs to the narrow mode: widening the window ends it, so narrowing again starts closed (as at the start).
+  useEffect(() => {
+    if (!narrow) setPeek(false);
+  }, [narrow]);
   const setPanel = useCallback((v: boolean | ((o: boolean) => boolean)) => {
     if (narrowRef.current) return setPeek((o) => (typeof v === "function" ? v(o) : v));
     const cur = modulePrefs.get().side.open;
@@ -262,6 +330,26 @@ export default function ClipViewer(props: ClipViewerProps) {
   // The side list's order of the folder on show: the playlist follows it.
   const [sideOrder, setSideOrder] = useState<{ dir: string; list: string[] } | null>(null);
   const [paneH, setPaneH] = useState(500);
+  const [paneW, setPaneW] = useState(800);
+  /** The subtitle style panel, and the mode where the subtitle box is dragged and resized on the picture. */
+  const [subPanel, setSubPanel] = useState(false);
+  const [subEdit, setSubEdit] = useState(false);
+  /** Where the picture is in the pane (zoom, pan, turn): the subtitles are typeset onto it. Kept outside React state so a pan does not re-render the whole viewer. */
+  const subGeoSrc = useMemo(() => {
+    let geo: SubGeo | null = null;
+    const ls = new Set<() => void>();
+    return {
+      get: () => geo,
+      subscribe: (cb: () => void) => {
+        ls.add(cb);
+        return () => void ls.delete(cb);
+      },
+      set: (g: SubGeo | null) => {
+        geo = g;
+        ls.forEach((f) => f());
+      },
+    };
+  }, []);
   const [buffered, setBuffered] = useState<[number, number][]>([]);
   const [editTime, setEditTime] = useState<string | null>(null);
   const [dropping, setDropping] = useState(false);
@@ -279,16 +367,22 @@ export default function ClipViewer(props: ClipViewerProps) {
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const thumbCanvas = useRef<HTMLCanvasElement | null>(null);
   const thumbVideo = useRef<HTMLVideoElement | null>(null);
+  /** The hover picture has been drawn at least once for this clip (else the tile says it is loading, never black). */
+  const [thumbHas, setThumbHas] = useState(false);
+  /** The file whose hover-picture decoder is mounted (at the first hover over the seek bar, not when the file opens). */
+  const [thumbOn, setThumbOn] = useState<string | null>(null);
+  useEffect(() => setThumbHas(false), [path]);
   const idleTimer = useRef(0);
   const fillRef = useRef<HTMLDivElement | null>(null);
   const knobRef = useRef<HTMLDivElement | null>(null);
   const bigFillRef = useRef<HTMLDivElement | null>(null);
-  const floating = clean || fullscreen;
+  const floating = clean || fullscreen || zen || prefs.floatBars;
   useEffect(() => {
     const el = paneRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => {
       setPaneH(el.clientHeight);
+      setPaneW(el.clientWidth);
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -321,9 +415,89 @@ export default function ClipViewer(props: ClipViewerProps) {
   }, []);
   useEffect(() => () => bigRO.current?.disconnect(), []);
   // The frame rate: the library's, else measured from the first frames, else 30 (never a silent 60).
-  const fps = meta?.fps || estFps || 30;
+  // What the file says about itself (tracks, chapters, the container's own frame rate, which beats a guess).
+  const mediaInfo = useMediaInfo(path, !isPicture);
+  const infoFps = mediaInfo?.tracks.find((t) => t.kind === "video")?.fps || 0;
+  const fps = infoFps || meta?.fps || estFps || 30;
   const fpsRef = useRef(fps);
   fpsRef.current = fps;
+  /** The one frame-step mechanism (frameStep.ts): what is on show while stepping, and the bridge picture. */
+  const stepper = useRef<FrameStepper | null>(null);
+  useEffect(() => void keyIsRepeating(), []); // hooks the key listener before the first step
+  // Sound the viewer shapes itself: ReplayGain from the tags, fades, a crossfade and the analyser for the visualizer.
+  const soundy = isSound || (!isPicture && prefs.replayGain !== "off");
+  const rg = useReplayGain(path, prefs.replayGain, prefs.rgPreamp, !isPicture && soundy);
+  const vizOn = isSound && prefs.visualizer !== "off";
+  const fxs = useAudioFx(video, { analyser: vizOn, fadeMs: prefs.fadeMs, gainDb: rg.db, route: prefs.crossfadeMs > 0 });
+  const [subStyle, setSubStyleState] = useState<SubStyle>(readSubStyle);
+  useEffect(() => onSubStyleChange(() => setSubStyleState(readSubStyle())), []);
+  const subStyleRef = useRef(subStyle);
+  subStyleRef.current = subStyle;
+  const setSubStyle = (p: Partial<SubStyle>) => {
+    const n = { ...subStyleRef.current, ...p };
+    subStyleRef.current = n;
+    setSubStyleState(n);
+    writeSubStyle(n);
+  };
+  const [mediaPanel, setMediaPanel] = useState(false);
+  // Clean view and full screen give the picture the whole window: every docked panel steps aside (Ctrl+H, "zen", does too).
+  // Asking for a panel while they hide shows it again until that mode ends.
+  const [peekDocks, setPeekDocks] = useState(false);
+  useEffect(() => setPeekDocks(false), [clean, fullscreen, zen]);
+  const docksHidden = docksHiddenBy({ zen, clean, fullscreen, peekDocks });
+  // What is on screen, not what was asked for: every lit button, menu tick, tooltip and aria-pressed of these panels reads these two
+  // (the wish flags `panel` and `mediaPanel` stay true while a mode hides the panel).
+  const playlistOn = playlistShown(panel, docksHidden);
+  const mediaOn = mediaShown(mediaPanel, docksHidden, isPicture);
+  const togglePanel = () => {
+    if (!zen && (clean || fullscreen) && !peekDocks) {
+      setPeekDocks(true);
+      setPanel(true);
+    } else setPanel((o) => !o);
+  };
+  /** Show the side panel (a list was dropped on the viewer): in full screen or Clean view it floats back like the button does. */
+  const showPanel = () => {
+    if (!zen && (clean || fullscreen) && !peekDocks) setPeekDocks(true);
+    setPanel(true);
+  };
+  const toggleMedia = () => {
+    if (!zen && (clean || fullscreen) && !peekDocks) {
+      setPeekDocks(true);
+      setMediaPanel(true);
+    } else setMediaPanel((o) => !o);
+  };
+  // The chevron on the bottom bar sits under the middle of the picture, not of the window (panels may take room at the sides).
+  const [chevX, setChevX] = useState<number | null>(null);
+  useEffect(() => {
+    const pane = paneRef.current;
+    const bar = rootRef.current?.querySelector('[data-testid="viewer-transport"]');
+    if (!pane || !bar || typeof ResizeObserver === "undefined") return;
+    const upd = () => {
+      const pr = pane.getBoundingClientRect();
+      const br = bar.getBoundingClientRect();
+      setChevX(pr.width > 0 ? Math.round(pr.left + pr.width / 2 - br.left) : null);
+    };
+    upd();
+    const ro = new ResizeObserver(upd);
+    ro.observe(pane);
+    ro.observe(bar);
+    return () => ro.disconnect();
+  }, [panel, mediaPanel, docksHidden, floating]);
+  const [panelTab, setPanelTab] = useState<PanelTab>("sound");
+  /** A sound track chosen with the switch: the file is copied (no re-encode) with only that track, and plays from the temp copy. */
+  const [audioSwitch, setAudioSwitch] = useState<{ for: string; pick: number; tmp: string } | null>(null);
+  const [audioBusy, setAudioBusy] = useState(false);
+  const resumeAt = useRef<{ t: number; play: boolean } | null>(null);
+  const srcPath = audioSwitch && audioSwitch.for === path ? audioSwitch.tmp : path;
+  const audioPick = audioSwitch && audioSwitch.for === path ? audioSwitch.pick : null;
+  // Picture colour: global (follows you from file to file) or only for this file.
+  const [adjustPerFile, setAdjustPerFile] = useState(() => {
+    try {
+      return localStorage.getItem("lastshot.viewer.adjustScope") === "file";
+    } catch {
+      return false;
+    }
+  });
 
   // Metadata: from the library, else read from the file.
   useEffect(() => {
@@ -334,7 +508,7 @@ export default function ClipViewer(props: ClipViewerProps) {
     }
     // A picture or a song is not the video before it: its size and frame rate are not shown.
     setMeta(null);
-    if (isPicture || isSound) return;
+    if (isPicture || fileSound) return;
     let alive = true;
     lastshot
       .openVideoFile(path)
@@ -349,7 +523,7 @@ export default function ClipViewer(props: ClipViewerProps) {
     return () => {
       alive = false;
     };
-  }, [path, clips, isPicture, isSound]);
+  }, [path, clips, isPicture, fileSound]);
 
   // New file: reset the cut and the loop, keep speed and volume. The same file under a new
   // name (a rename or move that was followed) keeps its cut, loop and crop.
@@ -368,6 +542,40 @@ export default function ClipViewer(props: ClipViewerProps) {
     setDur(0);
   }, [path]);
 
+  // Picture colour per file: when "only for this file" is on, each file keeps its own and gets it back.
+  const adjustKey = "lastshot.viewer.adjustByFile";
+  useEffect(() => {
+    if (!adjustPerFile) return;
+    try {
+      const m = JSON.parse(localStorage.getItem(adjustKey) ?? "{}");
+      const a = m[path] as { adjust?: Adjust; aspect?: number | null } | undefined;
+      setSettings((s) => ({ ...s, adjust: a?.adjust ? { ...NO_ADJUST, ...a.adjust } : NO_ADJUST, aspect: a?.aspect ?? null }));
+    } catch {
+      /* none */
+    }
+  }, [path, adjustPerFile]);
+  useEffect(() => {
+    if (!adjustPerFile) return;
+    try {
+      const m = JSON.parse(localStorage.getItem(adjustKey) ?? "{}");
+      if (adjustNeutral(settings.adjust) && !settings.aspect) delete m[path];
+      else m[path] = { adjust: settings.adjust, aspect: settings.aspect ?? null };
+      const keys = Object.keys(m);
+      if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete m[k];
+      localStorage.setItem(adjustKey, JSON.stringify(m));
+    } catch {
+      /* private mode */
+    }
+  }, [settings.adjust, settings.aspect, adjustPerFile, path]);
+  const setPerFile = (on: boolean) => {
+    setAdjustPerFile(on);
+    try {
+      localStorage.setItem("lastshot.viewer.adjustScope", on ? "file" : "all");
+    } catch {
+      /* private mode */
+    }
+  };
+
   // A picture opens as a picture.
   useEffect(() => {
     if (!isPicture || !ready) {
@@ -376,10 +584,25 @@ export default function ClipViewer(props: ClipViewerProps) {
     }
     // Stepping through pictures quickly: a load that finishes after we moved on is ignored.
     let alive = true;
-    const img = new Image();
-    img.onload = () => alive && setPicture(img);
-    img.onerror = () => alive && setMissing({ text: "This picture could not be opened. Was it moved or deleted, or is it a format Lastshot cannot show?", kind: "other" });
-    img.src = assetUrl(path);
+    // Loaded as a readable picture first (the histogram, the pixel inspector and copy need its pixels); if the
+    // protocol would not allow that, it loads the plain way, as before.
+    let img = new Image();
+    let plain = false;
+    const load = () => {
+      img = new Image();
+      if (!plain) img.crossOrigin = "anonymous";
+      img.onload = () => alive && setPicture(img);
+      img.onerror = () => {
+        if (!alive) return;
+        if (!plain) {
+          plain = true;
+          return load();
+        }
+        setMissing({ text: "This picture could not be opened. Was it moved or deleted, or is it a format Lastshot cannot show?", kind: "other" });
+      };
+      img.src = assetUrl(path);
+    };
+    load();
     return () => {
       alive = false;
       img.onload = null;
@@ -387,6 +610,42 @@ export default function ClipViewer(props: ClipViewerProps) {
     };
     // `retry`: "Try again" loads the picture again.
   }, [path, isPicture, ready, retry]);
+
+  // A GIF, WebP or APNG that moves: played like a video through a stand-in element (anim.ts). A still one stays a picture.
+  const [anim, setAnim] = useState<AnimVideo | null>(null);
+  useEffect(() => {
+    setAnim(null);
+    if (!isPicture || !ready) return;
+    let alive = true;
+    let made: AnimVideo | null = null;
+    void openAnimated(assetUrl(path), path, meta?.size_bytes).then(async (a) => {
+      if (!a) return;
+      if (!alive) return a.dispose();
+      made = a;
+      void a.scan();
+      await a.first;
+      if (!alive) return;
+      setAnim(a);
+      if (readPrefsNow().animAutoplay) void a.play();
+    });
+    return () => {
+      alive = false;
+      made?.dispose();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path, isPicture, ready, retry]);
+  // Leaving the tab pauses it (a hidden GIF burns no CPU); coming back carries on if it was playing.
+  const animWas = useRef(false);
+  useEffect(() => {
+    if (!anim) return;
+    if (!active) {
+      animWas.current = !anim.paused;
+      anim.pause();
+    } else if (animWas.current) {
+      animWas.current = false;
+      void anim.play();
+    }
+  }, [active, anim]);
 
   const videoRef = useCallback((el: HTMLVideoElement | null) => setVideo(el), []);
 
@@ -447,26 +706,50 @@ export default function ClipViewer(props: ClipViewerProps) {
   // The version is the library's size (known at once); other files have none (one ask, not two
   // when their facts arrive later). Leaving the file takes a waiting or running read back.
   const libClip = clips.find((c) => c.path === path);
-  const wantWave = !isPicture && (prefs.wave || isSound) && !libClip?.writing;
   const waveVer = libClip?.size_bytes;
+  // A very long or big video (over 3 hours or 4 GB): its wave reads the whole file, so by default it is read
+  // only while paused (it stops on Play and starts again at the next pause); a setting can make it always or never.
+  const bigFile = !isSound && (dur > 3 * 3600 || (meta?.size_bytes ?? 0) > 4 * 1024 ** 3);
+  const waveHeld = bigFile && (prefs.waveBig === "off" || (prefs.waveBig === "paused" && playing));
+  const wantWave = !isPicture && (prefs.wave || isSound) && !libClip?.writing && !waveHeld;
+  // Time moved into a part of the wave not read yet (a scrub, a jump): that part is read next.
+  const waveAskedAt = useRef(0);
   useEffect(() => {
-    setWave(waveNow(path, waveVer));
-    if (!wantWave || !ready || waveNow(path, waveVer)) return;
+    if (!wave?.have || !(wave.rate > 0)) return;
+    const i = Math.floor(time * wave.rate);
+    if (wave.have[i] || Date.now() - waveAskedAt.current < 400) return;
+    waveAskedAt.current = Date.now();
+    wantWaveAt(path, time, waveVer);
+  }, [wave, Math.floor(time / 2)]);
+  const waveFor = useRef("");
+  const durHint = useRef(dur);
+  durHint.current = dur;
+  useEffect(() => {
+    // A new file starts with whatever is known of its wave; the same file (a pause after a play, say) keeps what it has.
+    const done = waveNow(path, waveVer);
+    const fileKey = `${path}|${waveVer ?? ""}`;
+    if (waveFor.current !== fileKey) {
+      waveFor.current = fileKey;
+      setWave(done ?? waveSoFar(path, waveVer));
+    } else if (done) setWave(done);
+    // Stage 2: never before the first frame (a sound file has no frame: it starts once it is readable).
+    if (!wantWave || !ready || (!isSound && !firstFrame) || done) return;
     let dead = false;
     let asked = false;
     const t = window.setTimeout(() => {
       asked = true;
-      void loadWave(path, undefined, waveVer).then((w) => {
+      // The lane shows at once (empty) and fills left to right as Rust decodes; the bar works meanwhile.
+      void loadWave(path, undefined, waveVer, (w) => !dead && setWave(w), durHint.current).then((w) => {
         asked = false;
         if (!dead) setWave(w === "none" ? null : w);
       });
-    }, 400);
+    }, 250);
     return () => {
       dead = true;
       window.clearTimeout(t);
       if (asked) cancelWave(path, waveVer);
     };
-  }, [path, wantWave, ready, waveVer]);
+  }, [path, wantWave, ready, waveVer, firstFrame, isSound]);
 
   useEffect(() => {
     if (!video) return;
@@ -482,8 +765,9 @@ export default function ClipViewer(props: ClipViewerProps) {
   useEffect(() => {
     if (!video) return;
     const upd = () => {
-      // Stepping through prepared frames: the clock shows the frame on show, not the seek behind it.
-      setTime(video.paused && frames.held.current !== null ? frames.held.current : video.currentTime);
+      // Stepping through pre-rendered frames: the clock shows the frame on show, not the seek behind it.
+      const pic = video.paused ? frames.held.current ?? stepper.current?.bridge ?? null : null;
+      setTime(pic !== null ? pic : video.currentTime);
       if (Number.isFinite(video.duration)) setDur(video.duration);
       const b: [number, number][] = [];
       for (let i = 0; i < video.buffered.length; i++) b.push([video.buffered.start(i), video.buffered.end(i)]);
@@ -546,10 +830,11 @@ export default function ClipViewer(props: ClipViewerProps) {
     };
   }, [video]);
 
-  // Leaving the tab pauses (like a player in a background tab of Medal).
+  // Leaving the tab: by default a video or sound keeps playing (a song while you work elsewhere); the
+  // viewer setting "When I leave the viewer tab" can pause it instead. Coming back never restarts or seeks it.
   useEffect(() => {
-    if (!active && video && !video.paused) video.pause();
-  }, [active, video]);
+    if (!active && video && !video.paused && prefs.leaveTab === "pause") video.pause();
+  }, [active, video, prefs.leaveTab]);
 
   // Play on open (muted autoplay is not needed: the user asked to watch).
   useEffect(() => {
@@ -563,6 +848,20 @@ export default function ClipViewer(props: ClipViewerProps) {
     return () => video.removeEventListener("loadeddata", go);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [video, path]);
+
+  // After a sound-track switch the new element carries on where the old one was.
+  useEffect(() => {
+    const r = resumeAt.current;
+    if (!video || !r) return;
+    resumeAt.current = null;
+    const go = () => {
+      video.currentTime = r.t;
+      if (r.play) void video.play().catch(() => undefined);
+    };
+    if (video.readyState >= 1) go();
+    else video.addEventListener("loadedmetadata", go, { once: true });
+    return () => video.removeEventListener("loadedmetadata", go);
+  }, [video]);
 
   // Pitch follows the speed only when asked to.
   useEffect(() => {
@@ -631,24 +930,135 @@ export default function ClipViewer(props: ClipViewerProps) {
   useEffect(() => () => window.clearTimeout(sayTimer.current), []);
 
   // ------------------------------------------------------------ bars
+  // The bars (top and bottom) float over the picture in full screen, clean view, "hide everything" (zen)
+  // and, by a setting, in a window too. They hide when the mouse rests, come back on a move (or only at
+  // the top and bottom edge, by a setting), stay while the pointer or the keyboard focus is on them and
+  // (by a setting) while paused. Zen hides all of it, the panel and the pointer too; keys still work.
   // The pointer is on the floating bars (the view tools among them): they stay while it is there.
+  const [controlsRow, setControlsRow] = useState<HTMLDivElement | null>(null);
+  const [shedN, setShedN] = useState(0);
+  useBarFit(controlsRow, setShedN);
   const holdBars = useRef(false);
-  const poke = useCallback(() => {
-    setBarsShown(true);
-    window.clearTimeout(idleTimer.current);
-    if (floating) idleTimer.current = window.setTimeout(() => !holdBars.current && setBarsShown(false), 2200);
-  }, [floating]);
+  /** After the chevron hides the bars, the pointer is still where the bars were: a move there must not bring them straight back. */
+  const quietUntil = useRef(0);
+  const delayMs = Math.max(0, prefs.barsDelay) * 1000;
+  /** The pointer is pressed on a bar (scrubbing, dragging a slider), or the bars were used a moment ago (wheel, keys). */
+  const barDown = useRef(false);
+  const barUsedAt = useRef(0);
+  const useBar = useCallback(() => {
+    barUsedAt.current = Date.now();
+  }, []);
+  const hideBars = useCallback(() => {
+    // Never while the pointer is on a bar (even a still one the bar appeared under: that has no pointer-enter), while a
+    // press or a drag is on it, or just after the wheel or a key worked it: look again a moment later.
+    const hovered = !!rootRef.current?.querySelector("[data-viewer-bar]:hover");
+    const used = Date.now() - barUsedAt.current < Math.max(1500, delayMs);
+    if (holdBars.current || barDown.current || hovered || used) {
+      window.clearTimeout(idleTimer.current);
+      idleTimer.current = window.setTimeout(hideBars, 400);
+      return;
+    }
+    setBarsShown(false);
+    setTopShown(false);
+    setIdle(true);
+  }, [delayMs]);
+  /** Shows the bars (`which`) and starts the countdown to hide them; `ms` shortens the countdown. */
+  const poke = useCallback(
+    (which: "both" | "top" | "bottom" | "none" = "both", ms?: number) => {
+      if (which !== "none" && which !== "top") setBarsShown(true);
+      if (which !== "none" && which !== "bottom") setTopShown(true);
+      setIdle(false);
+      window.clearTimeout(idleTimer.current);
+      if (!floating) return;
+      const base = delayMs > 0 ? delayMs : 0;
+      const wait = ms !== undefined ? (base > 0 ? Math.min(base, ms) : ms) : base;
+      // 0 = the bars stay (the pointer still hides itself after a while when they are hidden).
+      if (wait > 0) idleTimer.current = window.setTimeout(hideBars, wait);
+      else if (which === "none") idleTimer.current = window.setTimeout(() => setIdle(true), 2000);
+    },
+    [floating, delayMs, hideBars],
+  );
+  // Seeking from the keyboard shows the bars for a moment (as in mpv and PotPlayer) so the position can be seen.
   useEffect(() => {
-    setBarsShown(true);
+    if (!floating || !active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.altKey || e.metaKey || (e.target as HTMLElement | null)?.closest?.("input,textarea,select,[contenteditable]")) return;
+      if (/^(ArrowLeft|ArrowRight|Home|End|PageUp|PageDown|,|\.|j|l|J|L)$/.test(e.key)) {
+        barUsedAt.current = Date.now();
+        poke("bottom");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [floating, active, poke]);
+  // A press that started on a bar (the seek bar, a slider) keeps the bars until it ends, wherever the pointer goes.
+  useEffect(() => {
+    const up = () => {
+      if (!barDown.current) return;
+      barDown.current = false;
+      barUsedAt.current = Date.now();
+      poke();
+    };
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    return () => {
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+    };
+  }, [poke]);
+  /** The pointer moved over the viewer: a move brings the bars back, or only the edge does. */
+  const rootMove = (e: React.PointerEvent) => {
+    if (!floating) return;
+    const r = rootRef.current?.getBoundingClientRect();
+    const edge = r && prefs.barsEdge ? (e.clientY >= r.bottom - 8 ? "bottom" : e.clientY <= r.top + 8 ? "top" : null) : null;
+    // Hidden everything comes back when the pointer goes to the bottom edge (so there is always a way back with the mouse).
+    if (zen && r && e.clientY >= r.bottom - 6 && Date.now() > quietUntil.current) {
+      setZen(false);
+      return;
+    }
+    if (Date.now() < quietUntil.current) return;
+    if (zen) return poke("none");
+    if (edge) return poke(edge);
+    if (prefs.barsEdgeOnly) {
+      // Bars already up stay up while the pointer is about; a move alone never raises them.
+      return poke(barsShown || topShown ? "both" : "none");
+    }
+    poke("both");
+  };
+  useEffect(() => {
+    setBarsShown(!zen);
+    setTopShown(!zen);
+    setIdle(false);
     holdBars.current = false;
-    if (floating) poke();
+    if (floating) poke(zen || prefs.barsEdgeOnly ? "none" : "both");
     return () => window.clearTimeout(idleTimer.current);
-  }, [floating, poke]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [floating, zen, prefs.barsEdgeOnly, delayMs]);
+  // Playback started: the bars go in about a second (they were shown for the key or click that started it).
+  // Paused: they come back (and stay, when the setting says so).
+  useEffect(() => {
+    if (!floating || zen) return;
+    if (playing) {
+      if (!holdBars.current && !prefs.barsEdgeOnly) poke("both", 1000);
+      else if (prefs.barsEdgeOnly) poke("none");
+    } else if (prefs.barsKeepPaused) {
+      window.clearTimeout(idleTimer.current);
+      setBarsShown(true);
+      setTopShown(true);
+    } else if (!prefs.barsEdgeOnly) poke("both");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing]);
+  // A paused clip with the setting on never hides its bars.
+  const keepUp = prefs.barsKeepPaused && !playing && !zen;
+  const barsUp = barsShown || keepUp;
+  const topUp = topShown || keepUp;
+  const cursorGone = floating && idle && !barsUp && !topUp && prefs.hideCursor && !holdBars.current;
 
-  // ------------------------------------------------------------ prepared frames
-  // A part of the clip decoded once into pictures: , . and scrubbing inside it show the frame at
-  // once instead of waiting for a seek (every player stutters there). Explicit (U, the bar button,
-  // the menu) or a small window around a paused playhead by itself.
+  // ------------------------------------------------------------ pre-render
+  // A part of the clip decoded ahead into memory: , . and scrubbing inside it show the frame at
+  // once instead of waiting for a seek (every player stutters there). Asked for (U, the bar button,
+  // the menu), or by itself a small window around the playhead once you step or scrub (the default),
+  // or around every pause (a setting). Never before the first frame or while playing.
   const frames = usePreparedFrames({
     video: !isPicture && !isSound ? video : null,
     path,
@@ -661,11 +1071,14 @@ export default function ClipViewer(props: ClipViewerProps) {
       const k = window.devicePixelRatio || 1;
       return { w: Math.round((el?.clientWidth || 1280) * k), h: Math.round((el?.clientHeight || 720) * k) };
     },
-    auto: prefs.framesAuto,
-    budgetMB: prefs.framesMB,
+    mode: prefs.prerender,
+    budgetMB: prefs.prerenderMB,
+    span: prefs.prerenderSpan,
     fileVer: libClip ? `${libClip.size_bytes}:${libClip.created_unix_ms}:${libClip.duration_seconds}` : undefined,
   });
   const held = frames.held;
+  const nudgeRef = useRef(frames.nudge);
+  nudgeRef.current = frames.nudge;
   // The picture changed size (window, Clean view, side panel): frames that are too small are made again.
   useEffect(() => {
     const el = paneRef.current;
@@ -678,7 +1091,7 @@ export default function ClipViewer(props: ClipViewerProps) {
   useEffect(
     () =>
       frames.cache.onSmall(() => {
-        if (frames.cache.status.explicit) say("Zoomed in past the prepared frames' size: the video draws them (steps may wait for the seek)");
+        if (frames.cache.status.explicit) say("Zoomed in past the pre-rendered size: the video draws these frames (steps may wait for the seek)");
       }),
     [frames.cache, say],
   );
@@ -689,9 +1102,14 @@ export default function ClipViewer(props: ClipViewerProps) {
       if (!video) return;
       const d = Number.isFinite(video.duration) ? video.duration : dur;
       const to = Math.max(0, Math.min(d || 0, t));
-      // Paused inside the prepared frames: that frame shows now, the video's seek follows.
+      // Paused inside the pre-rendered part: that frame shows now, the video's seek follows.
       const inCache = video.paused && frames.cache.has(to);
+      const prevHeld = held.current;
+      stepper.current?.reset(true);
       frames.hold(inCache ? to : null);
+      // Leaving the pre-render for the video's own seek: the held picture stays until that seek has landed.
+      if (inCache) stepper.current?.reset();
+      else if (prevHeld !== null) stepper.current?.handover(prevHeld, !scrubIdle(video) || video.seeking);
       if (inCache) frames.cache.focus(to);
       scrubSeek(video, to);
       time0.current = to;
@@ -700,35 +1118,97 @@ export default function ClipViewer(props: ClipViewerProps) {
     },
     [video, dur, frames.cache, frames.hold, held],
   );
-  /** Frame steps (keys, wheel, buttons): from the prepared frames when they hold the next one. */
+  /** Frame steps (keys, wheel, buttons, menu rows): one mechanism, see frameStep.ts. */
+  const stepper0 = useMemo(
+    () =>
+      new FrameStepper({
+        fps: () => fpsRef.current,
+        duration: () => (video && Number.isFinite(video.duration) ? video.duration : dur) || 0,
+        videoTime: () => video?.currentTime ?? 0,
+        neighbour: (t, n) => frames.cache.neighbour(t, n),
+        has: (t) => frames.cache.has(t),
+        seek: (t) => {
+          if (!video) return;
+          frames.cache.focus(t);
+          scrubSeek(video, t);
+          time0.current = t;
+        },
+        idle: () => !video || (scrubIdle(video) && !video.seeking),
+        hold: (t) => frames.hold(t),
+        held: () => held.current,
+        fallback: (t, n) => {
+          const d0 = (video && Number.isFinite(video.duration) ? video.duration : dur) || 0;
+          const p = framePts(path);
+          if (p && p.length) {
+            // The file's real frame times (VFR, 29.97): the frame `n` away, landing inside it.
+            const j = Math.max(0, Math.min(p.length - 1, frameIndexAt(p, t) + n));
+            return p[j] + 0.3 / Math.max(1, fpsRef.current);
+          }
+          return stepTime(t, n, Math.max(1, fpsRef.current), d0);
+        },
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [video, dur, frames.cache, frames.hold, held],
+  );
+  stepper.current = stepper0;
+  // The file's real frame times are read (no decoding) once it is open, so a first step is exact too.
+  useEffect(() => {
+    if (video && active && !isPicture && !isSound) framePts(path);
+  }, [video, active, isPicture, isSound, path]);
+  // The video landed on the frame a step asked for: the bridge picture goes, the exact frame shows.
+  useEffect(() => {
+    if (!video) return;
+    return onScrubLanded(video, () => {
+      if (video.seeking) return;
+      if (stepper0.landed()) {
+        setTime(video.currentTime);
+        api.current?.redraw();
+      }
+    });
+  }, [video, stepper0]);
+  // Playing or a seek from anywhere else: the stepping state is let go; a seek that landed lets the bridge go.
+  useEffect(() => {
+    if (!video) return;
+    const play = () => stepper0.reset();
+    const seeked = () => {
+      if (stepper0.bridge !== null && scrubIdle(video) && !video.seeking) {
+        stepper0.landed();
+        api.current?.redraw();
+      }
+    };
+    video.addEventListener("play", play);
+    video.addEventListener("seeked", seeked);
+    return () => {
+      video.removeEventListener("play", play);
+      video.removeEventListener("seeked", seeked);
+    };
+  }, [video, stepper0]);
   const stepFrames = useCallback(
     (n: number) => {
       if (!video) return;
       video.pause();
-      const cur = held.current ?? video.currentTime;
-      const f = Math.max(1, fpsRef.current);
-      const next = frames.cache.neighbour(cur, n);
-      if (next !== null) {
-        const to = next + 0.3 / f;
-        if (frames.cache.has(to)) {
-          frames.hold(to);
-          frames.cache.focus(to);
-          scrubSeek(video, to);
-          time0.current = to;
-          setTime(to);
-          api.current?.redraw();
-          return;
-        }
-      }
-      frames.hold(null);
-      const d = Number.isFinite(video.duration) ? video.duration : dur;
-      video.currentTime = stepTime(cur, n, f, d || 0);
+      const r = stepper0.step(n, keyIsRepeating());
+      if (!r) return;
+      setTime(r.held ? r.to : stepper0.bridge ?? stepper0.shown());
+      if (r.held || stepper0.bridge !== null) api.current?.redraw();
+      // A step: pre-render the frames around here (unless it is off), so the next steps are instant.
+      frames.nudge(n > 0 ? 1 : -1);
     },
-    [video, dur, frames.cache, frames.hold, held],
+    [video, stepper0, frames.nudge],
   );
+  const stepNow = useRef(stepFrames);
+  stepNow.current = stepFrames;
+  const holdBack = useMemo(() => holdStep(() => stepNow.current(-1)), []);
+  const holdOn = useMemo(() => holdStep(() => stepNow.current(1)), []);
   const stillFrame = useCallback(
     (minW: number) => {
       if (!video) return null;
+      // Handed over from a pre-rendered frame to the video's own seek: that frame stays until the video lands.
+      const br = stepper.current?.bridge ?? null;
+      if (held.current === null && br !== null) {
+        const p = frames.cache.get(br, 0);
+        if (p) return p;
+      }
       const t = held.current ?? video.currentTime;
       // Compact frames are JPEGs: once the video's own seek has landed on the frame, its exact picture shows.
       if (frames.cache.lossy && !video.seeking && Math.abs(video.currentTime - t) < 0.5 / Math.max(1, fpsRef.current)) return null;
@@ -738,36 +1218,64 @@ export default function ClipViewer(props: ClipViewerProps) {
   );
   // A compact frame near the playhead became a picture: draw it if it is the one on show.
   useEffect(() => frames.cache.onHot(() => held.current !== null && api.current?.redraw()), [frames.cache, held]);
-  /** The part to prepare: the in-out cut, else the A-B loop, else the whole clip. */
+  /** Seconds of this clip the pre-render memory holds at the size it is seen (Infinity: all of it). */
+  const prFit = (): number => {
+    const v = video;
+    if (!v || !v.videoWidth) return Infinity;
+    const el = paneRef.current;
+    const k = window.devicePixelRatio || 1;
+    const sz = planSize({ w: v.videoWidth, h: v.videoHeight }, { w: (el?.clientWidth || 1280) * k, h: (el?.clientHeight || 720) * k }, 1, Infinity);
+    const f = Math.max(1, fpsRef.current);
+    const budget = prefs.prerenderMB * 1024 * 1024;
+    const d = dur || v.duration || 0;
+    if (d * f * sz.w * sz.h * 4 <= budget) return Infinity;
+    // Kept compact (JPEG, about 0.35 bytes a pixel) with room for the pictures around the playhead.
+    return Math.max(1, (budget * 0.7) / (sz.w * sz.h * 0.35) / f);
+  };
+  /** The part to pre-render: the in-out cut, else the A-B loop, else the whole clip (or as much as fits, around the playhead). */
   const prepRange = (): { from: number; to: number; what: string } => {
     const d = dur || video?.duration || 0;
     if (cut.a !== null && cut.b !== null && Math.abs(cut.b - cut.a) > 0.05) return { from: Math.min(cut.a, cut.b), to: Math.max(cut.a, cut.b), what: "the in–out part" };
     const l = settings.ab;
     if (l.a !== null && l.b !== null && Math.abs(l.b - l.a) > 0.05) return { from: Math.min(l.a, l.b), to: Math.max(l.a, l.b), what: "the A–B loop" };
-    return { from: 0, to: d, what: "the whole clip" };
+    const fit = prFit();
+    if (d <= fit) return { from: 0, to: d, what: "the whole clip" };
+    const at = held.current ?? video?.currentTime ?? 0;
+    const from = Math.max(0, Math.min(d - fit, at - fit / 3));
+    return { from, to: Math.min(d, from + fit), what: `${clock(fit)} from here (what the ${fmtMB(prefs.prerenderMB * 1024 * 1024)} memory holds)` };
   };
   const prepareFrames = (which?: "all" | "part") => {
     if (!video || !isVideo || isSound) return;
     const st = frames.cache.status;
+    // One key or click goes round: make it, pause it (what is made stays), carry on, free it.
     if (!which && st.explicit && st.state === "preparing") {
-      frames.cancel();
-      return say("Stopped preparing frames");
+      frames.pause();
+      return say(`Pre-render paused at ${Math.round((st.done / Math.max(1, st.total)) * 100)}%: what is done already works. Press again to carry on`);
+    }
+    if (!which && st.explicit && st.state === "paused" && st.done > 0) {
+      frames.resume();
+      return say("Pre-render carries on");
     }
     if (!which && st.explicit && st.state === "ready") {
       frames.clear();
-      return say("Prepared frames freed");
+      return say("Pre-render freed");
     }
     const r = which === "all" ? { from: 0, to: dur || video.duration || 0, what: "the whole clip" } : prepRange();
     if (!(r.to > r.from)) return say("The clip's length is not known yet");
     frames.prepare({ from: r.from, to: r.to }, true);
-    say(`Preparing frames for ${r.what}`);
+    say(video.paused ? `Pre-rendering ${r.what}` : `Pre-render of ${r.what} starts when you pause (never while playing)`);
+  };
+  /** Frees the pre-render in any state (also a part being made or paused). */
+  const freeFrames = () => {
+    frames.clear();
+    say("Pre-render freed");
   };
   const seekRef = useRef(seek);
   seekRef.current = seek;
   const toggle = useCallback(() => {
     if (!video) return;
     if (video.paused) {
-      // Stepped through prepared frames: play from the frame on show, not from where the seek got to.
+      // Stepped through pre-rendered frames: play from the frame on show, not from where the seek got to.
       if (held.current !== null && Math.abs(video.currentTime - held.current) > 1e-3) video.currentTime = held.current;
       if (video.ended) video.currentTime = 0;
       void video.play().catch(() => undefined);
@@ -775,24 +1283,66 @@ export default function ClipViewer(props: ClipViewerProps) {
   }, [video, held]);
   /** The playing time right now (the `time` state is up to 125 ms old while playing); the frame on show when stepping. */
   const now = () => (video ? held.current ?? video.currentTime : time);
-  const setSpeed = (s: number) => setSettings((x) => ({ ...x, speed: s }));
-  const volBy = (d: number) => setVol((v) => ({ v: Math.max(0, Math.min(1, Math.round((v.v + d) * 20) / 20)), muted: false }));
+  const setSpeed = (s: number) => {
+    setSettings((x) => ({ ...x, speed: s }));
+    if (s > 4) say(`Speed ${s}×: the sound may be silent above about 4×`);
+  };
+  // Sleep timer: pauses after N minutes (the stop after the one playing is a separate switch).
+  const [sleepEnd, setSleepEnd] = useState<number | null>(null);
+  const [sleepLeft, setSleepLeft] = useState(0);
+  const setSleep = (min: number) => {
+    setSleepEnd(min > 0 ? Date.now() + min * 60000 : null);
+    setSleepLeft(min);
+    say(min > 0 ? `Sleep timer: pausing in ${min} min` : "Sleep timer off");
+  };
+  useEffect(() => {
+    if (sleepEnd === null) return;
+    const id = window.setInterval(() => {
+      const left = Math.ceil((sleepEnd - Date.now()) / 60000);
+      if (left <= 0) {
+        setSleepEnd(null);
+        setSleepLeft(0);
+        video?.pause();
+        say("Sleep timer: paused");
+      } else setSleepLeft(left);
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [sleepEnd, video]);
+  // One volume control from 0 to 200 %: up to 100 % is the player's volume, above it the boost (behind the limiter).
+  const volLevel = vol.muted ? 0 : Math.round(vol.v * 100 * fxs.fx.boost);
+  /** Silent is what is heard: muted, or the level at 0. The mute button, its tooltip and aria-pressed all read this. */
+  const silent = isSilent(vol);
+  /** Mute / unmute; from a level of 0 the sound comes back at 100 % (flipping the flag alone would change nothing you hear). */
+  const toggleMute = () => setVol(muteToggled);
+  const setLevel = (n: number) => {
+    const l = Math.max(0, Math.min(200, n));
+    setVol({ v: Math.min(1, l / 100), muted: false });
+    const boost = Math.max(1, l / 100);
+    if (boost !== fxs.fx.boost) fxs.setFx({ boost });
+  };
+  const volBy = (d: number) => {
+    const to = Math.max(0, Math.min(200, Math.round((volLevel + d * 100) / 5) * 5));
+    setLevel(to);
+    say(`Volume ${to}%`);
+  };
 
   // ------------------------------------------------------------ clip list
   const orderFn = props.order;
   const siblings = useCallback((): string[] => {
+    // Only what plays: a subtitle file or a text in the folder is not an item of the play order.
+    const playable = (l: string[]) => (l.every((x) => LISTED.test(x)) ? l : l.filter((x) => x === path || LISTED.test(x)));
     const dir = dirOf(path);
     // What the Folder tab shows, in its order (the list and the playlist agree).
-    if (panel && sideOrder && sideOrder.dir.toLowerCase() === dir.toLowerCase() && sideOrder.list.includes(path)) return sideOrder.list;
+    if (panel && sideOrder && sideOrder.dir.toLowerCase() === dir.toLowerCase() && sideOrder.list.includes(path)) return playable(sideOrder.list);
     const o = orderFn();
-    if (o.includes(path)) return o;
+    if (o.includes(path)) return playable(o);
     const lib = clips
       .filter((c) => dirOf(c.path) === dir)
       .sort((a, b) => b.created_unix_ms - a.created_unix_ms)
       .map((c) => c.path);
     if (lib.includes(path)) return lib;
     // A file from anywhere: its folder, by name, like a photo viewer.
-    return folder?.dir === dir ? folder.list : [];
+    return folder?.dir === dir ? playable(folder.list) : [];
   }, [orderFn, path, clips, folder, panel, sideOrder]);
   // A file from a folder outside the library plays on that folder's list:
   // the folder is watched while it is shown, and read again when it changes
@@ -857,7 +1407,18 @@ export default function ClipViewer(props: ClipViewerProps) {
   const replaceRef = useRef(q.replaceWith);
   replaceRef.current = q.replaceWith;
   useEffect(() => takeQueue(props.tabId, (list) => replaceRef.current(list)), [props.tabId]);
-  const repeat: Repeat = settings.loopAll ? "one" : q.repeatAll ? "all" : "off";
+  // Redraw when the animated picture's loop changes (its own bar writes it too): one loop owner, read by every Repeat look.
+  const [, animTick] = useState(0);
+  useEffect(() => {
+    if (!anim) return;
+    const f = () => animTick((n) => n + 1);
+    anim.addEventListener("ratechange", f);
+    return () => anim.removeEventListener("ratechange", f);
+  }, [anim]);
+  /** How the list moves on: the clip's own repeat flag, then the list's. */
+  const flowRepeat: Repeat = settings.loopAll ? "one" : q.repeatAll ? "all" : "off";
+  /** What the Repeat button shows. An animated picture loops by its own `anim.loop` (the AnimBar's Loop button writes the same flag), so "this one" IS that flag. */
+  const repeat: Repeat = anim && isPicture ? (anim.loop ? "one" : q.repeatAll ? "all" : "off") : flowRepeat;
   // The list becomes the user's own (added, reordered, a playlist opened): its tab shows, once.
   const wasFolderMode = useRef(q.folderMode);
   useEffect(() => {
@@ -869,7 +1430,7 @@ export default function ClipViewer(props: ClipViewerProps) {
     (d: 1 | -1, auto = false): boolean => {
       // Going back by hand cancels a waiting "stop after this one": the user is steering, not letting it run out.
       if (d < 0 && !auto) q.clearStopAfter();
-      const n = q.neighbourOf(d, auto, repeat);
+      const n = q.neighbourOf(d, auto, flowRepeat);
       if (n === null) {
         if (!q.items.length || (q.items.length === 1 && q.items[0] === path)) say("No other clips here");
         else say(d > 0 ? "That was the last one" : "This is the first one");
@@ -886,7 +1447,7 @@ export default function ClipViewer(props: ClipViewerProps) {
       props.onPath(n);
       return true;
     },
-    [q, repeat, path, video, props, say],
+    [q, flowRepeat, path, video, props, say],
   );
   const pos = useMemo(() => {
     const i = q.items.indexOf(path);
@@ -895,10 +1456,31 @@ export default function ClipViewer(props: ClipViewerProps) {
   const itemsRef = useRef(q.items);
   itemsRef.current = q.items;
   const sub = useSubtitles({ path, enabled: !isPicture, time, say, onToast: props.onToast });
-  const resume = useResume(video, path, say, plainClock);
+  // What comes back with the resume place besides the time: the sound track, the subtitle track and the speed.
+  // The tracks are only known a moment after the file loads, so they wait here until they are.
+  const pendingExtra = useRef<{ a?: number; u?: string } | null>(null);
+  const sizeRef = useRef<number | undefined>(undefined);
+  sizeRef.current = meta?.size_bytes;
+  const resume = useResume(video, path, say, plainClock, {
+    size: () => sizeRef.current,
+    capture: () => ({ s: settingsRef2.current.speed, a: audioPickRef.current ?? undefined, u: subActiveRef.current }),
+    apply: (e) => {
+      if (e.s && Math.abs(e.s - settingsRef2.current.speed) > 1e-6) setSpeed(e.s);
+      pendingExtra.current = { a: e.a, u: e.u };
+      applyPending();
+    },
+  });
   const cycleRepeat = () => {
     // off -> this one -> whole list -> off
-    if (repeat === "off") setSettings((x) => ({ ...x, loopAll: true }));
+    if (anim && isPicture) {
+      // This one = the animation's own loop; the whole list = the list's flag.
+      if (repeat === "off") anim.loop = true;
+      else if (repeat === "one") {
+        anim.loop = false;
+        q.setRepeatAll(true);
+      } else q.setRepeatAll(false);
+      anim.dispatchEvent(new Event("ratechange"));
+    } else if (repeat === "off") setSettings((x) => ({ ...x, loopAll: true }));
     else if (repeat === "one") {
       setSettings((x) => ({ ...x, loopAll: false }));
       q.setRepeatAll(true);
@@ -911,6 +1493,8 @@ export default function ClipViewer(props: ClipViewerProps) {
       return { ...s, on: !s.on };
     });
   };
+  /** On, but a video is showing: nothing advances until the next picture (the button shows it halfway, not fully lit). */
+  const slidePaused = slideshow.on && !isPicture;
   const setInterval_ = (text: string) => {
     const v = parseInterval(text);
     if (v === null) return say("Type seconds, like 5 or 2.5");
@@ -953,7 +1537,7 @@ export default function ClipViewer(props: ClipViewerProps) {
     if (picture || dur > 0) walkRef.current = null;
   }, [picture, dur]);
   // Preload the next item so the gap at its start is as small as it can be.
-  const nextPath = q.neighbourOf(1, true, repeat);
+  const nextPath = q.neighbourOf(1, true, flowRepeat);
   useEffect(() => {
     if (!nextPath || nextPath === path || isPicture === undefined) return;
     void lastshot.allowMedia([nextPath]).catch(() => undefined);
@@ -963,6 +1547,33 @@ export default function ClipViewer(props: ClipViewerProps) {
     }
   }, [nextPath, path, isPicture]);
   const nextIsMedia = !!nextPath && nextPath !== path && !PICTURE.test(nextPath) && dur > 0;
+  // The next video's start is read 4 s after this one's first frame (never while it opens), unless turned off.
+  const [preloadOf, setPreloadOf] = useState<string | null>(null);
+  const preloadNow = prefs.preloadNext && preloadOf === path;
+  useEffect(() => {
+    if (!firstFrame || !prefs.preloadNext) return;
+    const t = window.setTimeout(() => setPreloadOf(path), 4000);
+    return () => window.clearTimeout(t);
+  }, [firstFrame, path, prefs.preloadNext]);
+  // Crossfade: near the end of a song the next one starts and fades in while this one's tail fades out.
+  const crossedAt = useRef<string | null>(null);
+  useEffect(() => {
+    if (!video || !isSound || prefs.crossfadeMs <= 0 || !nextPath || nextPath === path || !SOUND.test(nextPath)) return;
+    const on = () => {
+      if (video.currentTime < 1) crossedAt.current = null;
+      if (video.paused || crossedAt.current === path || q.stopAfter) return;
+      const at = crossfadeStart(video.duration, prefs.crossfadeMs);
+      if (at === null || video.currentTime < at) return;
+      crossedAt.current = path;
+      const ms = Math.max(200, Math.min(prefs.crossfadeMs, (video.duration - video.currentTime) * 1000 + 50));
+      playTail(path, video.currentTime, ms, video.muted ? 0 : video.volume, video.playbackRate);
+      fxs.fadeInNext(ms);
+      walk(1, true);
+    };
+    video.addEventListener("timeupdate", on);
+    return () => video.removeEventListener("timeupdate", on);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [video, isSound, prefs.crossfadeMs, nextPath, path, q.stopAfter]);
 
   // ------------------------------------------------------------ actions
   const range = (): { start: number; end: number } | undefined => {
@@ -1044,6 +1655,36 @@ export default function ClipViewer(props: ClipViewerProps) {
     }
   };
   const share = () => void props.onShare(clipOrFile(), range());
+  /** The Share menu's facts and verbs for the clip on show (and its marked part). */
+  const shareSubject = (): ShareSubject => {
+    const c = clipOrFile();
+    return { path, title: c.title, game: c.game, createdMs: c.created_unix_ms, sizeBytes: c.size_bytes, seconds: dur || c.duration_seconds, width: c.width || video?.videoWidth || 0, height: c.height || video?.videoHeight || 0, fps, hasAudio: c.has_audio, video: isVideo && !isSound };
+  };
+  const shareMenuInput = (mb: number) => shareInput(shareSubject(), mb, range(), lastshot.isTauri());
+  const shareMenuOps = () =>
+    shareOps(shareSubject(), range(), {
+      copy: () => void copy(),
+      shrink: (mb) => void props.onShare(clipOrFile(), range(), mb),
+      edit: (intent) => props.onEditor([path], "open", { intent, range: range() }),
+      toast: (tone, title, body) => props.onToast(tone, title, body),
+      native: lastshot.isTauri(),
+    });
+  /** The card's picture: this frame (or, cleared, the automatic one), at once everywhere the library shows it. */
+  const setCoverHere = async (on: boolean) => {
+    const t = on ? (video?.currentTime ?? 0) : undefined;
+    if (t === undefined) clearCover(path);
+    else setCover(path, t);
+    try {
+      const data = await lastshot.getClipThumbnail(path, t ?? 1);
+      if (data) {
+        cacheThumbnail(path, data);
+        libraryStore.patch([path], (c) => ({ ...c, thumbnail: data }));
+      }
+      say(on ? "This frame is the cover" : "The cover is automatic again");
+    } catch (e) {
+      props.onToast("err", "Could not set the cover", errText(e));
+    }
+  };
   const copyFrame = async () => {
     try {
       await api.current?.copyFrame();
@@ -1072,16 +1713,26 @@ export default function ClipViewer(props: ClipViewerProps) {
       props.onToast("err", "Could not save the frame", errText(e));
     }
   };
-  /** Annotate: the frame is saved as a picture and opens in the editor with its drawing tools. */
-  const annotateFrame = async () => {
+  /**
+   * Mark up: the picture editor over the viewer (arrows, text, blur, crop...). A picture is edited as itself
+   * (Save writes a marked copy next to it); a video's frame is taken at full size and saved next to the clip.
+   */
+  const [markup, setMarkup] = useState<{ source: { path: string } | { png: string }; name: string; dir: string; startCrop: boolean } | null>(null);
+  const openMarkup = (startCrop = false) => {
+    const stem = baseName(path).replace(/\.[^.]+$/, "");
+    if (isPicture) return setMarkup({ source: { path }, name: stem, dir: dirOf(path), startCrop });
+    if (isSound) return;
+    video?.pause();
+    const c = api.current?.frame();
+    if (!c) return say("No frame to mark up yet");
     try {
-      video?.pause();
-      const p = await api.current?.saveFrame();
-      if (p) props.onEditor([p], "open");
+      const at = clock(now()).replace(/[:.]/g, "-");
+      setMarkup({ source: { png: c.toDataURL("image/png") }, name: `${stem} frame ${at}`, dir: dirOf(path), startCrop });
     } catch (e) {
       props.onToast("err", "Could not take the frame", errText(e));
     }
   };
+  const annotateFrame = async () => openMarkup();
   /**
    * After the file on show was deleted (here or in the Folder tab): the next
    * file, or (no next, or "after Delete: close") back to Files when this
@@ -1277,6 +1928,7 @@ export default function ClipViewer(props: ClipViewerProps) {
   const sideFns = useRef({ playFromSide, queueFromSide, leaveSide, releaseForDelete, afterGone, followAll: (p: [string, string][], n: boolean) => followAllRef.current(p, n), nextAfter: () => nextAfter.current });
   sideFns.current = { playFromSide, queueFromSide, leaveSide, releaseForDelete, afterGone, followAll: (p, n) => followAllRef.current(p, n), nextAfter: () => nextAfter.current };
   const browserFn = props.browser;
+  const clipByPath = useMemo(() => new Map(clips.map((c) => [c.path, c])), [clips]);
   const sideDir = dirOf(path);
   const browserEl = useMemo(
     () =>
@@ -1305,11 +1957,57 @@ export default function ClipViewer(props: ClipViewerProps) {
     return () => ro.disconnect();
   }, []);
 
+  // A narrow viewer cannot hold both panels and a picture worth looking at: opening the media panel puts the playlist away.
+  useEffect(() => {
+    const w = rootRef.current?.clientWidth ?? 9999;
+    if (mediaPanel && w < 1100) setPanel(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaPanel]);
+
   // ------------------------------------------------------------ keys
   // Every viewer key also waits while focus is in the side panel (its lists have their own keys)
   // and while a dialog is open (the dialog owns Esc, Enter and the rest).
   const k = (id: string, run: () => void, when?: () => boolean) => ({ ...ck(id), run, when: () => viewerKeysOn() && (when ? when() : true) });
   const isVideo = !isPicture;
+  // The subtitle style panel belongs to a video: a picture on show has nothing to style, so it is closed (not left open over it, nor lit later).
+  useEffect(() => {
+    if (isPicture) {
+      setSubPanel(false);
+      setSubEdit(false);
+    }
+  }, [isPicture]);
+  /** Hide everything (bars, pointer, panel, messages) or bring it back; the one message that stays says how to undo. */
+  /** A video plays as sound only (and back): the picture is not drawn, the wave or a visualizer shows instead. */
+  const toggleAudioOnly = () => {
+    const on = !prefs.audioOnly;
+    setPrefs({ audioOnly: on });
+    say(on ? "Audio only: the picture is hidden" : "The picture is back");
+  };
+  /** The visualizer for sound: off (the file's wave), bars, an oscilloscope, a circle. */
+  const cycleViz = () => {
+    const v = nextViz(prefs.visualizer);
+    setPrefs({ visualizer: v });
+    say(`Visualizer: ${VIZ_NAMES[v]}`);
+  };
+  const toggleZen = () => {
+    if (zen) {
+      setZen(false);
+      return;
+    }
+    setZen(true);
+    say(ZEN_MSG, { label: "Show", run: () => setZen(false) });
+  };
+  // Notes: "N" adds a time-stamped line to this clip's note; a note's [1:42] asks this viewer to jump.
+  const noteHere = async () => {
+    try {
+      const { noteAt } = await import("../notes/clipNote");
+      await noteAt(path, meta?.title || path.split(/[\\/]/).pop() || "", isVideo ? now() : null, meta?.duration_seconds);
+      say("Added to this clip's note (Notes tab)");
+    } catch (e) {
+      say(`Could not add the note: ${String(e)}`);
+    }
+  };
+  useEffect(() => listenSeek(path, (t) => seekRef.current(t)), [path]);
   useShortcuts(
     CLIPVIEW_SCOPE,
     [
@@ -1318,17 +2016,19 @@ export default function ClipViewer(props: ClipViewerProps) {
       k("on-5", () => (isVideo ? seek(now() + 5) : void walk(1))),
       k("back-1", () => seek(now() - 1), () => isVideo),
       k("on-1", () => seek(now() + 1), () => isVideo),
-      k("start", () => seek(0), () => isVideo),
-      k("end", () => seek(dur), () => isVideo),
+      k("start", () => (isVideo ? seek(0) : anim?.toFrame(0)), () => isVideo || !!anim),
+      k("end", () => (isVideo ? seek(dur) : anim?.toFrame(anim.frames - 1)), () => isVideo || !!anim),
       k("vol-up", () => volBy(0.05), () => isVideo),
       k("vol-down", () => volBy(-0.05), () => isVideo),
-      k("mute", () => setVol((v) => ({ ...v, muted: !v.muted })), () => isVideo),
+      k("mute", toggleMute, () => isVideo),
+      k("note-at", () => void noteHere(), () => !!meta),
       k("fullscreen", () => props.onFullscreen(!fullscreen)),
-      k("clean", () => setClean((c) => !c)),
-      k("exit", () => (fullscreen ? props.onFullscreen(false) : clean ? setClean(false) : props.onBack?.()), () => fullscreen || clean || !!props.onBack),
+      k("clean", () => (zen ? setZen(false) : setClean((c) => !c))),
+      k("zen", toggleZen),
+      k("exit", () => (zen ? setZen(false) : fullscreen ? props.onFullscreen(false) : clean ? setClean(false) : props.onBack?.()), () => zen || fullscreen || clean || !!props.onBack),
       k("prev", () => void walk(-1)),
       k("next", () => void walk(1)),
-      k("playlist", () => setPanel((o) => !o)),
+      k("playlist", () => togglePanel()),
       k("shuffle", () => toggleShuffleSay()),
       k("repeat", cycleRepeat),
       k("slideshow", toggleSlideshow, () => q.items.some((x) => PICTURE.test(x))),
@@ -1338,6 +2038,7 @@ export default function ClipViewer(props: ClipViewerProps) {
       }, () => isVideo),
       k("goto", () => setEditTime(clock(now(), false)), () => isVideo),
       k("subs", sub.toggle, () => isVideo),
+      k("sub-style", () => setSubPanel((o) => !o), () => isVideo),
       k("sub-earlier", () => sub.bumpDelay(-0.1), () => isVideo && !!sub.active),
       k("sub-later", () => sub.bumpDelay(0.1), () => isVideo && !!sub.active),
       k("star", () => meta && void props.onToggleFavorite(meta), () => !!meta),
@@ -1362,14 +2063,34 @@ export default function ClipViewer(props: ClipViewerProps) {
       k("speed-reset", () => setSpeed(1), () => isVideo && settings.speed !== 1),
       k("sub-prev", () => jumpLine(-1), () => isVideo && !!sub.active),
       k("sub-next", () => jumpLine(1), () => isVideo && !!sub.active),
+      k("media-panel", () => toggleMedia(), () => !isPicture),
+      k("speed-up-fine", () => fineSpeed(0.05), () => isVideo),
+      k("speed-down-fine", () => fineSpeed(-0.05), () => isVideo),
+      k("chapter-prev", () => jumpChapter(-1), () => isVideo),
+      k("chapter-next", () => jumpChapter(1), () => isVideo),
+      k("audio-track", () => cycleAudio(), () => isVideo),
+      k("aspect", () => cycleAspect(), () => isVideo && !isSound),
+      k("audio-only", () => toggleAudioOnly(), () => !isPicture && !fileSound),
+      k("visualizer", () => cycleViz(), () => isSound),
+      k("mark-prev", () => jumpMark(-1), () => isVideo),
+      k("mark-next", () => jumpMark(1), () => isVideo),
       k("loud-prev", () => jumpLoud(-1), () => isVideo),
       k("loud-next", () => jumpLoud(1), () => isVideo),
+      k("markup", () => openMarkup(), () => !isSound),
     ],
-    active && !renaming,
+    active && !renaming && !markup,
   );
 
   /** The next (or previous) loud moment in the wave: a shot, a shout (half a second before it). */
   const lastLoud = useRef<{ path: string; t: number; at: number } | null>(null);
+  /** The previous / next mark; a mark just behind the playhead is skipped, so Back from a mark goes to the one before. */
+  const jumpMark = (dir: 1 | -1) => {
+    const t = now();
+    const to = dir > 0 ? markers.find((m) => m > t + 0.25) : [...markers].reverse().find((m) => m < t - 0.75);
+    if (to === undefined) return say(markers.length ? (dir > 0 ? "No mark after this" : "No mark before this") : "This clip has no marks");
+    seek(to);
+  };
+
   const jumpLoud = (dir: 1 | -1) => {
     if (isPicture) return;
     if (meta?.writing) return say("Still being recorded: loud moments are found once it is saved");
@@ -1382,10 +2103,18 @@ export default function ClipViewer(props: ClipViewerProps) {
       seek(at);
     };
     const w = wave ?? waveNow(path, waveVer);
-    if (w) return go(w);
-    say("Reading the sound wave…");
+    if (w && !w.have) return go(w);
+    if (w) {
+      // Still being read: a moment found before the unread part is certain; otherwise that part is read first, then it goes.
+      const from = loudFrom(lastLoud.current && lastLoud.current.path === path ? lastLoud.current : null, now());
+      const t = nextLoud(w, from, dir);
+      const un = firstUnread(w, Math.round(from * w.rate), dir);
+      if (t !== null && (un === null || (dir > 0 ? t * w.rate < un : t * w.rate > un))) return go(w);
+      wantWaveAt(path, un === null ? from : un / w.rate, waveVer);
+    }
+    say(w?.progress !== undefined ? `Reading the sound wave… ${Math.round(w.progress * 100)}%` : "Reading the sound wave…");
     const at = path;
-    void loadWave(path, undefined, waveVer).then((x) => {
+    void loadWave(path, undefined, waveVer, undefined, dur).then((x) => {
       if (!viewerAlive.current || pathNow.current !== at) return;
       if (x === "none") return say("This file has no sound to find loud moments in");
       setWave(x);
@@ -1447,10 +2176,13 @@ export default function ClipViewer(props: ClipViewerProps) {
     const dir = prefs.wheelUpLater ? -n : n;
     seek(now() + dir * (e.ctrlKey ? 1 / fps : e.shiftKey ? 1 : 5));
   };
+  /** A fine scrub is on (the pointer is away from the bar): the hover picture follows the playhead, not the pointer's x. */
+  const scrubFine = useRef(false);
   const scrubDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     if (e.shiftKey) return loopDrag(e);
+    if (thumbOn !== path) setThumbOn(path);
     const was = video && !video.paused;
     video?.pause();
     const r0 = scrubRef.current?.getBoundingClientRect();
@@ -1472,12 +2204,21 @@ export default function ClipViewer(props: ClipViewerProps) {
         seek(snap(tAt(ev.clientX)));
         anchorX = ev.clientX;
         anchorT = tAt(ev.clientX);
+        scrubFine.current = false;
         setScrubHud(null);
         return;
       }
       const w = scrubRef.current?.getBoundingClientRect().width || 1;
       const to = anchorT + ((ev.clientX - anchorX) / w) * dur * factor;
+      const dir = Math.sign(to - time0.current);
       seek(to);
+      scrubFine.current = true;
+      // Fine scrub goes frame by frame: pre-render the frames around here (unless it is off).
+      nudgeRef.current(dir);
+      const at = Math.max(0, Math.min(dur, to));
+      setHover({ x: dur ? (at / dur) * w : 0, t: at });
+      thumbWant.current = at;
+      drawThumb();
       setScrubHud(`Fine scrub ${factor === 0.25 ? "¼" : factor === 0.08 ? "1/12" : "1/50"} speed · ${clock(Math.max(0, Math.min(dur, to)), true, fps)}`);
     };
     const off = () => {
@@ -1488,12 +2229,14 @@ export default function ClipViewer(props: ClipViewerProps) {
     };
     const up = () => {
       off();
+      scrubFine.current = false;
       setScrubHud(null);
       if (was) void video?.play().catch(() => undefined);
     };
     // A cancelled pointer (a touch taken over, the window losing the capture) ends the drag too.
     const cancel = () => {
       off();
+      scrubFine.current = false;
       setScrubHud(null);
     };
     dragOff.current?.();
@@ -1588,7 +2331,10 @@ export default function ClipViewer(props: ClipViewerProps) {
         }
         if (gestT0.current === null) gestT0.current = v.currentTime;
         const to = frameDragTime(gestT0.current, dx, g.fps, g.dur || v.duration || 0, DRAG_PX_PER_FRAME);
+        const dir = Math.sign(to - v.currentTime);
         seekRef.current(to);
+        // A frame drag: pre-render the frames around here (unless it is off).
+        if (dir) nudgeRef.current(dir);
         setScrubHud(`Frame ${Math.round(to * g.fps)} · ${clock(to, true, g.fps)}`);
       },
     }),
@@ -1602,7 +2348,7 @@ export default function ClipViewer(props: ClipViewerProps) {
     const v = thumbVideo.current;
     const c = thumbCanvas.current;
     if (!c || thumbWant.current === null) return;
-    // A prepared frame: drawn at once, no seek.
+    // A pre-rendered frame: drawn at once, no seek.
     const ready = frames.cache.peek(thumbWant.current);
     if (ready) {
       const ctx = c.getContext("2d");
@@ -1612,6 +2358,7 @@ export default function ClipViewer(props: ClipViewerProps) {
         ctx.drawImage(ready, 0, 0, c.width, c.height);
         thumbWant.current = null;
         thumbSeq.current++;
+        setThumbHas(true);
         return;
       }
     }
@@ -1630,11 +2377,12 @@ export default function ClipViewer(props: ClipViewerProps) {
       window.clearTimeout(guard);
       v.removeEventListener("seeked", done);
       const ctx = c.getContext("2d");
-      // Not when a prepared frame for a later hover was drawn meanwhile.
+      // Not when a pre-rendered frame for a later hover was drawn meanwhile.
       if (ctx && v.videoWidth && seq === thumbSeq.current) {
         c.width = 160;
         c.height = Math.round((160 * v.videoHeight) / v.videoWidth) || 90;
         ctx.drawImage(v, 0, 0, c.width, c.height);
+        setThumbHas(true);
       }
       thumbBusy.current = false;
       if (thumbWant.current !== null) drawThumb();
@@ -1644,7 +2392,8 @@ export default function ClipViewer(props: ClipViewerProps) {
   }, [frames.cache]);
   const scrubHover = (e: React.PointerEvent) => {
     const r = scrubRef.current?.getBoundingClientRect();
-    if (!r) return;
+    if (!r || scrubFine.current) return;
+    if (thumbOn !== path) setThumbOn(path);
     const t = tAt(e.clientX);
     setHover({ x: e.clientX - r.left, t });
     thumbWant.current = t;
@@ -1692,6 +2441,97 @@ export default function ClipViewer(props: ClipViewerProps) {
     video?.pause();
     seek(0);
   };
+  const chapters = mediaInfo?.chapters ?? [];
+  const jumpChapter = (dir: 1 | -1) => {
+    if (!chapters.length) return say("This file has no chapters");
+    const t = chapterJump(chapters, now(), dir);
+    if (t === null) return say("No later chapter");
+    seek(t);
+    const i = chapterAt(chapters, t);
+    say(`Chapter ${i + 1} of ${chapters.length}: ${chapters[i].title}`);
+  };
+  /** Plays another sound track: a temporary copy with that track only (stream copy), carried on from where it was. */
+  const pickAudio = async (t: FileTrack | null) => {
+    if (audioBusy) return;
+    if (t === null) {
+      if (audioSwitch) {
+        resumeAt.current = { t: now(), play: !!video && !video.paused };
+        setAudioSwitch(null);
+        say("Sound track: the file's own choice");
+      }
+      return;
+    }
+    if (t.remuxIndex === null) return say(`${t.codec} cannot be switched to yet`);
+    if (audioPick === t.remuxIndex) return;
+    setAudioBusy(true);
+    say(`Preparing sound track ${t.index + 1}…`);
+    try {
+      const tmp = await lastshot.audioVariant(path, t.remuxIndex);
+      resumeAt.current = { t: now(), play: !!video && !video.paused };
+      setAudioSwitch({ for: path, pick: t.remuxIndex, tmp });
+      say(`Sound track: ${audioLabel(t)}`);
+    } catch (e) {
+      say(`Could not switch the sound track: ${String(e)}`);
+    } finally {
+      setAudioBusy(false);
+    }
+  };
+  // Resume's extras (see `useResume` above): what is read each time it saves, and what is put back once the tracks are known.
+  const settingsRef2 = useRef(settings);
+  settingsRef2.current = settings;
+  const audioPickRef = useRef(audioPick);
+  audioPickRef.current = audioPick;
+  const subActiveRef = useRef<string | undefined>(undefined);
+  subActiveRef.current = sub.tracks.length ? (sub.active?.id ?? "") : undefined;
+  const applyPending = () => {
+    const p = pendingExtra.current;
+    if (!p) return;
+    if (p.a !== undefined && mediaInfo) {
+      const t = audioTracks(mediaInfo).find((x) => x.remuxIndex === p.a);
+      if (t && audioPickRef.current !== p.a) void pickAudio(t);
+      p.a = undefined;
+    }
+    if (p.u !== undefined && sub.tracks.length) {
+      if (p.u === "") sub.setActive(null);
+      else if (sub.tracks.some((x) => x.id === p.u && !x.image)) sub.setActive(p.u);
+      p.u = undefined;
+    }
+    if (p.a === undefined && p.u === undefined) pendingExtra.current = null;
+  };
+  useEffect(() => {
+    pendingExtra.current = null;
+  }, [path]);
+  useEffect(() => {
+    applyPending();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaInfo, sub.tracks]);
+  const cycleAudio = () => {
+    const a = audioTracks(mediaInfo);
+    if (a.length < 2) return say(a.length ? "This file has only one sound track" : "No sound tracks listed for this file");
+    const ok = a.filter((x) => x.remuxIndex !== null);
+    if (ok.length < 2) return say("The other sound tracks are in a format that cannot be switched to yet");
+    const at = ok.findIndex((x) => x.remuxIndex === (audioPick ?? 0));
+    void pickAudio(ok[(at + 1) % ok.length]);
+  };
+  const cycleAspect = () => {
+    const r = nextAspect(settings.aspect ?? null);
+    setSettings((s) => ({ ...s, aspect: r }));
+    say(`Shape: ${aspectLabel(r)}`);
+  };
+  useMediaSession({
+    // A video playing in a background tab keeps its media keys and the system "now playing".
+    active: (active || playing) && !isPicture,
+    title: baseName(path).replace(/\.[^.]+$/, ""),
+    video,
+    onPrev: () => void walk(-1),
+    onNext: () => void walk(1),
+    onSeek: (t) => seek(t),
+  });
+  const fineSpeed = (d: number) => {
+    const s = Math.max(0.1, Math.min(16, Math.round((settings.speed + d) * 100) / 100));
+    setSpeed(s);
+    say(`Speed ${s}×`);
+  };
   const cycleSpeed = (dir: 1 | -1) => {
     const s = nextSpeed(settings.speed, dir);
     setSpeed(s);
@@ -1728,18 +2568,23 @@ export default function ClipViewer(props: ClipViewerProps) {
   /** The full menu: every control with its key, so nothing lives only on the keyboard. */
   const fr = frames.status;
   const frPct = fr.total > 0 ? Math.min(100, Math.round((fr.done / fr.total) * 100)) : 0;
-  /** What the prepare button says on hover. */
+  const frModeLabel = PRERENDER_MODES.find((m) => m.value === prefs.prerender)?.label ?? "When I step or scrub";
+  /** What the pre-render button says on hover. */
+  const frRange = fr.range ? `${clock(fr.range.from)}–${clock(fr.range.to)}` : "";
   const frTip =
-    (fr.state === "error" && fr.error ? `Could not prepare the frames: ${fr.error}. ` : fr.note && fr.state !== "idle" ? `${fr.note} ` : "") +
+    (fr.state === "error" && fr.error ? `Not pre-rendered: ${fr.error}. ` : fr.note && fr.state !== "idle" && !(fr.state === "paused" && fr.explicit) ? `${fr.note}. ` : "") +
     (fr.state === "preparing"
-      ? `Preparing frames ${frPct}% (${fmtMB(fr.bytes)}${fr.range ? `, ${clock(fr.range.from)} to ${clock(fr.range.to)}` : ""}): click to stop`
-      : fr.state === "ready" && fr.range
-        ? `${fr.done} frames ready, ${clock(fr.range.from)} to ${clock(fr.range.to)} (${fmtMB(fr.bytes)}${fr.size ? `, ${fr.size.w}×${fr.size.h}` : ""}${fr.compact ? ", kept compact" : ""}). Comma and Period step one frame at once there. ${fr.explicit ? "Click to free them" : "Click to prepare more"}`
-        : `Frame by frame: prepares ${prepRange().what} so Comma and Period step and scrubbing shows every frame at once (set I and O, or A and B, for a part)`);
-  const frBudgetLabel = prefs.framesMB > 0 ? fmtMB(prefs.framesMB * 1024 * 1024) : "Auto (40 % of the free memory)";
-  /** Opens the controls menu at its Frame by frame section (the memory setting is there). */
+      ? `Pre-rendering ${frRange}… ${frPct}% (${fmtMB(fr.bytes)}): click to pause (what is done stays)`
+      : fr.state === "paused" && fr.done === 0 && fr.explicit
+        ? `Pre-render of ${frRange} waits for a pause. Click to cancel`
+        : fr.state === "paused"
+          ? `Pre-render paused at ${frPct}% (${frRange}, ${fmtMB(fr.bytes)})${fr.explicit && fr.note ? `: ${fr.note.toLowerCase()}` : ""}. What is done works already; click to carry on, the cross frees it`
+          : fr.state === "ready" && fr.range
+            ? `Pre-rendered ${frRange} (${fmtMB(fr.bytes)}${fr.size ? `, ${fr.size.w}×${fr.size.h}` : ""}${fr.compact ? ", kept compact" : ""}${fr.explicit ? "" : ", by itself"}). Comma and Period step at once there. ${fr.explicit ? "Click to free it" : `Click to pre-render ${prepRange().what}`}`
+            : `Pre-render decodes the video ahead into memory so frame-by-frame steps and scrubbing are instant. Click: ${prepRange().what} (set I and O, or A and B, for a part). By itself: ${frModeLabel.toLowerCase()} (right-click to change)`);
+    /** Opens the controls menu at its Pre-render section (the mode and memory settings are there). */
   const openFramesMenu = () => {
-    // The Frames button is hidden in a narrow window (a zero rect): the controls button, else the window's top right.
+    // The Pre-render button is hidden in a narrow window (a zero rect): the controls button, else the window's top right.
     const rect = (id: string) => {
       const r = document.querySelector<HTMLElement>(`[data-testid="${id}"]`)?.getBoundingClientRect();
       return r && r.width > 0 ? r : null;
@@ -1755,12 +2600,52 @@ export default function ClipViewer(props: ClipViewerProps) {
     if (was !== "preparing" || !fr.explicit) return;
     if (fr.state === "ready")
       say(
-        `Frame by frame ready from ${fr.range ? `${clock(fr.range.from)} to ${clock(fr.range.to)}` : "here"} (${fr.done} frames, ${fmtMB(fr.bytes)}): Comma and Period step at once.${fr.note ? ` ${fr.note}.` : ""}`,
+        `Pre-rendered ${fr.range ? `${clock(fr.range.from)}–${clock(fr.range.to)}` : "here"} (${fmtMB(fr.bytes)}): Comma and Period step at once.${fr.note ? ` ${fr.note}.` : ""}`,
         fr.note ? { label: "Set memory", run: openFramesMenu } : undefined,
       );
-    else if (fr.state === "error") say(`Could not prepare the frames${fr.error ? `: ${fr.error}` : ""}`);
+    else if (fr.state === "error") say(`Not pre-rendered${fr.error ? `: ${fr.error}` : ""}`);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fr.state]);
+  /** The All controls menu as one short column: what the bar had no room for first (open at its side), then short groups as side panels. */
+  const bigItems = (): PopMenuItem[] => {
+    const secs = bigSections();
+    const SHORT: Record<string, string> = { "Pre-render": "Pre-render", "Seek bar": "Seek bar", "Subtitles and sound": "Subtitles and sound", "Bars and pointer": "Bars", "Cut, copy and share": "Cut and share", "This file": "This file" };
+    const short = (t: string) => SHORT[Object.keys(SHORT).find((k) => t.startsWith(k)) ?? ""] ?? t.replace(/\s*\(.*$/, "");
+    const clean = (l: string) => l.replace(/\s*\((click|off|the|then|prepared)[^)]*\)?/i, "").replace(/ by themselves$/, ", automatic").replace(/^(.{3,28}?): .{12,}$/, (m, h) => (m.length > 36 ? h : m));
+    const seen = new Set<string>();
+    const toLeaf = (r: MenuRow): PopMenuItem => ({ label: clean(r.label), key: r.key, check: r.on, off: r.off, danger: r.danger, title: r.label, run: r.run });
+    const help = secs.find((x) => x.title === "What the bar shows");
+    const groups: PopMenuItem[] = secs
+      .filter((x) => x !== help)
+      .map((x) => {
+        const sub: PopMenuItem[] = [];
+        for (const r of x.rows) {
+          const k = r.label + "|" + (r.key ?? "");
+          if (seen.has(r.label) && !r.key) continue;
+          seen.add(r.label);
+          void k;
+          sub.push(toLeaf(r));
+        }
+        return { label: short(x.title), sub, title: x.title === "Seek bar (Shift+drag on it: an A–B loop; wheel 5 s, Shift 1 s, Ctrl a frame)" ? help?.rows.map((r) => r.label).join(String.fromCharCode(10)) + String.fromCharCode(10) + x.title : x.title } as PopMenuItem;
+      });
+    // The controls the bar had no room for, found among the rows by what the bar's own button says.
+    const MAP: [RegExp, RegExp][] = [
+      [/Previous in the list/, /^Previous in the list/], [/Next in the list/, /^Next in the list/], [/frame back/i, /^One frame back/], [/frame on/i, /^One frame on/],
+      [/^Pre-render/, /^(Pre-render (the|about|\d)|Pause pre-render|Carry on pre-render|Free the pre-render|Cancel the pre-render)/], [/^Cut/, /^Cut: in/], [/^Cut/, /^Cut: out/], [/Scrub mode/, /^Scrub mode/], [/Audio only/, /^Audio only/],
+      [/^Subtitles/, /^Subtitles: o/], [/^Speed/, /^Faster/], [/^Speed/, /^Slower/], [/^A–B/, /^Loop: /], [/View tools/, /^View tools/], [/^Shuffle/, /^Shuffle/], [/^Repeat/, /^Repeat/],
+      [/^(Copy frame)/, /^Copy this frame/], [/^Pin frame/, /^Pin to screen/], [/^Clean view/, /^Clean view/], [/^Hide every/, /^Hide everything/], [/^(100%|Volume|Click to type)/, /^Louder/], [/^(100%|Volume)/, /^Quieter/],
+    ];
+    const gone = Array.from(controlsRow?.querySelectorAll<HTMLElement>("[data-shed]") ?? []).map((e) => e.getAttribute("aria-label") || e.title || e.textContent || "");
+    const flat = secs.flatMap((x) => x.rows);
+    const dropped: PopMenuItem[] = [];
+    const used = new Set<MenuRow>();
+    for (const [a, b] of MAP) {
+      if (!gone.some((g) => a.test(g.trim()))) continue;
+      const r = flat.find((x) => b.test(x.label) && !used.has(x));
+      if (r) (used.add(r), dropped.push(toLeaf(r)));
+    }
+    return [...(dropped.length ? [{ label: `Not on the bar (${dropped.length})`, sub: dropped, title: "These did not fit the bar at this width" } as PopMenuItem] : []), ...groups];
+  };
   const bigSections = (): MenuSection[] => {
     const a = api.current;
     const v = isVideo;
@@ -1792,31 +2677,54 @@ export default function ClipViewer(props: ClipViewerProps) {
           { label: "To the end", key: kh("end"), off: !v, run: () => seek(dur) },
           { label: "Go to a time…", key: kh("goto"), off: !v, run: () => setEditTime(clock(now(), false)) },
           { label: "Scrub mode: drag on the picture to sweep", key: kh("scrub-mode"), on: scrubMode, off: !v, run: () => setScrubMode((m) => !m) },
+          { label: "Previous mark", key: kh("mark-prev"), off: !v || !markers.length, run: () => jumpMark(-1) },
+          { label: "Next mark", key: kh("mark-next"), off: !v || !markers.length, run: () => jumpMark(1) },
           { label: "Previous loud moment", key: kh("loud-prev"), off: !v, run: () => jumpLoud(-1) },
           { label: "Next loud moment", key: kh("loud-next"), off: !v, run: () => jumpLoud(1) },
         ],
       },
       {
-        title: "Frame by frame (prepared frames step and scrub at once)",
+        title: "Pre-render (decodes ahead so frame steps and scrubbing are instant)",
         rows: [
           {
-            label: fr.explicit && fr.state === "preparing" ? `Stop preparing frames (${frPct}%)` : fr.explicit && fr.state === "ready" ? `Free the prepared frames (${fmtMB(fr.bytes)})` : `Prepare frames: ${prepRange().what}`,
+            label:
+              fr.explicit && fr.state === "preparing"
+                ? `Pause pre-render (${frPct}%; what is done stays)`
+                : fr.explicit && fr.state === "paused" && fr.done === 0
+                  ? "Cancel the pre-render that waits for a pause"
+                  : fr.explicit && fr.state === "paused"
+                    ? `Carry on pre-render (paused at ${frPct}%)`
+                    : fr.explicit && fr.state === "ready"
+                      ? `Free the pre-render (${fmtMB(fr.bytes)})`
+                      : `Pre-render ${prepRange().what}`,
             key: kh("prepare-frames"),
             off: !v || isSound,
-            run: () => prepareFrames(),
+            run: () => (fr.explicit && fr.state === "paused" && fr.done === 0 ? freeFrames() : prepareFrames()),
           },
-          { label: "Prepare frames: the whole clip", off: !v || isSound || prepRange().what === "the whole clip", run: () => prepareFrames("all") },
-          { label: "Prepare the frames around a paused playhead by themselves", on: prefs.framesAuto, off: !v || isSound, run: () => setPrefs({ framesAuto: !prefs.framesAuto }) },
-          {
-            label: `Memory for prepared frames: ${frBudgetLabel} (click for the next size)`,
+          { label: `Free the pre-render${fr.bytes ? ` (${fmtMB(fr.bytes)})` : ""}`, off: !v || isSound || fr.state === "idle", run: freeFrames },
+          ...(settings.ab.a !== null && settings.ab.b !== null && !(cut.a !== null && cut.b !== null)
+            ? []
+            : [{ label: "Pre-render the whole clip", off: !v || isSound || prepRange().what === "the whole clip", run: () => prepareFrames("all") }]),
+          // When it starts by itself: one checked row per choice (the current one is always visible).
+          ...PRERENDER_MODES.map((m) => ({
+            label: `By itself: ${m.label.charAt(0).toLowerCase()}${m.label.slice(1)}`,
+            on: prefs.prerender === m.value,
             off: !v || isSound,
             run: () => {
-              // Auto, then fixed sizes; never more than 70 % of the free memory is used whatever is set.
-              const steps = [0, 512, 1024, 2048, 4096, 8192];
-              const i = steps.indexOf(prefs.framesMB);
-              setPrefs({ framesMB: steps[(i + 1) % steps.length] });
+              setPrefs({ prerender: m.value });
+              say(`Pre-render by itself: ${m.label}`);
             },
-          },
+          })),
+          // The memory, one checked row per size (a size typed in Settings shows as its own row).
+          ...(PRERENDER_MB.includes(prefs.prerenderMB) ? PRERENDER_MB : [...PRERENDER_MB, prefs.prerenderMB].sort((x, y) => x - y)).map((mb) => ({
+            label: `Memory: ${mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}`,
+            on: prefs.prerenderMB === mb,
+            off: !v || isSound,
+            run: () => setPrefs({ prerenderMB: mb }),
+          })),
+          // What it is, and how to pick the part (shown, not clickable).
+          { label: "Decodes ahead so frame steps are instant", off: true, run: () => undefined },
+          { label: "Set I–O or A–B to pre-render just that part", off: true, run: () => undefined },
         ],
       },
       {
@@ -1826,6 +2734,7 @@ export default function ClipViewer(props: ClipViewerProps) {
           { label: "Show the clip's markers", on: prefs.barMarkers, off: !v, run: () => setPrefs({ barMarkers: !prefs.barMarkers }) },
           { label: "Frame number in the bar's hover", on: prefs.frameNo, off: !v || isSound, run: () => setPrefs({ frameNo: !prefs.frameNo }) },
           { label: "Wheel up goes later on the bar (off: down goes later)", on: prefs.wheelUpLater, off: !v, run: () => setPrefs({ wheelUpLater: !prefs.wheelUpLater }) },
+          { label: "Always start in Hand mode (H: the wheel zooms, a drag moves the picture)", on: prefs.handAlways, off: isSound, run: () => setPrefs({ handAlways: !prefs.handAlways }) },
           { label: "Wheel on a paused clip steps frames (off: zooms)", on: prefs.pausedWheel === "frames", off: !v || isSound, run: () => setPrefs({ pausedWheel: prefs.pausedWheel === "frames" ? "zoom" : "frames" }) },
         ],
       },
@@ -1834,8 +2743,8 @@ export default function ClipViewer(props: ClipViewerProps) {
         title: "What the bar shows",
         rows: [
           { label: "[ I ] and [ O ]: where the part starts and ends (keys I and O); copy, save or cut the part in ⋯", off: true, run: () => undefined },
-          { label: "Green diamonds on the seek bar: the clip's markers (saved while recording)", off: true, run: () => undefined },
-          { label: "Green strip under the seek bar: prepared frames (Frames, key U)", off: true, run: () => undefined },
+          { label: "Green diamonds on the seek bar: the clip's marks (the mark key, in the replay or a recording); [ and ] jump between them", off: true, run: () => undefined },
+          { label: "Green strip under the seek bar: what is pre-rendered (Pre-render, key U); bright when you asked for it", off: true, run: () => undefined },
           { label: "CC: subtitles (✓ when shown); A–B: a loop between two points", off: true, run: () => undefined },
         ],
       },
@@ -1847,6 +2756,7 @@ export default function ClipViewer(props: ClipViewerProps) {
           { label: "Normal speed", key: kh("speed-reset"), off: !v || settings.speed === 1, run: () => setSpeed(1) },
           { label: "Keep the pitch when the speed changes", on: prefs.keepPitch, off: !v, run: () => setPrefs({ keepPitch: !prefs.keepPitch }) },
           { label: ab.a === null ? "Loop: set A here" : ab.b === null ? "Loop: set B here" : "Loop: clear A–B", key: vh("loop-a"), off: !v, run: markLoop },
+          ...(ab.a !== null && ab.b !== null && !isSound ? [{ label: "Pre-render the A–B loop (instant steps inside it)", off: !v || !(cut.a === null || cut.b === null), run: () => prepareFrames() }] : []),
           { label: "Loop the whole clip", key: vh("loop"), on: settings.loopAll, off: !v, run: () => setSettings((s) => ({ ...s, loopAll: !s.loopAll })) },
           { label: "Play when a file opens", on: prefs.autoplay, run: () => setPrefs({ autoplay: !prefs.autoplay }) },
           { label: `Resume where you left off: ${resume.mode}`, run: cycleResume, off: !v },
@@ -1856,11 +2766,11 @@ export default function ClipViewer(props: ClipViewerProps) {
       {
         title: "Playlist",
         rows: [
-          { label: panel ? "Close the playlist" : "Show the playlist", key: kh("playlist"), on: panel, run: () => setPanel((o) => !o) },
+          { label: playlistOn ? "Close the playlist" : "Show the playlist", key: kh("playlist"), on: playlistOn, run: () => togglePanel() },
           { label: "Shuffle", key: kh("shuffle"), on: q.shuffle, run: toggleShuffleSay },
           { label: `Repeat: ${repeat === "off" ? "off" : repeat === "one" ? "this one" : "the whole list"}`, key: kh("repeat"), on: repeat !== "off", run: cycleRepeat },
           { label: "Stop after the one playing", on: q.stopAfter, run: q.toggleStopAfter },
-          { label: slideshow.on ? "Stop the slideshow" : "Slideshow (pictures advance)", key: kh("slideshow"), on: slideshow.on, off: !q.items.some((x) => PICTURE.test(x)), run: toggleSlideshow },
+          { label: slidePaused ? SLIDE_PAUSED_TIP : slideshow.on ? "Stop the slideshow" : "Slideshow (pictures advance)", key: kh("slideshow"), on: slideshow.on && !slidePaused, off: !q.items.some((x) => PICTURE.test(x)), run: toggleSlideshow },
         ],
       },
       {
@@ -1874,7 +2784,12 @@ export default function ClipViewer(props: ClipViewerProps) {
           { label: "Next subtitle line", key: kh("sub-next"), off: !sub.active, run: () => jumpLine(1) },
           { label: "Bigger subtitle text", off: !sub.active, run: () => sub.bumpSize(1) },
           { label: "Smaller subtitle text", off: !sub.active, run: () => sub.bumpSize(-1) },
-          { label: vol.muted ? "Unmute" : "Mute", key: kh("mute"), off: !v, run: () => setVol((x) => ({ ...x, muted: !x.muted })) },
+          { label: "Media panel: sound effects, picture, tracks, chapters, info", key: kh("media-panel"), on: mediaOn, off: isPicture, run: () => toggleMedia() },
+          { label: "Next sound track", key: kh("audio-track"), off: !v || audioTracks(mediaInfo).length < 2, run: cycleAudio },
+          { label: "Previous chapter", key: kh("chapter-prev"), off: !v || !chapters.length, run: () => jumpChapter(-1) },
+          { label: "Next chapter", key: kh("chapter-next"), off: !v || !chapters.length, run: () => jumpChapter(1) },
+          { label: silent ? "Unmute" : "Mute", key: kh("mute"), on: silent, off: !v, run: toggleMute },
+          { label: "Note at this moment", key: kh("note-at"), run: () => void noteHere() },
           { label: "Louder", key: kh("vol-up"), off: !v, run: () => volBy(0.05) },
           { label: "Quieter", key: kh("vol-down"), off: !v, run: () => volBy(-0.05) },
         ],
@@ -1882,17 +2797,35 @@ export default function ClipViewer(props: ClipViewerProps) {
       {
         title: "View",
         rows: [
-          { label: "View tools: zoom, turn, grid, colour, crop…", key: kh("tools"), on: tools, run: toggleTools },
+          { label: "View tools: zoom, turn, grid, colour, crop…", key: kh("tools"), on: tools && !isSound, run: toggleTools },
           { label: "Fit the whole picture", key: vh("fit"), run: () => a?.fit() },
           { label: "100 %", key: vh("actual"), run: () => a?.zoom100() },
           { label: "Fill the view", key: vh("fill"), run: () => a?.fill() },
           { label: "Turn right 90°", key: vh("turn-right"), run: () => a?.turn(90) },
           { label: "Mirror left to right", run: () => a?.mirror() },
           { label: "Flip upside down", key: vh("flip"), run: () => a?.flipV() },
+          { label: `Shape: ${aspectLabel(settings.aspect ?? null)} (click for the next: 16:9, 4:3, 21:9…)`, key: kh("aspect"), on: !!settings.aspect, off: !v || isSound, run: cycleAspect },
+          { label: "Audio only: play a video as sound, hide the picture", key: kh("audio-only"), on: prefs.audioOnly, off: !v || fileSound, run: toggleAudioOnly },
+          { label: `Visualizer for sound: ${VIZ_NAMES[prefs.visualizer]} (click for the next)`, key: kh("visualizer"), on: prefs.visualizer !== "off", off: !v || !isSound, run: cycleViz },
           { label: "Reset zoom, turn and colour", key: vh("reset"), run: () => a?.resetAll() },
-          { label: "Clean view: hide the bars", key: kh("clean"), on: clean, run: () => setClean((c) => !c) },
+          { label: "Clean view: bars float and hide when the mouse rests", key: kh("clean"), on: clean, run: () => setClean((c) => !c) },
+          { label: "Hide everything: bars, pointer, panel, messages", key: kh("zen"), on: zen, run: toggleZen },
           { label: fullscreen ? "Leave full screen" : "Full screen", key: kh("fullscreen"), on: fullscreen, run: () => props.onFullscreen(!fullscreen) },
           { label: "Keep this window on top", key: kh("on-top"), on: onTop, run: () => void toggleOnTop() },
+        ],
+      },
+      {
+        title: "Bars and pointer (the bars float in full screen and clean view)",
+        rows: [
+          { label: "The bars float over the picture in a window too", on: prefs.floatBars, run: () => setPrefs({ floatBars: !prefs.floatBars }) },
+          {
+            label: `Hide the bars after ${prefs.barsDelay > 0 ? `${prefs.barsDelay} s` : "never (they stay)"} without a mouse move (click for the next)`,
+            run: () => setPrefs({ barsDelay: BAR_DELAYS[(Math.max(0, BAR_DELAYS.indexOf(prefs.barsDelay)) + 1) % BAR_DELAYS.length] }),
+          },
+          { label: "Keep the bars while paused (off: a paused frame is clean too)", on: prefs.barsKeepPaused, run: () => setPrefs({ barsKeepPaused: !prefs.barsKeepPaused }) },
+          { label: "Only the top and bottom edge bring the bars back (off: any mouse move)", on: prefs.barsEdgeOnly, run: () => setPrefs({ barsEdgeOnly: !prefs.barsEdgeOnly }) },
+          { label: "Touching the top or bottom edge shows that bar", on: prefs.barsEdge, run: () => setPrefs({ barsEdge: !prefs.barsEdge }) },
+          { label: "The pointer hides with the bars", on: prefs.hideCursor, run: () => setPrefs({ hideCursor: !prefs.hideCursor }) },
         ],
       },
       {
@@ -1901,82 +2834,141 @@ export default function ClipViewer(props: ClipViewerProps) {
           { label: "Cut: in here", key: kh("in"), off: !v, run: () => setCut((c) => ({ ...c, a: now() })) },
           { label: "Cut: out here", key: kh("out"), off: !v, run: () => setCut((c) => ({ ...c, b: now() })) },
           { label: "Clear in and out", key: kh("clear-cut"), off: cut.a === null && cut.b === null, run: () => setCut({ a: null, b: null }) },
-          { label: hasCut ? "Copy the in–out part" : "Copy the clip", key: kh("copy"), run: () => void copy() },
-          { label: "Save the in–out part as a new clip", key: kh("save-part"), off: !v || !hasCut, run: () => void savePart() },
+          ...pickRows("open-editor", "add-to-edit", "pin", "trim", "open-default", "copy", "copy-discord", "save-as"),
           { label: "Save the clip without that part", off: !v || !hasCut, run: () => void removePart() },
-          { label: "Copy for Discord", key: kh("share"), off: !v || isSound, run: share },
           { label: "Copy this frame as a picture", key: kh("copy-frame"), off: isSound, run: () => void copyFrame() },
           { label: "Save this frame as PNG", off: isSound, run: () => void saveFrame() },
-          { label: "Annotate this frame…", off: isSound, run: () => void annotateFrame() },
-          { label: "Send to the editor's media bin", key: kh("to-editor"), run: () => props.onEditor([path], "add") },
-          { label: "Open in the editor (new project)", key: kh("open-editor"), run: () => props.onEditor([path], "open") },
+          { label: isPicture ? "Mark up: arrows, text, blur, crop…" : "Mark up this frame: arrows, text, blur…", key: kh("markup"), off: isSound, run: () => void annotateFrame() },
         ],
       },
       {
         title: "This file",
         rows: [
-          { label: meta?.favorite ? "Unstar" : "Star", key: kh("star"), off: !meta, run: () => meta && void props.onToggleFavorite(meta) },
-          { label: "Rename…", key: kh("rename"), run: () => setRenaming(title) },
-          { label: "Show in folder", run: () => props.onReveal(path) },
-          { label: "Copy the path", run: () => void copyText(path).then(() => say("Path copied")) },
-          { label: "Open with the Windows player", run: () => void lastshot.openClip(path) },
-          { label: "Move to the Recycle Bin", key: kh("delete"), danger: true, run: () => void remove() },
-          { label: "Delete permanently…", key: kh("delete-permanent"), danger: true, run: () => void remove(true) },
+          ...pickRows("star", "tag", "untag", "rename", "show-folder", "copy-path", "delete"),
+          // Shift+Delete is its own row here (this menu has no Shift click): same verb, its permanent form.
+          ...pickRows("delete", true).map((r) => ({ ...r, key: kh("delete-permanent") })),
         ],
       },
     ];
+  };
+  // The clip's verbs come from the one registry (lib/clipActions.ts); this window only says how it does each.
+  const sharedOps = sharedHandlers({ say: (tone, title, body) => props.onToast(tone, title, body), changed: props.onChanged });
+  const clipSubject = (shift = false): Subject => ({
+    ...subjectOf([path], { library: () => !!meta, starred: !!meta?.favorite, native: lastshot.isTauri(), shift, busy: { ...(range() ? {} : { trim: `Set in (${kh("in")}) and out (${kh("out")}) first` }), ...(coverOf(path) === undefined ? { "clear-cover": "No cover set: the card shows its automatic frame" } : {}) } }),
+    part: hasCut,
+  });
+  const clipHandlers: ClipHandlers = {
+    ...sharedOps,
+    "open-editor": () => props.onEditor([path], "open"),
+    "add-to-edit": () => props.onEditor([path], "add"),
+    ...(props.onPopOut ? { pin: (s: Subject) => (s.kinds[0] === "picture" ? sharedOps.pin?.(s) : void props.onPopOut?.(clipOrFile())) } : {}),
+    trim: () => void savePart(),
+    copy: () => void copy(),
+    "copy-discord": share,
+    "export-parts": (s) => shareVerbHandlers((p) => (p === path && meta ? meta : undefined))["export-parts"]?.(s),
+    "set-cover": () => void setCoverHere(true),
+    "clear-cover": () => void setCoverHere(false),
+    "make-vertical": () => void shareMenuOps().vertical?.(shareSettingsMb()),
+    "make-gif": () => void shareMenuOps().gif?.(shareSettingsMb()),
+    "copy-caption": () => void shareMenuOps().caption?.(shareSettingsMb()),
+    // One clip is on show: the second comes from a file picker (the library's list is the other way in: select two, Compare).
+    compare: () =>
+      void (async () => {
+        try {
+          const { open } = await import("@tauri-apps/plugin-dialog");
+          const f = await open({ multiple: false, title: "Compare with…", filters: [{ name: "Videos", extensions: ["mp4", "m4v", "mkv", "mov", "webm"] }] });
+          if (typeof f === "string") openCompare({ a: path, b: f, fpsA: meta?.fps, fpsB: props.clips.find((c) => c.path === f)?.fps });
+        } catch (e) {
+          props.onToast("err", "Could not open the picker", errText(e));
+        }
+      })(),
+    star: () => meta && void props.onToggleFavorite(meta),
+    rename: () => setRenaming(title),
+    "show-folder": () => props.onReveal(path),
+    delete: (_s, ev) => void remove(!!ev?.shiftKey),
+  };
+  /** Registry verbs as rows of the big menu (it has no per-row Shift: Delete permanently is its own row). */
+  const pickRows = (...args: (ClipActionId | boolean)[]): MenuRowC[] => {
+    const shift = args[args.length - 1] === true;
+    const ids = args.filter((x): x is ClipActionId => typeof x === "string");
+    return ids.flatMap((id) => {
+      const r = clipRow(id, "viewer", clipSubject(shift), clipHandlers);
+      return r ? [{ label: r.label, key: r.key, off: r.off, danger: r.danger, run: () => r.run({ shiftKey: shift }) }] : [];
+    });
   };
   const toggleShuffleSay = () => {
     q.toggleShuffle();
     say(q.shuffle ? "Shuffle off" : "Shuffle on");
   };
 
-  const moreItems = (): PopMenuItem[] => [
-    { label: "Open in the editor (new project)", key: kh("open-editor"), run: () => props.onEditor([path], "open") },
-    ...(props.onPopOut && meta && isVideo && !isSound ? [{ label: "Pin to screen (on top of other apps)", run: () => props.onPopOut!(meta) }] : []),
-    ...(props.onNewWindow ? [{ label: "Move to a window of its own", run: props.onNewWindow }] : []),
-    { label: onTop ? "Stop keeping this window on top" : "Keep this window on top", key: kh("on-top"), run: () => void toggleOnTop() },
+  const moreItems = (playerTop: PopMenuItem[] = []): PopMenuItem[] => [
+    // The clip's own verbs: the one registry (lib/clipActions.ts), the same words, keys, order and side panels as Files, Home and the hub.
+    ...(buildClipMenuTree("viewer", clipSubject(), clipHandlers) as PopMenuItem[]),
     "-",
     ...(isSound
       ? []
       : [
-          { label: "Copy this frame as a picture", key: kh("copy-frame"), run: () => void copyFrame() },
-          { label: "Pin this frame to screen (on top of other apps)", run: () => void pinFrame() },
-          { label: "Save this frame as PNG", run: () => void saveFrame() },
-          { label: "Annotate this frame (draw, arrows, text)…", run: () => void annotateFrame() },
+          {
+            label: "This frame",
+            sub: [
+              { label: "Copy this frame as a picture", key: kh("copy-frame"), run: () => void copyFrame() },
+              { label: "Pin this frame to screen", title: "On top of other apps", run: () => void pinFrame() },
+              { label: "Save this frame as PNG", run: () => void saveFrame() },
+              { label: isPicture ? "Mark up: arrows, text, blur, crop…" : "Mark up this frame…", key: kh("markup"), run: () => void annotateFrame() },
+            ],
+          } as PopMenuItem,
         ]),
-    "-",
-    ...((["ask", "always", "never"] as ResumeMode[]).map((m) => ({
-      label: `${m === "ask" ? "Resume where you left off: ask" : m === "always" ? "Resume where you left off: always" : "Resume where you left off: never"}${resume.mode === m ? "  ✓" : ""}`,
-      run: () => {
-        resume.setMode(m);
-        say(m === "never" ? "Files start from the beginning" : m === "always" ? `Files over ${RESUME_MIN_DURATION} s resume at once` : `Files over ${RESUME_MIN_DURATION} s offer to resume`);
-      },
-    })) as PopMenuItem[]),
-    "-",
-    { label: "Rename…", key: kh("rename"), run: () => setRenaming(title) },
-    { label: "Copy the path", run: () => void copyText(path).then(() => say("Path copied")) },
-    { label: "Show in folder", run: () => props.onReveal(path) },
-    { label: "Open with the Windows player", run: () => void lastshot.openClip(path) },
-    "-",
-    { label: "Move to the Recycle Bin (hold Shift: delete for good)", key: kh("delete"), danger: true, run: (ev) => void remove(!!ev?.shiftKey) },
+    {
+      label: "Player",
+      sub: [
+        ...playerTop,
+        ...(props.onNewWindow ? [{ label: "Move to a window of its own", run: props.onNewWindow } as PopMenuItem] : []),
+        { label: "Keep this window on top", check: onTop, key: kh("on-top"), run: () => void toggleOnTop() },
+        { label: "Keep playing when I leave this tab", check: prefs.leaveTab === "play", run: () => setPrefs({ leaveTab: prefs.leaveTab === "play" ? "pause" : "play" }) },
+        "-",
+        ...((["ask", "always", "never"] as ResumeMode[]).map((m) => ({
+          label: m === "ask" ? "Resume where I left off: ask me" : m === "always" ? "Resume where I left off: always" : "Resume where I left off: never",
+          check: resume.mode === m,
+          run: () => {
+            resume.setMode(m);
+            say(m === "never" ? "Files start from the beginning" : m === "always" ? `Files over ${RESUME_MIN_DURATION} s resume at once` : `Files over ${RESUME_MIN_DURATION} s offer to resume`);
+          },
+        })) as PopMenuItem[]),
+      ],
+    },
   ];
 
   /** Right-click on the picture: playback and view first, then everything the "…" menu has. */
   const picItems = (): PopMenuItem[] => {
     const a = api.current;
+    const hidden = zen || (floating && !barsShown && !topShown);
     return [
-      ...(isVideo ? [{ label: playing ? "Pause" : "Play", run: toggle } as PopMenuItem] : []),
-      ...(isSound ? [] : [
-        { label: "Fit the whole picture", run: () => a?.fit() },
-        { label: "100 %", run: () => a?.zoom100() },
-        { label: "Fill the view", run: () => a?.fill() },
-        { label: "Turn right 90°", run: () => a?.turn(90) },
-        { label: "Mirror left to right", run: () => a?.mirror() },
-        { label: tools ? "Hide the view tools" : "Show the view tools", key: kh("tools"), run: toggleTools },
-      ] as PopMenuItem[]),
+      // The way back to the controls is always near the top: with everything hidden this is the one item that matters.
+      ...(isVideo ? [{ label: playing ? "Pause" : "Play", key: "Space", run: toggle } as PopMenuItem] : []),
+      ...(isSound ? [{ label: `Visualizer: ${VIZ_NAMES[prefs.visualizer]} (next)`, run: cycleViz } as PopMenuItem] : []),
+      // Hidden: the way back is first. Shown: hiding them is in the Player panel.
+      ...(hidden ? [{ label: "Show the controls", key: kh("zen"), run: () => (setZen(false), poke("both")) } as PopMenuItem] : []),
+      { label: fullscreen ? "Leave full screen" : "Full screen", key: kh("fullscreen"), run: () => props.onFullscreen(!fullscreen) } as PopMenuItem,
+      {
+        label: isSound ? "Playlist" : "View and playlist",
+        sub: [
+          ...(isSound
+            ? []
+            : ([
+                { label: "Fit the whole picture", run: () => a?.fit() },
+                { label: "100 %", run: () => a?.zoom100() },
+                { label: "Fill the view", run: () => a?.fill() },
+                { label: "Turn right 90°", run: () => a?.turn(90) },
+                { label: "Mirror left to right", run: () => a?.mirror() },
+                { label: tools ? "Hide the view tools" : "Show the view tools", key: kh("tools"), run: toggleTools },
+                "-",
+              ] as PopMenuItem[])),
+          { label: "Previous in the list", key: kh("prev"), run: () => void walk(-1), off: props.clips.length < 2 },
+          { label: "Next in the list", key: kh("next"), run: () => void walk(1), off: props.clips.length < 2 },
+        ],
+      } as PopMenuItem,
       "-",
-      ...moreItems(),
+      ...moreItems(hidden ? [] : [{ label: "Hide the controls", key: kh("zen"), run: toggleZen } as PopMenuItem, "-"]),
     ];
   };
 
@@ -1992,7 +2984,7 @@ export default function ClipViewer(props: ClipViewerProps) {
         "@container flex h-11 shrink-0 items-center gap-1 px-2",
         floating ? "bg-gradient-to-b from-black/75 to-transparent text-white" : "border-b border-line bg-surface",
       )}
-      onPointerMove={poke}
+      onPointerMove={() => poke()}
     >
       {props.onBack && (
         <button
@@ -2058,7 +3050,7 @@ export default function ClipViewer(props: ClipViewerProps) {
                 const f = folderSeen.current?.facts.get(keyOf(path));
                 return f?.size ? formatBytes(f.size) : null;
               })()]
-            : [meta?.width && meta?.height ? `${meta.width}×${meta.height}` : null, meta?.fps ? `${Math.round(meta.fps)} fps` : null, meta?.size_bytes ? formatBytes(meta.size_bytes) : null]
+            : [meta?.width && meta?.height ? `${meta.width}×${meta.height}` : null, meta?.fps || infoFps ? fpsLabel(infoFps || meta?.fps || 0) : null, meta?.size_bytes ? formatBytes(meta.size_bytes) : null]
           )
             .filter(Boolean)
             .join(" · ")}
@@ -2070,8 +3062,8 @@ export default function ClipViewer(props: ClipViewerProps) {
           type="button"
           className={cn(iconBtn, meta.favorite && "text-amber-400 hover:text-amber-300")}
           onClick={() => void props.onToggleFavorite(meta)}
-          title={tip(meta.favorite ? "Unstar" : "Star", "star")}
-          aria-label="Star"
+          title={tip(clipLabel("star", "viewer", { starred: meta.favorite }), "star")}
+          aria-label={clipLabel("star", "viewer", { starred: meta.favorite })}
           aria-pressed={meta.favorite}
         >
           <svg viewBox="0 0 16 16" className={cn("h-4 w-4", meta.favorite ? "fill-current" : "fill-none stroke-current")} strokeWidth="1.3">
@@ -2079,15 +3071,40 @@ export default function ClipViewer(props: ClipViewerProps) {
           </svg>
         </button>
       )}
-      <button type="button" className={cn(textBtn, "@max-[520px]:hidden")} onClick={() => props.onEditor([path], "add")} title={tip("Send to the editor's media bin (drag it onto the timeline from there)", "to-editor")} data-testid="viewer-to-editor">
+      {!isSound && (
+        <button type="button" className={cn(textBtn, "@max-[620px]:hidden")} onClick={() => openMarkup()} title={tip(isPicture ? "Mark up: arrows, text, blur, steps, crop (saves a copy)" : "Mark up this frame: arrows, text, blur (saves a picture next to the clip)", "markup")} data-testid="viewer-markup">
+          <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2.5 13.5l7.5-7.5M10 6V2.5M10 6h3.5M2.5 13.5h4M2.5 13.5v-4" /></svg>
+          <span className="@max-[1000px]:hidden">Mark up</span>
+        </button>
+      )}
+      <button type="button" className={cn(textBtn, "@max-[520px]:hidden")} onClick={() => props.onEditor([path], "add")} title={tip("Add to the edit: it waits in the editor's media bin (drag it onto the timeline from there)", "to-editor")} data-testid="viewer-to-editor">
         <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.4"><path d="M2.5 4h11M2.5 8h6M2.5 12h8M12 9.5v5M9.5 12h5" /></svg>
-        <span className="@max-[900px]:hidden">Send to editor</span>
+        <span className="@max-[900px]:hidden">{clipLabel("add-to-edit", "viewer")}</span>
       </button>
       {isVideo && !isSound && (
-        <button type="button" className={textBtn} onClick={share} title={tip("Copy for Discord: under the size limit, ready to paste (the in–out part when set)", "share")} data-testid="viewer-share">
-          <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.4"><path d="M8 2v8M4.5 5.5L8 2l3.5 3.5M3 10v3h10v-3" /></svg>
-          <span className="@max-[800px]:hidden">For Discord</span>
+        <button type="button" className={textBtn} onClick={() => props.onEditor([path], "open", { range: range() })} title={tip("Edit: open it in the editor to trim, cut, caption, crop and export (the in–out part when set)", "open-editor")} data-testid="viewer-edit">
+          <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round"><path d="M2 14l2.5-.5 8-8-2-2-8 8zM9.5 4.5l2 2" /></svg>
+          <span className="@max-[800px]:hidden">Edit</span>
         </button>
+      )}
+      {isVideo && !isSound && (
+        <button type="button" className={cn(textBtn, "@max-[1100px]:hidden")} onClick={() => props.onEditor([path], "open", { intent: "vertical", range: range() })} title="Make vertical short: a 9:16 window you drag over the picture, then one export for Shorts, TikTok and Reels" data-testid="viewer-vertical">
+          <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinejoin="round"><rect x="4.5" y="1.5" width="7" height="13" rx="1.2" /></svg>
+          Vertical
+        </button>
+      )}
+      {isVideo && !isSound && (
+        <ShareButton
+          input={shareMenuInput}
+          ops={shareMenuOps()}
+          settingsMb={shareSettingsMb()}
+          testid="viewer-share"
+          title={tip("Share: copy, shrink for Discord (it shows the size first), export, make a vertical short, GIF (the in–out part when set)", "share")}
+          className={textBtn}
+        >
+          <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.4"><path d="M8 2v8M4.5 5.5L8 2l3.5 3.5M3 10v3h10v-3" /></svg>
+          <span className="@max-[800px]:hidden">Share</span>
+        </ShareButton>
       )}
       <button
         type="button"
@@ -2097,7 +3114,7 @@ export default function ClipViewer(props: ClipViewerProps) {
         data-testid="viewer-copy"
       >
         <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5"><rect x="5" y="5" width="8.5" height="8.5" rx="1.2" /><path d="M3 10.5V3.8C3 3.3 3.3 3 3.8 3h6.7" /></svg>
-        {hasCut ? "Copy part" : "Copy"}
+        {clipLabel("copy", "viewer", { part: hasCut })}
       </button>
       <button
         type="button"
@@ -2118,16 +3135,62 @@ export default function ClipViewer(props: ClipViewerProps) {
   const listActive = q.items.length > 1 || !q.folderMode;
   const transport = (
     <div
-      className={cn("@container shrink-0 px-3 pb-2 pt-1.5", floating ? "bg-gradient-to-t from-black/80 to-transparent text-white" : "border-t border-line bg-surface")}
-      onPointerMove={poke}
+      className={cn("@container relative shrink-0 px-3 pb-2 pt-1.5", floating ? "bg-gradient-to-t from-black/80 to-transparent text-white" : "border-t border-line bg-surface")}
+      data-viewer-bar=""
+      onPointerMove={() => poke()}
+      onFocus={() => poke()}
+      // A press, the wheel or a key on the bar counts as using it: it stays (the wheel and keys never move the pointer).
+      onPointerDownCapture={() => ((barDown.current = true), useBar())}
+      onWheelCapture={() => (useBar(), poke())}
+      onKeyDownCapture={() => (useBar(), poke())}
       // A pointer resting on the bar keeps it (else it fades under the pointer and the next click hits the picture).
       onPointerEnter={() => (holdBars.current = true)}
       onPointerLeave={() => {
         holdBars.current = false;
-        poke();
+        // The chevron just hid the bars from under the pointer: that is a leave, not the pointer using the bars.
+        if (Date.now() >= quietUntil.current) poke();
+      }}
+      // The wheel anywhere on the bars seeks like it does on the seek bar (the bar and the volume slider have their own).
+      onWheel={(e) => {
+        if ((e.target as HTMLElement).closest('[data-testid="viewer-scrub"], [data-testid="viewer-anim-seek"], input, [role="slider"], select')) return;
+        if (isVideo) barWheel(e);
+        else if (anim) anim.step(e.deltaY > 0 ? 1 : -1);
       }}
       data-testid="viewer-transport"
     >
+      {/* The chevron: hides the bars now (they come back on a mouse move); in a plain window it starts the clean view. */}
+      <button
+        type="button"
+        className={cn("absolute -top-3.5 left-1/2 z-10 grid h-3.5 w-10 -translate-x-1/2 place-items-center rounded-t-md border border-b-0", floating ? "border-white/15 bg-black/50 text-white/70 hover:text-white" : "border-line bg-surface text-ink-4 hover:text-ink")}
+        onClick={() => {
+          quietUntil.current = Date.now() + 1500;
+          holdBars.current = false;
+          window.clearTimeout(idleTimer.current);
+          setBarsShown(false);
+          setTopShown(false);
+          setIdle(true);
+          if (!floating) setClean(true);
+        }}
+        title={floating ? "Hide the bars (a mouse move brings them back)" : tip("Clean view: the bars float over the picture and hide when the mouse rests", "clean")}
+        aria-label="Hide the bars"
+        data-testid="viewer-bars-chevron"
+        style={chevX !== null && !floating ? { left: chevX } : undefined}
+      >
+        <svg viewBox="0 0 12 6" className="h-1.5 w-3 fill-none stroke-current" strokeWidth="1.5"><path d="M1 1l5 4 5-4" /></svg>
+      </button>
+      {isPicture && anim && (
+        <AnimBar
+          anim={anim}
+          floating={floating}
+          speed={settings.speed}
+          keyTip={withKeys}
+          onSpeedMenu={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            const h = (SPEEDS.length + 1) * 28 + 9 + 12;
+            setMenu({ x: r.left - 40, y: Math.max(8, r.top - 4 - h), kind: "speed" });
+          }}
+        />
+      )}
       {/* Scrub bar: 32 px tall to hit, a thin line to look at */}
       {isVideo && (
         <div
@@ -2164,11 +3227,12 @@ export default function ClipViewer(props: ClipViewerProps) {
             </>
           )}
           {fr.range && fr.done > 0 && dur > 0 && (
-            // The prepared part (a strip under the bar, with or without the wave): frames step and scrub at once there.
+            // The pre-rendered part (a strip under the bar, with or without the wave): frames step and scrub at once there.
             <div
-              className={cn("pointer-events-none absolute bottom-0 h-[3px] rounded-full", fr.explicit ? "bg-emerald-400/80" : "bg-emerald-400/40")}
-              style={{ left: pct(fr.range.from), width: pct(Math.max(0, fr.range.to - fr.range.from) * (fr.state === "preparing" ? Math.min(1, fr.done / Math.max(1, fr.total)) : 1)) }}
+              className={cn("pointer-events-none absolute bottom-0 h-1 rounded-full", fr.explicit ? "bg-emerald-400/80" : "bg-emerald-400/40")}
+              style={{ left: pct(fr.range.from), width: pct(Math.max(0, fr.range.to - fr.range.from) * (fr.state === "preparing" || fr.state === "paused" ? Math.min(1, fr.done / Math.max(1, fr.total)) : 1)) }}
               data-testid="viewer-prepared-band"
+              title={`Pre-rendered ${frRange} (${fmtMB(fr.bytes)})`}
             />
           )}
           {hasCut && (
@@ -2186,24 +3250,66 @@ export default function ClipViewer(props: ClipViewerProps) {
           )}
           {ab.a !== null && <div className="pointer-events-none absolute top-1 h-6 w-0.5 bg-amber-400" style={{ left: pct(ab.a) }} title="Loop A" />}
           {ab.b !== null && <div className="pointer-events-none absolute top-1 h-6 w-0.5 bg-amber-400" style={{ left: pct(ab.b) }} title="Loop B" />}
+          {dur > 0 && chapters.slice(1).map((c, i) => (
+            <div key={`ch${i}`} className="pointer-events-none absolute top-0.5 h-7 w-0.5 -translate-x-1/2 bg-white/55" style={{ left: pct(c.start) }} title={c.title} data-testid="viewer-chapter-tick" />
+          ))}
           {prefs.barMarkers && markers.map((m, i) => (
             <div key={i} className="pointer-events-none absolute top-1 h-2 w-2 -translate-x-1/2 rotate-45 bg-emerald-400" style={{ left: pct(m) }} title={`Marker ${clock(m)}`} data-testid="viewer-marker" />
           ))}
-          <div ref={knobRef} className={cn("pointer-events-none absolute -translate-x-1/2 bg-white shadow", showWave ? "top-0.5 h-7 w-0.5 rounded-full" : "top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full")} style={{ left: pct(time) }} />
-          {hover && (
-            <div className="pointer-events-none absolute bottom-9 z-20 -translate-x-1/2 overflow-hidden rounded-md border border-line-3 bg-black shadow-lg" style={{ left: Math.max(isSound ? 40 : 84, Math.min((scrubRef.current?.clientWidth ?? 0) - (isSound ? 40 : 84), hover.x)) }} data-testid="viewer-hover">
-              {!isSound && <canvas ref={thumbCanvas} width={160} height={90} className="block w-40" />}
-              <div className={cn("bg-black/80 px-1.5 py-0.5 text-center font-mono text-[10.5px] text-white", isSound && "min-w-16")}>
-                {clockMs(snap(hover.t))}
-                {prefs.frameNo && !isSound ? ` · f ${Math.round(snap(hover.t) * fps)}` : ""}
+          {hover && dur > 0 && barW > 0 && Math.abs(hover.x - (time / dur) * barW) > 2 && (() => {
+            // YouTube-style: the stretch between the playhead and the pointer is filled fainter (forward, in the colour; back, the played part darkens).
+            const px = (time / dur) * barW;
+            const fwd = hover.x > px;
+            const x0 = Math.min(px, hover.x);
+            const w = Math.abs(hover.x - px);
+            return showWave ? (
+              <div className="pointer-events-none absolute top-1 h-6 overflow-hidden" style={{ left: x0, width: w }} data-testid="viewer-hover-fill">
+                <div style={{ marginLeft: -x0, opacity: fwd ? 0.45 : 1 }}>
+                  <WaveCanvas wave={wave!} dur={dur} color={fwd ? "--color-accent" : "rgba(0,0,0,0.45)"} width={barW} className="block h-6 max-w-none" />
+                </div>
               </div>
+            ) : (
+              <div className={cn("pointer-events-none absolute top-1/2 h-1.5 -translate-y-1/2 group-hover:h-2", fwd ? "bg-white/35" : "bg-black/35")} style={{ left: x0, width: w }} data-testid="viewer-hover-fill" />
+            );
+          })()}
+          <div ref={knobRef} className={cn("pointer-events-none absolute -translate-x-1/2 bg-white shadow", showWave ? "top-0.5 h-7 w-0.5 rounded-full" : "top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full")} style={{ left: pct(time) }} />
+          {hover && showWave && wave?.have && wave.progress !== undefined && !wave.have[Math.floor(hover.t * wave.rate)] && (
+            <div className="pointer-events-none absolute -top-5 z-20 -translate-x-1/2 whitespace-nowrap rounded bg-black/80 px-1.5 py-0.5 text-[10.5px] text-white/80" style={{ left: hover.x }} data-testid="viewer-wave-loading">
+              Loading wave {Math.round(wave.progress * 100)}%
             </div>
           )}
+          {hover && (
+            // Where a click would land: a fainter line than the playhead's, so the two never get mixed up.
+            <div
+              className={cn("pointer-events-none absolute -translate-x-1/2 rounded-full bg-white/40", showWave ? "top-0.5 h-7 w-0.5" : "top-1/2 h-4 w-0.5 -translate-y-1/2")}
+              style={{ left: hover.x }}
+              data-testid="viewer-hover-line"
+            />
+          )}
+          <div
+            className={cn("pointer-events-none absolute bottom-9 z-20 -translate-x-1/2 overflow-hidden rounded-md border border-line-3 bg-black shadow-lg", !hover && "hidden")}
+            style={{ left: Math.max(isSound ? 40 : 84, Math.min((scrubRef.current?.clientWidth ?? 0) - (isSound ? 40 : 84), hover?.x ?? 0)) }}
+            data-testid="viewer-hover"
+          >
+            {!isSound && (
+              <div className="relative">
+                {/* The canvas stays mounted: the last picture shows at once; before the first one, it says it is loading (never a black tile). */}
+                <canvas ref={thumbCanvas} width={160} height={90} className="block w-40" />
+                {!thumbHas && <div className="absolute inset-0 grid place-items-center bg-black text-[10.5px] text-white/60" data-testid="viewer-hover-loading">Loading the picture…</div>}
+              </div>
+            )}
+            <div className={cn("bg-black/80 px-1.5 py-0.5 text-center font-mono text-[10.5px] text-white", isSound && "min-w-16")}>
+              {hover ? clockMs(snap(hover.t)) : ""}
+              {hover && chapters.length > 0 && chapterAt(chapters, hover.t) >= 0 ? ` · ${chapters[chapterAt(chapters, hover.t)].title}` : ""}
+              {hover && prefs.frameNo && !isSound ? ` · f ${Math.round(snap(hover.t) * fps)}` : ""}
+              {hover && fr.range && fr.done > 0 && hover.t >= fr.range.from && hover.t <= fr.range.to ? " · frames ready" : ""}
+            </div>
+          </div>
         </div>
       )}
       {/* Controls. Left: where you are and how you move. Right: what you can switch. The rest is in the menu at the far right. */}
-      <div className="mt-1 flex items-center gap-0.5">
-        <button type="button" className={iconBtn} onClick={() => void walk(-1)} title={tip("Previous in the list", "prev")} aria-label="Previous in the list" data-testid="viewer-prev">
+      <div ref={setControlsRow} className="mt-1 flex items-center gap-0.5 [&>*]:shrink-0">
+        <button data-prio="10" type="button" className={iconBtn} onClick={() => void walk(-1)} title={tip("Previous in the list", "prev")} aria-label="Previous in the list" data-testid="viewer-prev">
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current"><path d="M4 3h1.5v10H4zM13 3v10L6.5 8z" /></svg>
         </button>
         {isVideo && (
@@ -2215,49 +3321,66 @@ export default function ClipViewer(props: ClipViewerProps) {
             )}
           </button>
         )}
-        <button type="button" className={iconBtn} onClick={() => void walk(1)} title={tip("Next in the list", "next")} aria-label="Next in the list" data-testid="viewer-next">
+        <button data-prio="10" type="button" className={iconBtn} onClick={() => void walk(1)} title={tip("Next in the list", "next")} aria-label="Next in the list" data-testid="viewer-next">
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current"><path d="M10.5 3H12v10h-1.5zM3 3v10l6.5-5z" /></svg>
         </button>
         {isVideo && !isSound && (
           <>
-            <button type="button" className={cn(iconBtn, "@max-[640px]:hidden")} onClick={() => stepFrames(-1)} title={withKeys("One frame back", "viewer", "frame-back")} aria-label="One frame back">
+            <button data-prio="6" type="button" className={cn(iconBtn, "")} {...holdBack} title={withKeys("One frame back", "viewer", "frame-back")} aria-label="One frame back">
               <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-current"><path d="M3 3h1.5v10H3zM13 3v10L6 8z" /></svg>
             </button>
-            <button type="button" className={cn(iconBtn, "@max-[640px]:hidden")} onClick={() => stepFrames(1)} title={withKeys("One frame on", "viewer", "frame-on")} aria-label="One frame on">
+            <button data-prio="6" type="button" className={cn(iconBtn, "")} {...holdOn} title={withKeys("One frame on", "viewer", "frame-on")} aria-label="One frame on">
               <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-current"><path d="M11.5 3H13v10h-1.5zM3 3v10l7-5z" /></svg>
             </button>
             {!isSound && (
-              <button
+              <button data-prio="6"
                 type="button"
-                className={cn(textBtn, "relative h-7 gap-1 px-1.5 text-[11.5px] @max-[640px]:hidden", fr.explicit && fr.state !== "idle" && "text-accent-fg", fr.explicit && fr.state === "ready" && "bg-accent/15")}
+                className={cn(textBtn, "relative h-7 gap-1 px-1.5 text-[11.5px]", fr.explicit && fr.state !== "idle" && "text-accent-fg", fr.explicit && fr.state === "ready" && "bg-accent/15")}
                 onClick={() => prepareFrames()}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   openFramesMenu();
                 }}
                 title={tip(frTip, "prepare-frames")}
-                aria-label="Prepare frames"
+                aria-label="Pre-render"
                 aria-pressed={fr.explicit && fr.state === "ready"}
                 data-testid="viewer-prepare-frames"
                 data-state={fr.state}
               >
-                {/* A film strip with a bolt: frames made ready. */}
+                {/* A film strip with a bolt: decoded ahead. */}
                 <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.3">
                   <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
                   <path d="M4.5 2.5v11M11.5 2.5v11" />
                   <path d="M8.6 5 7 8.2h2L7.4 11" strokeLinejoin="round" />
                 </svg>
                 {/* A name and the state, readable at a glance (the user could not find an icon alone). */}
-                <span className="@max-[900px]:hidden">Frames</span>
+                <span data-prio="1" className="">Pre-render</span>
                 {fr.explicit && fr.state === "preparing" ? (
                   <span className="rounded bg-accent px-1 font-mono text-[10px] leading-[14px] text-white" data-testid="viewer-prepare-progress">
                     {frPct}%
                   </span>
+                ) : fr.explicit && fr.state === "paused" ? (
+                  <span className="flex items-center gap-0.5 rounded bg-amber-500 px-1 font-mono text-[10px] leading-[14px] text-black" data-testid="viewer-prepare-paused">
+                    <svg viewBox="0 0 16 16" className="h-2.5 w-2.5 fill-current"><path d="M4 3h3v10H4zM9 3h3v10H9z" /></svg>
+                    {frPct}%
+                  </span>
                 ) : fr.explicit && fr.state === "ready" && fr.range ? (
-                  <span className="font-mono text-[10px] text-emerald-400 @max-[1100px]:hidden" data-testid="viewer-prepare-range">
+                  <span data-prio="1" className="font-mono text-[10px] text-emerald-400" data-testid="viewer-prepare-range">
                     {clock(fr.range.from)}–{clock(fr.range.to)}
                   </span>
                 ) : null}
+              </button>
+            )}
+            {!isSound && fr.explicit && (fr.state === "preparing" || fr.state === "paused") && (
+              <button data-prio="6"
+                type="button"
+                className={cn(iconBtn, "h-7 w-5")}
+                onClick={freeFrames}
+                title="Stop and free the pre-render"
+                aria-label="Free the pre-render"
+                data-testid="viewer-prepare-free"
+              >
+                <svg viewBox="0 0 16 16" className="h-3 w-3 fill-none stroke-current" strokeWidth="1.6"><path d="M4 4l8 8M12 4l-8 8" /></svg>
               </button>
             )}
           </>
@@ -2304,7 +3427,7 @@ export default function ClipViewer(props: ClipViewerProps) {
         <div className="flex-1" />
         {/* Cut */}
         {isVideo && (
-          <div className={cn("mr-1 flex items-center gap-0.5 rounded-lg px-0.5 @max-[1000px]:hidden", floating ? "" : "bg-app/60")} role="group" aria-label="Cut">
+          <div data-prio={hasCut ? 9 : 4} className={cn("mr-1 flex items-center gap-0.5 rounded-lg px-0.5", floating ? "" : "bg-app/60")} role="group" aria-label="Cut">
             <button type="button" className={cn(textBtn, "h-7 px-2 font-mono", cut.a !== null && "text-accent-fg")} onClick={() => setCut((c) => ({ ...c, a: now() }))} title={tip("In: the part starts here", "in")} data-testid="viewer-in">
               [ I
             </button>
@@ -2315,7 +3438,7 @@ export default function ClipViewer(props: ClipViewerProps) {
               <>
                 <span className="px-1 font-mono text-[11px] text-ink-3">{clock(Math.abs(cutB! - cutA!))}</span>
                 <button type="button" className={cn(textBtn, "h-7")} onClick={() => void savePart()} title={tip("Save the part as a new clip (lossless, starts at the nearest keyframe)", "save-part")} data-testid="viewer-save-part">
-                  Save part
+                  {clipLabel("trim", "viewer")}
                 </button>
                 <button type="button" className={cn(textBtn, "h-7")} onClick={() => void removePart()} title="Save the clip without this part (a new clip)" data-testid="viewer-remove-part">
                   Remove part
@@ -2333,12 +3456,23 @@ export default function ClipViewer(props: ClipViewerProps) {
           </button>
         )}
         {isVideo && (
-          <button type="button" className={cn(iconBtn, "h-7 w-7 @max-[860px]:hidden", scrubMode && "bg-accent/20 text-accent-fg")} onClick={() => setScrubMode((m) => !m)} title={tip("Scrub mode: drag on the picture to sweep through the clip (Shift+drag: frame by frame)", "scrub-mode")} aria-pressed={scrubMode} aria-label="Scrub mode" data-testid="viewer-scrub-mode">
+          <button data-prio="2" type="button" className={cn(iconBtn, "h-7 w-7", scrubMode && "bg-accent/20 text-accent-fg")} onClick={() => setScrubMode((m) => !m)} title={tip("Scrub mode: drag on the picture to sweep through the clip (Shift+drag: frame by frame)", "scrub-mode")} aria-pressed={scrubMode} aria-label="Scrub mode" data-testid="viewer-scrub-mode">
             <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><path d="M1.5 8h13M4 5.5L1.5 8 4 10.5M12 5.5L14.5 8 12 10.5" /></svg>
+          </button>
+        )}
+        {isVideo && !fileSound && (
+          <button data-prio="2" type="button" className={cn(iconBtn, "h-7 w-7", prefs.audioOnly && "bg-accent/20 text-accent-fg")} onClick={toggleAudioOnly} title={tip("Audio only: play the sound, hide the picture", "audio-only")} aria-pressed={prefs.audioOnly} aria-label="Audio only" data-testid="viewer-audio-only">
+            <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><path d="M2.5 9.5V8a5.5 5.5 0 0111 0v1.5M2.5 9.5h2v4h-2zM11.5 9.5h2v4h-2z" /></svg>
+          </button>
+        )}
+        {isSound && (
+          <button data-prio="2" type="button" className={cn(iconBtn, "h-7 w-7", prefs.visualizer !== "off" && "bg-accent/20 text-accent-fg")} onClick={cycleViz} title={tip(`Visualizer: ${VIZ_NAMES[prefs.visualizer]} (click for the next)`, "visualizer")} aria-label="Visualizer" data-testid="viewer-visualizer-btn">
+            <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current"><path d="M2 9h1.6v4H2zM5 5h1.6v8H5zM8 2.5h1.6V13H8zM11 6.5h1.6V13H11zM14 9h-.1v4H14z" /></svg>
           </button>
         )}
         {isVideo && (
           <button
+            data-prio="9"
             type="button"
             className={cn(textBtn, "h-7 px-1.5 font-mono text-[11px]", sub.active && "text-accent-fg")}
             onClick={(e) => {
@@ -2354,6 +3488,7 @@ export default function ClipViewer(props: ClipViewerProps) {
         )}
         {isVideo && (
           <button
+            data-prio="9"
             type="button"
             className={cn(textBtn, "h-7 w-12 justify-center font-mono", settings.speed !== 1 && "text-accent-fg")}
             onClick={(e) => {
@@ -2369,9 +3504,9 @@ export default function ClipViewer(props: ClipViewerProps) {
           </button>
         )}
         {isVideo && (
-          <button
+          <button data-prio="5"
             type="button"
-            className={cn(textBtn, "h-7 px-2 font-mono text-[11px] @max-[760px]:hidden", (ab.a !== null || ab.b !== null) && "text-amber-400")}
+            className={cn(textBtn, "h-7 px-2 font-mono text-[11px]", (ab.a !== null || ab.b !== null) && "text-amber-400")}
             onClick={markLoop}
             title={withKeys("A–B loop: first click sets A, the second B, the third clears", "viewer", "loop-a")}
             data-testid="viewer-ab"
@@ -2379,9 +3514,9 @@ export default function ClipViewer(props: ClipViewerProps) {
             {ab.a === null ? "A–B" : ab.b === null ? "A–…" : "A–B ✓"}
           </button>
         )}
-        <button
+        <button data-prio="5"
           type="button"
-          className={cn(iconBtn, "@max-[720px]:hidden", tools && "bg-accent/15 text-accent-fg", isSound && "hidden")}
+          className={cn(iconBtn, "", tools && "bg-accent/15 text-accent-fg", isSound && "hidden")}
           onClick={toggleTools}
           title={tip("View tools: zoom, turn, mirror, grid, colour, crop, compare", "tools")}
           aria-label="View tools"
@@ -2391,43 +3526,54 @@ export default function ClipViewer(props: ClipViewerProps) {
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><path d="M2 4.5h7M12 4.5h2M2 11.5h2M7 11.5h7" /><circle cx="10.5" cy="4.5" r="1.5" /><circle cx="5.5" cy="11.5" r="1.5" /></svg>
         </button>
         {listActive && (
-          <button type="button" className={cn(iconBtn, "@max-[680px]:hidden", q.shuffle && "bg-accent/15 text-accent-fg")} onClick={toggleShuffleSay} title={tip(q.shuffle ? "Shuffle: on" : "Shuffle: off", "shuffle")} aria-pressed={q.shuffle} aria-label="Shuffle" data-testid="viewer-bar-shuffle">
+          <button data-prio="3" type="button" className={cn(iconBtn, "", q.shuffle && "bg-accent/15 text-accent-fg")} onClick={toggleShuffleSay} title={tip(q.shuffle ? "Shuffle: on" : "Shuffle: off", "shuffle")} aria-pressed={q.shuffle} aria-label="Shuffle" data-testid="viewer-bar-shuffle">
             <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><path d="M2 4.5h2.5c3 0 4 7 7 7H14M2 11.5h2.5c1 0 1.8-.8 2.5-2M9 6.5c.7-1.2 1.5-2 2.5-2H14M12.5 3l1.8 1.5-1.8 1.5M12.5 10l1.8 1.5-1.8 1.5" /></svg>
           </button>
         )}
-        <button type="button" className={cn(iconBtn, "relative @max-[680px]:hidden", repeat !== "off" && "bg-accent/15 text-accent-fg")} onClick={cycleRepeat} title={tip(repeat === "off" ? "Repeat: off" : repeat === "one" ? "Repeat: this one" : "Repeat: the whole list", "repeat")} aria-label={`Repeat ${repeat}`} data-testid="viewer-bar-repeat">
+        <button data-prio="3" type="button" className={cn(iconBtn, "relative", repeat !== "off" && "bg-accent/15 text-accent-fg")} onClick={cycleRepeat} title={tip(repeat === "off" ? "Repeat: off" : repeat === "one" ? "Repeat: this one" : "Repeat: the whole list", "repeat")} aria-label={`Repeat ${repeat}`} data-testid="viewer-bar-repeat">
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><path d="M3 7V6a2 2 0 012-2h8M11 1.5L13.2 4 11 6.5M13 9v1a2 2 0 01-2 2H3M5 9.5L2.8 12 5 14.5" /></svg>
           {repeat === "one" && <span className="pointer-events-none absolute bottom-0.5 right-0.5 text-[9px] font-bold leading-none">1</span>}
         </button>
         {isVideo && (
           <div className="group/vol flex items-center">
-            <button type="button" className={iconBtn} onClick={() => setVol((v) => ({ ...v, muted: !v.muted }))} title={tip(vol.muted ? "Unmute" : "Mute", "mute")} aria-label="Mute">
+            <button type="button" className={iconBtn} onClick={toggleMute} onDoubleClick={() => setLevel(100)} title={tip(silent ? "Unmute (double-click: volume 100%)" : "Mute (double-click: volume 100%)", "mute")} aria-label="Mute" aria-pressed={silent} data-testid="viewer-mute">
               <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4">
                 <path d="M2.5 6h2.5L8.5 3v10L5 10H2.5z" className="fill-current" />
-                {vol.muted || vol.v === 0 ? <path d="M11 6l3.5 4M14.5 6L11 10" /> : <path d="M11 5.5c1 1.4 1 3.6 0 5M12.8 4c1.8 2.3 1.8 5.7 0 8" />}
+                {silent ? <path d="M11 6l3.5 4M14.5 6L11 10" /> : <path d="M11 5.5c1 1.4 1 3.6 0 5M12.8 4c1.8 2.3 1.8 5.7 0 8" />}
               </svg>
             </button>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={vol.muted ? 0 : vol.v}
-              onChange={(e) => setVol({ v: Number(e.currentTarget.value), muted: false })}
-              className="w-0 opacity-0 transition-all group-hover/vol:w-20 group-hover/vol:opacity-100 focus:w-20 focus:opacity-100"
-              aria-label="Volume"
-              title={withKeys("Volume", CLIPVIEW_SCOPE, "vol-up")}
-            />
+            <span data-prio="8" className="contents">
+              <Slider
+                min={0}
+                max={200}
+                unit="%"
+                id="viewer-volume"
+                value={volLevel}
+                defaultValue={100}
+                hotAbove={100}
+                onChange={setLevel}
+                className="w-48"
+                wheelOver
+                wheelStep={5}
+                aria-label="Volume"
+                loudness="percent"
+                title={`Volume ${volLevel}%${volLevel > 100 ? " (boost, behind a limiter)" : ""}. ${withKeys("Volume", CLIPVIEW_SCOPE, "vol-up")}. Drag, Shift fine, wheel, double-click 100%, right-click to type`}
+              />
+            </span>
+            {/* No room for the slider: a small knob keeps the volume on the bar. */}
+            <span className="hidden [[data-shed]+&]:inline-flex" data-testid="viewer-volume-knob">
+              <Knob size={28} hotAbove={100} id="viewer-volume" min={0} max={200} unit="%" value={volLevel} defaultValue={100} onChange={setLevel} readout="side" wheelOver wheelStep={5} loudness="percent" aria-label="Volume" title={`Volume ${volLevel}%. Drag up or down, Shift fine, wheel, double-click 100%, right-click to type`} />
+            </span>
           </div>
         )}
         {/* The playlist: always here, with where you are in it. */}
         <button
           type="button"
-          className={cn(textBtn, "h-8 gap-1.5 px-2", panel && "bg-surface-2 text-accent-fg")}
-          onClick={() => setPanel((o) => !o)}
-          title={tip(panel ? "Close the playlist" : `Playlist: ${q.items.length} ${q.items.length === 1 ? "item" : "items"}. Reorder, add, shuffle, repeat`, "playlist")}
+          className={cn(textBtn, "h-8 gap-1.5 px-2", playlistOn && "bg-surface-2 text-accent-fg")}
+          onClick={() => togglePanel()}
+          title={tip(playlistOn ? "Close the playlist" : `Playlist: ${q.items.length} ${q.items.length === 1 ? "item" : "items"}. Reorder, add, shuffle, repeat`, "playlist")}
           aria-label="Playlist"
-          aria-pressed={panel}
+          aria-pressed={playlistOn}
           data-testid="viewer-playlist-toggle"
         >
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><path d="M2 4h9M2 8h9M2 12h5M12.5 9.5v4M10.5 11.5h4" /></svg>
@@ -2435,30 +3581,34 @@ export default function ClipViewer(props: ClipViewerProps) {
         </button>
         {isVideo && !isSound && (
           <>
-            <button type="button" className={cn(iconBtn, "@max-[720px]:hidden")} onClick={() => void copyFrame()} title={tip("Copy this frame as a picture", "copy-frame")} aria-label="Copy frame" data-testid="viewer-copy-frame">
+            <button data-prio="2" type="button" className={cn(iconBtn, "")} onClick={() => void copyFrame()} title={tip("Copy this frame as a picture", "copy-frame")} aria-label="Copy frame" data-testid="viewer-copy-frame">
               <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><rect x="2" y="4" width="9" height="9" rx="1.2" /><path d="M5 4V2.8c0-.5.4-.8.8-.8h7.4c.5 0 .8.4.8.8v7.4c0 .5-.4.8-.8.8H11M3.5 11.5l2.5-3 2 2 1-1 1.5 2" /></svg>
             </button>
-            <button type="button" className={cn(iconBtn, "@max-[720px]:hidden")} onClick={() => void pinFrame()} title="Pin this frame to screen: stays on top of other apps" aria-label="Pin frame" data-testid="viewer-pin-frame">
+            <button data-prio="2" type="button" className={cn(iconBtn, "")} onClick={() => void pinFrame()} title="Pin this frame to screen: stays on top of other apps" aria-label="Pin frame" data-testid="viewer-pin-frame">
               <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><path d="M9.5 2.5l4 4-2 .8-2.3 2.3.3 2.9-1 1-2.4-2.4L3 14.2M6.1 10.1L3.7 7.7l1-1 2.9.3 2.3-2.3z" /></svg>
             </button>
           </>
         )}
-        <button type="button" className={cn(iconBtn, clean && "text-accent-fg", "@max-[560px]:hidden")} onClick={() => setClean((c) => !c)} title={tip("Clean view: hide the bars", "clean")} aria-label="Clean view" data-testid="viewer-clean">
+        <button type="button" className={cn(iconBtn, zen && "text-accent-fg")} aria-pressed={zen} onClick={toggleZen} title={tip("Hide everything: bars, pointer and panel (the keys keep working; Esc brings them back)", "zen")} aria-label="Hide everything" data-testid="viewer-zen">
+          <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><path d="M2 8s2.5-4 6-4 6 4 6 4-2.5 4-6 4-6-4-6-4zM3 13L13 3" strokeLinecap="round" /></svg>
+        </button>
+        <button data-prio="7" type="button" className={cn(iconBtn, clean && "text-accent-fg", "")} aria-pressed={clean} onClick={() => setClean((c) => !c)} title={tip("Clean view: hide the bars", "clean")} aria-label="Clean view" data-testid="viewer-clean">
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.4"><rect x="2" y="3" width="12" height="10" rx="1.2" /><path d="M2 5.5h12M2 10.5h12" strokeDasharray="1.5 1.5" /></svg>
         </button>
-        <button type="button" className={iconBtn} onClick={() => props.onFullscreen(!fullscreen)} title={tip(fullscreen ? "Leave full screen" : "Full screen", "fullscreen")} aria-label="Full screen" data-testid="viewer-fullscreen">
+        <button type="button" className={cn(iconBtn, fullscreen && "text-accent-fg")} aria-pressed={fullscreen} onClick={() => props.onFullscreen(!fullscreen)} title={tip(fullscreen ? "Leave full screen" : "Full screen", "fullscreen")} aria-label="Full screen" data-testid="viewer-fullscreen">
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.5">
             {fullscreen ? <path d="M6 2v4H2M10 2v4h4M6 14v-4H2M10 14v-4h4" /> : <path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4" />}
           </svg>
         </button>
-        <button type="button" className={cn(iconBtn, bigMenu && "bg-surface-2 text-ink")} onClick={openBigMenu} title="Every control and its key: open, playback, speed, playlist, subtitles, view, cut, share" aria-label="All controls" aria-haspopup="menu" data-testid="viewer-controls">
+        <button type="button" onClick={openBigMenu} title={shedN ? `${shedN} controls did not fit the bar: they are all in this menu, with their keys` : "Every control and its key: open, playback, speed, playlist, subtitles, view, cut, share"} aria-label="All controls" aria-haspopup="menu" data-testid="viewer-controls" className={cn(iconBtn, "relative", bigMenu && "bg-surface-2 text-ink")}>
+          {shedN > 0 && <span className="absolute -right-0.5 -top-0.5 grid h-3.5 min-w-3.5 place-items-center rounded-full bg-accent px-0.5 text-[9px] font-bold leading-none text-white" data-testid="viewer-controls-more">{shedN}</span>}
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.5"><path d="M2.5 4h11M2.5 8h11M2.5 12h11" /></svg>
         </button>
       </div>
     </div>
   );
 
-  const source = isPicture ? picture : video;
+  const source = isPicture ? (anim ? anim.canvas : picture) : video;
   /**
    * Opening things (a drop, a paste): plain = play them (several become the list), Shift = add to the end,
    * Ctrl or Alt = play next. Dropped on the playlist they are added (Ctrl or Alt: play next). Subtitle files load for this file.
@@ -2470,12 +3620,22 @@ export default function ClipViewer(props: ClipViewerProps) {
       if (!subs.length) props.onToast("warn", "Nothing Lastshot can play there", "It plays video, audio and pictures, and opens folders and M3U playlists.");
       return;
     }
+    // Adding what is already in the list: it is not added twice, the list says so and the first one is shown.
+    if ((mods.alt || mods.shift || mods.onList) && q.items.length > 0) {
+      const have = new Set(q.items);
+      const dup = media.filter((m) => have.has(m));
+      if (dup.length === media.length) {
+        say(dup.length === 1 ? `“${baseName(dup[0])}” is already in the list` : `All ${dup.length} files are already in the list`);
+        if (dup.length === 1) props.onPath(dup[0]);
+        return;
+      }
+    }
     if (mods.alt) q.playNextMany(media);
     else if (mods.shift || mods.onList) q.addMedia(media, false);
     else {
       q.replaceWith(media);
       if (media.length > 1) {
-        setPanel(true);
+        showPanel();
         modulePrefs.setSide({ tab: "queue" });
       }
     }
@@ -2575,16 +3735,21 @@ export default function ClipViewer(props: ClipViewerProps) {
       { label: "Next subtitle line", key: kh("sub-next"), run: () => jumpLine(1), off: !sub.active },
       { label: `Smaller text (now ${sub.size} %)`, run: () => sub.bumpSize(-1), off: !sub.active },
       { label: "Bigger text", run: () => sub.bumpSize(1), off: !sub.active },
+      "-",
+      { label: "Subtitle style…  (font, colour, edge, background, place)", key: kh("sub-style"), run: () => setSubPanel(true), off: !sub.active },
+      { label: `Use my style instead of the file's${subStyle.override ? "  ✓" : ""}`, run: () => setSubStyle({ override: !subStyle.override }), off: !sub.active?.header },
+      { label: "Move and resize the subtitles on the picture (Alt+drag moves them any time)", run: () => { setSubPanel(true); setSubEdit(true); }, off: !sub.active || (!!sub.active.header && !subStyle.override) },
+      { label: "Put the subtitles back in their usual place", run: () => setSubStyle({ box: null }), off: !subStyle.box },
       ...audio,
     ];
   };
-  const subFont = Math.max(14, Math.min(72, paneH * 0.045)) * (sub.size / 100);
+  const picRect = pictureRect(paneW, paneH, video?.videoWidth || 0, video?.videoHeight || 0);
   return (
     <div
       ref={rootRef}
       className={cn("relative flex h-full w-full flex-col overflow-hidden", fullscreen ? "bg-black" : "bg-app")}
-      onPointerMove={floating ? poke : undefined}
-      style={floating && !barsShown ? { cursor: "none" } : undefined}
+      onPointerMove={floating ? rootMove : undefined}
+      style={cursorGone ? { cursor: "none" } : undefined}
       onDragOver={(e) => {
         if (dragHasFiles(e.dataTransfer)) {
           e.preventDefault();
@@ -2605,15 +3770,16 @@ export default function ClipViewer(props: ClipViewerProps) {
           </div>
         )}
         {scrubHud && (
-          <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded-md bg-black/75 px-3 py-1 font-mono text-[12px] text-white" role="status" data-testid="viewer-scrub-hud">
+          <div className="pointer-events-none absolute left-1/2 top-14 z-20 -translate-x-1/2 rounded-md bg-black/75 px-3 py-1 font-mono text-[12px] text-white" role="status" data-testid="viewer-scrub-hud">
             {scrubHud}
           </div>
         )}
         {isVideo && ready && (
           <video
-            key={`${path}#${retry}`}
+            key={`${srcPath}#${retry}`}
             ref={videoRef}
-            src={assetUrl(path)}
+            src={assetUrl(srcPath)}
+            crossOrigin="anonymous"
             playsInline
             preload="auto"
             muted
@@ -2631,19 +3797,20 @@ export default function ClipViewer(props: ClipViewerProps) {
             }}
             onError={(e) => {
               // A format WebView2 mostly cannot decode (avi, wmv...) fails at once; the retries are for files still being written.
-              if (retry < 3 && !walkRef.current && VIEWABLE.test(path)) window.setTimeout(() => setRetry((r) => (r === retry ? r + 1 : r)), 600 * (retry + 1));
-              else setMissing({ text: playError(e.currentTarget.error?.code, path, meta?.size_bytes, isSound), kind: e.currentTarget.error?.code === 2 ? "drive-gone" : "other" });
+              if (retry < 3 && !walkRef.current && DECODABLE.test(path)) window.setTimeout(() => setRetry((r) => (r === retry ? r + 1 : r)), 600 * (retry + 1));
+              else setMissing({ text: playError(e.currentTarget.error?.code, path, meta?.size_bytes, fileSound), kind: e.currentTarget.error?.code === 2 ? "drive-gone" : "other" });
             }}
             className="pointer-events-none absolute left-0 top-0 h-px w-px opacity-0"
           />
         )}
-        {isVideo && ready && firstFrame && !isSound && (
-          <video key={`t-${path}`} ref={thumbVideo} src={assetUrl(path)} muted playsInline preload="metadata" className="pointer-events-none absolute left-0 top-0 h-px w-px opacity-0" aria-hidden="true" />
+        {isVideo && ready && firstFrame && !isSound && thumbOn === path && (
+          <video key={`t-${path}`} ref={thumbVideo} src={assetUrl(path)} muted playsInline preload="metadata" onLoadedMetadata={drawThumb} className="pointer-events-none absolute left-0 top-0 h-px w-px opacity-0" aria-hidden="true" />
         )}
-        {isVideo && ready && firstFrame && nextIsMedia && nextPath && !isSound && !PICTURE.test(nextPath) && (
-          <video key={`n-${nextPath}`} src={assetUrl(nextPath)} muted playsInline preload="auto" className="pointer-events-none absolute left-0 top-0 h-px w-px opacity-0" aria-hidden="true" data-testid="viewer-preload" />
+        {/* The next video: only its start (metadata), once this one has played or sat for a few seconds; a setting turns it off. */}
+        {isVideo && ready && firstFrame && preloadNow && nextIsMedia && nextPath && !isSound && !PICTURE.test(nextPath) && (
+          <video key={`n-${nextPath}`} src={assetUrl(nextPath)} muted playsInline preload="metadata" className="pointer-events-none absolute left-0 top-0 h-px w-px opacity-0" aria-hidden="true" data-testid="viewer-preload" />
         )}
-        {isVideo && ready && firstFrame && nextIsMedia && nextPath && isSound && !PICTURE.test(nextPath) && (
+        {isVideo && ready && firstFrame && prefs.preloadNext && nextIsMedia && nextPath && isSound && !PICTURE.test(nextPath) && (
           <audio key={`n-${nextPath}`} src={assetUrl(nextPath)} muted preload="auto" aria-hidden="true" data-testid="viewer-preload" />
         )}
         {missing ? (
@@ -2665,6 +3832,7 @@ export default function ClipViewer(props: ClipViewerProps) {
                 ...(missing.kind === "missing" || missing.kind === "drive-gone" || missing.kind === "share-offline"
                   ? []
                   : [{ label: "Open with the Windows player", run: () => void lastshot.openClip(path), testid: "viewer-missing-external" }]),
+                { label: "Copy the error", run: () => void copyText(`${baseName(path)}: ${missing.text}`).then(() => say("Error copied")), testid: "viewer-missing-copy" },
                 { label: "Close the tab", run: props.onClose, testid: "viewer-missing-close" },
               ]}
             />
@@ -2672,21 +3840,33 @@ export default function ClipViewer(props: ClipViewerProps) {
         ) : (
           <Viewer
             className="absolute inset-0"
-            source={source}
-            video={isVideo ? video : null}
-            fps={fps}
+            source={isSound ? null : source}
+            onViewChange={(v, _stage, content) => {
+              const pane = paneRef.current;
+              const st = pane?.querySelector("[data-viewer]") as HTMLElement | null;
+              if (!pane || !st || !content.w || !content.h) return subGeoSrc.set(null);
+              const a = pane.getBoundingClientRect();
+              const b = st.getBoundingClientRect();
+              const w = content.w * v.scale;
+              const h = content.h * v.scale;
+              subGeoSrc.set({ rect: { x: b.left - a.left + v.x - w / 2, y: b.top - a.top + v.y - h / 2, w, h }, rot: v.rot });
+            }}
+            video={isVideo ? video : anim ? (anim as unknown as HTMLVideoElement) : null}
+            fps={anim && isPicture ? anim.fps : fps}
             name={title.replace(/\.[^.]+$/, "")}
+            nameTemplate={prefs.shotName}
             background="dark"
             bar={tools && !isSound ? "show" : "none"}
             barTarget={tools && !isSound && floating ? toolsSlot : null}
             barPlace="top"
             videoBar={false}
             skipKeys={["mirror", "value"]}
-            keys={active && !renaming}
+            keys={active && !renaming && !markup}
+            onCropRequest={isPicture && !anim ? () => openMarkup(true) : undefined}
             keysWhen={viewerKeysOn}
             frameGestures={isVideo && !isSound ? frameGestures : undefined}
             still={isVideo && !isSound ? stillFrame : undefined}
-            stepFrames={isVideo && !isSound ? stepFrames : undefined}
+            stepFrames={isVideo && !isSound ? stepFrames : anim && isPicture ? anim.step.bind(anim) : undefined}
             exportKeys={false}
             spacePlays
             follow="centre"
@@ -2696,16 +3876,33 @@ export default function ClipViewer(props: ClipViewerProps) {
             apiRef={(a: ViewerApi | null) => {
               api.current = a;
             }}
-            onTap={isVideo ? toggle : undefined}
+            onTap={isVideo ? toggle : anim ? () => (anim.paused ? void anim.play() : anim.pause()) : undefined}
             onContext={(at) => setMenu({ ...at, kind: "pic" })}
             onDoubleClick={dblHandler(dbl, () => props.onFullscreen(!fullscreen), toggle)}
             onStatus={say}
           />
         )}
+        {markup && (
+          <Suspense fallback={null}>
+            <PictureEditor
+              source={markup.source}
+              name={markup.name}
+              dir={markup.dir}
+              startCrop={markup.startCrop}
+              onToast={props.onToast}
+              onClose={(saved) => {
+                setMarkup(null);
+                if (saved && saved !== path) props.onPath(saved);
+                else if (saved) setRetry((r) => r + 1);
+              }}
+            />
+          </Suspense>
+        )}
         {poster && !missing && <img src={poster} alt="" aria-hidden="true" className="pointer-events-none absolute inset-0 z-[1] h-full w-full object-contain" data-testid="viewer-poster" />}
         {isSound && !missing && (
-          <div className="pointer-events-none absolute inset-0 grid place-items-center" data-testid="viewer-sound">
-            <div className="flex w-full flex-col items-center gap-3 px-8 text-center">
+          <div className={cn("pointer-events-none absolute inset-0 grid place-items-center", !fileSound && "bg-black")} data-testid="viewer-sound">
+            {vizOn && prefs.visualizer !== "off" && <Visualizer style={prefs.visualizer} analyser={fxs.getAnalyser} playing={playing} className="absolute inset-0 h-full w-full" />}
+            <div className="relative flex w-full flex-col items-center gap-3 px-8 text-center">
               {!wave && (
                 <svg viewBox="0 0 24 24" className="h-16 w-16 fill-none stroke-current text-ink-4" strokeWidth="1.2" aria-hidden="true">
                   <path d="M9 18V5l11-2v13" />
@@ -2748,6 +3945,11 @@ export default function ClipViewer(props: ClipViewerProps) {
                 </div>
               )}
               <div className="text-[12px] text-ink-4">{playing ? "Playing" : "Space plays"} · {clock(time)} / {clock(dur)}</div>
+              {!fileSound && (
+                <button type="button" className="pointer-events-auto rounded-md bg-white/10 px-2.5 py-1 text-[11.5px] text-white/80 hover:bg-white/20 hover:text-white" onClick={() => setPrefs({ audioOnly: false })} title={tip("Show the picture again", "audio-only")} data-testid="viewer-audio-only-chip">
+                  Audio only · show the picture ({kh("audio-only") || "Alt+V"})
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -2755,11 +3957,16 @@ export default function ClipViewer(props: ClipViewerProps) {
           // Clean view and full screen: the top bar and the view tools float over the picture and fade
           // together when the mouse rests (never while it is on them); the picture keeps its whole area.
           <div
-            className={cn("absolute inset-x-0 top-0 z-10 transition-opacity duration-300", barsShown ? "opacity-100" : "pointer-events-none opacity-0")}
+            className={cn("absolute inset-x-0 top-0 z-10 transition-opacity duration-300", topUp ? "opacity-100" : "pointer-events-none opacity-0")}
+            data-viewer-bar=""
+            onFocus={() => poke()}
+            onPointerDownCapture={() => ((barDown.current = true), useBar())}
+            onWheelCapture={() => (useBar(), poke())}
+            onKeyDownCapture={() => (useBar(), poke())}
             onPointerEnter={() => (holdBars.current = true)}
             onPointerLeave={() => {
               holdBars.current = false;
-              poke();
+              if (Date.now() >= quietUntil.current) poke();
             }}
           >
             {top}
@@ -2767,9 +3974,15 @@ export default function ClipViewer(props: ClipViewerProps) {
           </div>
         )}
         {floating && transport && (
-          <div className={cn("absolute inset-x-0 bottom-0 z-10 transition-opacity duration-300", barsShown ? "opacity-100" : "pointer-events-none opacity-0")}>{transport}</div>
+          <div className={cn("absolute inset-x-0 bottom-0 z-10 transition-opacity duration-300", barsUp ? "opacity-100" : "pointer-events-none opacity-0")}>{transport}</div>
         )}
-        {statusMsg && (
+        {floating && transport && !barsUp && !zen && (
+          // The bars are hidden: a faint tab at the bottom edge brings them back for a mouse (the edge and a move do too).
+          <button type="button" className="absolute bottom-0 left-1/2 z-10 grid h-3 w-10 -translate-x-1/2 place-items-center rounded-t-md bg-black/40 text-white/60 opacity-40 transition-opacity hover:opacity-100" onClick={() => poke("both")} title="Show the bars" aria-label="Show the bars" data-testid="viewer-bars-tab">
+            <svg viewBox="0 0 12 6" className="h-1.5 w-3 fill-none stroke-current" strokeWidth="1.5"><path d="M1 5l5-4 5 4" /></svg>
+          </button>
+        )}
+        {statusMsg && (!zen || statusMsg === ZEN_MSG) && (
           <StatusPill onClose={() => setStatusMsg(null)} className="absolute left-1/2 top-14 z-20 -translate-x-1/2 text-[12px]">
             {statusMsg}
             {statusAct && (
@@ -2787,22 +4000,43 @@ export default function ClipViewer(props: ClipViewerProps) {
             )}
           </StatusPill>
         )}
-        {sub.lines.length > 0 && !missing && (
-          <div
-            className="pointer-events-none absolute inset-x-0 z-10 flex flex-col items-center px-6 text-center transition-[bottom] duration-200"
-            style={{ bottom: floating && barsShown ? 104 : floating ? 28 : 20, fontSize: subFont, lineHeight: 1.25 }}
-            data-testid="viewer-subtitle"
-          >
-            {sub.lines.map((c, i) => (
-              <div
-                key={i}
-                className={cn("max-w-[90%] whitespace-pre-line font-semibold text-white", c.italic && "italic")}
-                style={{ textShadow: "0 0 3px #000, 0 0 3px #000, 1px 1px 2px #000, -1px -1px 2px #000" }}
-              >
-                {c.text}
-              </div>
-            ))}
-          </div>
+        {(sub.lines.length > 0 || subEdit) && !missing && isVideo && (
+          <Suspense fallback={null}>
+            <SubOverlay
+              rect={picRect}
+              geo={subGeoSrc}
+              lines={sub.lines}
+              header={sub.active?.header}
+              style={subStyle}
+              size={sub.size}
+              time={time}
+              delay={sub.delay}
+              clearBottom={floating && barsUp ? 104 : floating ? 28 : 20}
+              paneH={paneH}
+              editing={subEdit}
+              onBox={(box) => setSubStyle({ box })}
+              onExit={() => setSubEdit(false)}
+            />
+          </Suspense>
+        )}
+        {subPanel && !missing && (
+          <Suspense fallback={null}>
+            <SubStylePanel
+              style={subStyle}
+              size={sub.size}
+              delay={sub.delay}
+              styledTrack={!!sub.active?.header}
+              trackLook={trackLookFromHeader(sub.active?.header)}
+              onStyle={setSubStyle}
+              onSize={sub.setSize}
+              onDelay={sub.setDelay}
+              onEdit={() => setSubEdit((e) => !e)}
+              onClose={() => {
+                setSubPanel(false);
+                setSubEdit(false);
+              }}
+            />
+          </Suspense>
         )}
         {resume.offer !== null && !missing && (
           <div className="absolute bottom-3 left-3 z-20 flex items-center gap-1 rounded-lg border border-line-3 bg-black/80 py-1 pl-3 pr-1 text-[12px] text-white shadow-lg" role="status" data-testid="viewer-resume">
@@ -2816,9 +4050,47 @@ export default function ClipViewer(props: ClipViewerProps) {
           </div>
         )}
       </div>
-      {panel && (
+        {mediaOn && (
+          <MediaPanel
+            docked
+            tab={panelTab}
+            onTab={setPanelTab}
+            onClose={() => setMediaPanel(false)}
+            keyHint={kh("media-panel")}
+            fx={fxs.fx}
+            setFx={fxs.setFx}
+            resetFx={fxs.reset}
+            adjust={settings.adjust}
+            setAdjust={(adjust) => setSettings((s) => ({ ...s, adjust }))}
+            aspect={settings.aspect ?? null}
+            setAspect={(aspect) => setSettings((s) => ({ ...s, aspect }))}
+            perFile={adjustPerFile}
+            setPerFile={setPerFile}
+            info={mediaInfo}
+            time={time}
+            seek={seek}
+            audioPick={audioPick}
+            audioBusy={audioBusy}
+            onPickAudio={(t) => void pickAudio(t)}
+            rows={infoRows({ name: baseName(path), info: mediaInfo, size: meta?.size_bytes ?? 0, duration: dur, width: meta?.width ?? 0, height: meta?.height ?? 0, fps })}
+            clock={(x) => clock(x)}
+            video={video}
+            speed={settings.speed}
+            setSpeed={setSpeed}
+            keepPitch={prefs.keepPitch}
+            setKeepPitch={(on) => setPrefs({ keepPitch: on })}
+            sleepLeft={sleepLeft}
+            setSleep={setSleep}
+            prefs={prefs}
+            setPrefs={setPrefs}
+            rg={rg}
+            playing={playing}
+          />
+        )}
+      {playlistOn && (
         <SidePanel
-          overlay={narrow}
+          overlay={false}
+          narrow={narrow}
           count={q.items.length}
           custom={!q.folderMode}
           onFolderOrder={() => {
@@ -2850,7 +4122,7 @@ export default function ClipViewer(props: ClipViewerProps) {
           playlist={
           <PlaylistPanel
             embedded
-            lengthOf={(x) => clips.find((c) => c.path === x)?.duration_seconds}
+            lengthOf={(x) => clipByPath.get(x)?.duration_seconds}
             items={q.items}
             current={path}
             missing={q.missing}
@@ -2858,6 +4130,7 @@ export default function ClipViewer(props: ClipViewerProps) {
             shuffle={q.shuffle}
             repeat={repeat}
             slideshow={slideshow}
+            slidePaused={slidePaused}
             hasPictures={q.items.some((x) => PICTURE.test(x))}
             tip={tip}
             onPlay={(p) => {
@@ -2881,12 +4154,19 @@ export default function ClipViewer(props: ClipViewerProps) {
             }}
             onReset={q.reset}
             onAddFolder={() => void q.addFolder()}
-            onSort={q.sort}
+            onReorder={q.reorder}
+            onNote={say}
+            clipStat={(x) => {
+              const c = clipByPath.get(x);
+              return c ? { size: c.size_bytes, modifiedMs: c.created_unix_ms } : undefined;
+            }}
             onShuffleNow={q.shuffleNow}
             stopAfter={q.stopAfter}
             onStopAfter={q.toggleStopAfter}
             canUndo={q.canUndo}
             onUndo={q.undo}
+            canRedo={q.canRedo}
+            onRedo={q.redo}
             hasLast={q.hasLast()}
             onRestoreLast={q.restoreLast}
             onCopyPath={(p) => void copyText(p).then(() => say("Path copied"))}
@@ -2907,7 +4187,7 @@ export default function ClipViewer(props: ClipViewerProps) {
       {menu?.kind === "more" && <PopMenu at={menu} label="More" items={moreItems()} onClose={() => setMenu(null)} />}
       {menu?.kind === "pic" && <PopMenu at={menu} label="Picture" items={picItems()} onClose={() => setMenu(null)} />}
       {menu?.kind === "open" && <PopMenu at={menu} label="Open" items={openItems()} onClose={() => setMenu(null)} />}
-      {bigMenu && <ControlsMenu anchor={bigMenu} label="All controls" sections={bigSections()} onClose={() => setBigMenu(null)} />}
+      {bigMenu && <PopMenu at={{ x: Math.max(8, bigMenu.right - 256), y: bigMenu.top }} above={bigMenu.top - 6} openFirst label="All controls" items={bigItems()} onClose={() => setBigMenu(null)} />}
       {menu?.kind === "subs" && <PopMenu at={menu} label="Subtitles and tracks" items={subsMenu()} onClose={() => setMenu(null)} />}
       {menu?.kind === "speed" && (
         <PopMenu

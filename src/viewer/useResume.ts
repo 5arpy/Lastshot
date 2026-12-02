@@ -5,9 +5,20 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { onPrefsChange } from "./prefs";
-import { RESUME_MIN_POSITION, readResume, readResumeMode, resumePoint, writeResume, writeResumeMode, type ResumeMode } from "./resume";
+import { RESUME_MIN_POSITION, readResume, readResumeMode, resumePoint, writeResume, writeResumeMode, type ResumeEntry, type ResumeExtra, type ResumeMode } from "./resume";
 
-export function useResume(video: HTMLVideoElement | null, path: string, say: (m: string) => void, fmt: (t: number) => string) {
+/** What the viewer lends the resume: the file's size, what to remember besides the place, and how to put it back. */
+export interface ResumeCtx {
+  size: () => number | undefined;
+  capture: () => ResumeExtra;
+  apply: (e: ResumeExtra) => void;
+}
+
+const extraOf = (e: ResumeEntry | undefined): ResumeExtra => (e ? { s: e.s, a: e.a, u: e.u } : {});
+
+export function useResume(video: HTMLVideoElement | null, path: string, say: (m: string) => void, fmt: (t: number) => string, ctx?: ResumeCtx) {
+  const ctxRef = useRef(ctx);
+  ctxRef.current = ctx;
   const [mode, setModeState] = useState<ResumeMode>(readResumeMode);
   const [offer, setOffer] = useState<number | null>(null);
   const modeRef = useRef(mode);
@@ -40,10 +51,11 @@ export function useResume(video: HTMLVideoElement | null, path: string, say: (m:
       handled.current = path;
       if (modeRef.current === "never") return;
       const saved = readResume()[path];
-      const pt = resumePoint(saved?.t, video.duration, saved?.d);
+      const pt = resumePoint(saved?.t, video.duration, saved?.d, ctxRef.current?.size(), saved?.z);
       if (pt === null) return;
       if (modeRef.current === "always") {
         video.currentTime = pt;
+        ctxRef.current?.apply(extraOf(saved));
         sayRef.current(`Resumed at ${fmtRef.current(pt)}`);
       } else setOffer(pt);
     };
@@ -69,7 +81,7 @@ export function useResume(video: HTMLVideoElement | null, path: string, say: (m:
       if (modeRef.current === "never") return;
       // Opened and left within a few seconds: keep what was saved before.
       if (video.currentTime < RESUME_MIN_POSITION && !video.ended) return;
-      writeResume(path, video.ended ? video.duration : video.currentTime, video.duration);
+      writeResume(path, video.ended ? video.duration : video.currentTime, video.duration, undefined, undefined, { ...ctxRef.current?.capture(), z: ctxRef.current?.size() });
     };
     const iv = window.setInterval(() => !video.paused && save(), 3000);
     video.addEventListener("pause", save);
@@ -83,9 +95,12 @@ export function useResume(video: HTMLVideoElement | null, path: string, say: (m:
   }, [video, path]);
 
   const accept = useCallback(() => {
-    if (offer !== null && video) video.currentTime = offer;
+    if (offer !== null && video) {
+      video.currentTime = offer;
+      ctxRef.current?.apply(extraOf(readResume()[path]));
+    }
     setOffer(null);
-  }, [offer, video]);
+  }, [offer, video, path]);
   const dismiss = useCallback(() => {
     // "Start over" also forgets the old place.
     if (offer !== null) writeResume(path, 0, 1e9);

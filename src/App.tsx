@@ -1,8 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import pro from "lastshot-pro";
 import HomeDashboard from "./components/HomeDashboard";
 const EditorView = lazy(() => import("./editor/EditorView"));
 import { hasEditorRequests, onEditorRequest, postToEditor, takeEditorRequests } from "./editor/inbox";
-const StudioPanel = lazy(() => import("./components/StudioPanel"));
 import { matchesFolder } from "./components/FolderSidebar";
 const ClipsExplorer = lazy(() => import("./components/ClipsExplorer"));
 const SideBrowser = lazy(() => import("./components/SideBrowser"));
@@ -38,6 +38,7 @@ import { DEFAULT_SETTINGS, lastshot } from "./lib/bridge";
 import { guard as audioGuard, type AutoChange } from "./lib/devices";
 import { problemKey } from "./lib/clipSound";
 import { formatBytes, formatDuration, formatRelativeTime } from "./lib/format";
+import { savedDetail, savedTitle } from "./lib/saveWords";
 import { overLimitNote, totalSizeNote } from "./lib/copyNote";
 import EtaText from "./components/EtaText";
 import { loadGalleryState, saveGalleryState, type SortKey } from "./lib/galleryState";
@@ -62,23 +63,46 @@ import type { CaptureSource,
   MonitorInfo,
   PowerState,
   ProfileMapEntry,
-  UpdateProgress,
 } from "./lib/types";
 import { cn } from "./utils/cn";
+import { warmSteps } from "./lib/warm";
 const AudioPanel = lazy(() => import("./components/AudioPanel"));
+const NotesPage = lazy(() => import("./notes/NotesPage"));
+const TextView = lazy(() => import("./textview/TextView"));
+const PdfView = lazy(() => import("./textview/PdfView"));
+import "./notes/notesKeys";
+import "./textview/textKeys";
+import { requestSeek } from "./notes/seekBus";
+import { noteIdOf } from "./notes/api";
 import TabStrip from "./components/TabStrip";
 import ShortcutsOverlay from "./components/ShortcutsOverlay";
 import PopMenu from "./components/PopMenu";
+import { EVT_OPEN_TAB, installOpenGestures, type OpenAsk, type OpenHow } from "./lib/openGesture";
+import { instanceKey, isClips, ONCE_ONLY, tabShowing, tabShowingExact } from "./lib/instanceKey";
 import { cycleTab, MAIN, myLabel, onOpenFailed, setOpenFailHandler, myWindow, shell, tabAddress, tabIcon, tabKind, tabTitle, useShellLayout, type ModuleAskReq, type TabId, type Where } from "./lib/shell";
 import { MODULE_SETTINGS, moduleSettingsTitle } from "./lib/moduleSettings";
-import { explorerAddress, explorerPlace, HOME, PAGES, pageOf, pageTitle, readAddress, type PageKind } from "./lib/pages";
+import { explorerAddress, setClipsRoot, explorerPlace, HOME, PAGES, pageIcon, pageOf, pageTitle, readAddress, type PageKind } from "./lib/pages";
+import { SETTINGS_CATEGORIES } from "./lib/settingsCategories";
 import HomeLauncher from "./components/HomeLauncher";
 import ModulePicker from "./components/ModulePicker";
+import { tabLabelsById } from "./lib/tabLabels";
+import { welcomePatch, type WelcomeChoices, crashNotice } from "./lib/firstRun";
+import { markSeen, seenVersion } from "./lib/whatsNew";
+import { initUpdates, openWhatsNew, scheduleChecks, setRestartAsker, checkNow, whenQuit, getUpdates, newsFor } from "./lib/updateStore";
+import { compareVersions, followsBetas, versionLabel } from "./lib/updates";
+import UpdateNotice from "./components/UpdateNotice";
+import WhatsNewDialog from "./components/WhatsNewDialog";
+import { t as tr } from "./lib/i18n";
 import { ACTIONS, withKey } from "./lib/actions";
 import { addedModules, moduleInfo, type ModuleId } from "./lib/modules";
 import ModuleAsk from "./components/ModuleAsk";
 import { VIEWABLE } from "./viewer/viewable";
-import { dropFailText, fs as files, readDrop } from "./lib/files";
+import { dropFailText, fs as files, readDrop, type DriveInfo, type KnownFolders } from "./lib/files";
+import { folderWord, looksLikePath, resolvePath, withTimeout, type DirItem, type ResolveCtx } from "./lib/pathResolve";
+import { arrange, commandMatches, parseCommandText, pathRows, type OmniRow } from "./lib/omnibox";
+import { loadStore as loadPins } from "./lib/pins";
+import { setPendingSearch } from "./lib/explorer";
+import { scopeName } from "./components/ShortcutsOverlay";
 import { draggedOut } from "./lib/dragOut";
 import { offerQueue } from "./viewer/handoff";
 import { dropSlot, MANY_TABS, planDrop, rejectedMessage, tabRects, type DropPlan } from "./lib/tabDrop";
@@ -87,14 +111,31 @@ import JobsButton from "./components/JobsButton";
 import { busyTabs, JobCancelled, runJob, setJobResult, shrinkEvent, useJobs } from "./lib/jobs";
 import { TabActiveContext } from "./lib/tabActive";
 import { useShortcuts } from "./lib/useShortcuts";
+import TextAskHost from "./components/TextAskHost";
+import { setShareImpl } from "./lib/shareHub";
+import { partRanges } from "./lib/parts";
+import { ShareButton as ShareMenuButton } from "./components/ShareMenu";
+import { useClipShare } from "./lib/shareHub";
+import { useClipMenu } from "./components/ClipMenu";
+import { subjectOf, toastButtons } from "./lib/clipActions";
+const ShareHost = lazy(() => import("./components/ShareHost"));
 import DeleteAskHost from "./components/DeleteAskHost";
 import ConfirmHost from "./components/ConfirmHost";
+import HistoryPanel from "./components/HistoryPanel";
+import { branchFocus, nameFocus, onHistoryNotice, panel as historyPanel } from "./lib/history/panel";
+import { type ProfileDelete, type StarData, type TagData, appScope, filesScope, hasTagNow, recordFiles, recordSettings, settingsApply, starsNow } from "./lib/history/ops";
+
+/** The Undo button on a toast for a change recorded in the Files history. */
+const undoAction = { label: "Undo", run: () => void filesScope().undo() };
 import { confirmAsk } from "./lib/confirm";
 import { modulePrefs } from "./fileview/prefs";
+import { openPath, type OpenHost } from "./lib/openRouter";
+import { fileRoute, isDocRoute } from "./lib/fileKinds";
+import { isProgram, mayOpenInOtherApp } from "./viewer/openOther";
 import { returnToFile } from "./fileview/returnTo";
 import type { SideBrowserArgs } from "./viewer/ClipViewer";
-import { ak, APP_SCOPE } from "./lib/appKeys";
-import { keyHint, setShortcutOverrides, withKeys } from "./lib/shortcuts";
+import { ak, APP_KEYS, APP_SCOPE } from "./lib/appKeys";
+import { activeShortcuts, keyHint, keyLabel, setShortcutOverrides, splitKeys, withKeys } from "./lib/shortcuts";
 
 /** UI sizes Ctrl+Shift+= / Ctrl+Shift+- step through. */
 const UI_SCALES = UI_SCALE_STEPS;
@@ -154,6 +195,11 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   setStreamerMode(settings.streamerMode);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  // Warm loading: the pages a click opens next are loaded while the PC is idle (warm.rs gates each one).
+  useEffect(() => {
+    const t = window.setTimeout(() => void warmSteps("chunks", [() => import("./components/SettingsPanel"), () => import("./viewer/ClipViewer"), () => import("./components/ClipsExplorer"), () => import("./editor/EditorView")]), 2500);
+    return () => window.clearTimeout(t);
+  }, []);
   // The live library (one per window): our saves and file actions and the
   // folder watch arrive as deltas, so nothing here re-scans the folders.
   const lib = useLibrary();
@@ -227,13 +273,17 @@ export default function App() {
       return undefined;
     });
   }, []);
+  /** The open router of this window (set below, after the pieces it uses): the effects and handlers above call it through here. */
+  const openAnythingRef = useRef<((path: string, o?: { newTab?: boolean; dir?: boolean; safe?: boolean }) => void) | undefined>(undefined);
   /** A page of this kind: the one in this window (the first), else one opens. */
   const goKind = useCallback(
     (kind: PageKind, address: string) => {
       const l = layoutRef.current;
-      const mine = myTabsRef.current.find((t) => tabKind(t, l) === kind);
+      // A Markdown file open in a Notes tab is a document, not "the Notes page".
+      const isIt = (t: TabId) => tabKind(t, l) === kind && !(kind === "notes" && pageOf(tabAddress(t, l)).path);
+      const mine = myTabsRef.current.find(isIt);
       if (mine) return goTab(mine);
-      const any = kind === "home" || kind === "explorer" ? undefined : Object.keys(l.tabs).find((t) => tabKind(t, l) === kind);
+      const any = kind === "home" || kind === "explorer" ? undefined : Object.keys(l.tabs).find(isIt);
       if (any) return goTab(any);
       void goPage(address);
     },
@@ -285,9 +335,79 @@ export default function App() {
     },
     [],
   );
+  /**
+   * Opens `address` in a tab the way a browser's link does (lib/openGesture.ts):
+   * `background` behind this tab and right after it (several in a row keep
+   * their order), `front` in a new tab you land on, `window` in a new window.
+   * Something a tab already shows goes to that tab (a background one says so
+   * and offers to go there), unless the setting is "open another tab".
+   */
+  const openTabAt = useCallback(
+    async (address: string, how: OpenHow, name?: string) => {
+      if (!lastshot.isTauri() || !address) return;
+      const l = layoutRef.current;
+      const from = tabRef.current;
+      const key = instanceKey(address) ?? "";
+      // Settings is one page with sections (its state is saved, not held by a tab) and a library place is its own place:
+      // both open as often as asked. A file or folder follows the setting. Editor, Studio and Audio exist once.
+      const another =
+        !ONCE_ONLY.has(key) && (modulePrefs.get().openAgain !== "goto" || key === "settings" || (isClips(key) && !tabShowingExact(l, address)));
+      try {
+        if (how === "window") {
+          await shell.open(address, { at: "window", from, dup: another });
+          return;
+        }
+        const existing = another ? null : tabShowing(l, address);
+        if (existing && how === "background") {
+          const shown = name ?? pageTitle(address);
+          const once = ONCE_ONLY.has(key);
+          pushToastRef.current?.(
+            "info",
+            `${shown} is already open`,
+            once ? `${shown} holds your work in one place, so it opens in one tab only.` : "No second tab opened. Change it in Settings › Viewer & files › Tabs: opening what a tab already shows.",
+            { label: "Switch to it", run: () => goTab(existing) },
+            once
+              ? undefined
+              : [
+                  {
+                    label: "Open another anyway",
+                    run: () => void shell.open(address, { at: "background", from, after: from, dup: true }).catch(() => undefined),
+                  },
+                ],
+          );
+          alreadyToast.current = toastId.current;
+          return;
+        }
+        const here = myWindow(l)?.tabs ?? [];
+        const chain = openerChain.current;
+        const after = chain && chain.opener === from && here.includes(chain.last) ? chain.last : from;
+        const back = how === "background";
+        const id = await shell.open(address, { at: back ? "background" : "tab", from, after, dup: another });
+        openerChain.current = back ? { opener: from, last: id } : null;
+      } catch (e) {
+        console.warn("[tabs] open", address, e);
+      }
+    },
+    [goTab],
+  );
+  const [openMenu, setOpenMenu] = useState<{ x: number; y: number; address: string; name?: string } | null>(null);
+  useEffect(() => {
+    const onAsk = (e: Event) => {
+      const d = (e as CustomEvent<OpenAsk>).detail;
+      if (d?.address) void openTabAt(d.address, d.how, d.name);
+    };
+    window.addEventListener(EVT_OPEN_TAB, onAsk);
+    const off = installOpenGestures((at, ask) => setOpenMenu({ ...at, ...ask }));
+    return () => {
+      window.removeEventListener(EVT_OPEN_TAB, onAsk);
+      off();
+    };
+  }, [openTabAt]);
   const [overlay, setOverlay] = useState<"keys" | "commands" | null>(null);
   /** The address bar: the command list opened on this text (the tab's location). */
   const [overlayText, setOverlayText] = useState<string | null>(null);
+  /** The overlay opened with words the user typed (filter by them), not with the tab's own address (selected, nothing filtered). */
+  const [overlayTyped, setOverlayTyped] = useState(false);
   /** The title bar's "?" menu. */
   const [helpAt, setHelpAt] = useState<{ x: number; y: number } | null>(null);
   /** The toolbar's ⋯ menu, and the empty tab strip's right-click menu. */
@@ -313,10 +433,12 @@ export default function App() {
   // once, in whichever window holds the Editor tab. Showing it focuses that
   // tab in its window (or opens it in the main window).
   const showEditor = useCallback(() => goKind("editor", "lastshot://editor"), [goKind]);
+  /** The "already open" notice goes away when you move to another tab (it was about the tab you were on). */
+  const alreadyToast = useRef(0);
   const pushToastRef = useRef<((tone: ToastTone, title: string, body?: string, action?: Toast["action"], more?: Toast["more"], file?: string) => void) | null>(null);
   const shareClipRef = useRef<((clip: ClipMetadata) => Promise<void>) | null>(null);
   const sendToEditor = useCallback(
-    (paths: string[], opts?: { mode?: "open" | "add" | "bin"; flushMs?: number }) => {
+    (paths: string[], opts?: { mode?: "open" | "add" | "bin"; flushMs?: number; range?: { start: number; end: number }; intent?: "vertical" | "export" }) => {
       postToEditor(paths, opts);
       // The media bin: the clip waits there; you stay where you are.
       if (opts?.mode === "bin") {
@@ -424,7 +546,6 @@ export default function App() {
   const [, setConfirmDeleteSelection] = useState(false);
   const [, setTagAction] = useState<"add" | "remove" | null>(null);
   const [, setTagInput] = useState("");
-  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [foreground, setForeground] = useState<ForegroundGame | null>(null);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const activeProfileRef = useRef<string | null>(null);
@@ -437,7 +558,26 @@ export default function App() {
   // when ECO is off so the panel always shows what the machine is doing.
   const [powerNow, setPowerNow] = useState<PowerState | null>(null);
   // Clips being shrunk for sharing right now: path -> progress 0..1.
-  const [shareProgress, setShareProgress] = useState<Map<string, number>>(() => new Map());
+  const [shareProgressOwn, setShareProgress] = useState<Map<string, number>>(() => new Map());
+  // A clip's card shows the progress of any job made from it (a shrink, an export from the editor), one bar for all.
+  const shareProgress = useMemo(() => {
+    const m = new Map(shareProgressOwn);
+    for (const j of jobs) if (j.state === "run" && j.source && j.progress !== null && !m.has(j.source)) m.set(j.source, j.progress);
+    return m;
+  }, [shareProgressOwn, jobs]);
+  // The tray icon's tooltip says what runs ("Exporting 42%, 2 waiting"), so a game can stay in front.
+  const trayJob = useMemo(() => {
+    const run = jobs.filter((j) => j.state === "run");
+    const wait = jobs.filter((j) => j.state === "queued").length;
+    if (!run.length && !wait) return "";
+    const known = run.filter((j) => j.progress !== null);
+    const pct = known.length ? ` ${Math.round((known.reduce((a, j) => a + (j.progress ?? 0), 0) / known.length) * 100)}%` : "";
+    return `${run[0]?.label.split(" ")[0] ?? "Waiting"}${pct}${run.length > 1 ? ` (+${run.length - 1})` : ""}${wait ? `, ${wait} waiting` : ""}`;
+  }, [jobs]);
+  useEffect(() => {
+    if (!lastshot.isTauri()) return;
+    void window.__TAURI__?.core?.invoke("set_tray_job", { text: trayJob || null })?.catch?.(() => undefined);
+  }, [trayJob]);
   // When each shrink started, for the time-left estimate.
   const shareStart = useRef(new Map<string, number>());
   /** The first run's module picker (also "Choose…" on Home). */
@@ -472,7 +612,9 @@ export default function App() {
   );
   const barStateRef = useRef(barState);
   barStateRef.current = barState;
+  setClipsRoot(settings.outputDir);
   const settingsRef = useRef(settings);
+  const patchSettingsRef = useRef<((p: Partial<AppSettings>) => Promise<boolean>) | null>(null);
   settingsRef.current = settings;
 
   // Gallery scroll restore: capture where the user was when the trimmer opens
@@ -536,7 +678,17 @@ export default function App() {
     recordNotice({ tone: w.tone as ToastTone, title: w.title, body: w.body, details: w.details, file });
     setToasts((t) => capToasts(mergeToast(t, { id, tone, title, body, action, more, file })));
   }, []);
+  // The history puts a settings step back through the same path as a change from the Settings page.
+  useEffect(() => {
+    settingsApply.patch = (p) => patchSettingsRef.current?.(p as Partial<AppSettings>);
+    settingsApply.get = () => settingsRef.current as unknown as Record<string, unknown>;
+    settingsApply.set = (s) => setSettings(s as AppSettings);
+  }, []);
   const closeToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
+  useEffect(() => {
+    if (alreadyToast.current) closeToast(alreadyToast.current);
+    alreadyToast.current = 0;
+  }, [tab, closeToast]);
   // Esc closes the newest toast on screen when no dialog or popup is open and no field has the key (SH-152).
   const toastsRef = useRef<Toast[]>([]);
   toastsRef.current = toasts;
@@ -599,6 +751,46 @@ export default function App() {
       }
     });
   };
+  // Updates: the quiet checks (main window only), and the restart question:
+  // a recording is never cut; a replay in memory can be saved first.
+  useEffect(() => {
+    if (!primary || !lastshot.isTauri()) return;
+    return scheduleChecks(() => settingsRef.current.checkUpdatesOnStartup);
+  }, [primary]);
+  useEffect(() => {
+    if (!primary) return;
+    setRestartAsker(async (go) => {
+      const rec = barStateRef.current?.recording;
+      if (rec) {
+        void askChoice("A recording is running", "Updating restarts Lastshot, and a recording is never cut. Stop the recording first, or let the update go in when you quit Lastshot.", [
+          { label: "When I quit Lastshot", value: "quit", tone: "primary" },
+          { label: "Cancel", value: "cancel" },
+        ]).then((v) => v === "quit" && void whenQuit(true));
+        return;
+      }
+      const st = statsRef.current;
+      const r = replayStatus(st);
+      const others = await lastshot.quitReasons();
+      const q = quitQuestion(null, r.can_save ? r.held_seconds : 0, others);
+      if (!q) return void go();
+      const v = await askChoice("Restart to update?", `Lastshot restarts in a few seconds. ${q.body}`, [
+        ...(q.canSave ? [{ label: "Save replay, then restart", value: "save", tone: "primary" as const }] : []),
+        { label: "Restart now", value: "now", tone: q.canSave ? undefined : ("primary" as const) },
+        { label: "When I quit", value: "quit" },
+        { label: "Cancel", value: "cancel" },
+      ]);
+      if (v === "now") return void go();
+      if (v === "quit") return void whenQuit(true);
+      if (v === "save") {
+        try {
+          await lastshot.saveInstantReplay(undefined, "ui");
+          void go();
+        } catch (e) {
+          errToast("Could not save the replay, so Lastshot did not restart", e, { context: "save" });
+        }
+      }
+    });
+  }, [primary, askChoice, errToast]);
   // A page that would not open (from a frame, the tray, an overlay) says why.
   useEffect(() => {
     const fail = (address: string, reason: string) => pushToastRef.current?.("err", `Could not open ${shownPath(pageTitle(address))}`, reason);
@@ -665,6 +857,20 @@ export default function App() {
   // The whole list again, from the backend's memory (no folder scan); only
   // for a `reset` and the first open. `rescan` reads the folders.
   const refreshClips = useCallback((rescan = false) => library.reload(rescan), []);
+  // Right-click on a recent clip on Home: the registry's menu (the same verbs, order and words as Files and the viewer).
+  const homeMenu = useClipMenu({
+    surface: "home",
+    say: (tone, title, body) => pushToastRef.current?.(tone, title, body),
+    changed: () => void refreshClips(),
+    share: true,
+    own: (clip) => ({
+      open: () => void openViewer(clip.path),
+      "open-new-tab": () => void openViewer(clip.path, { newTab: true }),
+      "open-editor": () => sendToEditor([clip.path], { mode: "open" }),
+      "add-to-edit": () => sendToEditor([clip.path], { mode: "add" }),
+      "copy-discord": () => void shareClipRef.current?.(clip),
+    }),
+  });
   // A failed read is said once (not on every retry or focus).
   const libError = lib.error;
   useEffect(() => {
@@ -761,26 +967,45 @@ export default function App() {
       }
       await refreshClips();
 
-      // Silent update probe — OPT-IN, off by default.
-      //
-      // Lastshot's proposition is "no telemetry, no background network", but
-      // this used to call `check()` unconditionally on every launch, which made
-      // that claim untrue: it opens an HTTPS connection to github.com before
-      // the user has read anything. The manual button in Settings always
-      // works; this only controls the silent startup probe.
-      if (lastshot.isTauri() && primary && loaded?.checkUpdatesOnStartup) {
+      // Updates: what Rust knows (how this copy updates, a waiting download, the
+      // last outcome). The quiet checks are scheduled in their own effect.
+      if (lastshot.isTauri() && primary) void initUpdates();
+
+      // After an update: what is new, once. A fresh install says nothing
+      // (it has seen no older version), and the version is remembered
+      // either way.
+      if (lastshot.isTauri() && primary && !cancelled) {
+        const seen = seenVersion();
+        markSeen(APP_VERSION);
+        // Updated (by Lastshot, an installer or a new exe): one line, and What's new from the version before.
+        if (seen !== null && compareVersions(APP_VERSION, seen) !== 0) {
+          const up = compareVersions(APP_VERSION, seen) > 0;
+          pushToast("info", up ? `Updated to Lastshot ${versionLabel(APP_VERSION)}` : `Lastshot ${versionLabel(APP_VERSION)}`, up ? `From ${versionLabel(seen)}.` : `You went back from ${versionLabel(seen)}. Your settings and clips stayed.`, { label: tr("news.open"), run: () => openWhatsNew(APP_VERSION, seen, true) });
+          // Someone who updated from before the welcome was never asked about the quiet check: once.
+          try {
+            if (!loaded?.checkUpdatesOnStartup && !localStorage.getItem("lastshot.updates.asked")) {
+              localStorage.setItem("lastshot.updates.asked", "1");
+              pushToast("info", "Tell you when a new version is out?", "One request to GitHub when Lastshot starts and once a day, never during a game. Nothing about you is sent, and nothing installs without your click.", {
+                label: "Turn on",
+                run: () => void patchSettingsRef.current?.({ checkUpdatesOnStartup: true }),
+              });
+            }
+          } catch {
+            /* storage off: not asked */
+          }
+        }
+        // A crash or a power cut since the last start: said once.
         try {
-          const newer = await lastshot.checkLatestRelease(APP_VERSION);
-          if (newer && !cancelled) {
-            pushToast(
-              "info",
-              `Lastshot v${newer} is out`,
-              "Nothing is installed by itself: the download page has the installer.",
-              { label: "Open download page", run: () => void lastshot.openReleasesPage() },
-            );
+          const st = await lastshot.startupStatus();
+          if (!st) throw new Error("no status");
+          const key = "lastshot.crashSeen";
+          const note = crashNotice(st.starts as { unix: number; kind: string; previousEndedUnexpectedly?: boolean }[], Number(localStorage.getItem(key) ?? 0));
+          if (note && !cancelled) {
+            localStorage.setItem(key, String(note.unix));
+            pushToast("warn", tr(note.key), tr(`${note.key}.body`), { label: tr("crash.log"), run: () => void goPage("lastshot://settings/app#about") });
           }
         } catch {
-          /* updater unreachable — ignore */
+          /* no status: no notice */
         }
       }
 
@@ -824,28 +1049,31 @@ export default function App() {
           setSessionBytes((b) => b + payload.clip.size_bytes);
           // Sound, toast and trimmer once, in the main window.
           if (!primary) return;
-          if (settingsRef.current.playSaveSound) playSaveSound();
+          // The engine plays it (a hidden window's sound can be locked); the browser sim has no engine.
+          if (!payload.chimed && settingsRef.current.playSaveSound) playSaveSound();
           // The clip's own sound check names what is missing ("No mic", "PC sound gap").
           const soundBadge = payload.clip.sound_badge;
+          const savedButtons = toastButtons(subjectOf([payload.clip.path], { library: () => true, native: true }), {
+            copy: () => void shareClipRef.current?.(payload.clip),
+            open: () => void openViewer(payload.clip.path),
+            "open-editor": () => sendToEditor([payload.clip.path], { mode: "open" }),
+            "show-folder": () => void revealPath(payload.clip.path),
+          });
           pushToast(
             payload.warning ? "warn" : "ok",
-            payload.warning
-              ? `${payload.triggeredBy === "recording" ? "Recording" : "Clip"} saved: ${soundBadge ? soundBadge.toLowerCase() : "check it"}`
-              : payload.triggeredBy === "recording"
-                ? "Recording saved"
-                : payload.length
-                  ? `Saved ${payload.length}`
-                  : `Clip saved in ${payload.flushMs.toFixed(1)} ms`,
+            // The save card's words (what, how long, the game): never how long the save took.
+            savedTitle({
+              triggeredBy: payload.triggeredBy,
+              length: payload.length,
+              seconds: payload.clip.duration_seconds,
+              warning: payload.warning,
+              soundBadge,
+            }),
             // A black or silent clip says so first (the clip checks itself).
-            `${payload.warning ? `${payload.warning} ` : ""}${payload.clip.file_name} · ${formatDuration(
-              payload.clip.duration_seconds,
-            )} · ${formatBytes(payload.clip.size_bytes)}`,
-            // Copy first: pasting it somewhere is what people do next.
-            { label: "Copy", run: () => void shareClipRef.current?.(payload.clip) },
-            [
-              { label: "Open", run: () => void openViewer(payload.clip.path) },
-              { label: "Show in folder", run: () => void revealPath(payload.clip.path) },
-            ],
+            savedDetail({ warning: payload.warning, game: payload.clip.game, fileName: payload.clip.file_name, size: formatBytes(payload.clip.size_bytes) }),
+            // The registry's "saved" verbs, same words and order as every menu (Copy first: pasting it somewhere is what people do next).
+            savedButtons.action,
+            savedButtons.more,
             payload.clip.path,
           );
           // The Rust side decides: hotkey saves while a game has focus do NOT
@@ -889,7 +1117,8 @@ export default function App() {
         const now = Date.now();
         if (n.message === lastNotice.message && now - lastNotice.at < 10_000) return;
         lastNotice = { message: n.message, at: now };
-        pushToast(n.level === "warning" ? "warn" : "info", n.message);
+        const act = n.action;
+        pushToast(n.level === "warning" ? "warn" : "info", n.message, undefined, act ? { label: act.label, run: () => void patchSettingsRef.current?.(act.patch) } : undefined);
       }),
     );
     const applyBar = (b: BarState) => {
@@ -930,8 +1159,10 @@ export default function App() {
             return;
           }
           const media = paths.filter((p) => VIEWABLE.test(p) || /\.lsproj$/i.test(p));
+          const docs = paths.filter((p) => isDocRoute(p));
           if (media.length) media.slice(0, 8).forEach((p, i) => (i === 0 ? void openFile(p) : void openViewer(p, { newTab: true })));
-          else if (paths.length) pushToast("info", "Not a video, song or picture", "Lastshot opens MP4, MOV, MKV and WebM videos, MP3, M4A, WAV, FLAC and OGG sound, and pops out PNG, JPG, GIF, WebP and BMP pictures.");
+          docs.slice(0, 8).forEach((p) => openAnythingRef.current?.(p, { newTab: true }));
+          if (!media.length && !docs.length && paths.length) pushToast("info", "Lastshot can't show that file", "It opens videos, songs, pictures, PDF, Markdown, text and code. Right-click a file in Files for Open with Windows app.");
         }),
       ),
     );
@@ -1011,11 +1242,11 @@ export default function App() {
    * start, or stops; an added tool with a page gets a pinned tab (a restart
    * opens the same way).
    */
-  const applyModules = async (picked: ModuleId[]) => {
+  const applyModules = async (picked: ModuleId[], choices?: WelcomeChoices) => {
     setPicking(false);
     const before = addedModules(settingsRef.current);
     const replay = picked.includes("replay");
-    await patchSettings({ modules: picked, autostartBuffer: replay });
+    await patchSettings({ modules: picked, autostartBuffer: replay, ...(choices ? welcomePatch(choices) : {}) });
     const armedNow = replayStatus(stats).switch_on;
     if (replay !== armedNow && (replay || before.includes("replay"))) await handleToggle();
     if (!lastshot.isTauri()) return;
@@ -1087,9 +1318,19 @@ export default function App() {
     try {
       const n = await lastshot.addMarker();
       setBarState(await lastshot.getBarState());
-      pushToast("ok", "Moment marked", `${n} so far. Marks show on the editor timeline.`);
+      pushToast("ok", "Moment marked", `${n} so far. Marks show in the viewer and the editor.`);
     } catch (e) {
       pushToast("err", "Could not mark", errText(e));
+    }
+  }, [pushToast]);
+
+  const undoMarker = useCallback(async () => {
+    try {
+      const said = await lastshot.undoMark();
+      pushToast(said ? "ok" : "info", said ?? "No mark to take back");
+      setBarState(await lastshot.getBarState());
+    } catch (e) {
+      pushToast("err", "Could not remove the mark", errText(e));
     }
   }, [pushToast]);
 
@@ -1209,8 +1450,10 @@ export default function App() {
         // `update_settings` already applies the live buffer change to the
         // running engine, so a second `setBufferSeconds` round-trip here was
         // pure duplication (two IPC calls per slider move).
+        const prevSettings = settingsRef.current as unknown as Record<string, unknown>;
         const next = await lastshot.updateSettings(patch);
         setSettings(next);
+        recordSettings(prevSettings, next as unknown as Record<string, unknown>, Object.keys(patch), { engine: restarts });
         // A manual capture tweak means the deck is no longer driven by a
         // profile — drop the active-profile badge until the next apply.
         if (patch.bufferSeconds || patch.targetFps || patch.bitrateKbps || patch.codec) {
@@ -1226,6 +1469,8 @@ export default function App() {
     [pushToast],
   );
 
+  patchSettingsRef.current = patchSettings;
+
   // ------------------------------------------------- capture profiles
   const applyProfile = useCallback(
     async (
@@ -1238,6 +1483,7 @@ export default function App() {
         const prev = settingsRef.current;
         const next = await lastshot.applyProfile(profileId);
         setSettings(next);
+        if (source === "manual") recordSettings(prev as unknown as Record<string, unknown>, next as unknown as Record<string, unknown>, Object.keys(next), { label: `Apply the profile "${next.profiles.find((p) => p.id === profileId)?.name ?? "profile"}"`, engine: true });
         setActiveProfileId(profileId);
         const profile = next.profiles.find((p) => p.id === profileId);
         const needsRestart =
@@ -1295,6 +1541,7 @@ export default function App() {
       try {
         const next = await lastshot.deleteProfile(profileId);
         setSettings(next);
+        if (gone) appScope().recordCmd(`Delete the profile "${name}"`, { kind: "profile.delete", data: { profile: gone, map: mapBefore, id: profileId } satisfies ProfileDelete }, { noGroup: true });
         setActiveProfileId((cur) => (cur === profileId ? null : cur));
         // Undo: the profile (and the games that pointed at it) come back.
         pushToast("warn", `Profile "${name}" deleted`, "Your clips and other settings stay.", gone ? {
@@ -1398,40 +1645,18 @@ export default function App() {
   }, [settingsOpen]);
 
 
+  // "Check for updates" (the More menu): the same check as Settings, then What's new or the answer.
   const checkForUpdates = useCallback(async () => {
     if (!native) {
-      // Browser preview has no updater — fall back to the Releases page.
       await lastshot.openReleasesPage();
       return;
     }
-    // Lastshot does not update itself (no download runs in the background):
-    // it asks GitHub for the newest version and opens the download page.
-    setBusy(true);
-    setUpdateProgress({ phase: "PENDING", downloaded: 0, total: 0 });
-    try {
-      const newer = await lastshot.checkLatestRelease(APP_VERSION);
-      if (!newer) {
-        pushToast("ok", "Up to date", `Lastshot v${APP_VERSION} is the newest version.`);
-        return;
-      }
-      pushToast(
-        "info",
-        `Lastshot v${newer} is out`,
-        "Opening the download page. Run the new installer; your settings and clips stay.",
-      );
-      await lastshot.openReleasesPage();
-    } catch (e) {
-      console.warn("[lastshot] update check failed", e);
-      pushToast("warn", "Could not check for updates", "Opening the releases page instead.");
-      try {
-        await lastshot.openReleasesPage();
-      } catch {
-        /* opener unavailable — the toast already told them what to do */
-      }
-    } finally {
-      setUpdateProgress(null);
-      setBusy(false);
-    }
+    await checkNow(true);
+    const u = getUpdates();
+    if (u.checkError) return void pushToast("warn", "Couldn't check for updates", u.checkError);
+    const { primary: next } = newsFor(u, APP_VERSION, settingsRef.current.updateTrack);
+    if (next) openWhatsNew(next.version);
+    else pushToast("ok", "Lastshot is up to date", `${versionLabel(APP_VERSION)} is the newest version${followsBetas(settingsRef.current.updateTrack, APP_VERSION) ? "" : " (stable)"}.`);
   }, [native, pushToast]);
 
   const chooseOutputFolder = useCallback(async () => {
@@ -1594,8 +1819,8 @@ export default function App() {
    * the clipboard, ready to paste into Discord.
    */
   const shareClip = useCallback(
-    async (clip: ClipMetadata, range?: { start: number; end: number }) => {
-      const limitMb = settingsRef.current.shareSizeMb;
+    async (clip: ClipMetadata, range?: { start: number; end: number }, limit?: number) => {
+      const limitMb = limit ?? settingsRef.current.shareSizeMb;
       const whole =
         !range || (range.start <= 0.05 && range.end >= clip.duration_seconds - 0.05);
       if (whole && clip.size_bytes <= limitMb * 1_000_000) {
@@ -1618,6 +1843,7 @@ export default function App() {
               end: whole ? undefined : range?.end,
               copy: true,
               keep: false,
+              limitMb: limit,
             });
             if (r.copy_warning) {
               // The file is made; only the clipboard failed. Show where it is.
@@ -1652,6 +1878,29 @@ export default function App() {
     [copyClip, pushToast],
   );
   shareClipRef.current = (c) => shareClip(c);
+  // The Share menu's verbs, for every surface of this window (clip cards, list rows, Home): one place that knows how.
+  setShareImpl({
+    copy: (c) => void copyClip(c),
+    shrink: (c, range, mb) => void shareClip(c, range, mb),
+    edit: (path, intent, range) => sendToEditor([path], { mode: "open", intent, range }),
+    toast: (tone, title, body) => pushToast(tone, title, body),
+    settingsMb: () => settingsRef.current.shareSizeMb,
+    // One new clip per part between the markers, one after the other.
+    parts: (clip, cuts) => {
+      const segs = partRanges(cuts, clip.duration_seconds);
+      void (async () => {
+        const stamp = Date.now();
+        for (let i = 0; i < segs.length; i++) {
+          // A failed or cancelled part stops the rest (a cancel must really stop), and the count says what was made.
+          if (!(await exportEdit([{ path: clip.path, start: segs[i].start, end: segs[i].end }], null, "save", `parts-${stamp}-${i}`))) {
+            if (i > 0) pushToast("warn", `${i} of ${segs.length} parts saved`, `${clip.file_name} is untouched; the rest were not made.`);
+            return;
+          }
+        }
+        pushToast("ok", `${segs.length} parts saved`, `${clip.file_name} was cut at its markers. The original is untouched.`);
+      })();
+    },
+  });
 
   /**
    * Re-encodes an edit (kept parts of one clip, or several clips joined, with
@@ -1664,7 +1913,7 @@ export default function App() {
       crop: CropRect | null,
       mode: "save" | "share",
       key: string,
-    ) => {
+    ): Promise<boolean> => {
       const limitMb = settingsRef.current.shareSizeMb;
       shareStart.current.set(key, Date.now());
       setShareProgress((m) => new Map(m).set(key, 0));
@@ -1715,9 +1964,11 @@ export default function App() {
           );
           await refreshClips();
         }
+        return true;
       } catch (e) {
         if (e instanceof JobCancelled) pushToast("info", "Cancelled");
         else pushToast("err", mode === "share" ? "Could not shrink the clip" : "Could not save the edit", errText(e));
+        return false;
       } finally {
         setShareProgress((m) => {
           const n = new Map(m);
@@ -1742,15 +1993,18 @@ export default function App() {
   const toggleFavorite = useCallback(
     async (clip: ClipMetadata) => {
       const next = !clip.favorite;
+      const was = starsNow([clip.path]);
       // Optimistic update: the gallery feels instant, the sidecar persists.
       library.patch([clip.path], (c) => ({ ...c, favorite: next }));
       setActiveClip((c) => (c && c.path === clip.path ? { ...c, favorite: next } : c));
       try {
         await lastshot.setClipFavorite(clip.path, next);
+        recordFiles(next ? "Add to Starred" : "Remove from Starred", { kind: "clip.star", data: { paths: [clip.path], was, now: next } satisfies StarData });
         pushToast(
           "ok",
           next ? "Added to Starred" : "Removed from Starred",
           clip.title,
+          undoAction,
         );
       } catch (e) {
         pushToast("err", "Could not star the clip", errText(e));
@@ -1843,6 +2097,23 @@ export default function App() {
   // layout arrives a moment later, so an older one must not read as "go
   // back there" (that made two places ping-pong and filled the history).
   const explorerEcho = useRef(new Map<TabId, { a: string; t: number }[]>());
+  // "Open the search results in a new tab" (Ctrl+Enter in the Files search box): the tab opens at the same place and takes the search.
+  useEffect(() => {
+    const open = () => {
+      void goPage(`lastshot://clips/find/${Date.now()}`, "tab");
+    };
+    window.addEventListener("lastshot:search-tab", open);
+    // A place from the Files address bar in a new tab (Ctrl+Enter, middle-click a piece).
+    const openAt = (e: Event) => {
+      const address = (e as CustomEvent<{ address?: string }>).detail?.address;
+      if (address) void goPage(address, "tab");
+    };
+    window.addEventListener("lastshot:open-address-tab", openAt);
+    return () => {
+      window.removeEventListener("lastshot:search-tab", open);
+      window.removeEventListener("lastshot:open-address-tab", openAt);
+    };
+  }, [goPage]);
   const explorerNavFor = (id: TabId) => {
     const address = tabAddress(id, layout);
     const r = explorerReqs.current.get(id);
@@ -1925,14 +2196,18 @@ export default function App() {
     async (favorite: boolean, only?: string[]) => {
       const paths = only ?? [...selection.selected];
       if (paths.length === 0) return;
+      const was = starsNow(paths);
       // Optimistic: the gallery updates instantly, the sidecar persists.
       library.patch(paths, (c) => ({ ...c, favorite }));
       setActiveClip((c) => (c && paths.includes(c.path) ? { ...c, favorite } : c));
       try {
         const n = await lastshot.setClipsFavorite(paths, favorite);
+        recordFiles(favorite ? "Add to Starred" : "Remove from Starred", { kind: "clip.star", data: { paths, was, now: favorite } satisfies StarData });
         pushToast(
           "ok",
           favorite ? `Added ${n} to Starred` : `Removed ${n} from Starred`,
+          undefined,
+          undoAction,
         );
       } catch (e) {
         pushToast("err", "Could not star the clips", errText(e));
@@ -1949,6 +2224,7 @@ export default function App() {
       if (!clean) return;
       const paths = only ?? [...selection.selected];
       if (paths.length === 0) return;
+      const had = hasTagNow(paths, clean);
       if (add) {
         library.patch(paths, (c) => (c.tags.includes(clean) ? c : { ...c, tags: [...c.tags, clean].slice(0, 12) })); // backend caps at MAX_TAGS
       } else {
@@ -1958,9 +2234,12 @@ export default function App() {
         const n = add
           ? await lastshot.addClipsTag(paths, clean)
           : await lastshot.removeClipsTag(paths, clean);
+        recordFiles(add ? `Tag #${clean}` : `Untag #${clean}`, { kind: "clip.tag", data: { paths, tag: clean, add, had } satisfies TagData });
         pushToast(
           "ok",
           add ? `Tagged ${n} clip${n === 1 ? "" : "s"}` : `Removed #${clean} from ${n} clips`,
+          undefined,
+          undoAction,
         );
       } catch (e) {
         pushToast("err", "Could not update tags", errText(e));
@@ -1970,7 +2249,7 @@ export default function App() {
   );
 
   /** Joins the selected clips, oldest first, into one new clip. */
-  const joinSelected = useCallback(async (only?: string[]) => {
+  const joinSelected = useCallback(async (only?: string[], share = false) => {
     const pick = only ?? selection.selected;
     const chosen = clips
       .filter((c) => pick.includes(c.path))
@@ -1979,8 +2258,8 @@ export default function App() {
     await exportEdit(
       chosen.map((c) => ({ path: c.path, start: 0, end: null })),
       null,
-      "save",
-      "join",
+      share ? "share" : "save",
+      share ? `join-share-${Date.now()}` : "join",
     );
   }, [clips, selection.selected, exportEdit]);
 
@@ -2117,7 +2396,7 @@ export default function App() {
     const openPlan = async (plan: DropPlan, onBar: { slot: number; ids: string[] } | null, sure = false, separate = false) => {
       // Several files dropped together are ONE viewer tab with them as its playlist (Shift: a tab each).
       const together = !separate && plan.media.length > 1;
-      const tabs = [...(together ? plan.media.slice(0, 1) : plan.media), ...plan.folders];
+      const tabs = [...(together ? plan.media.slice(0, 1) : plan.media), ...plan.folders, ...plan.docs];
       // Ask first above a handful (the shell's native question box is not used): a toast with the button.
       if (tabs.length > MANY_TABS && !sure) {
         pushToast("info", `Open ${tabs.length} tabs?`, "That many files were dropped. Each opens in its own tab.", { label: `Open all ${tabs.length}`, run: () => void openPlan(plan, onBar, true, separate) });
@@ -2133,14 +2412,14 @@ export default function App() {
             id = await shell.open(address, { at: first ? "tab" : "background", from: tabRef.current, after });
             if (onBar && first && !after) await shell.moveTab(id, myLabel(), 0);
             after = id;
-          } else if (!first || plan.folders.includes(address)) {
+          } else if (!first || plan.folders.includes(address) || plan.docs.includes(address)) {
             await shell.open(address, { at: first ? "tab" : "background", from: tabRef.current, after });
           } else {
             await openViewer(address);
           }
           if (together && first && id) offerQueue(id, plan.media);
         } catch (err) {
-          pushToast("err", `Could not open ${address.split("\\").pop()}`, errText(err), { label: "Try again", run: () => void openPlan({ ...plan, media: [address], folders: [], projects: [] }, onBar, true, true) });
+          pushToast("err", `Could not open ${address.split("\\").pop()}`, errText(err), { label: "Try again", run: () => void openPlan({ ...plan, media: [address], folders: [], docs: [], projects: [] }, onBar, true, true) });
         }
         first = false;
       }
@@ -2186,7 +2465,7 @@ export default function App() {
         if (onBarEl && tabEl && tabKind(tabEl.dataset.tab ?? "", layoutRef.current) === "editor") {
           const paths = [...plan.media, ...plan.projects];
           if (paths.length) sendToEditor(paths);
-          if (plan.folders.length) pushToast("info", "Folders can't go into the Editor", "Drop them on a gap between tabs to open them in Files.");
+          if (plan.folders.length) pushToast("info", "Folders can't go into the Editor", "Drop them on a gap between tabs to open them in tabs of their own.");
         } else if (onBarEl) {
           await openPlan(plan, { slot, ids: rects.ids }, false, shiftKey);
         } else {
@@ -2294,11 +2573,16 @@ export default function App() {
         multiple: true,
         filters: [
           { name: "Videos, sound and pictures", extensions: ["mp4", "mov", "mkv", "webm", "m4v", "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif"] },
+          { name: "Notes, text and PDF", extensions: ["md", "markdown", "txt", "log", "json", "csv", "ini", "cfg", "xml", "yaml", "yml", "toml", "srt", "ass", "vtt", "pdf"] },
           { name: "All files", extensions: ["*"] },
         ],
       });
       const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
-      for (const [i, f] of list.entries()) await openViewer(String(f), { newTab: i > 0 });
+      for (const [i, f] of list.entries()) {
+        // The open router: a video, song or picture goes to the viewer, a document to its own tab.
+        if (fileRoute(String(f)) === "viewer") await openViewer(String(f), { newTab: i > 0 });
+        else openAnythingRef.current?.(String(f), { newTab: true });
+      }
     } catch (e) {
       pushToast("err", "Could not open the file", errText(e));
     }
@@ -2402,6 +2686,7 @@ export default function App() {
       onStarSelected: (on: boolean, paths: string[]) => void sideActs.current.setSelectedFavorite(on, paths),
       onTagSelected: (tag: string, add: boolean, paths: string[]) => void sideActs.current.applyTagToSelection(tag, add, paths),
       onJoinSelected: (paths: string[]) => void sideActs.current.joinSelected(paths),
+      onCopyAsOne: (paths: string[]) => void sideActs.current.joinSelected(paths, true),
       onChanged: () => sideActs.current.refreshClips(),
       onToast: (tone: "ok" | "err" | "warn" | "info", title: string, body?: string) => sideActs.current.pushToast(tone, title, body),
       shareProgress,
@@ -2428,9 +2713,28 @@ export default function App() {
   /** Where the current tab is (the address bar shows it). */
   const location = tabAddress(tab, layout);
   /** Goes where the address says: a page, a folder, a file; words search the commands. */
-  const goAddress = async (raw: string): Promise<boolean> => {
+  const goAddress = async (raw: string, newTab = false): Promise<boolean> => {
     const a = readAddress(raw);
-    if ("text" in a) return false;
+    if ("text" in a) {
+      // A path as people type it ("documents/lastshot", "~/videos", "docs"): the shared resolver finds the real folder.
+      if (!native || !(looksLikePath(raw) || folderWord(raw) !== null)) return false;
+      const r = await resolvePath(raw, await omniCtx(() => false));
+      const best = r.exact ?? (r.missing ? undefined : r.folders[0]?.path);
+      if (best) {
+        openFolderFrom(best, newTab);
+        return true;
+      }
+      if (r.missing) {
+        pushToast("warn", `No folder named “${r.missing.name}” in ${r.missing.parentName}`, `${r.missing.parent}
+The folders there are listed under the address bar.`);
+        return true;
+      }
+      if (r.unreachable) {
+        pushToast("err", "Can't open that place", `${r.unreachable} did not answer. Is the computer on, and is the name right?`);
+        return true;
+      }
+      return false;
+    }
     const address = a.open;
     const page = pageOf(address);
     if (page.path && page.kind === "explorer") {
@@ -2450,6 +2754,7 @@ export default function App() {
   };
   const openAddress = (text?: string) => {
     setOverlayText(text ?? location);
+    setOverlayTyped(text !== undefined && text !== "");
     setOverlay("commands");
   };
   // ------------------------------------------------ back & forward (per tab)
@@ -2481,31 +2786,210 @@ export default function App() {
     window.addEventListener("mouseup", up);
     return () => window.removeEventListener("mouseup", up);
   }, []);
-  /** The address bar's suggestions for what is typed. */
+  // ---------------------------------------------------------- the address bar's suggestions
+  const [known, setKnown] = useState<KnownFolders>({ folders: {}, env: {} });
+  useEffect(() => {
+    if (native) void files.knownFolders().then(setKnown).catch(() => undefined);
+  }, [native]);
+  const drivesCache = useRef<{ at: number; list: DriveInfo[] }>({ at: 0, list: [] });
+  /** A folder of the library (the save folder, a linked folder, or inside one): the only places Lastshot makes folders in. */
+  const inLibrary = (path: string) =>
+    [settings.outputDir, ...(settings.libraryFolders ?? [])].some((r) => {
+      const root = (r ?? "").replace(/[\\/]+$/, "").toLowerCase();
+      const p = path.replace(/[\\/]+$/, "").toLowerCase();
+      return !!root && (p === root || p.startsWith(`${root}\\`));
+    });
+  const isNetPath = (p: string) => p.startsWith("\\\\");
+  /** What the shared path resolver needs: Windows' folders, pinned/linked/recent places, the folder this tab is in. */
+  const omniCtx = async (stale: () => boolean): Promise<ResolveCtx> => {
+    if (Date.now() - drivesCache.current.at > 30000) {
+      const list = await withTimeout(files.drives(), 2500, "drives").catch(() => drivesCache.current.list);
+      drivesCache.current = { at: Date.now(), list };
+    }
+    const roots: { name: string; path: string; why: string }[] = [];
+    const seen = new Set<string>();
+    const add = (path: string, why: string, name?: string) => {
+      if (!path || /^lastshot:/i.test(path) || seen.has(path.toLowerCase())) return;
+      seen.add(path.toLowerCase());
+      roots.push({ name: name || path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path, path, why });
+    };
+    for (const sec of loadPins().sections) for (const pin of sec.pins) if (/^([a-z]:|\\\\)/i.test(pin.path)) add(pin.path, "pinned", pin.name);
+    for (const d of settings.libraryFolders ?? []) add(d, "linked");
+    for (const t of Object.values(layoutRef.current.tabs ?? {}).reverse()) {
+      for (const a of [...(t.history ?? [])].reverse()) {
+        const pg = pageOf(a);
+        if (pg.kind === "explorer" && pg.path) add(pg.path, "recent");
+      }
+    }
+    const here = pageOf(tabAddress(tabRef.current, layoutRef.current));
+    return {
+      known: known.folders,
+      env: known.env,
+      clips: settings.outputDir,
+      drives: drivesCache.current.list,
+      roots: roots.slice(0, 60),
+      cwd: here.kind === "explorer" && here.path ? here.path : null,
+      isStale: stale,
+      // A read that never answers (an offline drive, a network name) gives up: nothing hangs per keystroke.
+      listDir: (path: string): Promise<DirItem[]> => withTimeout(files.listDir(path), isNetPath(path) ? 3500 : 2500, path),
+    };
+  };
+  const parentPath = (p: string) => p.replace(/[\\/][^\\/]*$/, "");
+  const openFolderFrom = (path: string, newTab: boolean) => void goPage(path, newTab ? "tab" : hereOrTab());
+  const openFileFrom = (path: string, newTab: boolean) => {
+    const pg = pageOf(path);
+    if (pg.kind === "viewer") return void openViewer(path, newTab ? { newTab: true } : { here: tabKind(tabRef.current, layoutRef.current) === "home" });
+    if (pg.kind === "editor") return openProject(path);
+    // Anything else: its folder, in Files.
+    void goPage(parentPath(path), newTab ? "tab" : hereOrTab());
+  };
+  const createFolders = async (parent: string, names: string[]) => {
+    try {
+      let at = parent;
+      for (const n of names) at = await lastshot.createClipFolder(at, n);
+      void goPage(at, hereOrTab());
+    } catch (e) {
+      pushToast("err", "Could not make the folder", errText(e));
+    }
+  };
+  const pathDeps = {
+    openFolder: openFolderFrom,
+    openFile: openFileFrom,
+    canCreate: (parent: string) => native && inLibrary(parent),
+    createFolder: (parent: string, names: string[]) => void createFolders(parent, names),
+    fileIcon: (path: string) => (pageOf(path).kind === "explorer" ? "file" : pageIcon(path)),
+  };
+  /** Rows that read the disk: the folders and files a typed path (or a folder name) points at, and a live name search. */
+  const suggestAsync = async (text: string, stale: () => boolean, push: (channel: string, rows: AddressSuggestion[]) => void) => {
+    const t = text.trim();
+    const { command } = parseCommandText(text);
+    if (!native || !t || command || /^lastshot:/i.test(t)) return push("paths", []);
+    const wordsOnly = !looksLikePath(t);
+    if (wordsOnly && t.length < 2) return push("paths", []);
+    const ctx = await omniCtx(stale);
+    const r = await resolvePath(t, ctx);
+    if (stale()) return;
+    push("paths", pathRows(r, pathDeps));
+    // Plain words: also a live name search of your usual folders (a few hits, quickly, never a wait).
+    // It runs on after this returns: Enter waits for the folder rows only, never for this.
+    if (wordsOnly) {
+      const roots = [settings.outputDir, ...(settings.libraryFolders ?? []), ...["documents", "downloads", "desktop", "pictures", "videos", "music"].map((k) => known.folders[k])].filter((x): x is string => !!x);
+      void new Promise<void>((done) => {
+        const hits: OmniRow[] = [];
+        const have = new Set(r.folders.map((f) => f.path.toLowerCase()));
+        let cancel: (() => void) | undefined;
+        let over = false;
+        const finish = () => {
+          if (over) return;
+          over = true;
+          window.clearTimeout(cap);
+          cancel?.();
+          done();
+        };
+        const cap = window.setTimeout(finish, 900);
+        cancel = files.searchStream(
+          roots,
+          t,
+          (b) => {
+            if (over) return;
+            if (stale()) return finish();
+            for (const it of b.items) {
+              if (hits.length >= 6 || have.has(it.path.toLowerCase())) continue;
+              hits.push(
+                it.dir
+                  ? { section: "Files", label: it.name, hint: it.path, icon: "folder", complete: `${it.path}\\`, run: () => openFolderFrom(it.path, false), runNewTab: () => openFolderFrom(it.path, true) }
+                  : { section: "Files", label: it.name, hint: parentPath(it.path), icon: pathDeps.fileIcon(it.path), run: () => openFileFrom(it.path, false), runNewTab: () => openFileFrom(it.path, true) },
+              );
+            }
+            push("files", hits.slice());
+            if (b.done || hits.length >= 6) finish();
+          },
+          { limit: 30 },
+        );
+        if (over) cancel();
+      });
+    }
+  };
+  /** The command list's disk rows (folders and files for a typed path or name), all at once. */
+  const lookupRows = (text: string, stale: () => boolean): Promise<AddressSuggestion[]> =>
+    new Promise((done) => {
+      const got: Record<string, AddressSuggestion[]> = {};
+      void suggestAsync(text, stale, (ch, rows) => void (got[ch] = rows)).then(
+        () => done(arrange(Object.values(got).flat())),
+        () => done([]),
+      );
+    });
+  /** Files › This PC with this search typed in (a new tab, like "open the results in a new tab"). */
+  const searchPc = (text: string) => {
+    setPendingSearch(text, "pc", { kind: "pc" });
+    void goPage(`lastshot://clips/find/${Date.now()}`, "tab");
+  };
+  /** The address bar's suggestions that need no disk: pages, tabs, recent clips, commands, and the way out. */
   const suggest = (text: string): AddressSuggestion[] => {
-    const q = text.trim().toLowerCase();
-    if (!q) return [];
+    const { command, words } = parseCommandText(text);
     const out: AddressSuggestion[] = [];
-    const a = readAddress(text);
-    if ("open" in a && !/^lastshot:/i.test(a.open)) out.push({ label: a.open, hint: "Open", icon: pageOf(a.open).kind === "explorer" ? "clips" : pageOf(a.open).kind, run: () => void goAddress(text) });
     const l = layoutRef.current;
+    const cmdRows = (limit: number): AddressSuggestion[] => {
+      const every = activeShortcuts().filter((c) => !c.mouse && c.id !== "address" && c.id !== "address-slash");
+      const hits = commandMatches(every, words, scopeName);
+      const rows: AddressSuggestion[] = hits.slice(0, limit).map((c) => ({ section: "Commands", label: c.label, hint: c.keys ? keyLabel(splitKeys(c.keys)[0] ?? "") : scopeName(c.scope), icon: "commands", run: () => void window.setTimeout(() => c.run(), 0) }));
+      if (command || hits.length > limit) rows.push({ section: "Commands", label: hits.length > limit ? `All ${hits.length} commands…` : "All commands…", hint: "Ctrl+Shift+P", icon: "commands", run: () => openAddress(command ? words : text.trim()) });
+      return rows;
+    };
+    if (command) return cmdRows(8);
+    const q = words.toLowerCase();
+    if (!q) {
+      // The bar was cleared: your pinned places and the pages.
+      for (const sec of loadPins().sections) {
+        for (const pin of sec.pins.slice(0, 3)) {
+          if (/^([a-z]:|\\\\)/i.test(pin.path)) out.push({ section: "Recent & pinned", label: pin.name, hint: pin.path, icon: "folder", complete: `${pin.path.replace(/[\\/]+$/, "")}\\`, run: () => openFolderFrom(pin.path, false), runNewTab: () => openFolderFrom(pin.path, true) });
+        }
+      }
+    }
+    const a = readAddress(text);
+    if (q && "open" in a) {
+      const pg = pageOf(a.open);
+      // A path in the bar: the disk rows (the shared resolver) cover it when the app can read the disk.
+      const isPage = /^lastshot:/i.test(a.open);
+      if (isPage) out.push({ section: "Pages", label: a.open, hint: "Open", icon: pg.kind, run: () => void goAddress(text), runNewTab: () => void goPage(a.open, "tab") });
+      else if (!native) out.push({ section: "Folders", label: shownPath(a.open), hint: "Open", icon: pg.kind === "explorer" ? "folder" : pg.kind, complete: pg.kind === "explorer" ? `${a.open.replace(/[\\/]+$/, "")}\\` : undefined, run: () => void goAddress(text), runNewTab: () => void goPage(a.open, "tab") });
+    }
     const all = l.windows.flatMap((w) => w.tabs);
     for (const pg of [{ kind: "home" as const, address: HOME, name: "Home", icon: "home" }, ...PAGES]) {
-      if (!pg.name.toLowerCase().includes(q) && !pg.address.includes(q)) continue;
+      if (q && !pg.name.toLowerCase().includes(q) && !pg.address.includes(q)) continue;
+      if (!q && pg.kind === "home") continue;
       const open = pg.kind !== "home" && pg.kind !== "explorer" && all.some((t) => tabKind(t, l) === pg.kind);
-      out.push({ label: pg.name, hint: open ? "Switch to tab" : "Open", icon: pg.icon, run: () => void goAddress(pg.address) });
+      out.push({ section: "Pages", label: pg.name, hint: open ? "Switch to tab" : "Open", icon: pg.icon, run: () => void goAddress(pg.address), runNewTab: () => void goPage(pg.address, "tab") });
+    }
+    if (!q) return out;
+    // A Settings section by name ("sound" -> Settings: Sound).
+    if (q.length >= 2) {
+      for (const c of SETTINGS_CATEGORIES) {
+        if (!c.title.toLowerCase().includes(q) && !c.id.includes(q)) continue;
+        const address = `lastshot://settings/${c.id}`;
+        out.push({ section: "Pages", label: `Settings: ${c.title}`, hint: "Open", icon: "settings", run: () => void goAddress(address), runNewTab: () => void goPage(address, "tab") });
+      }
     }
     for (const t of all) {
       const k = tabKind(t, l);
       if (k !== "viewer" && k !== "explorer") continue;
       const title = tabTitle(t, l);
-      if (title.toLowerCase().includes(q) || tabAddress(t, l).toLowerCase().includes(q)) out.push({ label: title, hint: "Switch to tab", icon: tabIcon(t, l), run: () => goTab(t) });
+      if (title.toLowerCase().includes(q) || tabAddress(t, l).toLowerCase().includes(q)) out.push({ section: "Open tabs", label: title, hint: "Switch to tab", icon: tabIcon(t, l), run: () => goTab(t) });
     }
+    let n = 0;
     for (const c of clips) {
-      if (out.length >= 7) break;
-      if (c.file_name.toLowerCase().includes(q)) out.push({ label: c.file_name, hint: c.path, icon: "viewer", run: () => openInViewer(c.path) });
+      if (n >= 5) break;
+      if (!c.file_name.toLowerCase().includes(q)) continue;
+      n++;
+      out.push({ section: "Files", label: c.file_name, hint: c.path, icon: "viewer", run: () => openInViewer(c.path), runNewTab: () => void openViewer(c.path, { newTab: true }) });
     }
-    if ("text" in a) out.push({ label: `Find a command: ${text.trim()}`, icon: "commands", run: () => openAddress(text.trim()) });
+    // Commands: only those that match, and not when the text is plainly a path.
+    if (!looksLikePath(text)) out.push(...cmdRows(4));
+    // Nothing matched here: say so and offer the PC search (the disk rows may still add to it).
+    if (!out.length) {
+      out.push({ section: "Search", label: `Search the PC for “${text.trim()}”`, hint: "Files › This PC", icon: "search", run: () => searchPc(text.trim()) });
+      if (!looksLikePath(text)) out.push({ section: "Search", label: "Browse all commands", hint: "Ctrl+Shift+P", icon: "commands", run: () => openAddress("") });
+    }
     return out;
   };
 
@@ -2517,6 +3001,8 @@ export default function App() {
   };
   useShortcuts(APP_SCOPE, [
     ...tabKeys,
+    // The mouse gestures (Ctrl+click ...): listed in the cheat sheet next to the keys, never matched.
+    ...APP_KEYS.filter((k) => k.mouse).map((k) => ({ ...k, run: () => undefined })),
     { ...ak("address"), inText: true, run: goToAddress },
     // "/" like GitHub and YouTube: only when no box has the cursor (the keys
     // layer skips text fields unless a key says inText).
@@ -2569,6 +3055,7 @@ export default function App() {
       inText: true,
       run: () => {
         setOverlayText(null);
+        setOverlayTyped(false);
         setOverlay((o) => (o ? null : "commands"));
       },
     },
@@ -2576,9 +3063,65 @@ export default function App() {
     { ...ak("ui-smaller"), run: () => scaleBy(-1) },
     { ...ak("ui-reset"), run: () => scaleBy(0) },
     { ...ak("screenshot"), run: () => takeScreenshot() },
+    { ...ak("history-panel"), run: () => historyPanel.toggle() },
+    { ...ak("history-branch-next"), run: () => void branchFocus(1) },
+    { ...ak("history-branch-prev"), run: () => void branchFocus(-1) },
+    { ...ak("history-name"), run: () => void nameFocus() },
   ]);
+  // What the history says after a step from anywhere (the panel, a key, a menu).
+  useEffect(() => onHistoryNotice((msg, tone) => pushToastRef.current?.(tone === "warn" ? "warn" : "info", msg)), []);
   // The user's keys (main.tsx keeps them current from the app too).
   useEffect(() => setShortcutOverrides(settings.shortcuts), [settings.shortcuts]);
+
+  /** Windows' default app for a file (a program or script asks first, the viewer's rule). */
+  const openWindowsApp = useCallback(
+    async (path: string) => {
+      const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? path;
+      try {
+        if (isProgram(name) && !(await mayOpenInOtherApp(name))) return;
+        await lastshot.openClip(path);
+      } catch (e) {
+        pushToast("err", "Could not open it", errText(e));
+      }
+    },
+    [pushToast],
+  );
+  /**
+   * THE open router for this window (lib/openRouter.ts has the route table):
+   * every place that opens a file or folder calls this, so what Lastshot can
+   * show opens inside Lastshot. `safe`: a program is shown in its folder, never started
+   * (a note or a notification may come from anywhere).
+   */
+  const openAnything = useCallback(
+    (path: string, o?: { newTab?: boolean; dir?: boolean; safe?: boolean }) => {
+      const host: OpenHost = {
+        viewer: (p, x) => void openViewer(p, { newTab: x.newTab }),
+        page: (a, x) => void goPage(a, x.newTab ? "tab" : hereOrTab()),
+        editor: (p) => sendToEditor([p], { mode: "open" }),
+        windows: (p) => (o?.safe && isProgram(p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? p) ? void revealPath(p) : void openWindowsApp(p)),
+      };
+      openPath(path, host, { dir: o?.dir, newTab: o?.newTab, openIn: modulePrefs.get().openOthers });
+    },
+    [openViewer, goPage, sendToEditor, revealPath, openWindowsApp],
+  );
+  openAnythingRef.current = openAnything;
+
+  /** What the Notes tab needs from the app: the viewer (at a time), Files, the toast stack. */
+  const notesHost = useMemo(
+    () => ({
+      openViewer: (path: string, o?: { at?: number; newTab?: boolean }) => {
+        if (o?.at) requestSeek(path, o.at);
+        void openViewer(path, { newTab: o?.newTab });
+      },
+      openAddress: (address: string, newTab?: boolean) => void goPage(address, newTab ? "tab" : "here"),
+      reveal: (path: string) => void revealPath(path),
+      // A document opened from a note leaves the note where it is: a new tab.
+      openFile: (path: string, o?: { newTab?: boolean }) => openAnything(path, { newTab: o?.newTab || isDocRoute(path), safe: true }),
+      openDefault: (path: string) => void openWindowsApp(path),
+      toast: (tone: "ok" | "warn" | "err" | "info", title: string, body?: string) => pushToast(tone, title, body),
+    }),
+    [openViewer, goPage, revealPath, pushToast, openAnything, openWindowsApp],
+  );
 
   /** One tab's content. Each open tab keeps its pane (hidden when not
    * showing), so switching never reloads it or stops its work. */
@@ -2623,6 +3166,7 @@ export default function App() {
               onRecordArea={() => void recordArea()}
               onRecordSource={(src) => void recordSource(src)}
               onMarker={() => void addMarker()}
+              onUndoMarker={() => void undoMarker()}
               onDiscardRecording={() => void discardRecording()}
               onShowBar={() => void lastshot.showBar()}
               onScreenshot={takeScreenshot}
@@ -2645,6 +3189,7 @@ export default function App() {
                   </div>
                   <button
                     type="button"
+                    data-open="lastshot://clips/all"
                     onClick={() => void goPage("lastshot://clips/all")}
                     className="text-[12px] font-semibold text-accent-fg hover:text-accent-fg transition-colors"
                   >
@@ -2675,7 +3220,11 @@ export default function App() {
                     {clips.slice(0, 4).map((clip) => (
                       <div
                         key={clip.id}
+                        data-open={clip.path}
+                        data-open-menu="own"
+                        data-open-name={clip.title || clip.file_name}
                         onClick={() => setActiveClip(clip)}
+                        onContextMenu={(e) => homeMenu.open(e, clip)}
                         draggable
                         onDragStart={(e) => {
                           e.preventDefault();
@@ -2766,7 +3315,6 @@ export default function App() {
                               clip={clip}
                               limitMb={settings.shareSizeMb}
                               progress={shareProgress.get(clip.path)}
-                              onShare={(c) => void shareClip(c)}
                             />
                           </div>
                         </div>
@@ -2786,12 +3334,12 @@ export default function App() {
                     title={`Share the newest clip · ${settings.shareSizeMb} MB`}
                     hint={
                       clips[0]
-                        ? shareProgress.has(clips[0].path)
-                          ? <>Shrinking… {Math.round((shareProgress.get(clips[0].path) ?? 0) * 100)}%<EtaText p={shareProgress.get(clips[0].path)} id={shareStart.current.get(clips[0].path)} /></>
+                        ? shareProgressOwn.has(clips[0].path)
+                          ? <>Shrinking… {Math.round((shareProgressOwn.get(clips[0].path) ?? 0) * 100)}%<EtaText p={shareProgressOwn.get(clips[0].path)} id={shareStart.current.get(clips[0].path)} /></>
                           : "Makes it small enough for Discord and copies it. Then press Ctrl+V."
                         : "Use Save replay first."
                     }
-                    disabled={!clips[0] || shareProgress.has(clips[0].path)}
+                    disabled={!clips[0] || shareProgressOwn.has(clips[0].path)}
                     onClick={() => clips[0] && void shareClip(clips[0])}
                   />
                   <QuickAction
@@ -2879,6 +3427,7 @@ export default function App() {
               onTagSelected={(t, add) => void applyTagToSelection(t, add)}
               onJoinSelected={() => void joinSelected()}
               onOpenPath={(path) => void openViewer(path, { here: modulePrefs.get().openInPlace })}
+              onOpenFile={(path, o) => openAnything(path, { newTab: o.newTab || !modulePrefs.get().openInPlace })}
               addressHost={id === tab ? addressHost : null}
               onOtherAddress={(t) => {
                 // Like the toolbar's bar: the best suggestion (a page, an open tab), else the address, else search.
@@ -2901,16 +3450,34 @@ export default function App() {
               tabId={id}
             />
           </div>
+        ) : kind === "notes" ? (
+          /* ================================================== NOTES */
+          <NotesPage
+            sub={pageOf(tabAddress(id, layout)).sub}
+            hash={pageOf(tabAddress(id, layout)).hash}
+            noteId={noteIdOf(pageOf(tabAddress(id, layout)).sub)}
+            active={tab === id}
+            host={notesHost}
+            go={(address, newTab) => (newTab ? void goPage(address, "tab") : void shell.navigate(id, address).catch(() => undefined))}
+          />
         ) : kind === "audio" ? (
           /* ================================================== AUDIO */
           <div className="mx-auto max-w-[1440px] p-5">
             <AudioPanel active={tab === id} onToast={pushToast} />
           </div>
-        ) : kind === "studio" ? (
+        ) : pro.StudioPage && kind === "studio" ? (
           /* ================================================== STUDIO */
           <div className="mx-auto max-w-[1440px] p-5">
-            <StudioPanel settings={settings} monitors={monitors} bar={barState} onToast={pushToast} onPatch={(p) => void patchSettings(p)} />
+            <Suspense fallback={null}>
+              <pro.StudioPage settings={settings} monitors={monitors} bar={barState} onToast={pushToast} onPatch={(p) => void patchSettings(p)} />
+            </Suspense>
           </div>
+        ) : kind === "text" ? (
+          /* ================================================== A TEXT OR CODE FILE */
+          <TextView path={pageOf(tabAddress(id, layout)).path ?? ""} active={id === tab} onReveal={(p) => void revealPath(p)} onOpenDefault={(p) => void openWindowsApp(p)} />
+        ) : kind === "pdf" ? (
+          /* ================================================== A PDF */
+          <PdfView path={pageOf(tabAddress(id, layout)).path ?? ""} active={id === tab} onReveal={(p) => void revealPath(p)} onOpenDefault={(p) => void openWindowsApp(p)} />
         ) : kind === "viewer" ? (
           <ClipViewer
             tabId={id}
@@ -2922,12 +3489,12 @@ export default function App() {
             onFullscreen={(on) => setViewerFullscreen(id, on)}
             onPath={(np) => void shell.navigate(id, np, true).catch(() => undefined)}
             onToast={pushToast}
-            onShare={(c, range) => void shareClip(c, range)}
+            onShare={(c, range, mb) => void shareClip(c, range, mb)}
             onCopy={(c) => void copyClip(c)}
             onToggleFavorite={(c) => void toggleFavorite(c)}
             onReveal={(path) => void revealPath(path)}
             onPopOut={native ? (c) => void popOutClip(c) : undefined}
-            onEditor={(paths, mode) => sendToEditor(paths, { mode: mode === "add" ? "bin" : mode })}
+            onEditor={(paths, mode, o) => sendToEditor(paths, { mode: mode === "add" ? "bin" : mode, ...o })}
             onChanged={() => void refreshClips()}
             onNewWindow={native ? () => void shell.moveTab(id, "new").catch(moveErr) : undefined}
             onClose={() => closeTab(id)}
@@ -2955,8 +3522,7 @@ export default function App() {
               onAddLibraryFolder={() => void addLibraryFolder()}
               onPickFolder={pickFolder}
               onOpenPath={(p) => void lastshot.openFolder(p)}
-              updateProgress={updateProgress}
-              onCheckForUpdates={() => void checkForUpdates()}
+              updatesHere={primary}
               onOpenScreenshots={() => void lastshot.openScreenshotsFolder()}
               diagnostics={
                 <PipelinePanel
@@ -2987,16 +3553,36 @@ export default function App() {
         ) : null;
   };
 
+  // A viewer window of its own (a file opened from outside): no tab strip or toolbar, just the file name
+  // and a way to dock it. A second tab in it brings the normal chrome back.
+  const lightViewer = lastshot.isTauri() && !primary && myTabs.length === 1 && tabKind(myTabs[0], layout) === "viewer";
+  const lightTitle = lightViewer ? (tabLabelsById([{ id: myTabs[0], address: tabAddress(myTabs[0], layout) }]).get(myTabs[0]) ?? "Lastshot") : "";
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-app text-ink">
       {fullTab !== tab && (
         <>
           <TitleBar
-            onCloseWindow={primary ? undefined : () => void shell.closeWindow()}
+            onCloseWindow={primary ? undefined : lightViewer ? () => void shell.closeTab(myTabs[0]) : () => void shell.closeWindow()}
             onHelp={setHelpAt}
             onEmptyMenu={setStripMenuAt}
             onEmptyMiddle={native ? () => newTab("end") : undefined}
             tabs={
+            lightViewer ? (
+              <div className="no-drag flex min-w-0 flex-1 items-center gap-3 pl-3 pr-2">
+                <span className="min-w-0 select-text truncate text-[12px] font-medium text-ink-2" title={lightTitle} data-testid="viewer-window-title">
+                  {lightTitle}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void shell.moveTab(myTabs[0], "main").catch(moveErr)}
+                  className="shrink-0 rounded-md border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-2 hover:border-line-3 hover:text-ink"
+                  title="Move this file into a tab of the main Lastshot window, at the same place in the video"
+                  data-testid="viewer-dock"
+                >
+                  Dock into Lastshot
+                </button>
+              </div>
+            ) : (
             <TabStrip
               tabs={myTabs}
               active={tab}
@@ -3021,8 +3607,10 @@ export default function App() {
               recording={barState?.recording ? (myTabs.find((t) => tabKind(t, layout) === "home") ?? null) : null}
               native={native}
             />
+            )
             }
           />
+          <div className={lightViewer ? "hidden" : "contents"}>
           <TabToolbar
             canBack={canBack}
             canForward={canForward}
@@ -3034,6 +3622,7 @@ export default function App() {
             onGo={goAddress}
             onSearch={(text) => openAddress(text)}
             suggest={suggest}
+            suggestAsync={native ? suggestAsync : undefined}
             inputRef={addressRef}
             pageAddress={tabKind(tab, layout) === "explorer"}
             addressHost={setAddressHost}
@@ -3070,7 +3659,7 @@ export default function App() {
                 </button>
                 {!native && <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-warn max-[1000px]:hidden">PREVIEW</span>}
             <JobsButton onShow={(j) => j.tab && goTab(j.tab)} />
-            <NotificationsButton onOpenFile={(p) => (VIEWABLE.test(p) ? void openViewer(p) : void revealPath(p))} />
+            <NotificationsButton onOpenFile={(p) => openAnything(p, { newTab: isDocRoute(p), safe: true })} />
             {native && (
               <button
                 type="button"
@@ -3114,6 +3703,7 @@ export default function App() {
           </>
             }
           />
+          </div>
         </>
       )}
       {histMenu && (
@@ -3127,6 +3717,21 @@ export default function App() {
               label: pageTitle(st.loc),
               run: () => void (histNow && shell.go(tabRef.current, st.at - histNow.at).catch(() => undefined)),
             }))}
+        />
+      )}
+      {openMenu && (
+        <PopMenu
+          at={openMenu}
+          label="Open"
+          onClose={() => setOpenMenu(null)}
+          items={[
+            { label: "Open", run: () => void goPage(openMenu.address, hereOrTab()) },
+            { label: "Open in new tab", key: "Ctrl+click", run: () => void openTabAt(openMenu.address, "background", openMenu.name) },
+            { label: "Open in new tab (front)", key: "Ctrl+Shift+click", run: () => void openTabAt(openMenu.address, "front", openMenu.name) },
+            { label: "Open in new window", key: "Shift+click", run: () => void openTabAt(openMenu.address, "window", openMenu.name) },
+            "-",
+            { label: "Copy link", run: () => void navigator.clipboard?.writeText(openMenu.address).catch(() => undefined) },
+          ]}
         />
       )}
       {stripMenuAt && (
@@ -3152,6 +3757,10 @@ export default function App() {
             ...(native && layout.windows.length > 1 ? [{ label: "Bring all windows here", run: () => void shell.gather().catch(moveErr) }] : []),
             "-" as const,
             { label: "Find a command", key: keyHint(APP_SCOPE, "commands"), run: () => setOverlay("commands") },
+            { label: "History tree: every step, every branch", key: keyHint(APP_SCOPE, "history-panel"), run: () => historyPanel.open("tab") },
+            { label: "History: next branch", key: keyHint(APP_SCOPE, "history-branch-next"), run: () => void branchFocus(1) },
+            { label: "History: previous branch", key: keyHint(APP_SCOPE, "history-branch-prev"), run: () => void branchFocus(-1) },
+            { label: "History: name this state", key: keyHint(APP_SCOPE, "history-name"), run: () => void nameFocus() },
             "-" as const,
             // Opens at the category of the page it was opened from (APP-MODEL 2.15).
             { label: "Settings", run: () => { const c = MODULE_SETTINGS[tabKind(tabRef.current, layoutRef.current)]; if (c) openSettingsAt(c); else goKind("settings", "lastshot://settings"); } },
@@ -3243,6 +3852,7 @@ export default function App() {
             </div>
           </div>
         )}
+        {primary && <UpdateNotice current={APP_VERSION} pref={settings.updateTrack ?? "auto"} />}
         {visibleToasts(toasts).shown.map((t) => (
           <ToastCard key={t.id} toast={t} onClose={closeToast} />
         ))}
@@ -3271,13 +3881,23 @@ export default function App() {
         />
       )}
 
+      <WhatsNewDialog current={APP_VERSION} betas={followsBetas(settings.updateTrack, APP_VERSION)} />
       <DeleteAskHost />
       <ConfirmHost />
+      <TextAskHost />
+      <Suspense fallback={null}>
+        <ShareHost onToast={pushToast} />
+      </Suspense>
+      {homeMenu.node}
+      <HistoryPanel onSettings={() => openSettingsAt("history")} />
       {overlay && (
         <ShortcutsOverlay
           mode={overlay}
           initial={overlay === "commands" ? (overlayText ?? undefined) : undefined}
+          filterInitial={overlayTyped}
           onGo={overlay === "commands" ? goAddress : undefined}
+          lookup={overlay === "commands" && native ? lookupRows : undefined}
+          onSearchPc={overlay === "commands" && native ? searchPc : undefined}
           onClose={() => {
             setOverlay(null);
             setOverlayText(null);
@@ -3289,7 +3909,7 @@ export default function App() {
 
       {/* First run: what do you want Lastshot for? */}
       {primary && moduleAsk[0] && <ModuleAsk module={moduleAsk[0].module} waiting={moduleAsk.filter((r) => r.module === moduleAsk[0].module).length} onAnswer={(a) => void answerModuleAsk(a)} />}
-      {picking && primary && <ModulePicker settings={settings} onDone={(m) => void applyModules(m)} />}
+      {picking && primary && <ModulePicker settings={settings} onDone={(m, c) => void applyModules(m, c)} />}
     </div>
   );
 }
@@ -3339,36 +3959,22 @@ function LazyThumbnail({ clip }: { clip: ClipMetadata }) {
 }
 
 
-/** Small "Shrink & copy" button used on clip cards. */
-function ShareButton({
-  clip,
-  limitMb,
-  progress,
-  onShare,
-}: {
-  clip: ClipMetadata;
-  limitMb: number;
-  progress: number | undefined;
-  onShare: (clip: ClipMetadata) => void;
-}) {
+/** The Share button on a Home clip card: its size badge says what the click will do, the menu has the rest. */
+function ShareButton({ clip, limitMb, progress }: { clip: ClipMetadata; limitMb: number; progress: number | undefined }) {
+  const share = useClipShare(clip);
   const fits = clip.size_bytes <= limitMb * 1_000_000;
+  if (!share) return null;
   return (
-    <button
-      type="button"
-      disabled={progress !== undefined}
-      onClick={(e) => {
-        e.stopPropagation();
-        onShare(clip);
-      }}
-      title={
-        fits
-          ? `Already under ${limitMb} MB: copies it so you can paste it into Discord.`
-          : `Makes a copy under ${limitMb} MB and puts it on the clipboard.`
-      }
+    <ShareMenuButton
+      input={share.input}
+      ops={share.ops}
+      settingsMb={share.settingsMb}
+      testid="home-share"
+      title={fits ? `Share: it is under ${limitMb} MB, so Copy works as it is` : `Share: over ${limitMb} MB, so Discord needs a smaller copy (the menu shows the size it will make)`}
       className="shrink-0 rounded-md border border-accent/40 bg-accent/10 px-2 py-0.5 font-sans text-[11px] font-semibold text-accent-fg transition-colors hover:bg-accent/20 disabled:cursor-wait"
     >
-      {progress !== undefined ? `${Math.round(progress * 100)}%` : fits ? "Copy" : "Shrink & copy"}
-    </button>
+      {progress !== undefined ? `${Math.round(progress * 100)}%` : "Share"}
+    </ShareMenuButton>
   );
 }
 

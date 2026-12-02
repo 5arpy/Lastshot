@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import AnnotationLayer from "../annotate/AnnotationLayer";
 import type { ImageCache } from "../annotate/draw";
 import type { Shape, Style, Tool } from "../annotate/shapes";
-import { CROP_ASPECTS, type CropAspect, resizeCrop } from "../lib/edit";
+import CropBox from "../annotate/CropBox";
+import { CROP_ASPECTS, type CropAspect } from "../lib/edit";
 import type { CropRect } from "../lib/types";
 import { end } from "../timeline/model";
 import type { EditPhase } from "../timeline/TimelineView";
@@ -43,6 +44,8 @@ export interface PreviewProps {
   onPic: (id: string, patch: Partial<Picture>, phase: EditPhase, label: string) => void;
   crop: { id: string; aspect: CropAspect } | null;
   setCrop: (c: { id: string; aspect: CropAspect } | null) => void;
+  /** The edit is a vertical short: the crop box is its 9:16 window, and Export short is one click from it. */
+  onExportShort?: () => void;
   /** Preview resolution: 1 full, 0.5 half, 0.25 quarter. */
   quality: number;
   safe: SafeZone;
@@ -73,7 +76,6 @@ export interface PreviewApi {
   zoomBy: (f: number) => void;
 }
 
-const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
 export default function Preview(P: PreviewProps) {
   const { p, player } = P;
@@ -547,6 +549,7 @@ export default function Preview(P: PreviewProps) {
           source={() => (cropItem.kind === "video" ? player.videoOf(cropItem) : cropItem.path ? P.images.get(urlOf(cropItem.path)) : null)}
           onCrop={(c, phase) => P.onPic(cropItem.id, { crop: c }, phase, "Crop")}
           onDone={() => P.setCrop(null)}
+          onExportShort={P.onExportShort}
           player={player}
         />
       )}
@@ -697,19 +700,23 @@ function SafeZones({ kind, x, y, w, h }: { kind: SafeZone; x: number; y: number;
   );
 }
 
-/** The crop box over the whole source picture. */
+/** The shape each item's crop box last had ("Original" is not an editor aspect: remembered here). */
+const cropShape = new Map<string, string>();
+
+/** The crop box over the whole source picture: the shared CropBox (the viewer and the picture editor use it too), in the editor's 0-1 fractions. */
 function CropOverlay({
   it,
-  area,
   aspect,
   setAspect,
   source,
   onCrop,
   onDone,
+  onExportShort,
   player,
 }: {
   it: EdItem;
   area: { w: number; h: number };
+  onExportShort?: () => void;
   aspect: CropAspect;
   setAspect: (a: CropAspect) => void;
   source: () => CanvasImageSource | null;
@@ -719,169 +726,39 @@ function CropOverlay({
 }) {
   const nw = it.width || 1920;
   const nh = it.height || 1080;
-  const top = 44;
-  const s = Math.min((area.w - 32) / nw, (area.h - top - 16) / nh);
-  const dw = nw * s;
-  const dh = nh * s;
-  const ox = (area.w - dw) / 2;
-  const oy = top + (area.h - top - dh) / 2;
-  const r = it.pic?.crop ?? { x: 0, y: 0, w: 1, h: 1 };
-  const c = useRef<HTMLCanvasElement | null>(null);
-
-  useEffect(() => {
-    const paint = () => {
-      const cv = c.current;
+  const c = it.pic?.crop;
+  const value = useMemo(() => (c ? { x: c.x * nw, y: c.y * nh, w: c.w * nw, h: c.h * nh } : null), [c?.x, c?.y, c?.w, c?.h, nw, nh]); // eslint-disable-line react-hooks/exhaustive-deps
+  const paint = useCallback(
+    (cv: HTMLCanvasElement) => {
       const src = source();
-      if (!cv || !src) return;
-      cv.width = Math.round(dw);
-      cv.height = Math.round(dh);
-      cv.getContext("2d")!.drawImage(src, 0, 0, cv.width, cv.height);
-    };
-    paint();
-    return player.subscribe(paint);
-  }, [dw, dh, source, player]);
-
-  const ratio = (a: CropAspect) => {
-    const x = CROP_ASPECTS.find((q) => q.id === a);
-    return x && x.w ? x.w / x.h : null;
-  };
-  /** The biggest box of an aspect, centred where the box is now. */
-  const fitAspect = (a: CropAspect, size = 1): CropRect => {
-    const want = ratio(a);
-    if (!want) return r;
-    const src = nw / nh;
-    const w = (want < src ? want / src : 1) * size;
-    const h = (want < src ? 1 : src / want) * size;
-    const cx = r.x + r.w / 2;
-    const cy = r.y + r.h / 2;
-    return { x: clamp(cx - w / 2, 0, 1 - w), y: clamp(cy - h / 2, 0, 1 - h), w, h };
-  };
-  const sizeOf = () => {
-    const want = ratio(aspect);
-    if (!want) return 1;
-    const src = nw / nh;
-    return r.w / (want < src ? want / src : 1);
-  };
-
-  const drag = (e: React.PointerEvent, edge: string | null) => {
-    e.stopPropagation();
-    e.preventDefault();
-    const x0 = e.clientX;
-    const y0 = e.clientY;
-    const r0 = r;
-    const fixed = ratio(aspect);
-    onCrop(r0, "start");
-    const mv = (ev: PointerEvent) => {
-      const dx = (ev.clientX - x0) / dw;
-      const dy = (ev.clientY - y0) / dh;
-      let next: CropRect;
-      if (!edge) {
-        next = { ...r0, x: clamp(r0.x + dx, 0, 1 - r0.w), y: clamp(r0.y + dy, 0, 1 - r0.h) };
-      } else if (fixed) {
-        // Fixed shape: corners size the box around its centre.
-        const sx = edge.includes("e") ? dx : edge.includes("w") ? -dx : 0;
-        const sy = edge.includes("s") ? dy : edge.includes("n") ? -dy : 0;
-        const grow = Math.max(sx * nw, sy * nh) * 2;
-        const k = clamp((r0.w * nw + grow) / (r0.w * nw), 0.05, 10);
-        let w = r0.w * k;
-        let h = r0.h * k;
-        const lim = Math.min(1 / w, 1 / h, 1);
-        if (lim < 1) ((w *= lim), (h *= lim));
-        const cx = r0.x + r0.w / 2;
-        const cy = r0.y + r0.h / 2;
-        next = { x: clamp(cx - w / 2, 0, 1 - w), y: clamp(cy - h / 2, 0, 1 - h), w, h };
-      } else {
-        next = resizeCrop(r0, edge, dx, dy);
-      }
-      onCrop(next, "live");
-    };
-    const up = () => {
-      window.removeEventListener("pointermove", mv);
-      window.removeEventListener("pointerup", up);
-      onCrop(latestR.current, "end");
-    };
-    window.addEventListener("pointermove", mv);
-    window.addEventListener("pointerup", up);
-  };
-  const latestR = useRef<CropRect | null>(r);
-  latestR.current = it.pic?.crop ?? null;
-
-  const bx = ox + r.x * dw;
-  const by = oy + r.y * dh;
-  const bw = r.w * dw;
-  const bh = r.h * dh;
-  const handles = ["nw", "n", "ne", "e", "se", "s", "sw", "w"].filter((h) => !ratio(aspect) || h.length === 2);
-  const hp = (h: string): [number, number] => [bx + (h.includes("w") ? 0 : h.includes("e") ? bw : bw / 2), by + (h.includes("n") ? 0 : h.includes("s") ? bh : bh / 2)];
-  const pxW = Math.round(r.w * nw);
-  const pxH = Math.round(r.h * nh);
-
+      if (src) cv.getContext("2d")!.drawImage(src, 0, 0, cv.width, cv.height);
+    },
+    [source],
+  );
+  const subscribe = useCallback((f: () => void) => player.subscribe(f), [player]);
   return (
-    <div
-      className="absolute inset-0 z-[5] bg-[#0b0c10]"
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === "Escape") onDone();
+    <CropBox
+      size={{ w: nw, h: nh }}
+      value={value}
+      paint={paint}
+      subscribe={subscribe}
+      shape={cropShape.get(it.id) ?? aspect}
+      arrowsWhenFocused
+      onShape={(id) => {
+        cropShape.set(it.id, id);
+        if (CROP_ASPECTS.some((q) => q.id === id)) setAspect(id as CropAspect);
       }}
-    >
-      <div className="absolute inset-x-0 top-0 flex h-10 flex-wrap items-center justify-center gap-1.5 border-b border-line bg-surface/90 px-2 text-[11.5px]">
-        <span className="mr-1 font-semibold text-ink-2">Crop</span>
-        {CROP_ASPECTS.map((a) => (
-          <button
-            key={a.id}
-            type="button"
-            title={a.hint}
-            onClick={() => {
-              setAspect(a.id);
-              if (a.w) onCrop(fitAspect(a.id), "once");
-            }}
-            className={cn("rounded-md border px-2 py-0.5", aspect === a.id ? "border-accent bg-accent/15 text-accent-fg" : "border-line text-ink-2 hover:text-ink")}
-          >
-            {a.id === "free" ? "Free" : a.id}
+      title={onExportShort ? "Vertical short" : "Crop"}
+      onChange={(r, phase) => onCrop(r ? { x: r.x / nw, y: r.y / nh, w: r.w / nw, h: r.h / nh } : null, phase)}
+      onDone={onDone}
+      onCancel={onDone}
+      extra={
+        onExportShort ? (
+          <button type="button" onClick={onExportShort} data-testid="export-short" className="rounded-md bg-[#5d72db] px-2.5 py-0.5 font-semibold text-white hover:bg-[#6c80e6]" title="Export this window as a 1080×1920 clip for Shorts, TikTok and Reels">
+            Export short
           </button>
-        ))}
-        {ratio(aspect) && (
-          <input
-            type="range"
-            min={20}
-            max={100}
-            value={Math.round(sizeOf() * 100)}
-            title="Size of the box"
-            onChange={(e) => onCrop(fitAspect(aspect, Number(e.target.value) / 100), "once")}
-            className="w-24 accent-[var(--color-accent)]"
-          />
-        )}
-        <span className="font-mono text-[10.5px] text-ink-4">
-          {pxW}×{pxH}
-        </span>
-        <button type="button" onClick={() => onCrop(null, "once")} className="rounded-md px-2 py-0.5 text-ink-3 hover:text-ink">
-          Reset
-        </button>
-        <button type="button" onClick={onDone} className="rounded-md bg-accent px-2.5 py-0.5 font-semibold text-white hover:bg-accent-hover" title="Done (Enter)">
-          Done
-        </button>
-      </div>
-      <canvas ref={c} className="absolute" style={{ left: ox, top: oy, width: dw, height: dh }} />
-      <svg className="pointer-events-none absolute inset-0" width={area.w} height={area.h}>
-        <path d={`M${ox},${oy}h${dw}v${dh}h${-dw}z M${bx},${by}v${bh}h${bw}v${-bh}z`} fill="rgba(0,0,0,0.6)" fillRule="evenodd" />
-        <rect x={bx} y={by} width={bw} height={bh} fill="none" stroke="#fff" strokeWidth={1.5} />
-        {[1, 2].map((k) => (
-          <g key={k} stroke="rgba(255,255,255,0.35)">
-            <line x1={bx + (bw * k) / 3} x2={bx + (bw * k) / 3} y1={by} y2={by + bh} />
-            <line y1={by + (bh * k) / 3} y2={by + (bh * k) / 3} x1={bx} x2={bx + bw} />
-          </g>
-        ))}
-      </svg>
-      <div className="absolute cursor-move" style={{ left: bx, top: by, width: bw, height: bh }} onPointerDown={(e) => drag(e, null)} onDoubleClick={onDone} />
-      {handles.map((h) => {
-        const [x, y] = hp(h);
-        return (
-          <span
-            key={h}
-            className="absolute z-[2] h-3 w-3 rounded-sm border border-black/40 bg-white"
-            style={{ left: x - 6, top: y - 6, cursor: h === "n" || h === "s" ? "ns-resize" : h === "e" || h === "w" ? "ew-resize" : h === "nw" || h === "se" ? "nwse-resize" : "nesw-resize" }}
-            onPointerDown={(e) => drag(e, h)}
-          />
-        );
-      })}
-    </div>
+        ) : null
+      }
+    />
   );
 }

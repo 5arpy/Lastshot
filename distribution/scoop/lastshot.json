@@ -1,0 +1,26 @@
+{
+    "version": "2.0.0",
+    "description": "Free instant replay, screen recording and snipping for Windows. Press a key and the last minute is saved.",
+    "homepage": "https://github.com/5arpy/Lastshot",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/5arpy/Lastshot/releases/download/v2.0.0/lastshot_windows_x64.exe#/Lastshot.exe",
+            "hash": "REPLACE_WITH_SHA256_OF_THE_RELEASE_FILE"
+        }
+    },
+    "bin": "Lastshot.exe",
+    "shortcuts": [
+        ["Lastshot.exe", "Lastshot"]
+    ],
+    "checkver": {
+        "github": "https://github.com/5arpy/Lastshot"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/5arpy/Lastshot/releases/download/v$version/lastshot_windows_x64.exe#/Lastshot.exe"
+            }
+        }
+    }
+}

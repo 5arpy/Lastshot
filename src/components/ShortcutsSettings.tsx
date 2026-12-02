@@ -41,13 +41,14 @@ import AudioKeyRows from "./AudioKeyRows";
 import { OS_HOTKEYS, osCombo, type OsHotkeyField } from "../lib/osHotkeys";
 
 const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "CapsLock", "NumLock", "ScrollLock", "AltGraph"]);
+// Draw on screen has its own scope.
 const ORDER = [APP_SCOPE, "clips", "viewer", "frame", "editor", "snip", "draw"];
 const CHIP_NAMES: Record<string, string> = {
   all: "All",
   [APP_SCOPE]: "App-wide",
   clips: "Clips",
   viewer: "Viewer",
-  frame: "Frames",
+  frame: "Frame windows",
   editor: "Editor",
   snip: "Screenshot",
   draw: "Draw on screen",
@@ -564,6 +565,7 @@ export default function ShortcutsSettings({
                   <button
                     type="button"
                     onClick={() => setRec(isRec ? null : { key: k, add: false })}
+                    data-needs-keys=""
                     title="Click, then press the new key"
                     aria-label={`Change the key for ${s.label}`}
                     className={cn(
@@ -640,6 +642,7 @@ export default function ShortcutsSettings({
                   <button
                     type="button"
                     onClick={() => setRec(isRec ? null : { key: k, add: false })}
+                    data-needs-keys=""
                     title="Click, then press the new keys (with Ctrl, Alt, Shift or Win)"
                     aria-label={`Change the key for ${o.label}`}
                     className={cn("rounded-md border px-1.5 py-1", isRec ? "border-accent bg-accent/15" : "border-transparent hover:border-line-3")}

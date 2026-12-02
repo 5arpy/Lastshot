@@ -103,10 +103,30 @@ pub(crate) fn dup_monitor(m: Option<(i32, i32, i32, i32)>) {
     DUP_FAIL_MS.store(0, Ordering::Relaxed);
 }
 
-/// The screen `monitor` (left, top, right, bottom) is held by an exclusive
-/// game: Some(true) when the replay's duplication of it fails right now,
-/// Some(false) when it delivers, None when nothing duplicates it (no
-/// replay, another monitor, Graphics Capture).
+/// When the replay's capture loop last went to its duplication (ms on the
+/// DUP_T0 clock; 0: never): it holds one right now.
+static DUP_ALIVE_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn dup_alive() {
+    DUP_ALIVE_MS.store(dup_now_ms(), Ordering::Relaxed);
+}
+
+/// The replay duplicates the screen `monitor` right now (its loop used the
+/// duplication in the last 300 ms). A second duplication of that output in
+/// this process would be refused, so the hub's screen check asks the
+/// replay's own frames then (`screen_probe::on_replay_frame`).
+pub(crate) fn duplicating(monitor: (i32, i32, i32, i32)) -> bool {
+    let alive = DUP_ALIVE_MS.load(Ordering::Relaxed);
+    *DUP_MON.lock() == Some(monitor) && alive != 0 && dup_now_ms().saturating_sub(alive) <= 300
+}
+
+/// What the replay's duplication of the screen `monitor` says right now:
+/// Some(true) when it fails, Some(false) when it delivers, None when
+/// nothing duplicates it (no replay, another monitor, Graphics Capture).
+/// Evidence for the log only: "it delivers" does NOT mean a window of ours
+/// shows there (a game in exclusive full screen or independent flip is
+/// duplicated while nothing of ours is drawn: the invisible hub of
+/// 2026-11-30). Whether the hub can be seen is `screen_probe::check`.
 pub(crate) fn screen_blocked(monitor: (i32, i32, i32, i32)) -> Option<bool> {
     if *DUP_MON.lock() != Some(monitor) {
         return None;
@@ -421,6 +441,14 @@ pub struct RecorderConfig {
     /// One sound channel instead of two.
     #[serde(default)]
     pub audio_mono: bool,
+    /// Where the replay keeps its history: "auto", "memory" or "disk"
+    /// (`disk_ring::plan`).
+    #[serde(default = "default_replay_store")]
+    pub replay_store: String,
+}
+
+fn default_replay_store() -> String {
+    "auto".into()
 }
 
 /// How full-screen capture works.
@@ -490,6 +518,7 @@ impl Default for RecorderConfig {
             ram_limit_mb: 0,
             audio_kbps: 192,
             audio_mono: false,
+            replay_store: default_replay_store(),
         }
     }
 }
@@ -581,6 +610,17 @@ pub struct EngineStats {
     /// The memory Lastshot keeps free while the replay runs.
     #[serde(default)]
     pub free_floor_bytes: u64,
+    /// The replay's disk part (long replays): bytes and seconds on disk, and
+    /// whether the drive is short of space (it then keeps no more there).
+    #[serde(default)]
+    pub replay_disk_bytes: u64,
+    #[serde(default)]
+    pub replay_disk_seconds: f32,
+    #[serde(default)]
+    pub replay_disk_full: bool,
+    /// Where the replay keeps its history and why, in plain words.
+    #[serde(default)]
+    pub replay_store_note: Option<String>,
     /// What the resource guard turned down to leave the game room (frame
     /// rate, bitrate, a pause), in plain words; None when nothing is.
     #[serde(default)]
@@ -631,6 +671,9 @@ pub struct ClipWriteResult {
     /// never one spliced file: the parts before the newest one, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<ClipWriteResult>,
+    /// Moments marked in the live replay that fall inside this clip (seconds).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<f32>,
 }
 
 /// Anything that can go wrong in the engine. Converted to a plain `String` at
@@ -806,6 +849,9 @@ pub struct RollingRingBuffer {
     /// What the memory allows now; `live_cap` steps down to it.
     live_target: Option<usize>,
     bytes: usize,
+    /// The disk part of a long replay (`disk_ring`): what leaves memory for
+    /// its size goes there instead of being dropped. None: memory only.
+    disk: Option<crate::media::disk_ring::DiskTier>,
 }
 
 impl RollingRingBuffer {
@@ -819,7 +865,30 @@ impl RollingRingBuffer {
             live_cap: None,
             live_target: None,
             bytes: 0,
+            disk: None,
         }
+    }
+
+    /// Gives the ring a disk part (or takes it away: the disk history goes).
+    pub fn set_disk(&mut self, disk: Option<crate::media::disk_ring::DiskTier>) {
+        self.disk = disk;
+    }
+
+    /// The ring keeps its older part on disk.
+    pub fn has_disk(&self) -> bool {
+        self.disk.is_some()
+    }
+
+    /// Bytes on disk, bytes waiting for the disk, the disk short of space.
+    pub fn disk_usage(&self) -> Option<(u64, usize, bool)> {
+        self.disk.as_ref().map(|d| d.usage())
+    }
+
+    /// Sets the memory part's byte ceiling directly (a disk-backed replay
+    /// keeps only its head in memory).
+    pub fn set_ram_ceiling(&mut self, bytes: usize) {
+        self.hard_byte_cap = bytes.max(24 * 1024 * 1024);
+        self.prune();
     }
 
     /// The cap in force now: the ceiling, or less while memory is short.
@@ -885,7 +954,10 @@ impl RollingRingBuffer {
     /// and got 96 s with no error anywhere. See the `set_window_*` tests.
     pub fn set_window(&mut self, window_seconds: u32, bitrate_kbps: u32) {
         self.window_hns = window_seconds as i64 * HNS_PER_SECOND;
-        self.hard_byte_cap = ring_cap_mb(window_seconds, bitrate_kbps) * 1024 * 1024;
+        // With a disk part only the head stays in memory; the window (time)
+        // still covers both.
+        let mem_seconds = if self.disk.is_some() { window_seconds.min(crate::media::disk_ring::HEAD_SECONDS) } else { window_seconds };
+        self.hard_byte_cap = ring_cap_mb(mem_seconds, bitrate_kbps) * 1024 * 1024;
         self.prune();
     }
 
@@ -941,6 +1013,11 @@ impl RollingRingBuffer {
     fn prune_into(&mut self, sink: &mut Option<Vec<EncodedPacket>>) {
         let newest = self.newest_pts();
         let cutoff = newest - self.window_hns;
+        if let Some(d) = self.disk.as_ref() {
+            if self.video.back().is_some() {
+                d.age_out(cutoff, self.video.front().map(|p| p.pts_hns), HNS_PER_SECOND / 5);
+            }
+        }
 
         loop {
             let over_time = self
@@ -954,19 +1031,24 @@ impl RollingRingBuffer {
             }
 
             // Pop the leading GOP: the current key frame plus every delta frame
-            // that depends on it.
-            if let Some(front) = self.video.pop_front() {
-                self.bytes -= front.heap_size().min(self.bytes);
-                if let Some(s) = sink.as_mut() {
-                    s.push(front);
-                }
-            }
+            // that depends on it. Pushed out for its size (not its age) with a
+            // disk part: it goes to disk instead of being dropped.
+            let to_disk = !over_time && self.disk.is_some();
+            let mut first = true;
             while let Some(next) = self.video.front() {
-                if next.keyframe {
+                if !first && next.keyframe {
                     break;
                 }
+                first = false;
                 let p = self.video.pop_front().unwrap();
                 self.bytes -= p.heap_size().min(self.bytes);
+                if to_disk {
+                    if let Some(d) = self.disk.as_ref() {
+                        if d.spill(p.clone()) {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(s) = sink.as_mut() {
                     s.push(p);
                 }
@@ -993,6 +1075,16 @@ impl RollingRingBuffer {
             if front.pts_hns >= audio_cutoff {
                 break;
             }
+            // Sound that goes with video now on disk follows it there.
+            if front.pts_hns >= cutoff {
+                if let Some(d) = self.disk.as_ref() {
+                    let p = front.clone();
+                    if d.spill(p) {
+                        let _ = self.pop_audio();
+                        continue;
+                    }
+                }
+            }
             if !self.pop_audio() {
                 break;
             }
@@ -1009,7 +1101,7 @@ impl RollingRingBuffer {
     }
 
     pub fn video_frames(&self) -> usize {
-        self.video.len()
+        self.video.len() + self.disk.as_ref().and_then(|d| d.video_span()).map_or(0, |s| s.2)
     }
 
     /// Generation and newest video timestamp, or `None` when empty.
@@ -1055,9 +1147,19 @@ impl RollingRingBuffer {
     }
 
     pub fn span_seconds(&self) -> f32 {
-        match (self.video.front(), self.video.back()) {
-            (Some(a), Some(b)) => ((b.pts_hns + b.duration_hns - a.pts_hns) as f64
+        let first = self.disk.as_ref().and_then(|d| d.video_span()).map(|s| s.0).or(self.video.front().map(|a| a.pts_hns));
+        match (first, self.video.back()) {
+            (Some(a), Some(b)) => ((b.pts_hns + b.duration_hns - a) as f64
                 / HNS_PER_SECOND as f64) as f32,
+            _ => 0.0,
+        }
+    }
+
+    /// Seconds held on disk (0 without a disk part).
+    pub fn disk_seconds(&self) -> f32 {
+        match (self.disk.as_ref().and_then(|d| d.video_span()), self.video.front()) {
+            (Some((a, _, _)), Some(m)) => ((m.pts_hns - a).max(0) as f64 / HNS_PER_SECOND as f64) as f32,
+            (Some((a, b, _)), None) => ((b - a).max(0) as f64 / HNS_PER_SECOND as f64) as f32,
             _ => 0.0,
         }
     }
@@ -1066,12 +1168,19 @@ impl RollingRingBuffer {
         self.video.clear();
         self.audio.clear();
         self.bytes = 0;
+        if let Some(d) = self.disk.as_ref() {
+            d.clear();
+        }
     }
 
     /// Empties the ring and hands the packets back, so they are freed after
-    /// the lock is let go (a big ring takes a while to free).
+    /// the lock is let go (a big ring takes a while to free). The disk part
+    /// is emptied too (privacy: nothing of it stays on disk).
     pub fn take_all(&mut self) -> (VecDeque<EncodedPacket>, VecDeque<EncodedPacket>) {
         self.bytes = 0;
+        if let Some(d) = self.disk.as_ref() {
+            d.clear();
+        }
         (std::mem::take(&mut self.video), std::mem::take(&mut self.audio))
     }
 
@@ -1079,7 +1188,13 @@ impl RollingRingBuffer {
     /// the history kept): they go in front of anything this ring holds, keep
     /// their generation, and age out with the new window.
     pub fn adopt(&mut self, old: RollingRingBuffer) {
-        let RollingRingBuffer { video, audio, bytes, .. } = old;
+        let RollingRingBuffer { video, audio, bytes, disk, .. } = old;
+        // The old disk history comes along when the new ring keeps a disk
+        // part too (it is older than anything the new one has); without one
+        // it goes (the setting moved the replay to memory).
+        if self.disk.is_some() && disk.is_some() {
+            self.disk = disk;
+        }
         let (mut v, mut a) = (video, audio);
         v.append(&mut self.video);
         a.append(&mut self.audio);
@@ -1106,24 +1221,31 @@ impl RollingRingBuffer {
     /// The asked-for history as one part per stream (generation), oldest
     /// first: a Save across a restart of the stream gives each stream its own
     /// clip and never splices two (B-04). A stream with no key frame in the
-    /// ring is left out.
-    pub fn snapshot_parts(&self, max_seconds: Option<f32>) -> Vec<(u32, Vec<EncodedPacket>, Vec<EncodedPacket>)> {
+    /// ring is left out. With a disk part the older packets come from disk
+    /// (read as the clip is written).
+    pub fn snapshot_parts(&self, max_seconds: Option<f32>) -> Vec<(u32, Vec<Held>, Vec<Held>)> {
         let lower_bound = self.lower_bound(max_seconds);
-        let newest = self.video.back().map(|b| b.generation);
+        let (mut video, mut audio) = match self.disk.as_ref() {
+            Some(d) => d.held(),
+            None => (Vec::new(), Vec::new()),
+        };
+        video.extend(self.video.iter().cloned().map(Held::Mem));
+        audio.extend(self.audio.iter().cloned().map(Held::Mem));
+        let newest = video.last().map(|b| b.generation());
         let mut gens: Vec<u32> = Vec::new();
-        for p in &self.video {
+        for p in &video {
             // A stream counts when it reaches into the asked-for stretch
             // (the newest one always does).
-            if (p.pts_hns >= lower_bound || Some(p.generation) == newest) && !gens.contains(&p.generation) {
-                gens.push(p.generation);
+            if (p.pts_hns() >= lower_bound || Some(p.generation()) == newest) && !gens.contains(&p.generation()) {
+                gens.push(p.generation());
             }
         }
         gens.into_iter()
             .map(|g| {
-                let (v, a) = self.snapshot_of(g, lower_bound);
+                let (v, a) = held_of(&video, &audio, g, lower_bound);
                 (g, v, a)
             })
-            .filter(|(_, v, _)| v.first().is_some_and(|p| p.keyframe))
+            .filter(|(_, v, _)| v.first().is_some_and(|p| p.keyframe()))
             .collect()
     }
 
@@ -1166,6 +1288,31 @@ impl RollingRingBuffer {
 
         (video, audio)
     }
+}
+
+use crate::media::disk_ring::Held;
+
+/// `snapshot_of` for memory and disk packets: `generation`'s packets from
+/// its newest key frame at or before `lower_bound` (or its first key frame)
+/// to its end, and the sound from that first picture on.
+fn held_of(video: &[Held], audio: &[Held], generation: u32, lower_bound: i64) -> (Vec<Held>, Vec<Held>) {
+    let mut start_idx = None;
+    let mut first_key = None;
+    for (i, p) in video.iter().enumerate() {
+        if p.generation() != generation || !p.keyframe() {
+            continue;
+        }
+        first_key.get_or_insert(i);
+        if p.pts_hns() > lower_bound {
+            break;
+        }
+        start_idx = Some(i);
+    }
+    let start_idx = start_idx.or(first_key).unwrap_or(0);
+    let v: Vec<Held> = video.iter().skip(start_idx).filter(|p| p.generation() == generation).cloned().collect();
+    let audio_start = v.first().map(|p| p.pts_hns()).unwrap_or(0);
+    let a: Vec<Held> = audio.iter().filter(|p| p.generation() == generation && p.pts_hns() + p.duration_hns() >= audio_start).cloned().collect();
+    (v, a)
 }
 
 // ---------------------------------------------------------------------------
@@ -1693,6 +1840,17 @@ pub fn protect_words(level: u8, target_fps: u32) -> Option<String> {
     }
 }
 
+/// The clips-drive replay folder is hidden in file managers (it holds only
+/// the replay's own files, gone when Lastshot ends).
+#[cfg(windows)]
+fn hide_folder(dir: &Path) {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    unsafe {
+        let _ = SetFileAttributesW(&HSTRING::from(dir.as_os_str()), FILE_ATTRIBUTE_HIDDEN);
+    }
+}
+
 /// Most RAM the ring may take: a quarter of the PC's memory by default, or
 /// the user's limit (`ring_budget`). It used to be half (12 GB on 24 GB).
 fn ring_ceiling_mb() -> usize {
@@ -1895,6 +2053,8 @@ pub struct CaptureEngine {
     /// The clock of the last run: a restart that keeps the history keeps
     /// the clock too, so old and new packets share one time line.
     clock: Mutex<Option<Arc<QpcClock>>>,
+    /// Where the replay keeps its history now, and why (`disk_ring::plan`).
+    store_note: Mutex<Option<String>>,
 }
 
 /// Everything the muxer needs to describe the elementary stream without
@@ -1931,6 +2091,7 @@ impl CaptureEngine {
             last_flush: Mutex::new(None),
             keep_history: AtomicBool::new(false),
             clock: Mutex::new(None),
+            store_note: Mutex::new(None),
         }
     }
 
@@ -2027,6 +2188,10 @@ impl CaptureEngine {
             ring_cap_bytes: ring.cap() as u64,
             ring_ceiling_bytes: ring.ceiling_cap() as u64,
             ring_squeezed: ring.squeezed(),
+            replay_disk_bytes: ring.disk_usage().map_or(0, |u| u.0 + u.1 as u64),
+            replay_disk_seconds: ring.disk_seconds(),
+            replay_disk_full: ring.disk_usage().is_some_and(|u| u.2),
+            replay_store_note: self.store_note.lock().clone(),
             free_floor_bytes: crate::media::ring_budget::free_floor(crate::power::memory().map(|(_, t)| t).unwrap_or(0)),
             protect: protect_words(self.shared.protect_level.load(Ordering::Relaxed) as u8, cfg.target_fps),
             protect_level: self.shared.protect_level.load(Ordering::Relaxed) as u8,
@@ -2052,6 +2217,7 @@ impl CaptureEngine {
             last_error: st.last_error.clone(),
             notice: st.notice.clone(),
             retry_line: platform::dup_probe_line(cfg.monitor_index),
+            disk_full: st.replay_disk_full,
         });
         st
     }
@@ -2135,6 +2301,11 @@ impl CaptureEngine {
                 &mut *ring,
                 RollingRingBuffer::new(cfg.buffer_seconds, ring_cap_mb(cfg.buffer_seconds, cfg.bitrate_kbps)),
             );
+            // A long replay keeps its older part on disk (`disk_ring`).
+            if let Some((tier, ram)) = self.disk_part(&cfg) {
+                ring.set_disk(Some(tier));
+                ring.set_ram_ceiling(ram as usize);
+            }
             if carry {
                 ring.adopt(old);
             }
@@ -2277,6 +2448,12 @@ impl CaptureEngine {
         self.start(cfg)
     }
 
+    /// Now on the replay ring's clock (the one its frames are stamped with),
+    /// or None when the engine has not started.
+    pub fn mark_clock_hns(&self) -> Option<i64> {
+        self.clock.lock().as_ref().map(|c| c.now_hns())
+    }
+
     /// The replay holds packets from before the last restart.
     pub fn holds_history(&self) -> bool {
         self.keep_history.load(Ordering::Acquire)
@@ -2321,6 +2498,7 @@ impl CaptureEngine {
             let keep = keep_history && ring.video_frames() > 0;
             if !keep {
                 ring.clear();
+                crate::marks::reset();
             }
             self.keep_history.store(keep, Ordering::Release);
         }
@@ -2730,16 +2908,89 @@ impl CaptureEngine {
         w.sound_badge = check.badge().map(str::to_string);
     }
 
+    /// Where a replay of `cfg` keeps its history: a disk part (and the bytes
+    /// its memory head may hold) when the plan says so and a folder takes
+    /// it, else None (memory only). The reason is kept for Settings.
+    fn disk_part(&self, cfg: &RecorderConfig) -> Option<(crate::media::disk_ring::DiskTier, u64)> {
+        use crate::media::disk_ring::{default_dir, plan, DiskTier};
+        let ceiling = ring_ceiling_mb() as u64 * 1024 * 1024;
+        // Lastshot's local folder first, then the clips' drive.
+        let candidates = [default_dir(), cfg.output_dir.join(".lastshot-replay")];
+        let mut last = None;
+        for dir in candidates {
+            let probe = dir.ancestors().find(|a| a.exists()).map(Path::to_path_buf).unwrap_or_else(|| dir.clone());
+            let free = free_space_within(&probe, Duration::from_millis(800));
+            let p = plan(&cfg.replay_store, cfg.buffer_seconds, cfg.bitrate_kbps, cfg.audio_kbps, ceiling, free);
+            if !p.disk {
+                // Memory by choice or by length: no other folder changes that.
+                let by_space = p.why.contains("free") || p.why.contains("cannot");
+                last = Some(p);
+                if by_space {
+                    continue;
+                }
+                break;
+            }
+            match DiskTier::open(dir.clone()) {
+                Ok(t) => {
+                    #[cfg(windows)]
+                    if dir.ends_with(".lastshot-replay") {
+                        hide_folder(&dir);
+                    }
+                    let note = format!("{} ({})", p.why, dir.display());
+                    log::info!("[lastshot] replay: {note}");
+                    *self.store_note.lock() = Some(note);
+                    return Some((t, p.ram_bytes));
+                }
+                Err(e) => {
+                    log::warn!("[lastshot] replay: the disk folder {} can't be used ({e})", dir.display());
+                    last = Some(crate::media::disk_ring::Plan { disk: false, ram_bytes: p.ram_bytes, why: format!("the replay folder can't be used ({e}): memory only") });
+                }
+            }
+        }
+        let why = last.map(|p| p.why).unwrap_or_else(|| "memory".into());
+        if why != "fits in memory" {
+            log::info!("[lastshot] replay: {why}");
+        }
+        *self.store_note.lock() = Some(why);
+        None
+    }
+
     pub fn set_buffer_seconds(&self, seconds: u32) {
         let seconds = seconds.clamp(5, crate::settings::MAX_BUFFER_SECONDS);
-        let bitrate = {
+        let cfg = {
             let mut cfg = self.config.write();
             cfg.buffer_seconds = seconds;
-            cfg.bitrate_kbps
+            cfg.clone()
         };
+        self.replan(&cfg);
+    }
+
+    /// "auto" / "memory" / "disk" changed: a running replay that now needs
+    /// its disk part gets it at once; one that no longer does keeps it until
+    /// it restarts (dropping it would cut what the replay holds).
+    pub fn set_replay_store(&self, store: &str) {
+        let cfg = {
+            let mut cfg = self.config.write();
+            cfg.replay_store = store.to_string();
+            cfg.clone()
+        };
+        self.replan(&cfg);
+    }
+
+    /// Follows a new length or store setting live: adds the disk part when
+    /// it became needed, then sets the window and the memory ceiling.
+    fn replan(&self, cfg: &RecorderConfig) {
+        let has_disk = self.shared.ring.lock().has_disk();
+        let tier = if !has_disk && self.is_running() { self.disk_part(cfg) } else { None };
+        let mut ring = self.shared.ring.lock();
+        if let Some((t, _)) = tier {
+            if !ring.has_disk() {
+                ring.set_disk(Some(t));
+            }
+        }
         // The byte ceiling is derived from (window, bitrate); pass the live
         // bitrate so raising the duration actually extends the buffer.
-        self.shared.ring.lock().set_window(seconds, bitrate);
+        ring.set_window(cfg.buffer_seconds, cfg.bitrate_kbps);
     }
 
     /// Lets the running engine follow a folder change without a full restart.
@@ -2872,7 +3123,7 @@ impl CaptureEngine {
 
         let latest = self.video_format.lock().clone();
         let newest_gen = parts.last().map(|p| p.0);
-        let mut parts: Vec<(VideoFormatHeader, Vec<EncodedPacket>, Vec<EncodedPacket>)> = parts
+        let mut parts: Vec<(VideoFormatHeader, Vec<Held>, Vec<Held>)> = parts
             .into_iter()
             .filter_map(|(g, v, a)| {
                 let h = self.shared.format_of(g).or_else(|| if Some(g) == newest_gen { latest.clone() } else { None });
@@ -2909,7 +3160,7 @@ impl CaptureEngine {
             // reason; the replay still holds it for a Save after a clean-up.
             let need = std::iter::once((&video, &audio))
                 .chain(earlier_parts.iter().map(|(_, v, a)| (v, a)))
-                .map(|(v, a)| v.iter().chain(a.iter()).map(|p| p.data.len() as u64).sum::<u64>())
+                .map(|(v, a)| v.iter().chain(a.iter()).map(|p| p.len() as u64).sum::<u64>())
                 .sum::<u64>()
                 + SAVE_MARGIN_BYTES;
             if let Some(free) = free_space_within(&out_dir, Duration::from_millis(1500)) {
@@ -2950,6 +3201,10 @@ impl CaptureEngine {
                         height: h.height,
                         fps: if h.fps_den > 0 { h.fps_num / h.fps_den } else { cfg.target_fps },
                         has_audio: !a.is_empty(),
+                        marks: crate::marks::for_span(
+                            v.first().map(|p| p.pts_hns()).unwrap_or(0),
+                            v.first().map(|p| p.pts_hns()).unwrap_or(0) + span_hns(v),
+                        ),
                         ..Default::default()
                     }),
                     Err(e) => log::warn!("[lastshot] save: the part from before the restart could not be written: {e}"),
@@ -2961,7 +3216,7 @@ impl CaptureEngine {
 
         let (path, file_name) = written?;
         let duration_hns = span_hns(&video);
-        let first_pts = earlier_parts.first().and_then(|(_, v, _)| v.first()).or(video.first()).map(|p| p.pts_hns);
+        let first_pts = earlier_parts.first().and_then(|(_, v, _)| v.first()).or(video.first()).map(|p| p.pts_hns());
         if let Some(first) = first_pts {
             self.shared.last_save_start_hns.store(first, Ordering::Relaxed);
         }
@@ -2971,18 +3226,20 @@ impl CaptureEngine {
         // The clip checks itself (black or frozen picture, no sound) from
         // samples the engine took anyway; every save is logged with it.
         let method = self.shared.capture_method.read().clone();
-        let (from, to) = (video.first().map(|p| p.pts_hns).unwrap_or(0), video.last().map(|p| p.pts_hns).unwrap_or(0));
+        let (from, to) = (video.first().map(|p| p.pts_hns()).unwrap_or(0), video.last().map(|p| p.pts_hns()).unwrap_or(0));
         let wanted = crate::media::selfcheck::Wanted { pc: cfg.capture_system_audio, mic: cfg.capture_microphone };
         let check = crate::media::selfcheck::check_now(from, to, wanted, has_audio);
         let warning = check.message(&method);
+        let from_disk = video.iter().filter(|p| p.on_disk()).count();
         let line = format!(
-            "[lastshot] clip saved: {} ({:.1} s, {}x{}, {:.1} MB, {} video frames, {} sound frames) via {}; {}",
+            "[lastshot] clip saved: {} ({:.1} s, {}x{}, {:.1} MB, {} video frames{}, {} sound frames) via {}; {}",
             file_name,
             duration_hns as f32 / HNS_PER_SECOND as f32,
             header.width,
             header.height,
             size_bytes as f32 / 1_048_576.0,
             video.len(),
+            if from_disk > 0 { format!(" ({from_disk} read back from disk)") } else { String::new() },
             audio.len(),
             method,
             check.log_words()
@@ -3009,6 +3266,7 @@ impl CaptureEngine {
             warning_failure: check.is_failure(),
             sound_badge: check.badge().map(str::to_string),
             earlier,
+            marks: crate::marks::for_span(from, from + duration_hns),
         })
     }
 }
@@ -3035,16 +3293,16 @@ fn covers(done: Option<f32>, want: Option<f32>) -> bool {
 const SAVE_MARGIN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Length of a run of video packets, 100 ns units.
-fn span_hns(video: &[EncodedPacket]) -> i64 {
+fn span_hns(video: &[Held]) -> i64 {
     match (video.first(), video.last()) {
-        (Some(a), Some(b)) => (b.pts_hns + b.duration_hns - a.pts_hns).max(0),
+        (Some(a), Some(b)) => (b.pts_hns() + b.duration_hns() - a.pts_hns()).max(0),
         _ => 0,
     }
 }
 
 /// Of a Save's parts (one per stream), a stream that only just started (under
 /// a second) is not a clip of its own when there is a longer one.
-fn keep_long_parts<H>(parts: &mut Vec<(H, Vec<EncodedPacket>, Vec<EncodedPacket>)>) {
+fn keep_long_parts<H>(parts: &mut Vec<(H, Vec<Held>, Vec<Held>)>) {
     if parts.len() < 2 {
         return;
     }
@@ -6332,6 +6590,8 @@ mod win {
             let mut force_key = true;
             let mut last_pts = i64::MIN;
             let mut was_gated = false;
+            // The PC slept: the replay starts again after it (`sleep_watch`).
+            let mut sleep_watch = crate::media::sleep_watch::SleepWatch::new();
             let mut last_screen: Option<ID3D11Texture2D> = None;
             // Duplication health: clean acquires (a frame or "nothing changed")
             // in a row, and failed acquires in a row.
@@ -6746,6 +7006,7 @@ mod win {
                     } else if let Some(dup) = gfx.duplication.clone() {
                         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                         let mut resource: Option<IDXGIResource> = None;
+                        super::dup_alive();
                         match unsafe { dup.AcquireNextFrame(0, &mut frame_info, &mut resource) } {
                             Ok(()) => {
                                 acquired = true;
@@ -6769,6 +7030,14 @@ mod win {
                                 if let Some(res) = resource.as_ref() {
                                     match res.cast::<ID3D11Texture2D>() {
                                         Ok(t) => {
+                                            // The hub's screen check, only while
+                                            // one asks (a key press over a game).
+                                            crate::screen_probe::on_replay_frame(
+                                                &gfx.device,
+                                                &gfx.context,
+                                                &t,
+                                                (gfx.desktop.left, gfx.desktop.top, gfx.desktop.right, gfx.desktop.bottom),
+                                            );
                                             last_screen = Some(t.clone());
                                             screen = Some(t);
                                         }
@@ -7141,6 +7410,19 @@ mod win {
                             shared.take_gap();
                             force_key = true;
                             was_gated = false;
+                        }
+                        if let Some(ms) = sleep_watch.check() {
+                            // A save never spans the sleep: the part before
+                            // it goes (memory and disk), the next frame is a
+                            // key frame.
+                            let old = shared.ring.lock().take_all();
+                            log::info!(
+                                "[lastshot] the PC slept for {} s: the replay starts again from here ({} frames from before the sleep let go)",
+                                ms / 1000,
+                                old.0.len()
+                            );
+                            drop(old);
+                            force_key = true;
                         }
                         if shared.force_key_request.swap(false, Ordering::AcqRel) {
                             force_key = true;
@@ -8180,28 +8462,29 @@ fn fmt_duration(secs: f64) -> String {
 fn mux_packets_to_mp4(
     path: &Path,
     header: &VideoFormatHeader,
-    video: &[EncodedPacket],
-    audio: &[EncodedPacket],
+    video: &[Held],
+    audio: &[Held],
 ) -> RResult<()> {
     use crate::media::container::mp4::Mode;
     use crate::media::container::stream::{Format, StreamWriter};
     let mut w = StreamWriter::new(path, Format::Mp4, Mode::Plain, stream_info(header, !audio.is_empty()));
     w.expect_samples((video.len() + audio.len()) as u64);
-    let base = video.first().map(|p| p.pts_hns).unwrap_or(0);
+    let base = video.first().map(|p| p.pts_hns()).unwrap_or(0);
+    let disk_err = |e: std::io::Error| RecorderError::Other(format!("The replay's disk part could not be read back ({e}). Press Save again: what is in memory still saves."));
     let (mut i, mut j) = (0, 0);
     while i < video.len() || j < audio.len() {
         let take_video = match (video.get(i), audio.get(j)) {
-            (Some(v), Some(a)) => v.pts_hns <= a.pts_hns,
+            (Some(v), Some(a)) => v.pts_hns() <= a.pts_hns(),
             (Some(_), None) => true,
             _ => false,
         };
         if take_video {
             let p = &video[i];
-            w.write_video(&p.data, p.pts_hns - base, p.duration_hns, p.keyframe)?;
+            p.with_data(|d| w.write_video(d, p.pts_hns() - base, p.duration_hns(), p.keyframe())).map_err(disk_err)??;
             i += 1;
         } else {
             let p = &audio[j];
-            w.write_audio(&p.data, p.pts_hns - base, p.duration_hns)?;
+            p.with_data(|d| w.write_audio(d, p.pts_hns() - base, p.duration_hns())).map_err(disk_err)??;
             j += 1;
         }
     }
@@ -9754,7 +10037,7 @@ mod never_lose_tests {
         assert_eq!(parts.iter().map(|p| p.0).collect::<Vec<_>>(), vec![4, 5]);
         assert_eq!(parts[0].1.len(), 180);
         assert_eq!(parts[1].1.len(), 90);
-        assert!(parts.iter().all(|(g, v, _)| v[0].keyframe && v.iter().all(|p| p.generation == *g)));
+        assert!(parts.iter().all(|(g, v, _)| v[0].keyframe() && v.iter().all(|p| p.generation() == *g)));
         // The last 2 s are only the new stream.
         let parts = ring.snapshot_parts(Some(2.0));
         assert_eq!(parts.len(), 1);
@@ -9828,6 +10111,63 @@ mod never_lose_tests {
         assert!(r.earlier[0].file_name.contains("(earlier)"), "{}", r.earlier[0].file_name);
         // No .partial is left behind.
         assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".partial")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A long replay: its older part on disk, its newest part in memory. A
+    /// save reads both back into one clip that plays, a shorter save cuts
+    /// across the two, and turning the replay off empties the disk part.
+    #[test]
+    fn a_long_replay_saves_its_disk_part_and_its_memory_part_as_one_clip() {
+        use crate::media::disk_ring::DiskTier;
+        let d = dir("diskring");
+        let a = H264Stream::new(320, 176);
+        let e = CaptureEngine::new();
+        let clips = d.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        *e.config.write() = RecorderConfig { output_dir: clips.clone(), target_fps: 30, clip_app: Some("Game".into()), ..Default::default() };
+        e.shared.gen_formats.lock().push((3, header(&a)));
+        *e.video_format.lock() = Some(header(&a));
+        // The memory part holds about 5 s; the rest goes to disk.
+        let mut probe = RollingRingBuffer::new(60, 512);
+        push_stream(&mut probe, &a, 3, 0, 5);
+        let five = probe.bytes();
+        {
+            let mut ring = e.shared.ring.lock();
+            *ring = RollingRingBuffer::new(60, 512);
+            ring.set_disk(Some(DiskTier::open(d.join("ring")).unwrap()));
+            ring.hard_byte_cap = five;
+            push_stream(&mut ring, &a, 3, 0, 20);
+            assert_eq!(ring.video_frames(), 600, "nothing lost between the two parts");
+            assert!(ring.disk_seconds() > 12.0, "{} s on disk", ring.disk_seconds());
+            assert!(ring.bytes() <= five + five / 4, "memory stays at its cap");
+        }
+        // Let the writer put it on disk, so the save really reads it back.
+        let t = Instant::now();
+        while e.shared.ring.lock().disk_usage().is_some_and(|u| u.1 > 0) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(e.shared.ring.lock().disk_usage().is_some_and(|u| u.0 > 0 && u.1 == 0), "written to disk");
+
+        e.shared.running.store(true, Ordering::Release);
+        let r = e.flush_to_disk(None).unwrap();
+        let v = mp4::read(Path::new(&r.path)).unwrap();
+        let v = v.video().unwrap();
+        assert_eq!(v.samples.len(), 600, "the whole 20 s, disk and memory");
+        assert!(v.samples[0].key);
+        // The last 8 s: starts on a key frame on disk, ends in memory.
+        *e.last_flush.lock() = None;
+        let r = e.flush_to_disk(Some(8.0)).unwrap();
+        e.shared.running.store(false, Ordering::Release);
+        let v = mp4::read(Path::new(&r.path)).unwrap();
+        let v = v.video().unwrap();
+        assert!((240..=270).contains(&v.samples.len()), "{} frames for 8 s", v.samples.len());
+        assert!(v.samples[0].key);
+        // Off: the history goes, from disk too.
+        e.stop();
+        assert_eq!(e.shared.ring.lock().video_frames(), 0);
+        assert!(e.shared.ring.lock().disk_usage().map_or(true, |u| u.0 == 0 && u.1 == 0));
+        drop(std::mem::replace(&mut *e.shared.ring.lock(), RollingRingBuffer::new(4, 512)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -10193,5 +10533,49 @@ mod record_loop_tests {
         assert!((second.video().unwrap().duration_seconds() - 2.0).abs() < 0.2);
         assert!(rig.info.ended.lock().is_none(), "the recording did not end");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Ring-buffer timings for the release opt-level check (ignored by default).
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::bench_util::bench;
+
+    fn pkt(track: TrackKind, data: &Arc<[u8]>, pts: i64, dur: i64, key: bool) -> EncodedPacket {
+        EncodedPacket { track, data: data.clone(), pts_hns: pts, duration_hns: dur, keyframe: key, generation: 1 }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_ring_push_and_snapshot() {
+        let big: Arc<[u8]> = Arc::from(vec![7u8; 40_000].into_boxed_slice());
+        let small: Arc<[u8]> = Arc::from(vec![3u8; 400].into_boxed_slice());
+        let vdur = HNS_PER_SECOND / 60;
+        let adur = HNS_PER_SECOND * 1024 / 48_000;
+        // A 30 s window filled to its steady state, then one 60 fps video packet + the audio due, per call.
+        let mut ring = RollingRingBuffer::new(30, 2000);
+        let (mut vi, mut ai, mut vt, mut at) = (0u64, 0u64, 0i64, 0i64);
+        let mut step = |ring: &mut RollingRingBuffer| {
+            ring.push(pkt(TrackKind::Video, &big, vt, vdur, vi % 60 == 0));
+            vi += 1;
+            vt += vdur;
+            while at < vt {
+                ring.push(pkt(TrackKind::Audio, &small, at, adur, true));
+                ai += 1;
+                at += adur;
+            }
+        };
+        for _ in 0..(31 * 60) {
+            step(&mut ring);
+        }
+        bench("ring_push_60fps_video_plus_audio_steady (per frame)", 60, 500, || step(&mut ring));
+        bench("ring_snapshot_30s (clone ~1800 video + 1400 audio Arcs)", 1, 300, || {
+            std::hint::black_box(ring.snapshot(None));
+        });
+        bench("ring_snapshot_10s", 1, 300, || {
+            std::hint::black_box(ring.snapshot(Some(10.0)));
+        });
+        let _ = ai;
     }
 }

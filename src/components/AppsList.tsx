@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import pro from "lastshot-pro";
 import { audio, isVoicemeeterDevice, type AppOutputRule } from "../lib/audio";
 import { lastshot } from "../lib/bridge";
 import { deviceName, guard, type AppView, type Endpoint, type GuardSettings, type GuardView, type Policy, type RuleStatus } from "../lib/devices";
 import { cn } from "../utils/cn";
 import { errText } from "../lib/errors";
+import { Knob } from "./ValueControl";
 
 type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string) => void;
 
@@ -64,6 +66,20 @@ export default function AppsList({
       onToast("err", "Could not change the app's output", errText(e));
     }
   };
+  const retry = async (exe: string) => {
+    try {
+      await guard.retryRule(exe);
+      void readRules();
+    } catch (e) {
+      err("Could not try again")(e);
+    }
+  };
+  // Old rules that were moved aside (a shared runtime hit unrelated apps): said once.
+  const [moved, setMoved] = useState<string[]>([]);
+  useEffect(() => {
+    if (!live) return;
+    void guard.ruleNotice().then(setMoved).catch(() => undefined);
+  }, [live]);
   const forget = async (exe: string) => {
     try {
       await audio.setAppOutput(exe, null);
@@ -81,6 +97,23 @@ export default function AppsList({
   }
   return (
     <div data-testid="apps-list">
+      {moved.length > 0 && (
+        <div data-testid="rule-moved-notice" className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] text-ink-2">
+          <span>
+            Your old output rule for <b>{moved.join(", ")}</b> was switched off: that name is shared by many apps, so it moved all of them. Pick an output again on the app you meant, and Lastshot now names each app by its own name.
+          </span>
+          <button
+            type="button"
+            className="rounded border border-line px-2 py-0.5 font-semibold text-ink-3 hover:text-ink"
+            onClick={() => {
+              setMoved([]);
+              void guard.dismissRuleNotice().catch(() => undefined);
+            }}
+          >
+            Got it
+          </button>
+        </div>
+      )}
       <div className="divide-y divide-line">
         {apps.map((a) => {
           const v = vol[a.exe] ?? a.volume;
@@ -89,6 +122,10 @@ export default function AppsList({
           const open = !!more[a.exe];
           const keysTarget = view.settings.volTarget.toLowerCase() === a.exe.toLowerCase();
           const st = ruleState.find((r) => r.exe.toLowerCase() === a.exe.toLowerCase());
+          // A move Windows refused: the box shows where it really plays, not what was asked.
+          const failedMove = st?.state === "failed";
+          // Where it really plays right now, when that differs from the rule: the box and the question must say the same fact.
+          const realNow = a.output && a.outputNow && view.render.some((d) => d.id === a.outputNow) && a.outputNow !== a.output.id ? a.outputNow : null;
           return (
             <div key={a.exe} className="py-2.5" data-testid={`app-${a.exe}`}>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
@@ -106,17 +143,29 @@ export default function AppsList({
                       keys
                     </span>
                   )}
+                  <button
+                      type="button"
+                      aria-expanded={open}
+                      onClick={() => setMore((m) => ({ ...m, [a.exe]: !open }))}
+                      className="ml-auto shrink-0 rounded-md border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
+                    >
+                      {open ? "Less" : "More"}
+                    </button>
                 </div>
                 <Bar level={a.mute ? 0 : a.peak} />
                 <span className="flex items-center gap-1.5">
-                  <input
-                    type="range"
+                  <Knob
                     min={0}
                     max={100}
+                    unit="%"
+                    size={26}
+                    readout="side"
                     value={Math.round(v * 100)}
+                    defaultValue={100}
                     aria-label={`${name} volume`}
-                    onChange={(e) => {
-                      const x = Number(e.target.value) / 100;
+                    loudness="percent"
+                    onChange={(n) => {
+                      const x = n / 100;
                       setVol((m) => ({ ...m, [a.exe]: x }));
                       window.clearTimeout(timers.current[a.exe]);
                       timers.current[a.exe] = window.setTimeout(() => {
@@ -127,18 +176,8 @@ export default function AppsList({
                         });
                       }, 120);
                     }}
-                    onDoubleClick={() => {
-                      window.clearTimeout(timers.current[a.exe]);
-                      setVol((m) => {
-                        const { [a.exe]: _drop, ...rest } = m;
-                        return rest;
-                      });
-                      guard.setAppVolume(a.exe, 1, null, true).catch(err("Volume not changed"));
-                    }}
-                    className="w-[110px]"
-                    title="Remembered for next time. Double-click for 100%."
+                    title="Remembered for next time. Drag up or down (Shift: fine), double-click for 100%, right-click to type."
                   />
-                  <span className="w-[34px] font-mono text-[11px] text-ink-3">{Math.round(v * 100)}%</span>
                 </span>
                 <button
                   type="button"
@@ -150,18 +189,15 @@ export default function AppsList({
                 </button>
                 <label className="flex items-center gap-1.5 text-[12px] text-ink-3" title="Where this app plays. Remembered, and set again whenever the app starts.">
                   Plays on
-                  <OutputSelect list={view.render} cableIds={new Set(view.cableIds)} value={a.output?.id ?? null} defName={defOut?.name} onChange={(id) => void sendApp(a, id)} />
+                  <OutputSelect list={view.render} cableIds={new Set(view.cableIds)} value={realNow ?? a.output?.id ?? null} defName={defOut?.name} onChange={(id) => void sendApp(a, id)} />
+                  {realNow && a.output && (
+                    <span data-testid={failedMove ? "not-applied" : "rule-note"} className={cn("text-[11px]", failedMove ? "text-danger" : "text-ink-4")} title={failedMove ? "Windows would not move it, so this is where it really plays" : "Your rule for this app; it is not what plays right now"}>
+                      {failedMove ? `wanted ${a.output.name.split(" (")[0]}, not applied` : `Rule: ${a.output.name.split(" (")[0]}`}
+                    </span>
+                  )}
                 </label>
-                <button
-                  type="button"
-                  aria-expanded={open}
-                  onClick={() => setMore((m) => ({ ...m, [a.exe]: !open }))}
-                  className="ml-auto rounded-md border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
-                >
-                  {open ? "Less" : "More"}
-                </button>
               </div>
-              <RuleLine st={st} />
+              <RuleLine st={st} onRetry={() => void retry(a.exe)} />
               {open && (
                 <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-[18px] text-[12px] text-ink-3" data-testid={`more-${a.exe}`}>
                   <button
@@ -223,7 +259,7 @@ export default function AppsList({
                     <option value="restore">If moved: move it back</option>
                     <option value="accept">If moved: let it be</option>
                   </select>
-                  {view.settings.duck.enabled && (
+                  {pro.autoDuck && view.settings.duck.enabled && (
                     <label className="flex cursor-pointer items-center gap-1.5">
                       <input
                         type="checkbox"
@@ -256,7 +292,7 @@ export default function AppsList({
             <div key={r.exe} className="flex items-center justify-between gap-3 py-1 text-[12px]">
               <span className="min-w-0 text-ink-2">
                 {r.exe.replace(/\.exe$/i, "")} → <span className="text-ink-3">{r.deviceName || "an output"}</span>
-                <RuleLine st={ruleState.find((x) => x.exe.toLowerCase() === r.exe.toLowerCase())} />
+                <RuleLine st={ruleState.find((x) => x.exe.toLowerCase() === r.exe.toLowerCase())} onRetry={() => void retry(r.exe)} />
               </span>
               <button type="button" onClick={() => void forget(r.exe)} className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink">
                 Forget
@@ -283,15 +319,20 @@ function Bar({ level }: { level: number }) {
 }
 
 /** Where a remembered rule stands, when it is not simply "playing there". */
-function RuleLine({ st }: { st: RuleStatus | undefined }) {
+function RuleLine({ st, onRetry }: { st: RuleStatus | undefined; onRetry?: () => void }) {
   if (!st || st.state === "ok") return null;
   return (
     <span
       data-testid="rule-status"
       data-state={st.state}
-      className={cn("block max-w-[480px] pl-[18px] text-[11px]", st.state === "failed" ? "text-danger" : st.state === "notRunning" ? "text-ink-4" : "text-warn")}
+      className={cn("block max-w-[560px] pl-[18px] text-[11px]", st.state === "failed" ? "text-danger" : st.state === "notRunning" ? "text-ink-4" : "text-warn")}
     >
       {st.text}
+      {st.state === "failed" && onRetry && (
+        <button type="button" onClick={onRetry} className="ml-2 rounded border border-line bg-surface-2 px-2 py-0.5 font-semibold text-ink-3 hover:text-ink">
+          Try again
+        </button>
+      )}
     </span>
   );
 }

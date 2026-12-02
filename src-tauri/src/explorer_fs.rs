@@ -72,7 +72,7 @@ pub fn explain(e: &std::io::Error, path: &Path) -> String {
     }
 }
 
-fn entry_of(e: &std::fs::DirEntry) -> Option<FsEntry> {
+pub fn entry_of(e: &std::fs::DirEntry) -> Option<FsEntry> {
     let md = e.metadata().ok()?;
     #[cfg(windows)]
     let (attrs, dir) = {
@@ -140,7 +140,7 @@ pub struct DriveInfo {
 }
 
 #[cfg(windows)]
-fn read_drives() -> Vec<DriveInfo> {
+pub(crate) fn read_drives() -> Vec<DriveInfo> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
     let mask = unsafe { GetLogicalDrives() };
@@ -179,7 +179,7 @@ fn read_drives() -> Vec<DriveInfo> {
 }
 
 #[cfg(not(windows))]
-fn read_drives() -> Vec<DriveInfo> {
+pub(crate) fn read_drives() -> Vec<DriveInfo> {
     Vec::new()
 }
 
@@ -189,43 +189,69 @@ pub async fn fs_drives() -> Vec<DriveInfo> {
     tauri::async_runtime::spawn_blocking(read_drives).await.unwrap_or_default()
 }
 
-/// Names containing every word of `query` (any case), below `roots`, at most
-/// `limit` of them, folders included. Skips hidden items.
+/// Windows' own folders by name (the real places: Documents may live in OneDrive) and the few
+/// environment variables people type (`%APPDATA%`), for the address bars. Nothing is read from disk.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct KnownFolders {
+    pub folders: std::collections::BTreeMap<String, String>,
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(windows)]
+fn known_folder(id: &windows::core::GUID) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+pub fn read_known_folders() -> KnownFolders {
+    let mut k = KnownFolders::default();
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_RoamingAppData, FOLDERID_Videos,
+        };
+        for (name, id) in [
+            ("desktop", &FOLDERID_Desktop),
+            ("documents", &FOLDERID_Documents),
+            ("downloads", &FOLDERID_Downloads),
+            ("pictures", &FOLDERID_Pictures),
+            ("videos", &FOLDERID_Videos),
+            ("music", &FOLDERID_Music),
+            ("home", &FOLDERID_Profile),
+            ("appdata", &FOLDERID_RoamingAppData),
+            ("localappdata", &FOLDERID_LocalAppData),
+        ] {
+            if let Some(p) = known_folder(id) {
+                k.folders.insert(name.to_string(), p);
+            }
+        }
+    }
+    if let Ok(t) = std::env::var("TEMP") {
+        k.folders.insert("temp".into(), t);
+    }
+    for n in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "WINDIR", "SYSTEMROOT", "SYSTEMDRIVE", "HOMEDRIVE", "HOMEPATH", "PUBLIC", "ONEDRIVE", "USERNAME", "COMPUTERNAME"] {
+        if let Ok(v) = std::env::var(n) {
+            k.env.insert(n.to_string(), v);
+        }
+    }
+    k
+}
+
+/// Known folders and environment variables for the address bars.
+#[tauri::command]
+pub async fn fs_known_folders() -> KnownFolders {
+    tauri::async_runtime::spawn_blocking(read_known_folders).await.unwrap_or_default()
+}
+
+/// Names matching `query` (see `fs_search`), below `roots`, at most `limit` of them.
 pub fn search(roots: &[PathBuf], query: &str, limit: usize) -> Vec<FsEntry> {
-    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
-    if words.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut stack: Vec<(PathBuf, u32)> = roots.iter().map(|r| (r.clone(), 0)).collect();
-    let mut seen = std::collections::HashSet::new();
-    let started = std::time::Instant::now();
-    while let Some((dir, depth)) = stack.pop() {
-        if out.len() >= limit || started.elapsed() > std::time::Duration::from_secs(4) {
-            break;
-        }
-        if !seen.insert(norm(&dir)) {
-            continue;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let Some(x) = entry_of(&e) else { continue };
-            if x.hidden {
-                continue;
-            }
-            if x.dir && depth < 12 {
-                stack.push((PathBuf::from(&x.path), depth + 1));
-            }
-            let lower = x.name.to_lowercase();
-            if words.iter().all(|w| lower.contains(w)) {
-                out.push(x);
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-    out
+    crate::fs_search::search_all(roots, query, limit)
 }
 
 #[tauri::command]
@@ -569,10 +595,15 @@ fn find_recycled(original: &Path) -> Option<(PathBuf, PathBuf)> {
 /// " (2)" when the name was taken since). Returns where each one landed.
 #[tauri::command]
 pub async fn fs_restore(paths: Vec<String>) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || restore_now(&paths)).await.map_err(|e| e.to_string())?
+}
+
+/// `fs_restore` on the calling thread (the in-game "put it back" key).
+pub fn restore_now(paths: &[String]) -> Result<Vec<String>, String> {
+    {
         let mut out = Vec::new();
         let mut missing = 0;
-        for p in &paths {
+        for p in paths {
             let original = PathBuf::from(p);
             let Some((r, i)) = find_recycled(&original) else {
                 missing += 1;
@@ -594,9 +625,7 @@ pub async fn fs_restore(paths: Vec<String>) -> Result<Vec<String>, String> {
         }
         crate::library_feed::touched(&out);
         Ok(out)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -894,6 +923,17 @@ pub fn forget_drop_label(label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn known_folders_are_real_places() {
+        let k = read_known_folders();
+        for n in ["home", "documents", "downloads", "desktop", "pictures", "videos", "music", "appdata"] {
+            let p = k.folders.get(n).unwrap_or_else(|| panic!("no {n}"));
+            assert!(p.len() > 3 && p.contains(':'), "{n}: {p}");
+        }
+        assert!(k.env.contains_key("USERPROFILE"));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lastshot-fs-test-{name}-{}", std::process::id()));

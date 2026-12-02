@@ -311,6 +311,9 @@ mod imp {
     /// 2 communications). IPolicyConfig is undocumented: a failure here
     /// usually means Windows changed it, and the error says so.
     pub fn set_default_endpoint(id: &str, role: u8) -> Result<(), String> {
+        if crate::audio_routing::blocked() {
+            return Err("A test copy never changes the real default device".into());
+        }
         Policy::new()
             .map_err(|e| format!("Windows' default-device switch is not available ({e})"))?
             .set_default(id, role)

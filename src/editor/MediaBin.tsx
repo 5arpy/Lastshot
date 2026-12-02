@@ -9,6 +9,9 @@ import { Ico, I, Menu, type MenuItem, usePersist } from "./ui";
 import { actTargets, arrowTarget, clickSelect } from "./binSelect";
 import { editorTip } from "./keyTables";
 import EmptyState from "../components/EmptyState";
+import { buildClipMenuTree, subjectOf, type MenuNode, type ClipHandlers } from "../lib/clipActions";
+import { sharedHandlers } from "../lib/clipOps";
+import { lastshot } from "../lib/bridge";
 
 /**
  * The media list: library clips and the files this project uses. Drag one
@@ -44,6 +47,7 @@ export default function MediaBin({
   focusProject,
   onRemoveFromBin,
   onReveal,
+  say,
 }: {
   clips: ClipMetadata[];
   p: EdProject;
@@ -54,6 +58,8 @@ export default function MediaBin({
   onDragPaths: (paths: string[] | null) => void;
   onRemoveFromBin?: (paths: string[]) => void;
   onReveal?: (path: string) => void;
+  /** Says what a verb did (a toast). */
+  say?: (tone: "ok" | "warn" | "err" | "info", title: string, body?: string) => void;
 }) {
   const [tab, setTab] = usePersist<"library" | "project">("binTab", "library");
   useEffect(() => {
@@ -109,22 +115,18 @@ export default function MediaBin({
   const openMenu = (at: { x: number; y: number }, path: string) => {
     const targets = actTargets(order, selState.sel, path);
     if (!selState.sel.includes(path)) setSelState({ sel: [path], anchor: path });
-    const n = targets.length;
     const rm = removable(targets);
-    setMenu({
-      ...at,
-      items: [
-        { label: n > 1 ? `Add ${n} at the playhead` : "Add at the playhead", run: () => onAdd(targets) },
-        ...(onReveal && n === 1 ? [{ label: "Show in folder", run: () => onReveal(path) }] : []),
-        { sep: true, label: "" },
-        {
-          label: n > 1 ? "Remove them from the media bin" : "Remove from the media bin",
-          disabled: !rm.length,
-          hint: tab === "library" ? "Only the In project list can be edited" : "It is on the timeline",
-          run: () => onRemoveFromBin?.(rm),
-        },
-      ],
-    });
+    // The clip's verbs come from the one registry (same words, order and keys as Files, Home and the viewer).
+    const handlers: ClipHandlers = {
+      ...sharedHandlers({ say: say ?? (() => undefined) }),
+      "add-to-edit": () => onAdd(targets),
+      ...(onReveal ? { "show-folder": () => onReveal(path) } : {}),
+      ...(onRemoveFromBin ? { "remove-from-bin": () => onRemoveFromBin(rm) } : {}),
+    };
+    const subject = subjectOf(targets, { library: (x) => clips.some((c) => c.path === x), native: lastshot.isTauri(), busy: rm.length ? undefined : { "remove-from-bin": tab === "library" ? "Only the In project list can be edited" : "It is on the timeline" } });
+    const conv = (r: MenuNode): MenuItem => (r === "-" ? { sep: true, label: "" } : r.sub ? { label: r.label, disabled: r.off, sub: r.sub.map(conv) } : { label: r.label, key: r.key, disabled: r.off, danger: r.danger, hint: r.title, run: () => r.run() });
+    const items: MenuItem[] = buildClipMenuTree("editor-bin", subject, handlers).map(conv);
+    setMenu({ ...at, items });
   };
 
   return (

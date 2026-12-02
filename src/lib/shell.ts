@@ -72,6 +72,16 @@ function listen<T>(e: string, h: (p: T) => void, mine = false): Promise<() => vo
 /** The default layout (outside the app): Home. */
 export const DEFAULT_LAYOUT: ShellLayout = { windows: [{ label: MAIN, tabs: ["t1"], active: "t1" }], pinned: [], tabs: { t1: { address: HOME, history: [HOME], at: 0 } } };
 
+/**
+ * The browser preview (no app behind it) starts on Home, or on the page in
+ * `?page=lastshot://...` (screenshots of pages the preview cannot navigate to).
+ */
+function previewLayout(): ShellLayout {
+  const page = typeof location !== "undefined" ? new URLSearchParams(location.search).get("page") : null;
+  if (!page || !page.startsWith("lastshot://")) return DEFAULT_LAYOUT;
+  return { ...DEFAULT_LAYOUT, tabs: { t1: { address: page, history: [page], at: 0 } } };
+}
+
 /** A request that waited for the user's answer (see `shell.moduleAsks`). */
 export interface ModuleAskReq {
   module: string;
@@ -82,7 +92,7 @@ export interface ModuleAskReq {
 }
 
 export const shell = {
-  layout: (): Promise<ShellLayout> => (isTauri() ? invoke<ShellLayout>("shell_layout") : Promise.resolve(DEFAULT_LAYOUT)),
+  layout: (): Promise<ShellLayout> => (isTauri() ? invoke<ShellLayout>("shell_layout") : Promise.resolve(previewLayout())),
   restore: (): Promise<ShellLayout> => invoke("shell_restore"),
   setActive: (tab: TabId): Promise<void> => (isTauri() ? invoke("shell_set_active", { tab }) : Promise.resolve()),
   reorder: (tabs: TabId[]): Promise<void> => invoke("shell_reorder", { tabs }),
@@ -100,8 +110,9 @@ export const shell = {
    * that exists once (Settings, the Editor, a file) goes to the tab that has
    * it. Returns the tab that shows it.
    */
-  open: (address: string, opts?: { at?: Where; from?: TabId | null; after?: TabId | null }): Promise<TabId> =>
-    invoke("shell_open", { address, at: opts?.at ?? "tab", from: opts?.from ?? null, after: opts?.after ?? null }),
+  /** `dup`: a file, folder or place already open gets another tab (the setting "open it again"). */
+  open: (address: string, opts?: { at?: Where; from?: TabId | null; after?: TabId | null; dup?: boolean }): Promise<TabId> =>
+    invoke("shell_open", { address, at: opts?.at ?? "tab", from: opts?.from ?? null, after: opts?.after ?? null, dup: opts?.dup ?? false }),
   /** Requests that waited for "Turn it on?" (the backend asks instead of going elsewhere). */
   moduleAsks: (): Promise<ModuleAskReq[]> => (isTauri() ? invoke<ModuleAskReq[]>("module_asks") : Promise.resolve([])),
   /** Loads a heavy module until Lastshot quits (`always`: also at every start). */

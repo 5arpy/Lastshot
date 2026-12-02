@@ -24,7 +24,9 @@
 //! - In an exclusive full-screen game the shortcut takes a screenshot of the
 //!   game's screen without any window, so the game keeps the display (taking
 //!   the focus makes it leave full screen: every screen goes black while the
-//!   mode changes). Settings › Screenshots can open the layer anyway.
+//!   mode changes), and the hub runs on its keys alone. Whether a game Windows
+//!   calls "exclusive" really hides our windows is asked of the screen itself
+//!   (`screen_probe`); nothing of ours takes a click before it says "seen".
 //! - Every open is timed from the press to the screen (log, `snip_timings`).
 //!
 //! Test copies never grab the real screen: they snip a made-up desktop
@@ -101,6 +103,8 @@ pub struct SnipCapture {
     /// Over a game: the layer never takes the focus. Its mouse comes from
     /// the hub's input window and hook, Esc from the hub's own key.
     pub nofocus: bool,
+    /// The mouse pointer at the press, for "Include the pointer" (CAP-155).
+    pub pointer: Option<PointerShot>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -110,6 +114,64 @@ pub struct SnipDone {
     /// A message instead of "Screenshot copied" (copied text, a colour).
     pub title: Option<String>,
     pub body: Option<String>,
+}
+
+/// A still of a screen area for Draw on screen's zoom (screen pixels).
+pub(crate) fn zoom_still(x: i32, y: i32, w: u32, h: u32) -> Result<String, String> {
+    imp::grab_still(x, y, w, h)
+}
+
+/// What a finished picture says, in words: (title, body). Pure.
+pub(crate) fn done_text(d: &SnipDone) -> Option<(String, String)> {
+    let file = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or(p).to_string();
+    if let Some(t) = &d.title {
+        return Some((t.clone(), d.body.clone().unwrap_or_else(|| if d.copied { "Paste it with Ctrl+V.".into() } else { String::new() })));
+    }
+    match (d.copied, d.path.as_deref()) {
+        (true, Some(p)) => Some(("Screenshot copied and saved".into(), format!("Paste it with Ctrl+V. Saved as {}.", file(p)))),
+        (true, None) => Some(("Screenshot copied".into(), "Paste it with Ctrl+V.".into())),
+        (false, Some(p)) => Some(("Screenshot saved".into(), file(p))),
+        (false, None) => None,
+    }
+}
+
+/// Tells the app a picture is done (its in-app card) and, when Lastshot's
+/// own window is not the one in front, also says it in a Windows notification:
+/// the overlay that held the buttons is gone by then, and a hidden or
+/// background window would otherwise leave the user guessing whether the
+/// copy worked. Silent unless sounds are on; held during a recording;
+/// nothing at all when "tell me what went fine" is off.
+pub(crate) fn announce_done(app: &AppHandle, d: &SnipDone, layer_open: bool) {
+    let _ = app.emit(EVT_SNIP_DONE, d.clone());
+    // The layer is still up (the hub): it says so itself.
+    if layer_open {
+        return;
+    }
+    let deck_in_front = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
+    if deck_in_front {
+        return;
+    }
+    if let Some((t, b)) = done_text(d) {
+        // The card (or, card off, the Windows notification); over a
+        // full-screen game it is kept for "Saved while you played".
+        let (ct, cb) = card_text(d).unwrap_or((t, b));
+        crate::save_card::notify(app, crate::save_card::Event::Screenshot, crate::save_card::Kind::Ok, &ct, &cb, d.path.as_deref(), None);
+    }
+}
+
+/// The save card's shorter words for a finished picture (one line of detail:
+/// what to do with it, then the file). Pure.
+pub(crate) fn card_text(d: &SnipDone) -> Option<(String, String)> {
+    let file = |p: &str| p.rsplit(['\\', '/']).next().unwrap_or(p).to_string();
+    if d.title.is_some() {
+        return done_text(d);
+    }
+    match (d.copied, d.path.as_deref()) {
+        (true, Some(p)) => Some(("Screenshot copied and saved".into(), format!("Ctrl+V to paste \u{b7} {}", file(p)))),
+        (true, None) => Some(("Screenshot copied".into(), "Ctrl+V to paste".into())),
+        (false, Some(p)) => Some(("Screenshot saved".into(), file(p))),
+        (false, None) => None,
+    }
 }
 
 struct Pending {
@@ -155,6 +217,7 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 /// (never left to the watchdog).
 fn take_pending() -> Option<Pending> {
     let p = PENDING.lock().take();
+    COVERED_GAME.store(0, Ordering::Release);
     BAR_KEYS.lock().clear();
     BAR_SHOWN.lock().take();
     hub_input::close();
@@ -205,6 +268,55 @@ pub fn snip_timings() -> Vec<SnipTiming> {
     TIMINGS.lock().clone()
 }
 
+/// The open on its way, step by step from the key press (ms): what the
+/// user waits for, written as one line to perf.log when it paints, so a
+/// slow first open can be told apart from a slow page or a slow grab.
+struct Timeline {
+    pressed: Instant,
+    what: &'static str,
+    steps: Vec<(&'static str, f32)>,
+}
+static TIMELINE: Mutex<Option<Timeline>> = Mutex::new(None);
+
+fn timeline_start(pressed: Instant, what: &'static str) {
+    *TIMELINE.lock() = Some(Timeline { pressed, what, steps: vec![("start", pressed.elapsed().as_secs_f32() * 1000.0)] });
+}
+
+fn timeline_mark(step: &'static str) {
+    if let Some(t) = TIMELINE.lock().as_mut() {
+        if t.steps.len() < 24 {
+            t.steps.push((step, t.pressed.elapsed().as_secs_f32() * 1000.0));
+        }
+    }
+}
+
+/// The open painted: its timeline goes to perf.log (always: one short line
+/// per open, never while nothing opens). `page`: what the page measured
+/// (Unix ms): it got the open, and its first frame was on screen.
+fn timeline_done(seq: u64, cold: bool, page: Option<(f64, f64)>) -> String {
+    let Some(t) = TIMELINE.lock().take() else { return String::new() };
+    let now_wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+    let pressed_wall = now_wall - t.pressed.elapsed().as_secs_f64() * 1000.0;
+    let mut steps = t.steps;
+    if let Some((got, painted)) = page {
+        for (name, at) in [("page got the open", got), ("page painted", painted)] {
+            if at > 0.0 {
+                steps.push((name, (at - pressed_wall).max(0.0) as f32));
+            }
+        }
+    }
+    steps.push(("shown", t.pressed.elapsed().as_secs_f32() * 1000.0));
+    steps.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let line = format!(
+        "hub-open #{seq} {} {}: {}",
+        t.what,
+        if cold { "cold" } else { "warm" },
+        steps.iter().map(|(n, ms)| format!("{n} {ms:.0}")).collect::<Vec<_>>().join(", ")
+    );
+    crate::perf::append_line(&line);
+    line
+}
+
 /// Hotkey entry point: snip whatever is on screen right now.
 pub fn begin(app: AppHandle) {
     begin_with(app, false, "shot");
@@ -214,6 +326,11 @@ pub fn begin(app: AppHandle) {
 /// otherwise be in the picture. It is hidden first and shown again after.
 /// `mode`: "shot" or "rec", the tab the snip bar opens on.
 pub fn begin_with(app: AppHandle, hide_main: bool, mode: &'static str) {
+    // A snip key while a delayed screenshot counts down: it is cancelled (the countdown is click-through).
+    if cancel_delay(&app) {
+        crate::toast::show(&app, "Delayed screenshot cancelled", "A screenshot key was pressed during the countdown.");
+        return;
+    }
     begin_full(app, hide_main, mode, false);
 }
 
@@ -223,15 +340,17 @@ fn begin_full(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
     begin_open(app, hide_main, mode, restore, true);
 }
 
-/// The hub opened again by Lastshot itself (the game's screen changed, or
-/// the game went to exclusive full screen under it): never a screen check,
-/// only what is already known (unknown: exclusive, the safe side).
-fn reopen_hub(app: AppHandle) {
-    begin_open(app, false, "hub", false, false);
+/// The hub opened again by Lastshot itself. `may_check`: the screen check
+/// may run (the hub was up, the user is in it, not playing: its screen
+/// changed, or its game went to exclusive full screen); false: only a
+/// "seen" of a moment ago opens it live, anything else opens it on its keys
+/// (the safe side).
+fn reopen_hub(app: AppHandle, may_check: bool) {
+    begin_open(app, false, "hub", false, may_check);
 }
 
 /// `may_probe`: a key or menu press (the user is opening the hub, not
-/// playing): the one short screen check may run if nothing else can tell.
+/// playing): the screen check (`screen_probe`) may run alongside the open.
 fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool, may_probe: bool) {
     let pressed = Instant::now();
     // Read before anything of ours can take the foreground.
@@ -242,23 +361,55 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
             snip_scroll_stop(true);
             return;
         }
-        if PENDING.lock().as_ref().is_some_and(|p| p.blind) {
+        let blind_open = PENDING.lock().as_ref().filter(|p| p.blind).map(|p| (p.capture.seq, p.front));
+        if let Some((seq, game)) = blind_open {
             if still_exclusive() {
-                // Like the live hub: the hub key again closes it, so its
-                // keys (Ctrl+Alt+1..5, P) are the game's again at once.
-                log::info!("[snip] hub press over the exclusive game: the hub's keys were on, they are released now (the hub key turns them on again)");
-                close_overlay(&app);
+                if matches!(mode, "hub" | "hub-full" | "bar") {
+                    // Nothing of the hub can be seen, so a toggle would be a
+                    // trap (the second "did it work?" press turned the keys
+                    // off). They stay on until the game is left; the press
+                    // checks the screen again (the game may be composed
+                    // now), at most every 30 s (no marker over the game on
+                    // every press).
+                    let f = crate::frames::front().filter(|f| f.hwnd == game);
+                    let check = may_probe && f.as_ref().is_some_and(|f| open_plan(seen_known(f), true).1);
+                    log::info!(
+                        "[snip] hub press over the exclusive game: its keys stay on (they go when you leave the game){}",
+                        if check { "; the screen is checked again" } else { "; checked lately, not again yet" }
+                    );
+                    if let Some(f) = f.filter(|_| check) {
+                        check_open(&app, seq, f, "hub");
+                    }
+                } else {
+                    // A snip key while the hub's keys are on: the game's
+                    // screen at once, the keys stay.
+                    let screen = (*BAR_SCREEN.lock()).or_else(|| crate::frames::front().map(|f| MonRect::new(f.monitor.0, f.monitor.1, f.monitor.2 - f.monitor.0, f.monitor.3 - f.monitor.1)));
+                    if let Some(screen) = screen {
+                        blind_snip(&app, mode, screen, game).await;
+                    }
+                }
                 return;
             }
             // The game left exclusive full screen: the hub can be seen now.
             log::info!("[snip] hub press: the game is no longer in exclusive full screen, the keys-only hub gives way to the live hub");
             close_overlay(&app);
         }
-        let open = PENDING.lock().as_ref().map(|p| p.opened.elapsed());
-        if let Some(age) = open {
+        let open = PENDING.lock().as_ref().map(|p| (p.opened.elapsed(), p.capture.seq, p.cold));
+        if let Some((age, seq, cold)) = open {
             let win = app.get_webview_window(SNIP_LABEL);
-            let visible = win.as_ref().is_some_and(|w| w.is_visible().unwrap_or(false));
-            if visible || age < Duration::from_secs(3) {
+            let painted = SHOWN.load(Ordering::Acquire) == seq;
+            // CAP-007/008/009: an open on its way (a cold first open builds
+            // its page first) is never undone by an impatient second press,
+            // and never destroyed while it may still paint. It counts as
+            // stuck only after the same wait `watch_open` gives it (which
+            // takes it down itself, with a note).
+            let stuck_after = Duration::from_millis(if cold || !READY.load(Ordering::Acquire) { 12_000 } else { 4_000 });
+            if !painted && age < stuck_after {
+                timeline_mark("press again (still opening)");
+                log::info!("[snip] {mode} press while open #{seq} is still on its way ({:.0} ms, {}): seen, it opens as it is", age.as_secs_f32() * 1000.0, if cold { "cold" } else { "warm" });
+                return;
+            }
+            if painted {
                 // Already snipping: the plain snip shortcut pressed again
                 // opens (or closes) the hub over the frozen screen.
                 if matches!(mode, "shot" | "hub" | "hub-full") && !hide_main && !restore {
@@ -285,9 +436,12 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if OPENING.swap(true, Ordering::AcqRel) {
+            timeline_mark("press again (screen being taken)");
+            log::info!("[snip] {mode} press while an open is on its way (the screen is being taken): seen, it opens as it is");
             return;
         }
         let _opening = Opening;
+        timeline_start(pressed, mode);
 
         let main = app.get_webview_window("main");
         let restore_main = restore
@@ -336,29 +490,61 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
             front_app.as_ref().map_or("nothing of another app", |f| f.what.as_str()),
             full.map_or("no", |(_, k)| k.name())
         );
+        timeline_mark("front checked");
         let over_game = full.is_some() && !restore_main;
-        // The live hub: over a full-screen app the hub key's hub is drawn
-        // over the live screen, never activated (the game keeps the focus,
-        // never minimises). Its picking tools grow it into the layer.
-        let nofocus = over_game && mode == "hub";
-        // Only the hub over a game needs to know (a snip freezes the screen
-        // either way). Off the runtime's threads, never longer than 400 ms.
+        let hub = mode == "hub";
+        // The rule (CAP-003; LESSONS 13c, 36): over an app that fills its
+        // screen (a game, in any full-screen mode) no press of ours activates
+        // anything. The hub key's hub is drawn over the live screen; a snip
+        // key's layer shows its frozen picture of the game's screen; neither
+        // takes the activation, so the game keeps the focus and never
+        // minimises. Their mouse comes from our input window and its hook,
+        // Esc, Enter, Ctrl+C and a few more from short-lived keys of that
+        // window, and typing asks first ("Bring Lastshot to the front": the
+        // user's click, the one way the layer takes the focus over a game).
+        // Over exclusive full screen nothing can be drawn at all: the hub
+        // runs on its keys, a snip key takes the game's screen at once.
+        let nofocus = over_game;
+        // Windows says "exclusive" (QUNS 3) both for a game that really
+        // holds the screen (nothing of ours is drawn) and for one that is
+        // composed like any window (full-screen optimisations): only the
+        // screen check (`screen_probe`: a marker of ours looked for in the
+        // screen's own picture) tells. The open does not wait for it: the
+        // live hub shows at once (click-through), its input window and mouse
+        // hook wait for "seen"; "not seen" puts it on its keys at once. A
+        // window known not to be seen opens on its keys, and is checked
+        // again in case it is composed now.
         let game_hwnd = front_app.as_ref().map_or(0, |f| f.hwnd);
-        let exclusive = nofocus
-            && match full {
-                Some((m, crate::frames::FullKind::Exclusive)) => {
-                    if may_probe {
-                        exclusive_at_press(m, game_hwnd).await
-                    } else {
-                        exclusive_known(m, game_hwnd).unwrap_or(true)
+        let excl_screen = match full {
+            Some((m, crate::frames::FullKind::Exclusive)) if nofocus => Some(m),
+            _ => None,
+        };
+        // What is known for this window, as Windows describes it now (a
+        // check made while it was described otherwise is dropped here).
+        let known = front_app.as_ref().and_then(seen_known);
+        let (blind, check) = match excl_screen {
+            Some(_) => {
+                let plan = open_plan(known, may_probe);
+                log::info!(
+                    "[snip] Windows says exclusive full screen: {}; {}",
+                    match known {
+                        Some((Verdict::Seen, age)) => format!("the hub was seen over this game {:.1} s ago", age.as_secs_f32()),
+                        Some((Verdict::NotSeen, age)) => format!("the hub could not be seen over this game {:.1} s ago", age.as_secs_f32()),
+                        Some((Verdict::Unsure, age)) => format!("the last check over this game had no sure answer {:.1} s ago", age.as_secs_f32()),
+                        None => "not checked yet for this game window as it is now".into(),
+                    },
+                    match plan {
+                        (true, true) => "it opens on its keys and the screen is checked again",
+                        (true, false) => "it opens on its keys (no check from here)",
+                        (false, true) => "it opens at once, its input waits for the screen check",
+                        (false, false) => "it opens with its input at once",
                     }
-                }
-                _ => false,
-            };
-        let blind = nofocus && exclusive;
-        if full.is_some_and(|(_, k)| k == crate::frames::FullKind::Exclusive) && !exclusive {
-            log::info!("[snip] Windows says exclusive full screen, but the screen is still captured (a flip-model game): the live hub");
-        }
+                );
+                plan
+            }
+            None => (false, false),
+        };
+        let checked_screen = front_app.clone().filter(|_| excl_screen.is_some() && check);
         // No full-screen app in front: the same live hub, drawn over the live
         // screen (nothing frozen), and it may take the focus (typing works).
         let desk_live = !over_game && mode == "hub";
@@ -370,12 +556,14 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
             // picture: nothing changes on screen. On close the game is
             // restored and given the focus first; the layer goes only once
             // the game is back, so there is never a desktop in between.
-            if blind {
+            if blind && hub {
                 log::info!("[snip] over a game in exclusive full screen: nothing can be drawn over it, so the hub runs on its keys alone");
-            } else if mode == "hub" {
+            } else if blind {
+                log::info!("[snip] over a game in exclusive full screen: nothing can be drawn over it, so the snip key takes the game's screen at once");
+            } else if hub {
                 log::info!("[snip] over a full-screen app ({}): the live hub, without the focus", kind.name());
             } else {
-                log::info!("[snip] over a full-screen app ({}): the layer covers its screen with its picture", kind.name());
+                log::info!("[snip] over a full-screen app ({}): the layer covers its screen with its picture, without the focus (the game keeps it)", kind.name());
             }
             // Over a game the layer stays on the game's screen, "all screens"
             // too: the hub's input and its hook cover that screen only.
@@ -383,7 +571,10 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
                 scope = "auto".into();
             }
         }
-        let mode = if nofocus || desk_live { "bar" } else { mode };
+        // What was asked for ("hub", "shot", ...): the open again in this
+        // mode if the screen check says the hub cannot be seen.
+        let asked = mode;
+        let mode = if (nofocus && hub) || desk_live { "bar" } else { mode };
         let game_screen = full.map(|(m, _)| MonRect::new(m.0, m.1, m.2 - m.0, m.3 - m.1));
         let SnipArea { area, monitors: mons, home } = match area_for(&scope, test_screen, game_screen) {
             Ok(a) => a,
@@ -397,8 +588,21 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
         // only compete with the game for the GPU).
         // The hub needs no picture: it is taken when one of its tools starts
         // (snip_expand), of the live screen then.
+        if blind && hub {
+            let seq = open_blind(&app, pressed, front, restore_main, over_game, game_screen.unwrap_or(area), rect, mons.clone(), home, area, &hub_key);
+            if let Some(m) = checked_screen {
+                check_open(&app, seq, m, asked);
+            }
+            return;
+        }
         if blind {
-            return open_blind(&app, pressed, front, restore_main, over_game, game_screen.unwrap_or(area), rect, mons.clone(), home, area, &hub_key);
+            blind_snip(&app, mode, game_screen.unwrap_or(area), game_hwnd).await;
+            // Checked after the picture (the marker is never in it): the
+            // next snip key knows whether the layer can be seen now.
+            if let Some(m) = checked_screen {
+                check_open(&app, 0, m, asked);
+            }
+            return;
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         if mode != "bar" {
@@ -415,13 +619,20 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
         // of the press is taken all the same (its Snip uses it).
         let bar = (mode == "bar").then(|| {
             let screen = game_screen.unwrap_or_else(|| mons[home].moved(rect.0, rect.1));
-            if nofocus || desk_live {
+            if desk_live && !nofocus && !test_screen {
+                // The desktop: never a window that covers the whole screen
+                // (Windows would hide the taskbar for it): the work area.
+                let r = desk_hub_rect(screen);
+                log::info!("[snip] the hub takes {}x{} at {},{} of the {}x{} screen (the taskbar stays)", r.w, r.h, r.x, r.y, screen.w, screen.h);
+                (r.x, r.y, r.w as u32, r.h as u32)
+            } else if nofocus || desk_live {
                 (screen.x, screen.y, screen.w as u32, screen.h as u32)
             } else {
                 bar_rect(&app, screen, bar_at)
             }
         });
         let ready = ready_window(&app, bar.unwrap_or(rect)).await;
+        timeline_mark(if matches!(ready, Ok(true)) { "window ready (cold: built or loading)" } else { "window ready" });
         let cold = match ready {
             Ok(cold) => cold,
             Err(e) => return fail(&app, restore_main, format!("Could not start the screenshot: {e}")),
@@ -443,6 +654,7 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
                 active: None,
                 hub_key: hub_key.clone(),
                 nofocus: false,
+                pointer: None,
             };
             let monitors = mons.iter().map(|m| m.moved(rect.0, rect.1)).collect();
             *PENDING.lock() = Some(Pending {
@@ -482,11 +694,18 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
                 crate::toast::show(&app, "The hub could not open", "Its input over the game did not start. Press the hub key again.");
                 return;
             }
+            // Before the page can paint: its input waits for the check.
+            if checked_screen.is_some() {
+                gate_check(seq);
+            }
             let _ = app.emit_to(SNIP_LABEL, EVT_SNIP_OPEN, SnipOpen { seq, bar: true, replay, keys: keys.clone(), scroll: None });
             if READY.load(Ordering::Acquire) {
                 put_on_screen(&app, seq, false);
             } else {
                 watch_open(&app, seq, true);
+            }
+            if let Some(m) = checked_screen {
+                check_open(&app, seq, m, asked);
             }
             // The live hub stays until its x, Esc or the hub key, or until
             // the game is left (no timer).
@@ -497,6 +716,7 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
             Ok(v) => v,
             Err(e) => return fail(&app, restore_main, format!("Could not take the screenshot: {e}")),
         };
+        timeline_mark("screen taken");
         let grab = match grabbed {
             Ok(g) => g,
             Err(e) => return fail(&app, restore_main, format!("Could not take the screenshot: {e}")),
@@ -513,8 +733,9 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
             home,
             origin: [area.x, area.y],
             active: grab.active,
-            hub_key,
-            nofocus: false,
+            hub_key: hub_key.clone(),
+            nofocus,
+            pointer: grab.pointer,
         };
         let monitors = mons.iter().map(|m| m.moved(rect.0, rect.1)).collect();
         *PENDING.lock() = Some(Pending {
@@ -529,11 +750,35 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
             sent_ms: None,
             cold,
             bar: bar.is_some(),
-            nofocus: false,
+            nofocus,
             blind: false,
             over_game,
         });
+        if over_game {
+            COVERED_GAME.store(front, Ordering::Release);
+        }
         HIDING.store(0, Ordering::Release);
+        if nofocus {
+            // The layer over a game, without the activation: its input
+            // window (the mouse), Esc and the layer's keys, like a hub tool.
+            let screen = game_screen.unwrap_or(area);
+            let mut keys = bar_keys_on(&app, &hub_key, bar_replay(&app), screen, rect, true, false);
+            keys.kind = full.map_or("", |(_, k)| k.name()).to_string();
+            if let Some(shown) = BAR_SHOWN.lock().as_mut() {
+                shown.kind = keys.kind.clone();
+            }
+            if !hub_input::is_up() {
+                log::warn!("[snip] snip press over a game: the layer's input did not start, so it stays down");
+                take_pending();
+                crate::toast::show(&app, "The screenshot could not open", "Its input over the game did not start. Press the key again.");
+                return;
+            }
+            hub_input::set_areas(&[(0, 0, rect.2 as i32, rect.3 as i32)]);
+            hub_input::add_keys(layer_keys());
+        }
+        if checked_screen.is_some() {
+            gate_check(seq);
+        }
         let _ = app.emit_to(SNIP_LABEL, EVT_SNIP_OPEN, SnipOpen { seq, bar: false, replay: None, keys: None, scroll: None });
         // A page still loading (the first press) asks on its own once it is
         // up, and goes on screen then (`snip_ready`); if it never does, the
@@ -543,6 +788,9 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
         } else {
             watch_open(&app, seq, true);
         }
+        if let Some(m) = checked_screen {
+            check_open(&app, seq, m, asked);
+        }
     });
 }
 
@@ -551,9 +799,10 @@ fn begin_open(app: AppHandle, hide_main: bool, mode: &'static str, restore: bool
 /// can make it minimise. So nothing goes up: no layer, no input window, no
 /// mouse hook. The hub's keys (clip lengths, screenshot) are on until the
 /// game is left; Esc stays the game's. What they did is said once the game
-/// is left (Windows holds notifications back meanwhile).
+/// is left (Windows holds notifications back meanwhile), with, the first
+/// time for a game, why the hub could not be seen. Returns the open's seq.
 #[allow(clippy::too_many_arguments)]
-fn open_blind(app: &AppHandle, pressed: Instant, front: isize, restore_main: bool, over_game: bool, screen: MonRect, rect: (i32, i32, u32, u32), mons: Vec<MonRect>, home: usize, area: MonRect, hub_key: &str) {
+fn open_blind(app: &AppHandle, pressed: Instant, front: isize, restore_main: bool, over_game: bool, screen: MonRect, rect: (i32, i32, u32, u32), mons: Vec<MonRect>, home: usize, area: MonRect, hub_key: &str) -> u64 {
     let seq = SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     let capture = SnipCapture {
         image: String::new(),
@@ -568,6 +817,7 @@ fn open_blind(app: &AppHandle, pressed: Instant, front: isize, restore_main: boo
         active: None,
         hub_key: hub_key.to_string(),
         nofocus: false,
+        pointer: None,
     };
     let monitors = mons.iter().map(|m| m.moved(rect.0, rect.1)).collect();
     *PENDING.lock() = Some(Pending {
@@ -586,7 +836,6 @@ fn open_blind(app: &AppHandle, pressed: Instant, front: isize, restore_main: boo
         blind: true,
         over_game,
     });
-    BLIND_RESULTS.lock().clear();
     let replay = bar_replay(app);
     let keys = bar_keys_on(app, hub_key, replay, screen, (screen.x, screen.y, screen.w as u32, screen.h as u32), false, false);
     log::info!(
@@ -594,97 +843,602 @@ fn open_blind(app: &AppHandle, pressed: Instant, front: isize, restore_main: boo
         keys.lengths.iter().map(|l| format!("{}+{}", keys.mods, l.key)).collect::<Vec<_>>().join(", "),
         keys.shot.as_ref().map_or(String::new(), |k| format!(", {}+{k} a screenshot", keys.mods))
     );
+    tell_begin(app, front, Some(blind_keys_words(&keys)));
+    seq
 }
 
-/// What the hub's keys did over an exclusive game, said once it is left.
-static BLIND_RESULTS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// The blind hub's keys in words, from what was really set: "Ctrl+Alt+1 to
+/// 4 save the last 15 s, 30 s, 1 min or all of the replay, Ctrl+Alt+P takes
+/// a screenshot".
+pub(crate) fn blind_keys_words(keys: &BarKeys) -> String {
+    let len = |s: Option<u32>| match s {
+        None => "all of it".to_string(),
+        Some(s) if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
+        Some(s) => format!("{s} s"),
+    };
+    let mut parts = Vec::new();
+    match keys.lengths.as_slice() {
+        [] => {}
+        [one] => parts.push(format!("{}+{} saves a clip ({})", keys.mods, one.key, len(one.seconds))),
+        many => {
+            let (first, last) = (&many[0], &many[many.len() - 1]);
+            let lens: Vec<String> = many.iter().map(|l| len(l.seconds)).collect();
+            parts.push(format!("{m}+{} to {} save a clip ({})", first.key, last.key, lens.join(", "), m = keys.mods));
+        }
+    }
+    if let Some(k) = keys.shot.as_ref() {
+        parts.push(format!("{}+{k} takes a screenshot", keys.mods));
+    }
+    if parts.is_empty() {
+        "its keys could not be set (another app has them)".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// A snip key over a game in exclusive full screen: nothing of ours can be
+/// drawn there, and taking the focus would make the game leave full screen
+/// (every screen goes black while the mode changes). So no layer: a picture
+/// of the game's screen is taken at once (saved and copied as set), and the
+/// actions that need the layer say why they cannot run. Said once the game
+/// is left: while it holds the screen Windows drops notifications into the
+/// Action Center unseen. A picture taken plays the save chime (the one
+/// feedback that reaches over the game).
+async fn blind_snip(app: &AppHandle, mode: &str, screen: MonRect, game: isize) {
+    let what = match mode {
+        "shot" | "last" | "window" | "free" => None,
+        "rec" => Some("Recording an area"),
+        "text" => Some("Copying text"),
+        "colour" => Some("Picking a colour"),
+        "live" => Some("Pin live"),
+        _ => Some("This"),
+    };
+    if let Some(what) = what {
+        log::info!("[snip] {mode} key over the exclusive game: not possible without the layer");
+        tell_begin(app, game, None);
+        tell_line(app, &format!("{what} was not started: it draws over the screen, and nothing can be drawn over a game in exclusive full screen."));
+        tell_watch(app);
+        return;
+    }
+    let t = Instant::now();
+    let r = game_shot(app, screen).await;
+    log::info!("[snip] snip key over the exclusive game: a screenshot of its screen in {:.0} ms ({})", t.elapsed().as_secs_f32() * 1000.0, if r.is_ok() { "done" } else { "failed" });
+    tell_begin(app, game, None);
+    match r {
+        Ok(text) => {
+            crate::startup::play_save_sound(app);
+            tell_line(app, &format!("{text} (the whole screen: nothing can be drawn over a game in exclusive full screen)"));
+        }
+        Err(e) => tell_line(app, &format!("Screenshot not taken: {e}")),
+    }
+    tell_watch(app);
+}
+
+/// The capture layer's own keys while it is over a game without the focus
+/// (besides Esc): played on the page as the real keys. Only while it is up;
+/// the game gets them back the moment it closes. (MOD_CONTROL 2, MOD_SHIFT 4.)
+const LAYER_KEYS: &[(u32, u32, &str)] = &[
+    (0, 0x0D, "Enter"),
+    (0, 0x2E, "Delete"),
+    (0, 0x09, "Tab"),
+    (2, 0x43, "Ctrl+C"),
+    (2, 0x53, "Ctrl+S"),
+    (2, 0x5A, "Ctrl+Z"),
+    (2, 0x59, "Ctrl+Y"),
+    (2 | 4, 0x5A, "Ctrl+Shift+Z"),
+    (2, 0x50, "Ctrl+P"),
+    (2, 0x45, "Ctrl+E"),
+];
+/// Their action ids start here (the hub's own keys count up from 1).
+const LAYER_KEY_BASE: u8 = 200;
+
+fn layer_keys() -> Vec<hub_input::HubKey> {
+    LAYER_KEYS
+        .iter()
+        .enumerate()
+        .map(|(i, &(mods, vk, name))| hub_input::HubKey { mods, vk, name: name.into(), action: LAYER_KEY_BASE + i as u8 })
+        .collect()
+}
+
+/// To the layer's page: one of its keys was pressed over the game (the key's
+/// name, "Ctrl+C").
+pub const EVT_LAYER_KEY: &str = "lastshot://layer-key";
 
 /// A hub action's outcome: the hub's own note shows it while the hub is on
-/// screen; over an exclusive game it waits for the game to be left; with no
-/// hub any more, a notification.
+/// screen; over an exclusive game it is told once the game is left (the
+/// save chime says at once that it worked); with no hub any more, a
+/// notification.
 fn report_result(app: &AppHandle, ok: bool, text: &str) {
     if text.is_empty() {
         return;
     }
     let (blind, shown) = PENDING.lock().as_ref().map_or((false, false), |p| (p.blind, p.bar));
     if blind {
-        BLIND_RESULTS.lock().push(text.to_string());
+        tell_line(app, &if ok { text.to_string() } else { format!("Not done: {text}") });
     } else if !shown {
         if ok { crate::toast::show_info(app, "Lastshot", text) } else { crate::toast::show(app, "Lastshot: not done", text) }
     }
 }
 
-/// Windows says a Direct3D game has the screen `m` in exclusive full screen
-/// (QUNS_RUNNING_D3D_FULL_SCREEN). It says the same of flip-model games in
-/// "full screen" (full-screen optimisations), which are composed like any
-/// window, so the live hub shows over them. Nothing cheap tells the two
-/// apart: both windows are borderless and cover the monitor, the
-/// notification state is the same, and DWM has no window attribute for it.
-/// What can tell:
-/// - the replay's own duplication of that screen (fails under true
-///   exclusive, delivers otherwise), read here for free;
-/// - else the verdict a hub key press found for this game window (kept
-///   while the window lives on that screen);
-/// - else, at a hub key press only, one short duplication of that screen
-///   (`exclusive_at_press`): the user is opening an overlay over the game,
-///   not playing it, and the overlay composes a flip-model game anyway.
-/// Never during play, never from the heartbeat. Unknown: exclusive, the
-/// safe side (the hub runs on its keys).
-fn exclusive_known(m: (i32, i32, i32, i32), game: isize) -> Option<bool> {
-    if let Some(v) = crate::media::recorder::screen_blocked(m) {
-        return Some(v);
-    }
-    SCREEN_CHECK.lock().as_ref().filter(|c| c.screen == m && c.game == game && game != 0).map(|c| c.verdict.unwrap_or(true))
+// ------------------------------------------- can the hub be seen over a game?
+//
+// Windows says a Direct3D game has the screen in exclusive full screen
+// (QUNS_RUNNING_D3D_FULL_SCREEN) both when it really holds it (nothing of
+// ours is drawn) and when it is a flip-model game composed like any window
+// (full-screen optimisations). Nothing cheap tells the two apart, and
+// "desktop duplication still delivers frames" does not either: it delivers
+// the game's frames in both cases (the invisible-but-clickable hub of
+// 2026-11-30). So a key press over such a game asks the screen itself
+// (`screen_probe::check`: a marker of ours looked for in the screen's own
+// picture), and nothing of ours takes a click until it says "seen".
+// Never during play: only on a key press (the user is opening an overlay)
+// or when the hub, up, opens again (its screen changed, or its game went to
+// exclusive full screen under it). A "not seen" is checked again at most
+// every 30 s per game window; a "seen" is trusted without a check for 2 s
+// only, and only while Windows describes the game as it did at the check.
+
+/// What a check said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The marker was in the screen's picture: our windows show.
+    Seen,
+    /// Frames came, none with the marker: nothing of ours shows.
+    NotSeen,
+    /// No answer worth keeping (no frame: a still scene; the check could
+    /// not run; a picture it could not read): not seen for that open only,
+    /// checked again soon.
+    Unsure,
 }
 
-/// The hub key press over a game Windows calls exclusive: what is known,
-/// else one short check of that screen on a blocking-pool thread (below
-/// normal priority). It is waited for 400 ms at most; a late answer is still
-/// kept for the next press. One check at a time.
-async fn exclusive_at_press(m: (i32, i32, i32, i32), game: isize) -> bool {
-    if let Some(v) = exclusive_known(m, game) {
-        return v;
+/// What the last check found for a game window on a screen, and how
+/// Windows described it then. Any other description seen since (another
+/// kind, another QUNS, another screen) drops it: a game that left exclusive
+/// full screen and came back is unknown again (it may hold the screen now).
+struct SeenCheck {
+    screen: (i32, i32, i32, i32),
+    game: isize,
+    kind: Option<crate::frames::FullKind>,
+    quns: i32,
+    verdict: Verdict,
+    at: Instant,
+}
+static SEEN_CHECK: Mutex<Option<SeenCheck>> = Mutex::new(None);
+/// One check at a time (one duplication per screen in a process).
+static CHECKING: AtomicBool = AtomicBool::new(false);
+/// A "seen" this fresh is trusted without a check (the keys-only hub that
+/// just gave way to the live hub; a reopen right after a check). Older, it
+/// is only a hint: the hub opens live, its input waits for a new check.
+const SEEN_FRESH: Duration = Duration::from_secs(2);
+/// A "not seen" is checked again at most this often for the same game
+/// window (no marker over a game that holds its screen on every press),
+/// unless Windows describes the game differently since.
+const RECHECK_AFTER: Duration = Duration::from_secs(30);
+/// An unsure answer is checked again sooner.
+const UNSURE_AFTER: Duration = Duration::from_secs(5);
+
+/// Pure: whether a kept check still describes the window in front as it is.
+fn check_matches(c: &SeenCheck, f: &crate::frames::Front) -> bool {
+    c.game == f.hwnd && c.screen == f.monitor && c.kind == f.kind && c.quns == f.quns
+}
+
+/// The last check for the window in front, if Windows still describes it as
+/// it did then: (what it said, how long ago). A different description of
+/// the same window drops the check for good.
+fn seen_known(f: &crate::frames::Front) -> Option<(Verdict, Duration)> {
+    let mut g = SEEN_CHECK.lock();
+    let c = g.as_ref()?;
+    if check_matches(c, f) {
+        return Some((c.verdict, c.at.elapsed()));
     }
-    if PROBING.swap(true, Ordering::AcqRel) {
-        return true;
+    if c.game == f.hwnd {
+        log::info!(
+            "[snip] screen check dropped: the game is described differently now ({} on {:?}, QUNS {} then; {} on {:?}, QUNS {} now)",
+            c.kind.map_or("not full screen", |k| k.name()),
+            c.screen,
+            c.quns,
+            f.kind.map_or("not full screen", |k| k.name()),
+            f.monitor,
+            f.quns
+        );
+        *g = None;
     }
+    None
+}
+
+/// Only a check that proved the hub visible, as the window is now.
+fn known_seen(f: &crate::frames::Front) -> bool {
+    matches!(seen_known(f), Some((Verdict::Seen, _)))
+}
+
+/// Pure: how an open over a game Windows calls exclusive starts, from what
+/// is known for that game window and whether a check may run:
+/// (on its keys alone, check the screen now).
+/// - seen a moment ago: live, no check;
+/// - no check allowed (the heartbeat's reopen, the reopen after "not
+///   seen"): otherwise keys alone, never an input nobody proved visible;
+/// - not seen lately (or unsure very lately): keys alone, no check (no
+///   marker over the game on every press);
+/// - not seen or unsure a while ago: keys alone at once, checked again
+///   (composed now?);
+/// - seen earlier or never checked: live at once, its input waits for the
+///   check (the hub shows with no delay, takes no click before "seen").
+pub(crate) fn open_plan(known: Option<(Verdict, Duration)>, may_check: bool) -> (bool, bool) {
+    match (may_check, known) {
+        (_, Some((Verdict::Seen, age))) if age < SEEN_FRESH => (false, false),
+        (false, _) => (true, false),
+        (true, Some((Verdict::NotSeen, age))) => (true, age >= RECHECK_AFTER),
+        (true, Some((Verdict::Unsure, age))) => (true, age >= UNSURE_AFTER),
+        (true, _) => (false, true),
+    }
+}
+
+/// Pure: what a check's answer is kept as.
+pub(crate) fn verdict_of(seen: &crate::screen_probe::Seen) -> Verdict {
+    use crate::screen_probe::Seen;
+    match seen {
+        Seen::Yes { .. } => Verdict::Seen,
+        Seen::No { .. } => Verdict::NotSeen,
+        Seen::NoFrame { .. } | Seen::Failed(_) => Verdict::Unsure,
+    }
+}
+
+/// Clears `CHECKING` however a check ends (a panic included).
+struct CheckDone;
+impl Drop for CheckDone {
+    fn drop(&mut self) {
+        CHECKING.store(false, Ordering::Release);
+    }
+}
+
+/// One screen check of the game window `f` on a blocking thread below
+/// normal priority, bounded; the answer is kept for the next press.
+/// Some(true): the hub can be seen. None: another check held the screen
+/// too long and nothing was checked (the open counts as not seen).
+async fn check_seen(f: crate::frames::Front) -> Option<bool> {
+    let m = f.monitor;
+    let t = Instant::now();
+    while CHECKING.swap(true, Ordering::AcqRel) {
+        if t.elapsed() > Duration::from_millis(600) {
+            log::info!("[snip] screen check: another one did not end in 600 ms; nothing checked, this open counts as not seen");
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The replay's duplication of that screen: evidence for the log only.
+    let replay = crate::media::recorder::screen_blocked(m);
     let task = tauri::async_runtime::spawn_blocking(move || {
-        let v = quietly(|| crate::screen_probe::exclusive(m));
-        *SCREEN_CHECK.lock() = Some(ScreenCheck { screen: m, game, verdict: v });
-        PROBING.store(false, Ordering::Release);
-        v
+        let _done = CheckDone;
+        quietly(|| crate::screen_probe::check(m))
     });
-    match tokio::time::timeout(Duration::from_millis(400), task).await {
-        Ok(Ok(v)) => v.unwrap_or(true),
-        _ => {
-            log::info!("[snip] the screen check did not answer in 400 ms: exclusive (the hub runs on its keys)");
-            true
+    let look = match tokio::time::timeout(Duration::from_millis(crate::screen_probe::LIMIT_MS as u64 + 600), task).await {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => crate::screen_probe::Look { seen: crate::screen_probe::Seen::Failed(format!("the check stopped: {e}")), via: "none", marker_ms: 0 },
+        Err(_) => crate::screen_probe::Look { seen: crate::screen_probe::Seen::Failed("no answer in time".into()), via: "none", marker_ms: 0 },
+    };
+    let verdict = verdict_of(&look.seen);
+    *SEEN_CHECK.lock() = Some(SeenCheck { screen: m, game: f.hwnd, kind: f.kind, quns: f.quns, verdict, at: Instant::now() });
+    log::info!(
+        "[snip] screen check in {:.0} ms ({}): {}; the marker was on the screen {} ms; the replay's duplication of that screen {}: {}",
+        t.elapsed().as_secs_f32() * 1000.0,
+        look.via,
+        look.seen.describe(),
+        look.marker_ms,
+        match replay {
+            Some(true) => "fails",
+            Some(false) => "delivers",
+            None => "is not running",
+        },
+        match verdict {
+            Verdict::Seen => "the hub can be seen (capture hub)",
+            Verdict::NotSeen => "the hub cannot be seen (it runs on its keys)",
+            Verdict::Unsure => "no sure answer (the hub runs on its keys this time, checked again soon)",
+        }
+    );
+    Some(verdict == Verdict::Seen)
+}
+
+/// The open whose input waits for its screen check, the hub input it
+/// started (`hub_input::start_gen`), and the input that waits (open, the game
+/// window), if its page painted first.
+struct Gate {
+    checking: u64,
+    input: u64,
+    waiting: Option<(u64, isize)>,
+}
+static GATE: Mutex<Gate> = Mutex::new(Gate { checking: 0, input: 0, waiting: None });
+
+/// Open `seq`'s input waits for its check (set before its page can paint,
+/// after its input window started).
+fn gate_check(seq: u64) {
+    let mut g = GATE.lock();
+    g.checking = seq;
+    g.input = hub_input::start_gen();
+    g.waiting = None;
+}
+
+/// The page of open `seq` painted: true when its input must wait for the
+/// check (it is kept and put up by `apply_seen`).
+fn gate_input(seq: u64, front: isize) -> bool {
+    let mut g = GATE.lock();
+    if g.checking == seq && seq != 0 {
+        g.waiting = Some((seq, front));
+        true
+    } else {
+        false
+    }
+}
+
+/// Open `seq`'s check has not answered yet.
+fn gate_pending(seq: u64) -> bool {
+    seq != 0 && GATE.lock().checking == seq
+}
+
+/// The check of open `seq` answered: the input that waited, if any, as
+/// (the game window, that open's hub input).
+fn gate_done(seq: u64) -> Option<(isize, u64)> {
+    let mut g = GATE.lock();
+    if g.checking != seq {
+        return None;
+    }
+    g.checking = 0;
+    let input = g.input;
+    g.waiting.take().filter(|w| w.0 == seq).map(|w| (w.1, input))
+}
+
+/// Checks the screen for open `seq` (0: only to know it for the next
+/// press) and acts on the answer.
+fn check_open(app: &AppHandle, seq: u64, f: crate::frames::Front, mode: &'static str) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let visible = check_seen(f).await;
+        if seq != 0 {
+            apply_seen(&app, seq, visible, mode).await;
+        }
+    });
+}
+
+/// Waits (1 s at most) for an open on its way to finish.
+async fn wait_not_opening() {
+    let t = Instant::now();
+    while OPENING.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The check of open `seq` answered (None: nothing was checked, which
+/// counts as not seen for this open):
+/// - live and seen: its input goes up (now, or when its page paints);
+/// - live and not seen: it never took a click; it goes, and opens again on
+///   its keys alone (a snip key: the game's screen is taken instead);
+/// - on its keys and seen (the game is composed now): the live hub;
+/// - on its keys and not seen: it stays as it is.
+async fn apply_seen(app: &AppHandle, seq: u64, visible: Option<bool>, mode: &'static str) {
+    let waiting = gate_done(seq);
+    let blind = PENDING.lock().as_ref().filter(|p| p.capture.seq == seq).map(|p| p.blind);
+    match (blind, visible == Some(true)) {
+        (None, _) => log::info!("[snip] open #{seq} closed before its screen check answered: the answer is kept for the next press"),
+        (Some(false), true) => match waiting {
+            Some((front, input)) => {
+                log::info!("[snip] open #{seq}: the hub is seen, its input goes up now");
+                // Only this open's input, and only while it is still the
+                // open on screen: a close and a new open in between never
+                // get it (the input window checks it is that start too).
+                let _ = app.run_on_main_thread(move || {
+                    if PENDING.lock().as_ref().is_some_and(|p| p.capture.seq == seq && !p.blind) {
+                        hub_input::show_for(input, true, front);
+                    } else {
+                        log::info!("[snip] open #{seq} went before its input could go up: nothing goes up");
+                    }
+                });
+            }
+            None => log::info!("[snip] open #{seq}: the hub is seen (its input goes up when its page has painted)"),
+        },
+        (Some(false), false) => {
+            log::warn!(
+                "[snip] open #{seq}: {}; it took no click (its input never went up), and it goes to its keys alone",
+                if visible.is_none() { "the screen could not be checked" } else { "the hub cannot be seen over this game" }
+            );
+            close_overlay(app);
+            wait_not_opening().await;
+            begin_open(app.clone(), false, mode, false, false);
+        }
+        (Some(true), true) => {
+            log::info!("[snip] open #{seq}: the game is composed now, the keys-only hub gives way to the live hub");
+            // They will see the hub: no "why it could not be seen".
+            if let Some(t) = TELL.lock().as_mut() {
+                t.keys = None;
+            }
+            close_overlay(app);
+            wait_not_opening().await;
+            begin_open(app.clone(), false, mode, false, true);
+        }
+        (Some(true), false) => log::info!("[snip] open #{seq}: still not seen, the hub stays on its keys"),
+    }
+}
+
+/// The heartbeat's reopen after the game went exclusive may check the
+/// screen once per 10 s per game window: a game whose description keeps
+/// changing never makes the hub reopen and check over and over (it goes to
+/// its keys instead, the safe side).
+fn flip_check_allowed(game: isize) -> bool {
+    static LAST: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
+    let mut g = LAST.lock();
+    if g.is_some_and(|(h, at)| h == game && at.elapsed() < Duration::from_secs(10)) {
+        return false;
+    }
+    *g = Some((game, Instant::now()));
+    true
+}
+
+/// The blind hub's game still holds its screen in exclusive full screen
+/// (known answers only: never a check).
+fn still_exclusive() -> bool {
+    let Some(front) = PENDING.lock().as_ref().filter(|p| p.blind).map(|p| p.front) else { return false };
+    crate::frames::front().is_some_and(|f| f.hwnd == front && f.kind == Some(crate::frames::FullKind::Exclusive) && !known_seen(&f))
+}
+
+// ------------------------------------------------- told once the game is left
+
+/// What happened over a game that holds its screen in exclusive full
+/// screen, told once Windows shows notifications again (while the game
+/// holds the screen they go to the Action Center unseen).
+struct Tell {
+    game: isize,
+    /// "Aimbeast", and its exe for the "said once" list.
+    name: String,
+    exe: String,
+    /// The hub ran on its keys (in words): the first time for a game, why it
+    /// could not be seen is told too.
+    keys: Option<String>,
+    lines: Vec<String>,
+}
+static TELL: Mutex<Option<Tell>> = Mutex::new(None);
+static TELL_WATCH: AtomicBool = AtomicBool::new(false);
+
+/// The game's exe and its name for people.
+fn game_names(game: isize) -> (String, String) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let mut pid = 0u32;
+        if game != 0 {
+            unsafe { GetWindowThreadProcessId(HWND(game as _), Some(&mut pid)) };
+        }
+        let exe = (pid != 0).then(|| crate::foreground::exe_of_pid(pid)).flatten().unwrap_or_default();
+        if !exe.is_empty() {
+            let name = crate::appname::window_app(game, &exe);
+            return (exe, name);
+        }
+    }
+    let _ = game;
+    (String::new(), "the game".into())
+}
+
+/// Starts (or adds to) what is told about `game`. `keys`: the hub runs on
+/// its keys over it (in words).
+fn tell_begin(app: &AppHandle, game: isize, keys: Option<String>) {
+    let old = {
+        let mut t = TELL.lock();
+        if t.as_ref().is_some_and(|t| t.game == game) {
+            if let (Some(t), Some(k)) = (t.as_mut(), keys) {
+                t.keys = Some(k);
+            }
+            return;
+        }
+        let (exe, name) = game_names(game);
+        t.replace(Tell { game, name, exe, keys, lines: Vec::new() })
+    };
+    // Another game's: that one was left.
+    if let Some(old) = old {
+        tell_show(app, old);
+    }
+}
+
+fn tell_line(app: &AppHandle, line: &str) {
+    let mut t = TELL.lock();
+    match t.as_mut() {
+        Some(t) if t.lines.len() < 20 => t.lines.push(line.to_string()),
+        Some(_) => {}
+        None => {
+            drop(t);
+            crate::toast::show_info(app, "Lastshot", line);
         }
     }
 }
 
-/// What a hub key press found for a game window on a screen.
-struct ScreenCheck {
-    screen: (i32, i32, i32, i32),
-    game: isize,
-    verdict: Option<bool>,
-}
-static SCREEN_CHECK: Mutex<Option<ScreenCheck>> = Mutex::new(None);
-static PROBING: AtomicBool = AtomicBool::new(false);
-
-/// The blind hub's game still holds its screen in exclusive full screen
-/// (known verdicts only: never a check).
-fn still_exclusive() -> bool {
-    let Some(front) = PENDING.lock().as_ref().filter(|p| p.blind).map(|p| p.front) else { return false };
-    crate::frames::front().is_some_and(|f| f.hwnd == front && f.kind == Some(crate::frames::FullKind::Exclusive) && exclusive_known(f.monitor, front).unwrap_or(true))
+/// Pure: whether what is held can be said now: no keys-only hub is up over
+/// the game, and Windows shows notifications again (the game let go of the
+/// screen, or it is gone).
+pub(crate) fn tell_now(blind_up: bool, exclusive_now: bool, game_gone: bool) -> bool {
+    !blind_up && (!exclusive_now || game_gone)
 }
 
-/// The exclusive game was left: what its hub keys did, in one notification.
-fn blind_summary(app: &AppHandle) {
-    let done = std::mem::take(&mut *BLIND_RESULTS.lock());
-    if !done.is_empty() {
-        log::info!("[snip] while the game had the screen: {}", done.join(" · "));
-        crate::toast::show_info(app, "While you played", &done.join("\n"));
+/// Says what is held once the game lets go of the screen (checked twice a
+/// second: one window query and Windows' notification state).
+fn tell_watch(app: &AppHandle) {
+    if TELL.lock().is_none() || TELL_WATCH.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut ready_since: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let Some(game) = TELL.lock().as_ref().map(|t| t.game) else { break };
+            let blind_up = PENDING.lock().as_ref().is_some_and(|p| p.blind && p.front == game);
+            if tell_now(blind_up, crate::frames::d3d_exclusive(), !window_alive(game)) {
+                // A moment more: Windows' own state settles after a mode change.
+                let since = *ready_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(700) {
+                    let t = TELL.lock().take();
+                    if let Some(t) = t {
+                        tell_show(&app, t);
+                    }
+                    break;
+                }
+            } else {
+                ready_since = None;
+            }
+        }
+        TELL_WATCH.store(false, Ordering::Release);
+    });
+}
+
+fn window_alive(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        hwnd != 0 && windows::Win32::UI::WindowsAndMessaging::IsWindow(windows::Win32::Foundation::HWND(hwnd as _)).as_bool()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// Pure: the notification for what was held: (title, body), or None when
+/// there is nothing to say. `first`: why the hub could not be seen is said
+/// (the first time for this game).
+pub(crate) fn tell_text(name: &str, keys: Option<&str>, first: bool, lines: &[String]) -> Option<(String, String)> {
+    let done = lines.join("\n");
+    match keys {
+        Some(keys) if first => {
+            let mut body = format!(
+                "{name} runs in exclusive full screen, where Windows lets nothing be drawn over a game, so the hub stayed hidden. Its keys still worked: {keys}. To see the hub, set the game to borderless or windowed full screen in its video settings."
+            );
+            if !done.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&done);
+            }
+            Some((format!("The hub can't show over {name}"), body))
+        }
+        _ if done.is_empty() => None,
+        _ => Some((format!("While you played {name}"), done)),
+    }
+}
+
+fn tell_show(app: &AppHandle, t: Tell) {
+    let key = t.exe.to_ascii_lowercase();
+    let first = t.keys.is_some()
+        && app.try_state::<AppState>().is_some_and(|st| {
+            let mut s = st.settings.write();
+            if s.hub_blind_told.iter().any(|e| e == &key) {
+                false
+            } else {
+                if !key.is_empty() {
+                    s.hub_blind_told.push(key.clone());
+                    let s2 = s.clone();
+                    std::thread::spawn(move || {
+                        let _ = s2.save();
+                    });
+                }
+                true
+            }
+        });
+    if let Some((title, body)) = tell_text(&t.name, t.keys.as_deref(), first, &t.lines) {
+        log::info!("[snip] over {} in exclusive full screen: told now ({title}): {}", t.name, body.replace('\n', " · "));
+        crate::toast::show_info(app, &title, &body);
     }
 }
 
@@ -706,6 +1460,53 @@ async fn wait_frames(n: u32) {
     match tokio::time::timeout(Duration::from_millis(220), done).await {
         Ok(Ok(true)) => log::debug!("[snip] compositor caught up in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0),
         _ => tokio::time::sleep(Duration::from_millis(220).saturating_sub(t.elapsed())).await,
+    }
+}
+
+/// The live hub's window on a desktop screen (physical px): the work area,
+/// so the taskbar stays visible and clickable (see `snip_geo::live_hub_rect`).
+fn desk_hub_rect(screen: MonRect) -> MonRect {
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect};
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let rect_of = |r: RECT| MonRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: screen.x + screen.w / 2, y: screen.y + screen.h / 2 }, MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+                return crate::snip_geo::live_hub_rect(screen, None, None);
+            }
+            // The screen as Windows has it now (same as `screen` normally).
+            let mon_rect = rect_of(mi.rcMonitor);
+            let work = rect_of(mi.rcWork);
+            // The taskbar's edge matters only when it is hidden away.
+            let mut edge = None;
+            if work == mon_rect {
+                let mut trays: Vec<HWND> = Vec::new();
+                if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
+                    trays.push(h);
+                }
+                let mut prev = HWND::default();
+                while let Ok(h) = FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), None) {
+                    trays.push(h);
+                    prev = h;
+                }
+                for t in trays {
+                    let mut r = RECT::default();
+                    if GetWindowRect(t, &mut r).is_ok() {
+                        edge = edge.or(crate::snip_geo::taskbar_edge(mon_rect, rect_of(r)));
+                    }
+                }
+            }
+            crate::snip_geo::live_hub_rect(mon_rect, Some(work), edge)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        crate::snip_geo::live_hub_rect(screen, None, None)
     }
 }
 
@@ -808,6 +1609,7 @@ pub async fn snip_expand(app: AppHandle, mode: String) -> Result<SnipCapture, St
         p.bmp = Arc::new(g.bmp);
         p.capture.windows = g.windows;
         p.capture.active = g.active;
+        p.capture.pointer = g.pointer;
         p.grab_ms = ms;
         log::info!("[snip] hub #{}: a tool starts, the picture is taken now ({ms:.0} ms)", p.capture.seq);
     }
@@ -829,8 +1631,11 @@ pub async fn snip_expand(app: AppHandle, mode: String) -> Result<SnipCapture, St
     };
     if capture.nofocus {
         // All of the screen is the layer's now: no press reaches the game
-        // while it is up.
+        // while it is up. Its keys (Enter, Ctrl+C, ...) too.
         hub_input::set_areas(&[(0, 0, rect.2 as i32, rect.3 as i32)]);
+        hub_input::add_keys(layer_keys());
+        let front = PENDING.lock().as_ref().filter(|p| p.over_game).map_or(0, |p| p.front);
+        COVERED_GAME.store(front, Ordering::Release);
     } else {
         bar_keys_off(&app);
         // The grown layer takes the focus: no NOACTIVATE or click-through
@@ -854,9 +1659,9 @@ pub async fn snip_expand(app: AppHandle, mode: String) -> Result<SnipCapture, St
 pub async fn snip_clip(app: AppHandle, seconds: Option<f32>) -> Result<(), String> {
     close_overlay(&app);
     let st = app.state::<AppState>();
-    match crate::commands::save_instant_replay(st, app.clone(), seconds, Some("quick-bar".into()), None).await {
-        Ok(c) => crate::toast::show_info(&app, "Clip saved", &format!("The last {:.0} s · {}", c.duration_seconds, c.file_name)),
-        Err(e) => crate::toast::show(&app, "Clip not saved", &e),
+    // A save says itself (the card, or with the card off a notification).
+    if let Err(e) = crate::commands::save_instant_replay(st, app.clone(), seconds, Some("quick-bar".into()), None).await {
+        crate::save_card::failed(&app, "Clip not saved", &e);
     }
     Ok(())
 }
@@ -864,7 +1669,7 @@ pub async fn snip_clip(app: AppHandle, seconds: Option<f32>) -> Result<(), Strin
 // ------------------------------------------------- the bar without the focus
 
 /// What a short-lived bar key does.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BarAction {
     Clip(Option<u32>),
     Shot,
@@ -1016,15 +1821,30 @@ fn heartbeat(app: &AppHandle) {
                 close_overlay(&app);
                 break;
             }
-            // The game went to exclusive full screen while the hub was up:
-            // it cannot be seen any more, so it goes to its keys alone.
-            // Known verdicts only (the replay's, or the press's for this
-            // window): the heartbeat never checks the screen itself.
-            if !blind && crate::frames::front().is_some_and(|f| f.hwnd == front && f.kind == Some(crate::frames::FullKind::Exclusive) && exclusive_known(f.monitor, front).unwrap_or(true)) {
-                log::info!("[snip] the game went to exclusive full screen: the hub leaves the screen and keeps its keys");
-                close_overlay(&app);
-                reopen_hub(app.clone());
-                break;
+            // The game went to exclusive full screen while the hub was up
+            // (Alt+Enter, its own menu), or Windows describes it otherwise
+            // since the check that proved the hub visible: that check says
+            // nothing about it now (it may hold the screen, and the hub's
+            // input would take clicks over an invisible hub). The input goes
+            // with the hub, and the hub opens again with a new check: live
+            // if seen, its keys alone if not. Every tick looks (a change and
+            // back drops the check too). While this open's own check runs,
+            // its answer decides (its input is not up yet).
+            if !blind && !gate_pending(seq) {
+                if let Some(f) = crate::frames::front().filter(|f| f.hwnd == front) {
+                    let seen = known_seen(&f);
+                    if f.kind == Some(crate::frames::FullKind::Exclusive) && !seen {
+                        let check = flip_check_allowed(front);
+                        log::info!(
+                            "[snip] Windows calls the game exclusive full screen now ({}), and no check proves the hub visible as it is: the hub and its input go, {}",
+                            f.what,
+                            if check { "it opens again and the screen is checked" } else { "it opens again on its keys (checked moments ago)" }
+                        );
+                        close_overlay(&app);
+                        reopen_hub(app.clone(), check);
+                        break;
+                    }
+                }
             }
         }
     });
@@ -1089,16 +1909,39 @@ fn bar_keys_off(_app: &AppHandle) {
 /// When the live hub last closed.
 static LIVE_CLOSED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
 
-/// The live hub is up, or closed a moment ago: a page or window it opens
-/// ("Open in Lastshot", a clip from Recent) was asked for with a click on
-/// it, so Lastshot may come to the front over the game (the user leaves it).
-pub fn live_hub_recent() -> bool {
-    let yes = PENDING.lock().as_ref().is_some_and(|p| p.nofocus) || LIVE_CLOSED.lock().is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-    if yes {
-        // Asked for (a page or a clip opened from the hub): not a leak.
-        LIVE_ASKED.store(true, Ordering::Release);
-    }
-    yes
+/// When a click on the capture layer or hub asked for a page or window of
+/// ours to come to the front ("Open in Lastshot", a clip from Recent, Open in
+/// the editor, "Bring Lastshot to the front" for typing). Only then may
+/// Lastshot come to the front over a full-screen game: the user is leaving
+/// it on purpose. Never a time window after any hub (CAP-001: that let any
+/// show in the 2 s after a hub closed take the focus from the game).
+static FRONT_ASKED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+/// How long one ask holds (a cold main window takes a moment to build).
+const FRONT_ASK_FOR: Duration = Duration::from_secs(5);
+
+/// The user asked, with a click on one of our over-screen surfaces, for
+/// Lastshot to come to the front (`why` goes to the log).
+pub fn ask_front(why: &str) {
+    *FRONT_ASKED.lock() = Some(Instant::now());
+    // Asked for: the focus log does not call the change a leak.
+    LIVE_ASKED.store(true, Ordering::Release);
+    log::info!("[focus] coming to the front was asked for: {why}");
+}
+
+/// Whether coming to the front over a full-screen app was asked for a
+/// moment ago. Pure: reading it changes nothing.
+pub fn front_asked() -> bool {
+    FRONT_ASKED.lock().is_some_and(|t| t.elapsed() < FRONT_ASK_FOR)
+}
+
+/// The game (its window) the open layer covers with its picture, 0 when
+/// none: while one of our windows is in front over it, the full-screen
+/// checks still see it (CAP-002). Set with the open, cleared with it.
+static COVERED_GAME: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The full-screen game under the open layer (0: none).
+pub fn covered_game() -> isize {
+    COVERED_GAME.load(Ordering::Acquire)
 }
 
 /// The game the last live hub was over, and whether something of ours was
@@ -1207,6 +2050,11 @@ fn live_seq() -> Option<u64> {
 
 /// One of the live hub's keys (from its input thread, on a worker).
 pub fn on_live_key(app: &AppHandle, action: u8) {
+    if let Some(&(_, _, name)) = action.checked_sub(LAYER_KEY_BASE).and_then(|i| LAYER_KEYS.get(i as usize)) {
+        // The layer's own key: the page plays it as the real key.
+        let _ = app.emit_to(SNIP_LABEL, EVT_LAYER_KEY, name);
+        return;
+    }
     let Some(a) = BAR_KEYS.lock().iter().find(|(id, _)| *id == action).map(|(_, a)| *a) else { return };
     let Some(seq) = live_seq() else { return };
     *BAR_USED.lock() = Some(Instant::now());
@@ -1252,7 +2100,8 @@ async fn on_screen_changed(app: &AppHandle) {
         Some(_) => {
             log::info!("[snip] the game's screen changed under the hub: it opens again on the screen as it is now");
             close_overlay(app);
-            reopen_hub(app.clone());
+            // The user is in the hub, not playing: the screen is checked again.
+            reopen_hub(app.clone(), true);
         }
         None => {
             log::info!("[snip] the screens changed and the game is no longer in front in full screen: the hub closes");
@@ -1323,6 +2172,13 @@ fn run_bar_action(app: &AppHandle, seq: u64, action: BarAction) {
         while let Some(action) = next {
             let (ok, text) = run_one(&app, action).await;
             log::info!("[snip] hub press {action:?}: {} ({text})", if ok { "done" } else { "failed" });
+            // Over a game nothing can be drawn on: the save chime (if on) is
+            // the one sign that it worked. A clip's chime and card come with
+            // every save (hotkeys::publish_saved_clip_len); a screenshot has
+            // none there.
+            if ok && action == BarAction::Shot && PENDING.lock().as_ref().is_some_and(|p| p.blind) {
+                crate::startup::play_save_sound(&app);
+            }
             report_result(&app, ok, &text);
             bar_done(&app, seq, &text, if ok { 1300 } else { 3000 }).await;
             let mut q = BAR_QUEUE.lock();
@@ -1381,12 +2237,15 @@ async fn run_one(app: &AppHandle, action: BarAction) -> (bool, String) {
 }
 
 /// Test copies: LASTSHOT_TEST_FULLSCREEN=1 pretends an app fills the first
-/// made-up screen (the bar then opens without the focus).
+/// made-up screen (the bar then opens without the focus); "exclusive"
+/// pretends Windows calls it exclusive full screen (the screen check's
+/// answer then comes from LASTSHOT_TEST_HUB_SEEN, see `screen_probe`).
 fn test_front() -> Option<crate::frames::Front> {
-    std::env::var_os("LASTSHOT_TEST_FULLSCREEN")?;
+    let how = std::env::var("LASTSHOT_TEST_FULLSCREEN").ok()?;
     let t = TestScreen::parse(std::env::var("LASTSHOT_TEST_SCREEN").ok().as_deref());
     let m = *t.rects().first()?;
-    Some(crate::frames::Front { hwnd: 0, monitor: (m.x, m.y, m.x + m.w, m.y + m.h), kind: Some(crate::frames::FullKind::Borderless), what: "test [full screen]".into() })
+    let kind = if how.eq_ignore_ascii_case("exclusive") { crate::frames::FullKind::Exclusive } else { crate::frames::FullKind::Borderless };
+    Some(crate::frames::Front { hwnd: 0, monitor: (m.x, m.y, m.x + m.w, m.y + m.h), kind: Some(kind), what: "test [full screen]".into(), quns: if kind == crate::frames::FullKind::Exclusive { 3 } else { 1 } })
 }
 
 /// The layer lost the focus (Alt+Tab, the Windows key, a click elsewhere):
@@ -1664,6 +2523,7 @@ pub fn prewarm(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut waited = 0u32;
         loop {
             let Some(st) = app.try_state::<AppState>() else { return };
             let wanted = {
@@ -1673,17 +2533,138 @@ pub fn prewarm(app: &AppHandle) {
             if !wanted || app.get_webview_window(SNIP_LABEL).is_some() {
                 return;
             }
+            // Warm loading (warm.rs): on a busy PC or with a game in front the
+            // build waits until the PC is idle; it then happens once, unseen.
+            // A PC busy for 90 s (but no game in front) gets it anyway:
+            // keep-ready is the user's own setting, and a cold first open is
+            // worse than one quiet build.
+            if crate::warm::enabled(&app, "hub") && !crate::warm::wait_idle(Duration::from_secs(30)).await {
+                waited += 1;
+                if waited < 3 || crate::frames::fullscreen_app().is_some() {
+                    continue;
+                }
+            }
             // Built from this task, not the UI thread (WebView2 would wait on
             // itself there).
             if !matches!(crate::frames::fullscreen_app(), Some((_, true))) {
-                if let Err(e) = layer_window(&app).await {
-                    log::warn!("[snip] could not build the capture layer ahead: {e}");
+                match layer_window(&app).await {
+                    Ok(_) => {
+                        crate::startup::mark("hub-built");
+                        keep_warm(&app);
+                    }
+                    Err(e) => log::warn!("[snip] could not build the capture layer ahead: {e}"),
                 }
                 return;
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
+}
+
+/// The hidden hub's page is told to rehearse an open (`lastshot://snip-rehearse`):
+/// it renders the hub unseen once and answers with `snip_rehearsed`.
+pub const EVT_SNIP_REHEARSE: &str = "lastshot://snip-rehearse";
+
+/// The last open or rehearsal (the hub's memory was touched then).
+static WARM_TOUCH: Mutex<Option<Instant>> = Mutex::new(None);
+static WARM_LOOP: AtomicBool = AtomicBool::new(false);
+/// A rehearsal asked and not answered yet: (when, why).
+static REHEARSING: Mutex<Option<(Instant, &'static str)>> = Mutex::new(None);
+
+/// While a full-screen app is in front, how long the hidden hub may go
+/// untouched before it rehearses again.
+const WARM_EVERY: Duration = Duration::from_secs(240);
+
+/// Whether the hidden hub rehearses now (pure): `game` a full-screen app is
+/// in front, `was_game` one was at the last look, `since` the last open or
+/// rehearsal. A game that just came to the front: at once (unless the hub
+/// was touched in the last minute); while it stays: every 4 minutes. Never
+/// without a game (the desktop has the time; nothing runs while idle).
+pub(crate) fn warm_due(game: bool, was_game: bool, since: Option<Duration>) -> bool {
+    if !game {
+        return false;
+    }
+    let since = since.unwrap_or(Duration::MAX);
+    if !was_game {
+        return since >= Duration::from_secs(60);
+    }
+    since >= WARM_EVERY
+}
+
+/// Keeps the hidden hub ready for the first press over a game (once per
+/// app run; any thread). Every 15 s it looks whether a full-screen app is
+/// in front; when one comes, and every 4 minutes while it stays, the
+/// hidden hub's page renders the hub once, unseen (`rehearse`): what the
+/// first open needs (its code, its page, the web view's processes) is in
+/// memory again, not paged out while the game played. About a frame of one
+/// core, at the renderer's background priority; nothing is drawn on
+/// screen and no GPU work is done. Without a game it does nothing.
+pub fn keep_warm(app: &AppHandle) {
+    if WARM_LOOP.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut was_game = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let Some(st) = app.try_state::<AppState>() else { return };
+            if !st.settings.read().snip_keep_ready {
+                was_game = false;
+                continue;
+            }
+            let game = crate::frames::fullscreen_app().is_some();
+            let since = WARM_TOUCH.lock().map(|t| t.elapsed());
+            if warm_due(game, was_game, since) {
+                rehearse(&app, if was_game { "the game is still in front" } else { "a full-screen app came to the front" });
+            }
+            was_game = game;
+        }
+    });
+}
+
+/// The hidden hub renders itself once, unseen (see `keep_warm`). Only while
+/// it is hidden, loaded and nothing is open.
+fn rehearse(app: &AppHandle, why: &'static str) -> bool {
+    let idle = READY.load(Ordering::Acquire) && !OPENING.load(Ordering::Acquire) && PENDING.lock().is_none();
+    let Some(w) = app.get_webview_window(SNIP_LABEL) else { return false };
+    if !idle || w.is_visible().unwrap_or(true) {
+        return false;
+    }
+    // A memory target set low by an older build (or by WebView2 itself) goes.
+    memory_low(&w, false);
+    *WARM_TOUCH.lock() = Some(Instant::now());
+    *REHEARSING.lock() = Some((Instant::now(), why));
+    app.emit_to(SNIP_LABEL, EVT_SNIP_REHEARSE, ()).is_ok()
+}
+
+/// The hub's page rehearsed (`ms`: its own time for the unseen render).
+#[tauri::command]
+pub fn snip_rehearsed(ms: f64) {
+    if let Some((at, why)) = REHEARSING.lock().take() {
+        log::info!(
+            "[snip] the hidden hub rehearsed an open ({why}): {:.0} ms from the ask, {ms:.0} ms of rendering (a slow one means it had been paged out)",
+            at.elapsed().as_secs_f32() * 1000.0
+        );
+    }
+}
+
+/// Test copies and the timing probes: the hidden hub rehearses now.
+#[tauri::command]
+pub fn snip_warm_now(app: AppHandle) -> bool {
+    rehearse(&app, "asked")
+}
+
+/// Test copies only (`LASTSHOT_TEST_POINTER=1`): one made-up mouse event for
+/// the hub's own pointer (see `hub_input::test_pointer`), and where the
+/// pointer is after it (screen px).
+#[tauri::command]
+pub fn snip_test_pointer(t: String, dx: i32, dy: i32, b: u8) -> Option<(i32, i32)> {
+    if !crate::startup::is_test_instance() {
+        return None;
+    }
+    hub_input::test_pointer(&t, dx, dy, b);
+    hub_input::pointer_at()
 }
 
 /// "Keep the capture hub ready" was switched: on builds the layer now, off
@@ -1848,7 +2829,11 @@ fn hide_now(win: &tauri::WebviewWindow) {
     #[cfg(not(windows))]
     let _ = win.hide();
     set_topmost(win, false);
-    memory_low(win, true);
+    // Kept at WebView2's normal memory target (never "low" while it waits):
+    // low let Windows page the hub's renderer out, and the first open over
+    // a game then took 0.6-1.8 s to page it back (user logs 2026-11-29 to
+    // 12-01). "Keep the capture hub ready" is the speed choice; off, the
+    // hidden layer is freed instead.
 }
 
 /// Gives the shown layer the focus (keys, the mouse out of the game).
@@ -1913,6 +2898,16 @@ fn watch_open(app: &AppHandle, seq: u64, instant: bool) {
 
 /// The layer goes on screen for open `seq` (its page is loaded).
 fn put_on_screen(app: &AppHandle, seq: u64, instant: bool) {
+    *WARM_TOUCH.lock() = Some(Instant::now());
+    REHEARSING.lock().take();
+    // The keys-only hub never goes on screen: nothing of it can be seen,
+    // and its input would take clicks over invisible widgets (a page that
+    // finished loading after the open went to its keys asks for this).
+    if PENDING.lock().as_ref().is_some_and(|p| p.capture.seq == seq && p.blind) {
+        log::info!("[snip] open #{seq} runs on its keys alone: the layer stays hidden");
+        return;
+    }
+    timeline_mark("put on screen");
     let h = app.clone();
     let nofocus = PENDING.lock().as_ref().is_some_and(|p| p.capture.seq == seq && p.nofocus);
     let _ = app.run_on_main_thread(move || {
@@ -1963,6 +2958,23 @@ pub(crate) struct Grab {
     pub bmp: Vec<u8>,
     pub windows: Vec<WinRect>,
     pub active: Option<WinRect>,
+    /// The mouse pointer at the press (CAP-155): a small patch of the picture
+    /// with the pointer drawn on it, so "Include the pointer" can be switched
+    /// on and off in the layer and the result is exact (an I-beam that
+    /// inverts what is under it too). None: no pointer on the area.
+    pub pointer: Option<PointerShot>,
+}
+
+/// The pointer as the press saw it: a BMP file of a small patch, and where
+/// that patch sits in the picture (physical px).
+#[derive(Debug, Clone, Serialize)]
+pub struct PointerShot {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    /// `data:image/bmp;base64,...` (a few KB).
+    pub image: String,
 }
 
 /// Bytes before the pixels in the picture.
@@ -2022,7 +3034,7 @@ fn test_grab(area: MonRect) -> Result<Grab, String> {
         .collect();
     // The front window of the made-up desktop is "in front".
     let active = windows.first().cloned();
-    Ok(Grab { bmp, windows, active })
+    Ok(Grab { bmp, windows, active, pointer: None })
 }
 
 /// Hides the layer, or frees it when it is not kept ready. Its page drops
@@ -2155,9 +3167,10 @@ fn give_focus_back(app: &AppHandle, front: isize) {
 fn close_overlay(app: &AppHandle) {
     let (restore, front, seq, over_game, live, blind) = take_pending().map(|p| (p.restore_main, p.front, p.capture.seq, p.over_game, p.nofocus, p.blind)).unwrap_or((false, 0, 0, false, false, false));
     bar_keys_off(app);
-    // Whatever ends the keys-only hub, what its keys did is told.
+    // Whatever ends the keys-only hub, what its keys did is told, once the
+    // game lets go of the screen.
     if blind {
-        blind_summary(app);
+        tell_watch(app);
     }
     if live {
         LIVE_GAME.store(front, Ordering::Release);
@@ -2248,16 +3261,14 @@ pub fn on_close_requested(app: &AppHandle) {
 #[tauri::command]
 pub fn snip_ready(app: AppHandle) -> Option<SnipOpen> {
     READY.store(true, Ordering::Release);
-    let open = PENDING.lock().as_ref().map(|p| (p.capture.seq, matches!(p.capture.start_mode.as_str(), "last" | "window"), p.bar, p.nofocus));
+    // The keys-only hub has nothing for the page.
+    let open = PENDING.lock().as_ref().filter(|p| !p.blind).map(|p| (p.capture.seq, matches!(p.capture.start_mode.as_str(), "last" | "window"), p.bar, p.nofocus));
     match open {
         // A press came while the page loaded: on screen now.
         Some((seq, instant, _, _)) => put_on_screen(&app, seq, instant),
-        // Built ahead and loaded: it waits with as little memory as WebView2 allows.
-        None => {
-            if let Some(w) = app.get_webview_window(SNIP_LABEL) {
-                memory_low(&w, true);
-            }
-        }
+        // Built ahead and loaded: it waits, ready (see `hide_now` on memory),
+        // and stays warm while a game is in front (`keep_warm`).
+        None => keep_warm(&app),
     }
     open.map(|(seq, _, bar, nofocus)| SnipOpen {
         seq,
@@ -2361,13 +3372,14 @@ pub async fn snip_picture() -> Result<tauri::ipc::Response, String> {
         p.sent_ms = Some(p.opened.elapsed().as_secs_f32() * 1000.0);
         Arc::clone(&p.bmp)
     };
+    timeline_mark("picture asked for");
     Ok(tauri::ipc::Response::new((*bmp).clone()))
 }
 
 /// The page painted open `seq`: show the layer over everything, give it the
 /// focus, and log how long the press took to reach the screen.
 #[tauri::command]
-pub async fn snip_shown(app: AppHandle, seq: u64) -> Result<(), String> {
+pub async fn snip_shown(app: AppHandle, seq: u64, got: Option<f64>, painted: Option<f64>) -> Result<(), String> {
     if scroll_seq() == Some(seq) {
         SHOWN.store(seq, Ordering::Release);
         let a = app.clone();
@@ -2383,7 +3395,7 @@ pub async fn snip_shown(app: AppHandle, seq: u64) -> Result<(), String> {
     let Some((opened, cold, grab_ms, sent_ms, width, height, bar, nofocus, front)) = PENDING
         .lock()
         .as_ref()
-        .filter(|p| p.capture.seq == seq)
+        .filter(|p| p.capture.seq == seq && !p.blind)
         .map(|p| (p.opened, p.cold, p.grab_ms, p.sent_ms.unwrap_or(0.0), p.capture.width, p.capture.height, p.bar, p.nofocus, p.front))
     else {
         return Ok(());
@@ -2403,9 +3415,15 @@ pub async fn snip_shown(app: AppHandle, seq: u64) -> Result<(), String> {
             }
         }
         // The page listens for the mouse now: the input window goes over
-        // the hub and sends where the mouse already is.
+        // the hub and sends where the mouse already is. Over a game whose
+        // screen is being checked, only once the check says the hub is seen
+        // (never an invisible hub that takes clicks).
         if nofocus {
-            hub_input::show(true, front);
+            if gate_input(seq, front) {
+                log::info!("[snip] open #{seq} painted: its input waits for the screen check");
+            } else {
+                hub_input::show(true, front);
+            }
         }
         let _ = tx.send(());
     })
@@ -2418,8 +3436,12 @@ pub async fn snip_shown(app: AppHandle, seq: u64) -> Result<(), String> {
     log::info!(
         "[snip] open #{seq} ({}{}, {width}x{height}): screen grab {grab_ms:.0} ms, picture on the page at {sent_ms:.0} ms, shown at {shown_ms:.0} ms",
         if cold { "cold" } else { "warm" },
-        if nofocus { ", quick bar without the focus" } else if bar { ", quick bar" } else { "" }
+        if nofocus && bar { ", capture hub without the focus" } else if nofocus { ", layer without the focus" } else if bar { ", capture hub" } else { "" }
     );
+    let line = timeline_done(seq, cold, Some((got.unwrap_or(0.0), painted.unwrap_or(0.0))));
+    if !line.is_empty() {
+        log::info!("[snip] timeline: {line}");
+    }
     let mut t = TIMINGS.lock();
     if t.len() >= 20 {
         t.remove(0);
@@ -2538,10 +3560,26 @@ pub async fn snip_record(
             }),
         })
     };
-    // Close the overlay without bringing Lastshot's window back.
-    let seq = take_pending().map_or(0, |p| p.capture.seq);
+    // Close the overlay without bringing Lastshot's window back. A layer
+    // that had the focus over a game (typing was asked for) gives it back
+    // first, restored if it minimised, like every other close (CAP-006);
+    // the recording starts once the game is back on screen.
+    let (seq, give_back) = take_pending().map_or((0, 0), |p| (p.capture.seq, if p.over_game && !p.nofocus { p.front } else { 0 }));
     let h = app.clone();
-    let _ = app.run_on_main_thread(move || hide_overlay(&h, seq));
+    let _ = app.run_on_main_thread(move || {
+        if give_back != 0 {
+            game_back(&h, give_back);
+        }
+        hide_overlay(&h, seq)
+    });
+    if give_back != 0 {
+        let mut frames = 0;
+        while frames < 90 && is_minimised(give_back) {
+            wait_frames(1).await;
+            frames += 1;
+        }
+        log::info!("[focus] recording from the layer over a game: the game is back ({frames} frames)");
+    }
     // The layer is never in a capture (it is excluded) unless the user
     // wants it shown; then let it leave the screen before the first frame.
     if crate::area_frame::shown_in_captures() {
@@ -2579,6 +3617,40 @@ pub async fn snip_cancel(app: AppHandle) {
     // A cancelled "Pick the part again" must not move that frame on a later pick.
     crate::live_view::clear_repick();
     close_overlay(&app);
+}
+
+/// "Bring Lastshot to the front" on the layer over a game (to type: a text
+/// box, OCR edits, Save as): the user's own click, the one way the layer
+/// takes the focus over a game. The input window and its keys go (the page
+/// has the real keyboard and mouse now); on close the game gets the focus
+/// back, restored if it minimised.
+#[tauri::command]
+pub async fn snip_take_focus(app: AppHandle) -> Result<(), String> {
+    let took = {
+        let mut g = PENDING.lock();
+        match g.as_mut() {
+            Some(p) if p.nofocus && !p.blind && !p.bar => {
+                p.nofocus = false;
+                p.capture.nofocus = false;
+                true
+            }
+            _ => false,
+        }
+    };
+    if !took {
+        return Err("The layer is not over a game.".into());
+    }
+    ask_front("Bring Lastshot to the front, from the capture hub over a game");
+    bar_keys_off(&app);
+    let a = app.clone();
+    app.run_on_main_thread(move || {
+        if let Some(w) = a.get_webview_window(SNIP_LABEL) {
+            no_activate(&w, false);
+            click_through(&w, false);
+            activate(&w);
+        }
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// The frozen screens (the BMP) and their size.
@@ -2655,7 +3727,7 @@ pub fn snip_copy_text(app: AppHandle, text: String, title: String, body: Option<
     if !stay.unwrap_or(false) {
         close_overlay(&app);
     }
-    let _ = app.emit(EVT_SNIP_DONE, SnipDone { path: None, copied, title: Some(title), body });
+    announce_done(&app, &SnipDone { path: None, copied, title: Some(title), body }, stay.unwrap_or(false));
     Ok(())
 }
 
@@ -2668,9 +3740,73 @@ pub async fn snip_delay(app: AppHandle, secs: u32, mode: Option<String>) -> Resu
     let h = app.clone();
     let _ = app.run_on_main_thread(move || hide_overlay(&h, seq));
     let mode = if mode.as_deref() == Some("rec") { "rec" } else { "shot" };
-    tokio::time::sleep(Duration::from_secs(secs.clamp(1, 60) as u64)).await;
-    begin_full(app, false, mode, restore);
+    run_delay(app, secs, mode, restore).await;
     Ok(())
+}
+
+/// The running delayed screenshot (0 = none); a new number cancels the old one.
+static DELAY: AtomicU64 = AtomicU64::new(0);
+static DELAY_NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// Cancels a delayed screenshot that is counting down; true when there was one.
+pub fn cancel_delay(app: &AppHandle) -> bool {
+    if DELAY.swap(0, Ordering::AcqRel) == 0 {
+        return false;
+    }
+    crate::countdown_overlay::hide(app);
+    log::info!("[snip] delayed screenshot cancelled");
+    true
+}
+
+/// Counts `secs` down as a big number on the screen under the mouse (never
+/// over a full-screen game, never focused, left out of captures), takes it
+/// away, then opens the snip on what is on screen then (CAP-027). A snip key
+/// meanwhile cancels it.
+async fn run_delay(app: AppHandle, secs: u32, mode: &'static str, restore: bool) {
+    let secs = secs.clamp(1, 60);
+    let id = DELAY_NEXT.fetch_add(1, Ordering::Relaxed);
+    DELAY.store(id, Ordering::Release);
+    let screen = app
+        .cursor_position()
+        .ok()
+        .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
+        .map(|m| (m.position().x, m.position().y, m.position().x + m.size().width as i32, m.position().y + m.size().height as i32));
+    log::info!("[snip] delayed {mode} in {secs} s");
+    for left in (1..=secs).rev() {
+        if DELAY.load(Ordering::Acquire) != id {
+            return;
+        }
+        if let Some(sc) = screen {
+            if !crate::countdown_overlay::game_covers(sc) {
+                crate::countdown_overlay::show(&app, sc, left);
+            } else {
+                crate::countdown_overlay::hide(&app);
+            }
+        }
+        for _ in 0..10 {
+            if DELAY.load(Ordering::Acquire) != id {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    if DELAY.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    // The number is left out of captures anyway; gone from the screen too before the picture.
+    crate::countdown_overlay::hide(&app);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    begin_full(app, false, mode, restore);
+}
+
+/// The delayed-screenshot key (Settings › Shortcuts): the seconds set there.
+pub fn delay_now(app: &AppHandle) {
+    if cancel_delay(app) {
+        crate::toast::show(app, "Delayed screenshot cancelled", "The key was pressed again during the countdown.");
+        return;
+    }
+    let secs = app.try_state::<AppState>().map(|s| s.settings.read().snip_delay_secs).unwrap_or(5);
+    tauri::async_runtime::spawn(run_delay(app.clone(), secs, "shot", false));
 }
 
 /// Draw on screen without a snip first (its own hotkey): over the snip's
@@ -2745,8 +3881,25 @@ pub fn on_hotkey(app: &AppHandle, shortcut: &tauri_plugin_global_shortcut::Short
         "window" => begin_with(app.clone(), false, "window"),
         "rec" => begin_with(app.clone(), false, "rec"),
         "live" => begin_with(app.clone(), false, "live"),
+        "delay" => delay_now(app),
         // Not a capture: the floating bars collapse to a tiny button and back (no focus taken).
-        "bars" => crate::recording::toggle_bar_collapsed(app),
+        "bars" => {
+            // Frame bars (a pinned picture, Pin live) collapse with it; with only frame bars up, the recording bar is not brought up.
+            // One state for all: the first bar on screen says what it is now, every bar goes to the other one.
+            // Bars that are hidden (a game in front) are left alone; with none on screen the recording bar comes up.
+            match bars_target(
+                crate::recording::bar_mini_state(app),
+                crate::present::bar_mini_state(app),
+                crate::frames::bars_mini_state(app),
+            ) {
+                Some(mini) => {
+                    crate::recording::set_bar_mini(app, mini);
+                    crate::present::set_bar_mini(app, mini);
+                    crate::frames::set_bars_mini(app, mini);
+                }
+                None => crate::recording::toggle_bar_collapsed(app),
+            }
+        }
         // Its own key: the full hub, whatever the main key opens.
         "hub" => begin_with(app.clone(), false, "hub-full"),
         _ => return false,
@@ -2782,6 +3935,77 @@ pub fn set_snip_hotkey(app: AppHandle, state: State<'_, AppState>, action: Strin
     Ok(hotkey)
 }
 
+/// Whether any pixel of an RGBA picture is not fully opaque.
+pub(crate) fn has_alpha(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).any(|p| p[3] != 255)
+}
+
+/// Bottom-up BGRA rows for a DIB. `white`: composited on white and made opaque (readers that ignore alpha);
+/// otherwise the colours as they are.
+pub(crate) fn dib_rows(rgba: &[u8], w: usize, h: usize, white: bool) -> Vec<u8> {
+    let row = w * 4;
+    let mut out = vec![0u8; row * h];
+    for y in 0..h {
+        let src = &rgba[y * row..(y + 1) * row];
+        let dst = &mut out[(h - 1 - y) * row..(h - y) * row];
+        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            if white {
+                let a = s[3] as u32;
+                let mix = |c: u8| ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+                d[0] = mix(s[2]);
+                d[1] = mix(s[1]);
+                d[2] = mix(s[0]);
+                d[3] = 255;
+            } else {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+        }
+    }
+    out
+}
+
+/// A CF_DIBV5 picture: the 124-byte header (sRGB, BGRA masks) and bottom-up premultiplied pixels.
+pub(crate) fn dib_v5(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; 124];
+    let put32 = |o: &mut Vec<u8>, at: usize, v: u32| o[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put32(&mut out, 0, 124);
+    put32(&mut out, 4, w as u32);
+    put32(&mut out, 8, h as u32);
+    out[12..14].copy_from_slice(&1u16.to_le_bytes());
+    out[14..16].copy_from_slice(&32u16.to_le_bytes());
+    put32(&mut out, 16, 3); // BI_BITFIELDS
+    put32(&mut out, 20, (w * h * 4) as u32);
+    put32(&mut out, 40, 0x00FF_0000);
+    put32(&mut out, 44, 0x0000_FF00);
+    put32(&mut out, 48, 0x0000_00FF);
+    put32(&mut out, 52, 0xFF00_0000);
+    put32(&mut out, 56, 0x7352_4742); // LCS_sRGB
+    put32(&mut out, 108, 4); // LCS_GM_IMAGES
+    let mut px = dib_rows(rgba, w, h, false);
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        for c in &mut p[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+    out.extend_from_slice(&px);
+    out
+}
+
+/// What the bars key sets every bar to: the opposite of the first bar on screen (recording, Draw, frames, in that order);
+/// None when no bar is on screen.
+pub(crate) fn bars_target(recording: Option<bool>, draw: Option<bool>, frames: Option<bool>) -> Option<bool> {
+    recording.or(draw).or(frames).map(|mini| !mini)
+}
+
+/// The transparent marks picture "Open in the editor" saves next to a screenshot: a part of that picture, not a screenshot of its own.
+pub(crate) fn is_marks_layer(p: &std::path::Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains(" (marks"))
+}
+
 /// Receives the finished snip (`data:image/png;base64,...`), copies it and/or
 /// saves it, then closes the overlay.
 #[tauri::command]
@@ -2794,20 +4018,22 @@ pub async fn snip_finish(
     jpg: Option<String>,
     stay: Option<bool>,
 ) -> Result<SnipDone, String> {
-    let (save_setting, dir, copy_setting) = {
+    let (save_setting, copy_setting, after_pin) = {
         let s = state.settings.read();
-        (s.snip_save_to_folder, s.screenshots_dir(), s.screenshot_copy)
+        (s.snip_save_to_folder, s.screenshot_copy, s.screenshot_after == "pin")
     };
-    // Named after the app, in the app's folder (like clips).
-    let (app_name, folder) = crate::commands::resolve_app_and_folder(&state, None);
-    let dir = match folder {
-        Some(f) => dir.join(f),
-        None => dir,
-    };
+    // "Also pin it" (Settings > Screenshots): the picture as it is, kept for after the save.
+    let pin_data = (after_pin && !stay.unwrap_or(false)).then(|| png.clone());
+    // Named after the template, in the app's folder (like clips).
+    let sink = Sink::new(&state);
+    // What was clicked decides (CAP-039): Copy (also Enter, a double-click)
+    // always copies, and saves too when "save every screenshot" is on; Save
+    // always saves, and copies too when "put screenshots on the clipboard"
+    // is on. (With that setting off, a Copy click used to save a file and
+    // say "Saved", under a button called Copy.)
+    let (copy, save) = snip_outputs(copy, save, copy_setting, save_setting);
     // Test copies off screen never touch the user's clipboard.
-    let copy = copy && copy_setting && !crate::startup::test_offscreen();
-    // Not copying and not saving would lose the picture: save it then.
-    let save = save || save_setting || !copy;
+    let copy = copy && !crate::startup::test_offscreen();
     let result = tauri::async_runtime::spawn_blocking(move || quietly(|| -> Result<SnipDone, String> {
         use base64::Engine;
         let decode = |data: &str| -> Result<Vec<u8>, String> {
@@ -2824,11 +4050,10 @@ pub async fn snip_finish(
                 Some(j) => (decode(j)?, "jpg"),
                 None => (bytes.clone(), "png"),
             };
-            let stem = crate::appname::file_stem(&app_name, None, chrono::Local::now());
-            let p = save_unique(&dir, &stem, ext, &file_bytes)?;
+            let p = sink.save(ext, file_bytes, crate::snip_name::png_size(&bytes))?;
             path = Some(p.to_string_lossy().to_string());
         }
-        finish_copy(path, copy, &bytes)
+        finish_copy(path, copy, &bytes, sink.copy_path)
     }))
     .await
     .map_err(|e| e.to_string())?;
@@ -2838,11 +4063,84 @@ pub async fn snip_finish(
         close_overlay(&app);
     }
     let done = result?;
-    let _ = app.emit(EVT_SNIP_DONE, done.clone());
+    announce_done(&app, &done, stay.unwrap_or(false));
+    if let Some(data) = pin_data {
+        pin_after(&app, data).await;
+    }
     Ok(done)
 }
 
+/// "Also pin it": the finished picture becomes a pinned frame. A frame that
+/// would not open is no reason to fail a screenshot that was taken: it is
+/// logged and the user sees the usual "copied" or "saved" card.
+async fn pin_after(app: &AppHandle, data: String) {
+    let req = crate::frames::OpenFrame { kind: "image".into(), data: Some(data), title: Some("Screenshot".into()), ..Default::default() };
+    if let Err(e) = crate::frames::frame_open(app.clone(), req).await {
+        log::warn!("[snip] the screenshot was not pinned: {e}");
+    }
+}
+
+/// (copy, save) for a finished snip: `copy` / `save` what the page asked for
+/// (Copy asks for copy only, Save for both), then the two settings. Pure.
+pub(crate) fn snip_outputs(copy: bool, save: bool, copy_setting: bool, save_setting: bool) -> (bool, bool) {
+    if save {
+        // Save: the file always, the clipboard as set.
+        (copy && copy_setting, true)
+    } else if copy {
+        // Copy: the clipboard always, the file as set.
+        (true, save_setting)
+    } else {
+        // Neither asked: never lose the picture.
+        (false, true)
+    }
+}
+
 // ------------------------------------------------------- scrolling capture
+
+/// Where and how a screenshot is saved: the folder (per app when the user
+/// sorts by game), the name template, and whether the path joins the picture
+/// on the clipboard. One place, so every way of taking a picture names and
+/// tags its file the same way.
+struct Sink {
+    dir: std::path::PathBuf,
+    app: String,
+    template: String,
+    copy_path: bool,
+}
+
+impl Sink {
+    fn new(state: &AppState) -> Sink {
+        let (dir, template, copy_path) = {
+            let s = state.settings.read();
+            (s.screenshots_dir(), s.screenshot_name.clone(), s.screenshot_copy_path)
+        };
+        let (app, folder) = crate::commands::resolve_app_and_folder(state, None);
+        let dir = match folder {
+            Some(f) => dir.join(f),
+            None => dir,
+        };
+        Sink { dir, app, template, copy_path }
+    }
+
+    /// Saves the picture (a PNG is tagged sRGB first) and returns its path.
+    fn save(&self, ext: &str, bytes: Vec<u8>, size: Option<(u32, u32)>) -> Result<std::path::PathBuf, String> {
+        let bytes = if ext == "png" { crate::snip_name::tag_srgb(bytes) } else { bytes };
+        let (w, h) = size.unwrap_or((0, 0));
+        let now = chrono::Local::now();
+        let ctx = |n: u32| crate::snip_name::NameCtx { app: &self.app, now, w, h, n };
+        let mut stem = crate::snip_name::render(&self.template, &ctx(1));
+        if crate::snip_name::has_n(&self.template) {
+            // The first free number.
+            for n in 1..10_000 {
+                stem = crate::snip_name::render(&self.template, &ctx(n));
+                if !self.dir.join(format!("{stem}.{ext}")).exists() {
+                    break;
+                }
+            }
+        }
+        save_unique(&self.dir, &stem, ext, &bytes)
+    }
+}
 
 /// Saves a picture under a name nobody else holds: the name is claimed with
 /// create-new (two saves in the same second never overwrite each other), then
@@ -2873,9 +4171,9 @@ fn save_unique(dir: &std::path::Path, stem: &str, ext: &str, bytes: &[u8]) -> Re
 /// The clipboard half of a snip. A picture that was saved is never lost to a
 /// clipboard that would not open: the result says "Saved, but could not copy"
 /// and where the file is.
-fn finish_copy(path: Option<String>, copy: bool, png: &[u8]) -> Result<SnipDone, String> {
+fn finish_copy(path: Option<String>, copy: bool, png: &[u8], with_path: bool) -> Result<SnipDone, String> {
     if copy {
-        if let Err(e) = imp::copy_png(png) {
+        if let Err(e) = imp::copy_png_with(png, with_path.then_some(path.as_deref()).flatten()) {
             return match path {
                 Some(p) => Ok(SnipDone {
                     title: Some("Saved, but could not copy".into()),
@@ -3163,31 +4461,27 @@ pub(crate) fn scroll_area(boxed: MonRect, screen: MonRect) -> Option<MonRect> {
 /// settings as a snip (`may_copy` false: saved only).
 async fn deliver_png(app: &AppHandle, png: Vec<u8>, may_copy: bool) -> Result<SnipDone, String> {
     let state = app.state::<AppState>();
-    let (save_setting, dir, copy_setting) = {
+    let (save_setting, copy_setting) = {
         let s = state.settings.read();
-        (s.snip_save_to_folder, s.screenshots_dir(), s.screenshot_copy)
+        (s.snip_save_to_folder, s.screenshot_copy)
     };
-    let (app_name, folder) = crate::commands::resolve_app_and_folder(&state, None);
-    let dir = match folder {
-        Some(f) => dir.join(f),
-        None => dir,
-    };
+    let sink = Sink::new(&state);
     let copy = may_copy && copy_setting && !crate::startup::test_offscreen();
     let save = save_setting || !copy;
     let done = tauri::async_runtime::spawn_blocking(move || {
         quietly(|| -> Result<SnipDone, String> {
             let mut path = None;
             if save {
-                let stem = crate::appname::file_stem(&app_name, None, chrono::Local::now());
-                let p = save_unique(&dir, &stem, "png", &png)?;
+                let size = crate::snip_name::png_size(&png);
+                let p = sink.save("png", png.clone(), size)?;
                 path = Some(p.to_string_lossy().to_string());
             }
-            finish_copy(path, copy, &png)
+            finish_copy(path, copy, &png, sink.copy_path)
         })
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.emit(EVT_SNIP_DONE, done.clone());
+    announce_done(&app, &done, false);
     Ok(done)
 }
 
@@ -3196,15 +4490,11 @@ async fn deliver_png(app: &AppHandle, png: Vec<u8>, may_copy: bool) -> Result<Sn
 /// same settings as a snip. `bgra`: tightly packed pixels.
 pub(crate) async fn deliver_bgra(app: &AppHandle, bgra: Vec<u8>, w: u32, h: u32) -> Result<SnipDone, String> {
     let state = app.state::<AppState>();
-    let (save_setting, dir, copy_setting) = {
+    let (save_setting, copy_setting) = {
         let s = state.settings.read();
-        (s.snip_save_to_folder, s.screenshots_dir(), s.screenshot_copy)
+        (s.snip_save_to_folder, s.screenshot_copy)
     };
-    let (app_name, folder) = crate::commands::resolve_app_and_folder(&state, None);
-    let dir = match folder {
-        Some(f) => dir.join(f),
-        None => dir,
-    };
+    let sink = Sink::new(&state);
     // Test copies off screen never touch the user's clipboard.
     let copy = copy_setting && !crate::startup::test_offscreen();
     let save = save_setting || !copy;
@@ -3222,25 +4512,17 @@ pub(crate) async fn deliver_bgra(app: &AppHandle, bgra: Vec<u8>, w: u32, h: u32)
         image::ImageEncoder::write_image(enc, &rgb, w, h, image::ExtendedColorType::Rgb8).map_err(|e| format!("png encode: {e}"))?;
         let mut path = None;
         if save {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let stem = crate::appname::file_stem(&app_name, None, chrono::Local::now());
-            let mut p = dir.join(format!("{stem}.png"));
-            let mut n = 2;
-            while p.exists() {
-                p = dir.join(format!("{stem}_{n}.png"));
-                n += 1;
-            }
-            std::fs::write(&p, &png).map_err(|e| e.to_string())?;
+            let p = sink.save("png", png.clone(), Some((w, h)))?;
             path = Some(p.to_string_lossy().to_string());
         }
         if copy {
-            imp::copy_png(&png)?;
+            imp::copy_png_with(&png, sink.copy_path.then_some(path.as_deref()).flatten())?;
         }
         Ok(SnipDone { path, copied: copy, ..Default::default() })
     }))
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.emit(EVT_SNIP_DONE, done.clone());
+    announce_done(&app, &done, false);
     Ok(done)
 }
 
@@ -3263,7 +4545,7 @@ pub async fn recent_shots(app: AppHandle, state: State<'_, AppState>, limit: Opt
     let shots = tauri::async_runtime::spawn_blocking(move || {
         crate::tray_recent::newest(&[dir], n * 2)
             .into_iter()
-            .filter(|p| crate::tray_recent::is_picture(p))
+            .filter(|p| crate::tray_recent::is_picture(p) && !is_marks_layer(p))
             .take(n)
             .filter_map(|p| {
                 let m = std::fs::metadata(&p).ok()?;
@@ -3365,7 +4647,7 @@ mod imp {
             let mut bmp = grab_into(a.x, a.y, a.w, a.h, BMP_HEAD)?;
             bmp[..BMP_HEAD].copy_from_slice(&bmp_header(a.w as u32, a.h as u32));
             let r = RECT { left: a.x, top: a.y, right: a.x + a.w, bottom: a.y + a.h };
-            Ok(Grab { bmp, windows: list_windows(r), active: front_window(r) })
+            Ok(Grab { bmp, windows: list_windows(r), active: front_window(r), pointer: pointer_shot(a) })
         }
     }
 
@@ -3403,8 +4685,99 @@ mod imp {
         Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png)))
     }
 
+    /// The screen area as a PNG data URL, quickly made (fast compression): a
+    /// still for the zoom in Draw on screen. (No JPEG: that codec is not in the
+    /// free app, which has to stay small.)
+    pub fn grab_still(x: i32, y: i32, w: u32, h: u32) -> Result<String, String> {
+        let bgra = unsafe { grab(x, y, w as i32, h as i32)? };
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in bgra.chunks_exact(4) {
+            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+        let mut png = Vec::new();
+        let enc = image::codecs::png::PngEncoder::new_with_quality(&mut png, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub);
+        image::ImageEncoder::write_image(enc, &rgb, w, h, image::ExtendedColorType::Rgb8).map_err(|e| format!("png encode: {e}"))?;
+        use base64::Engine;
+        Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png)))
+    }
+
     unsafe fn grab(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
         grab_into(x, y, w, h, 0)
+    }
+
+    /// The pointer over area `a` right now, drawn on a patch of the screen
+    /// under it (the patch is what the picture has there, plus the pointer).
+    fn pointer_shot(a: MonRect) -> Option<PointerShot> {
+        unsafe {
+            let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            GetCursorInfo(&mut ci).ok()?;
+            if ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid() {
+                return None;
+            }
+            let mut ii = ICONINFO::default();
+            GetIconInfo(HICON(ci.hCursor.0), &mut ii).ok()?;
+            // Its size: the colour bitmap, else the mask (twice as tall: AND and XOR).
+            let mut bm = BITMAP::default();
+            let src = if !ii.hbmColor.is_invalid() { ii.hbmColor } else { ii.hbmMask };
+            let got = GetObjectW(src, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+            let (cw, ch) = (bm.bmWidth, if ii.hbmColor.is_invalid() { bm.bmHeight / 2 } else { bm.bmHeight });
+            let hot = (ii.xHotspot as i32, ii.yHotspot as i32);
+            if !ii.hbmColor.is_invalid() {
+                let _ = DeleteObject(ii.hbmColor);
+            }
+            if !ii.hbmMask.is_invalid() {
+                let _ = DeleteObject(ii.hbmMask);
+            }
+            if got == 0 || cw <= 0 || ch <= 0 || cw > 256 || ch > 256 {
+                return None;
+            }
+            // The patch on the desktop, kept inside the area.
+            let (px, py) = (ci.ptScreenPos.x - hot.0, ci.ptScreenPos.y - hot.1);
+            let x0 = px.max(a.x);
+            let y0 = py.max(a.y);
+            let x1 = (px + cw).min(a.x + a.w);
+            let y1 = (py + ch).min(a.y + a.h);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            let (w, h) = (x1 - x0, y1 - y0);
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return None;
+            }
+            let mem = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(mem, bmp);
+            let blit = BitBlt(mem, 0, 0, w, h, screen, x0, y0, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
+            let drawn = DrawIconEx(mem, px - x0, py - y0, HICON(ci.hCursor.0), 0, 0, 0, None, DI_NORMAL);
+            SelectObject(mem, old);
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; BMP_HEAD + (w * h * 4) as usize];
+            let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf[BMP_HEAD..].as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            if blit.is_err() || drawn.is_err() || lines == 0 {
+                return None;
+            }
+            for px in buf[BMP_HEAD..].chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            buf[..BMP_HEAD].copy_from_slice(&bmp_header(w as u32, h as u32));
+            use base64::Engine;
+            Some(PointerShot { x: x0 - a.x, y: y0 - a.y, w: w as u32, h: h as u32, image: format!("data:image/bmp;base64,{}", base64::engine::general_purpose::STANDARD.encode(&buf)) })
+        }
     }
 
     /// The screen area as BGRA after `skip` free bytes (room for a file
@@ -3579,6 +4952,11 @@ mod imp {
     /// transparency, read by browsers, Discord, Office) and as a classic DIB
     /// (read by everything else, e.g. Paint).
     pub fn copy_png(png: &[u8]) -> Result<(), String> {
+        copy_png_with(png, None)
+    }
+
+    /// Like `copy_png`, with the saved file's path as text next to the picture.
+    pub fn copy_png_with(png: &[u8], path: Option<&str>) -> Result<(), String> {
         let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
             .map_err(|e| format!("png decode: {e}"))?
             .to_rgba8();
@@ -3603,18 +4981,11 @@ mod imp {
                 header,
             );
         }
-        let row = (w * 4) as usize;
-        for y in 0..h as usize {
-            let src = &img.as_raw()[y * row..(y + 1) * row];
-            let dst_y = h as usize - 1 - y;
-            let dst = &mut dib[header + dst_y * row..header + (dst_y + 1) * row];
-            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
-            }
-        }
+        // The plain DIB has no alpha for most readers (Paint): a picture with see-through parts goes on white there,
+        // never on black. Readers that take alpha get the V5 DIB (premultiplied) and the "PNG" format.
+        let alpha = has_alpha(img.as_raw());
+        dib[header..].copy_from_slice(&dib_rows(img.as_raw(), w as usize, h as usize, alpha));
+        let v5 = alpha.then(|| dib_v5(img.as_raw(), w as usize, h as usize));
 
         unsafe {
             crate::commands::clipboard::open_with_retry().map_err(|e| {
@@ -3623,9 +4994,18 @@ mod imp {
             let r = (|| -> Result<(), String> {
                 EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
                 put(CF_DIB.0 as u32, &dib)?;
+                if let Some(v5) = &v5 {
+                    put(17 /* CF_DIBV5 */, v5)?;
+                }
                 let png_fmt = RegisterClipboardFormatW(windows::core::w!("PNG"));
                 if png_fmt != 0 {
                     put(png_fmt, png)?;
+                }
+                if let Some(p) = path {
+                    let mut wide: Vec<u16> = p.encode_utf16().collect();
+                    wide.push(0);
+                    let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                    put(13 /* CF_UNICODETEXT */, bytes)?;
                 }
                 Ok(())
             })();
@@ -3680,7 +5060,13 @@ mod imp {
     pub fn snapshot(_x: i32, _y: i32, _w: u32, _h: u32, _max_w: u32) -> Result<String, String> {
         Err("requires Windows".into())
     }
+    pub fn grab_still(_x: i32, _y: i32, _w: u32, _h: u32) -> Result<String, String> {
+        Err("requires Windows".into())
+    }
     pub fn copy_png(_png: &[u8]) -> Result<(), String> {
+        Err("snipping requires Windows".into())
+    }
+    pub fn copy_png_with(_png: &[u8], _path: Option<&str>) -> Result<(), String> {
         Err("snipping requires Windows".into())
     }
     pub fn copy_text(_text: &str) -> Result<(), String> {
@@ -3697,6 +5083,74 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_see_through_picture_never_goes_black_on_the_clipboard() {
+        // One transparent black pixel (a canvas PNG stores 0,0,0), one half-see-through black, one opaque red.
+        let rgba = [0, 0, 0, 0, 0, 0, 0, 128, 255, 0, 0, 255];
+        assert!(has_alpha(&rgba));
+        assert!(!has_alpha(&[1, 2, 3, 255]));
+        // Plain DIB: BGRA on white; transparent = white, half = mid grey, opaque kept.
+        let plain = dib_rows(&rgba, 3, 1, true);
+        assert_eq!(&plain[0..4], &[255, 255, 255, 255]);
+        assert_eq!(plain[4], 127);
+        assert_eq!(plain[11], 255);
+        assert_eq!(&plain[8..11], &[0, 0, 255]);
+        // V5: header says 124 / BITFIELDS, pixels premultiplied (transparent stays 0 alpha).
+        let v5 = dib_v5(&rgba, 3, 1);
+        assert_eq!(u32::from_le_bytes(v5[0..4].try_into().unwrap()), 124);
+        assert_eq!(u32::from_le_bytes(v5[16..20].try_into().unwrap()), 3);
+        assert_eq!(&v5[124..128], &[0, 0, 0, 0]);
+        assert_eq!(&v5[132..136], &[0, 0, 255, 255]);
+        // Rows go bottom-up.
+        let two = dib_rows(&[1, 2, 3, 255, 4, 5, 6, 255], 1, 2, false);
+        assert_eq!(&two[0..4], &[6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn the_bars_key_sets_every_bar_to_one_state() {
+        // The first bar on screen decides; hidden bars (None) never do.
+        assert_eq!(bars_target(None, Some(true), Some(false)), Some(false));
+        assert_eq!(bars_target(Some(false), Some(true), None), Some(true));
+        assert_eq!(bars_target(None, None, Some(false)), Some(true));
+        assert_eq!(bars_target(None, None, None), None);
+    }
+
+    #[test]
+    fn a_marks_layer_is_not_a_screenshot_of_its_own() {
+        assert!(is_marks_layer(std::path::Path::new("C:\\Shots\\Game 2026 (marks).png")));
+        assert!(is_marks_layer(std::path::Path::new("C:\\Shots\\Game 2026 (marks) (2).png")));
+        assert!(!is_marks_layer(std::path::Path::new("C:\\Shots\\Game 2026.png")));
+    }
+
+    #[test]
+    fn the_hidden_hub_rehearses_only_around_a_game() {
+        let s = Duration::from_secs;
+        // No game: never (nothing runs while the PC is idle).
+        assert!(!warm_due(false, false, None));
+        assert!(!warm_due(false, true, Some(s(3600))));
+        // A game came to the front: at once, unless the hub was touched in the last minute.
+        assert!(warm_due(true, false, None));
+        assert!(warm_due(true, false, Some(s(61))));
+        assert!(!warm_due(true, false, Some(s(30))));
+        // While it stays: every 4 minutes.
+        assert!(!warm_due(true, true, Some(s(200))));
+        assert!(warm_due(true, true, Some(s(241))));
+        assert!(warm_due(true, true, None));
+    }
+
+    #[test]
+    fn a_finished_picture_says_what_happened_in_words() {
+        let d = |p: Option<&str>, c: bool| SnipDone { path: p.map(String::from), copied: c, ..Default::default() };
+        assert_eq!(done_text(&d(None, true)).unwrap().0, "Screenshot copied");
+        let (t, b) = done_text(&d(Some("C:\\Shots\\a.png"), true)).unwrap();
+        assert_eq!(t, "Screenshot copied and saved");
+        assert!(b.contains("a.png") && !b.contains("Shots"));
+        assert_eq!(done_text(&d(Some("C:\\Shots\\a.png"), false)).unwrap(), ("Screenshot saved".into(), "a.png".into()));
+        assert!(done_text(&d(None, false)).is_none());
+        let text = SnipDone { title: Some("Copied the text".into()), copied: true, ..Default::default() };
+        assert_eq!(done_text(&text).unwrap().1, "Paste it with Ctrl+V.");
+    }
 
     #[test]
     fn the_foreground_goes_back_only_after_a_window_click_and_never_on_a_fresh_alt() {
@@ -3773,5 +5227,102 @@ mod tests {
         let g = test_grab(a).unwrap();
         assert_eq!(g.bmp.len(), BMP_HEAD + 40 * 30 * 4);
         assert!(g.bmp[BMP_HEAD..].chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn an_exclusive_game_opens_live_only_with_its_input_behind_a_check() {
+        use Verdict::*;
+        let s = |secs: u64| Duration::from_secs(secs);
+        // Never checked: live at once, its input waits for the check.
+        assert_eq!(open_plan(None, true), (false, true));
+        // Seen a moment ago: live, no check (the keys-only hub that just
+        // gave way, two presses in a row), from a reopen too.
+        assert_eq!(open_plan(Some((Seen, s(1))), true), (false, false));
+        assert_eq!(open_plan(Some((Seen, s(1))), false), (false, false));
+        // Seen a while ago: live, checked again before it takes a click.
+        assert_eq!(open_plan(Some((Seen, s(60))), true), (false, true));
+        // Not seen lately: on its keys, no marker over the game on every
+        // press; checked again after 30 s.
+        assert_eq!(open_plan(Some((NotSeen, s(1))), true), (true, false));
+        assert_eq!(open_plan(Some((NotSeen, s(29))), true), (true, false));
+        assert_eq!(open_plan(Some((NotSeen, s(31))), true), (true, true));
+        // No sure answer (a still scene, a failed check): keys this time,
+        // checked again after a few seconds.
+        assert_eq!(open_plan(Some((Unsure, s(1))), true), (true, false));
+        assert_eq!(open_plan(Some((Unsure, s(6))), true), (true, true));
+        // No check allowed (the heartbeat's reopen, the reopen after "not
+        // seen"): keys only unless seen a moment ago; an old "seen" proves
+        // nothing (the game may have gone exclusive since).
+        assert_eq!(open_plan(None, false), (true, false));
+        assert_eq!(open_plan(Some((NotSeen, s(1))), false), (true, false));
+        assert_eq!(open_plan(Some((Seen, s(3))), false), (true, false));
+        assert_eq!(open_plan(Some((Seen, s(600))), false), (true, false));
+    }
+
+    #[test]
+    fn a_check_counts_only_while_the_game_is_described_as_it_was() {
+        use crate::frames::{Front, FullKind};
+        let f = |hwnd: isize, kind: Option<FullKind>, quns: i32| Front { hwnd, monitor: (0, 0, 1920, 1080), kind, what: String::new(), quns };
+        let c = SeenCheck { screen: (0, 0, 1920, 1080), game: 7, kind: Some(FullKind::Exclusive), quns: 3, verdict: Verdict::Seen, at: Instant::now() };
+        assert!(check_matches(&c, &f(7, Some(FullKind::Exclusive), 3)));
+        // Alt+Enter to borderless, another QUNS, another window, another
+        // screen: the check says nothing about it.
+        assert!(!check_matches(&c, &f(7, Some(FullKind::Borderless), 3)));
+        assert!(!check_matches(&c, &f(7, Some(FullKind::Exclusive), 1)));
+        assert!(!check_matches(&c, &f(8, Some(FullKind::Exclusive), 3)));
+        let mut other = f(7, Some(FullKind::Exclusive), 3);
+        other.monitor = (1920, 0, 3840, 1080);
+        assert!(!check_matches(&c, &other));
+        // What a check's answer is kept as: only a marker seen is "seen"; a
+        // still scene or a failed check is no sure answer.
+        use crate::screen_probe::Seen as S;
+        assert_eq!(verdict_of(&S::Yes { ms: 20, frames: 1 }), Verdict::Seen);
+        assert_eq!(verdict_of(&S::No { ms: 120, frames: 4 }), Verdict::NotSeen);
+        assert_eq!(verdict_of(&S::NoFrame { ms: 250 }), Verdict::Unsure);
+        assert_eq!(verdict_of(&S::Failed("format 10".into())), Verdict::Unsure);
+    }
+
+    #[test]
+    fn the_blind_hub_says_its_real_keys() {
+        let keys = |lens: Vec<Option<u32>>, shot: bool| BarKeys {
+            mods: "Ctrl+Alt".into(),
+            lengths: lens.into_iter().enumerate().map(|(i, s)| BarLen { seconds: s, key: (i + 1).to_string() }).collect(),
+            shot: shot.then(|| "P".to_string()),
+            close: "Ctrl+Alt+S".into(),
+            record: None,
+            kind: String::new(),
+            recording: false,
+            missing: Vec::new(),
+            wheel: false,
+            focus: false,
+        };
+        assert_eq!(
+            blind_keys_words(&keys(vec![Some(15), Some(30), Some(60), None], true)),
+            "Ctrl+Alt+1 to 4 save a clip (15 s, 30 s, 1 min, all of it), Ctrl+Alt+P takes a screenshot"
+        );
+        assert_eq!(blind_keys_words(&keys(vec![None], false)), "Ctrl+Alt+1 saves a clip (all of it)");
+        // Replay off: only the screenshot.
+        assert_eq!(blind_keys_words(&keys(vec![], true)), "Ctrl+Alt+P takes a screenshot");
+        assert!(blind_keys_words(&keys(vec![], false)).contains("could not be set"));
+    }
+
+    #[test]
+    fn what_happened_over_the_game_is_told_once_it_lets_go() {
+        // The keys-only hub still up, or the game still holding the screen:
+        // Windows would drop the notification unseen, so it waits.
+        assert!(!tell_now(true, false, false));
+        assert!(!tell_now(false, true, false));
+        // Left (or the game is gone): now.
+        assert!(tell_now(false, false, false));
+        assert!(tell_now(false, true, true));
+        let lines = vec!["Saved the last 30 s to Clips".to_string()];
+        // The first time for this game: why, the keys, how to see the hub.
+        let (t, b) = tell_text("Aimbeast", Some("Ctrl+Alt+P takes a screenshot"), true, &lines).unwrap();
+        assert_eq!(t, "The hub can't show over Aimbeast");
+        assert!(b.contains("exclusive full screen") && b.contains("Ctrl+Alt+P") && b.contains("borderless") && b.ends_with("Saved the last 30 s to Clips"));
+        // After that: only what was done, and nothing when nothing was.
+        assert_eq!(tell_text("Aimbeast", Some("k"), false, &lines), Some(("While you played Aimbeast".into(), lines[0].clone())));
+        assert_eq!(tell_text("Aimbeast", Some("k"), false, &[]), None);
+        assert_eq!(tell_text("Aimbeast", None, true, &[]), None);
     }
 }

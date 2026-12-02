@@ -25,6 +25,12 @@ export interface DriveInfo {
   freeBytes: number;
 }
 
+export interface KnownFolders {
+  /** desktop, documents, downloads, pictures, videos, music, home, appdata, localappdata, temp. */
+  folders: Record<string, string>;
+  env: Record<string, string>;
+}
+
 export interface DroppedItem {
   path: string;
   dir: boolean;
@@ -37,17 +43,142 @@ function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 }
 
 export const EVT_DROP_PATHS = "lastshot://drop-paths";
+export const EVT_FS_SEARCH = "lastshot://fs-search";
+let searchSeq = Math.floor(Math.random() * 1e9);
+
+export interface SearchBatch {
+  id: number;
+  items: FsEntry[];
+  scanned: number;
+  done: boolean;
+}
 const DROP_MESSAGE = "lastshot-drop:";
+
+export const EVT_PC_INDEX = "lastshot://pc-index";
+/** The whole-PC index (src-tauri/src/pc_index.rs): off until the user turns it on. */
+export interface IndexStatus {
+  /** "off", "loading", "building", "ready". */
+  state: string;
+  /** The setting (Settings › Files). */
+  on: boolean;
+  /** Catching up with the disk after a start or a missed burst of changes. */
+  checking: boolean;
+  entries: number;
+  scanned: number;
+  drives: string[];
+  builtAt: number;
+  buildMs: number;
+  /** Waiting while a full-screen app is in front. */
+  paused: boolean;
+  /** The memory cap was reached: some names are not in it. */
+  full: boolean;
+  bytes: number;
+  capBytes: number;
+  fileBytes: number;
+  /** About how much memory turning it on takes (MB). */
+  estimateMb: number;
+}
+/** A drive Settings › Files offers for the index. */
+export interface IndexDrive {
+  root: string;
+  label: string;
+  /** "SATA", "NVMe", "USB", "SD card", "virtual"… */
+  bus: string;
+  /** Fixed and internal (the default choice; watched for changes). */
+  internal: boolean;
+  chosen: boolean;
+  usedBytes: number;
+}
+export const INDEX_OFF: IndexStatus = { state: "off", on: false, checking: false, entries: 0, scanned: 0, drives: [], builtAt: 0, buildMs: 0, paused: false, full: false, bytes: 0, capBytes: 0, fileBytes: 0, estimateMb: 0 };
+export interface PcResult {
+  items: FsEntry[];
+  total: number;
+  /** No ready index: search live instead (`searchStream` with `pc`). */
+  partial: boolean;
+  ms: number;
+  status: IndexStatus;
+}
+
+/** The Pro build's index module, loaded on first use (never in the free build). */
+async function pcIndexApi() {
+  if (!__PRO__) return null;
+  return (await import("lastshot-pro")).default.pcIndex ?? null;
+}
 
 export const fs = {
   /** Every drive (This PC). */
   drives: (): Promise<DriveInfo[]> => (isTauri() ? invoke("fs_drives") : Promise.resolve([])),
+  /** Windows' own folders by name and the usual environment variables (no disk reads). */
+  knownFolders: (): Promise<KnownFolders> => (isTauri() ? invoke("fs_known_folders") : Promise.resolve({ folders: {}, env: {} })),
   /** Volume + file ids (NTFS, ReFS) that survive a rename; null where a drive has none. */
   fileIds: (paths: string[]): Promise<(string | null)[]> => (isTauri() ? invoke("file_ids", { paths }) : Promise.resolve(paths.map(() => null))),
   listDir: (path: string, showHidden = false): Promise<FsEntry[]> =>
     isTauri() ? invoke("fs_list_dir", { path, showHidden }) : Promise.resolve([]),
   search: (roots: string[], query: string, limit = 500): Promise<FsEntry[]> =>
     isTauri() ? invoke("fs_search", { roots, query, limit }) : Promise.resolve([]),
+  /**
+   * Streamed search below `roots` (Rust, several threads): `onBatch` gets hits as
+   * they are found (shallow folders first) and a last call with `done`. The
+   * returned function cancels it; call it when the query changes.
+   */
+  searchStream: (roots: string[], query: string, onBatch: (b: SearchBatch) => void, opts: { limit?: number; hidden?: boolean; pc?: boolean } = {}): (() => void) => {
+    const t = window.__TAURI__;
+    if (!isTauri() || !t) {
+      onBatch({ id: 0, items: [], scanned: 0, done: true });
+      return () => undefined;
+    }
+    const id = ++searchSeq;
+    let off: (() => void) | undefined;
+    let ended = false;
+    const end = () => {
+      ended = true;
+      off?.();
+      off = undefined;
+    };
+    void t.event
+      .listen<SearchBatch>(EVT_FS_SEARCH, (e) => {
+        if (ended || e.payload?.id !== id) return;
+        if (e.payload.done) end();
+        onBatch(e.payload);
+      })
+      .then((u) => {
+        off = u;
+        if (ended) return end();
+        invoke("fs_search_start", { id, roots, query, limit: opts.limit ?? 5000, hidden: opts.hidden ?? false, pc: opts.pc ?? false }).catch(() => {
+          if (!ended) onBatch({ id, items: [], scanned: 0, done: true });
+          end();
+        });
+      })
+      .catch(() => onBatch({ id, items: [], scanned: 0, done: true }));
+    return () => {
+      if (ended) return;
+      end();
+      invoke("fs_search_cancel", { id }).catch(() => undefined);
+    };
+  },
+  // The opt-in whole-PC name index is Lastshot Plus: the Pro build's module answers (`ProModule.pcIndex`);
+  // the free build has none, so these say "off" and the page searches live.
+  /** The whole-PC index (built on first use): the best `limit` names for `query`, best first. */
+  pcSearch: async (query: string, limit = 800): Promise<PcResult> =>
+    (await pcIndexApi())?.search(query, limit) ?? { items: [], total: 0, partial: true, ms: 0, status: INDEX_OFF },
+  /** `start`: load the index now if it is on (never builds one that is off). */
+  pcIndexStatus: async (start = false): Promise<IndexStatus> => (await pcIndexApi())?.status(start) ?? INDEX_OFF,
+  /** Turn the index on or off (off deletes it), pick drives (empty = internal drives), set the memory cap (MB). */
+  pcIndexConfigure: async (c: { on?: boolean; drives?: string[]; capMb?: number }): Promise<IndexStatus> => (await pcIndexApi())?.configure(c) ?? INDEX_OFF,
+  pcIndexRebuild: async (): Promise<IndexStatus> => (await pcIndexApi())?.rebuild() ?? INDEX_OFF,
+  pcIndexDrives: async (): Promise<IndexDrive[]> => (await pcIndexApi())?.drives() ?? [],
+  /** The index's progress and state as it changes; returns the remover. */
+  onIndexStatus: (f: (s: IndexStatus) => void): (() => void) => {
+    const t = window.__TAURI__;
+    if (!isTauri() || !t) return () => undefined;
+    let off: (() => void) | undefined;
+    let gone = false;
+    void t.event.listen<IndexStatus>(EVT_PC_INDEX, (e) => f(e.payload)).then((u) => (gone ? u() : (off = u)));
+    return () => {
+      gone = true;
+      off?.();
+    };
+  },
   /** Copies or moves into `dest` (a clips folder). Returns [from, to] pairs. */
   transfer: (paths: string[], dest: string, mode: "copy" | "move"): Promise<[string, string][]> =>
     invoke("fs_transfer", { paths, dest, mode }),

@@ -10,6 +10,11 @@ pub fn sound_on(app: &AppHandle) -> bool {
     app.try_state::<crate::commands::AppState>().map(|s| s.settings.read().notify_sound).unwrap_or(false)
 }
 
+/// Whether good news ("Clip saved") shows as a notification (Settings > App > Notifications; default on).
+pub fn info_on(app: &AppHandle) -> bool {
+    app.try_state::<crate::commands::AppState>().map(|s| s.settings.read().notify_info).unwrap_or(true)
+}
+
 /// Shows a notification: silent unless the setting says otherwise. Never
 /// takes the focus. Test copies show nothing.
 pub fn show(app: &AppHandle, title: &str, body: &str) {
@@ -31,12 +36,35 @@ pub fn show_info(app: &AppHandle, title: &str, body: &str) {
     if std::env::var("LASTSHOT_TEST_INSTANCE").as_deref() == Ok("1") {
         return;
     }
+    // "Tell me about what went fine" is off: only problems (`show`) get through.
+    if !info_on(app) {
+        return;
+    }
     if app.try_state::<crate::commands::AppState>().is_some_and(|s| s.engine.recording_status().is_some()) {
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((title.to_string(), body.to_string()));
         log::info!("[toast] held until the recording ends: {title}");
         return;
     }
     show_now(app, title, body);
+}
+
+/// `show_info` for a saved file: clicking the notification opens it (a clip in
+/// Lastshot, a picture in its app) and a "Show in folder" button selects it in
+/// Explorer. The path is dropped when the notification has to wait for a
+/// recording to end (the held ones are merged into one).
+pub fn show_info_file(app: &AppHandle, title: &str, body: &str, path: Option<&str>) {
+    if std::env::var("LASTSHOT_TEST_INSTANCE").as_deref() == Ok("1") {
+        return;
+    }
+    if !info_on(app) {
+        return;
+    }
+    if app.try_state::<crate::commands::AppState>().is_some_and(|s| s.engine.recording_status().is_some()) {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).push((title.to_string(), body.to_string()));
+        log::info!("[toast] held until the recording ends: {title}");
+        return;
+    }
+    show_toast(app, title, body, path);
 }
 
 /// Notifications held back while a recording ran.
@@ -83,28 +111,95 @@ mod tests {
     }
 }
 
+static IDENTITY_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn show_now(app: &AppHandle, title: &str, body: &str) {
+    show_toast(app, title, body, None);
+}
+
+/// The action id of the notification's button.
+const ACT_FOLDER: &str = "folder";
+
+/// Opens a saved file the way a Recent entry does: a clip in Lastshot, a
+/// picture in its own app.
+fn open_saved(app: &AppHandle, p: &std::path::Path) {
+    if !p.is_file() {
+        return;
+    }
+    // A notification can be clicked while a game is full screen on another
+    // screen: the one opener waits for the game when it holds the front.
+    crate::open_safe::open(app, crate::open_safe::Open::Saved(p.to_path_buf()));
+}
+
+
+/// Makes Windows show "Lastshot" with our icon for every notification, also
+/// for the portable exe (which has no installer to register us): a per-user
+/// AppUserModelId in HKCU, no admin needed. Called once at start-up.
+#[cfg(windows)]
+pub fn register_identity(app: &AppHandle) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ};
+    if std::env::var_os("LASTSHOT_TEST_INSTANCE").is_some() {
+        return;
+    }
+    let id = app.config().identifier.clone();
+    let icon = crate::paths::app_file("toast-icon.png");
+    if std::fs::metadata(&icon).map(|m| m.len()).unwrap_or(0) == 0 {
+        let _ = std::fs::write(&icon, include_bytes!("../icons/128x128.png"));
+    }
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let bytes = |w: &[u16]| -> Vec<u8> { w.iter().flat_map(|c| c.to_le_bytes()).collect() };
+    unsafe {
+        let mut key = HKEY::default();
+        let sub = wide(&format!("Software\\Classes\\AppUserModelId\\{id}"));
+        if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut key, None).is_err() {
+            log::warn!("[toast] the notification identity could not be registered");
+            return;
+        }
+        let mut ok = true;
+        for (name, val) in [("DisplayName", "Lastshot".to_string()), ("IconUri", icon.display().to_string())] {
+            let n = wide(name);
+            let v = bytes(&wide(&val));
+            ok &= RegSetValueExW(key, PCWSTR(n.as_ptr()), 0, REG_SZ, Some(&v)).is_ok();
+        }
+        let _ = RegCloseKey(key);
+        IDENTITY_OK.store(ok, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn register_identity(_app: &AppHandle) {}
+
+fn show_toast(app: &AppHandle, title: &str, body: &str, file: Option<&str>) {
     // An error's tag line (kind and raw code) is for the app's own cards.
     let (title, body) = (crate::errors::plain(title), crate::errors::plain(body));
     let loud = sound_on(app);
     #[cfg(windows)]
     {
         use tauri_winrt_notification::{Sound, Toast};
-        let installed = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_ascii_lowercase()))
-            .is_some_and(|p| p.contains("\\program files"));
-        // A portable exe borrows PowerShell's id, which Windows always accepts.
-        let id = if installed {
+        // Our own id, registered per user at start-up (`register_identity`), so
+        // the installed and the portable exe both say "Lastshot" with our icon.
+        // If that could not be written, PowerShell's id is the one Windows
+        // always accepts.
+        let id = if IDENTITY_OK.load(std::sync::atomic::Ordering::Relaxed) {
             app.config().identifier.clone()
         } else {
             "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe".to_string()
         };
-        let r = Toast::new(&id)
-            .title(title)
-            .text1(body)
-            .sound(if loud { Some(Sound::Default) } else { None })
-            .show();
+        let mut toast = Toast::new(&id).title(title).text1(body).sound(if loud { Some(Sound::Default) } else { None });
+        if let Some(f) = file.filter(|f| !f.is_empty()) {
+            let p = std::path::PathBuf::from(f);
+            let h = app.clone();
+            toast = toast.add_button("Show in folder", ACT_FOLDER).on_activated(move |act| {
+                if act.as_deref() == Some(ACT_FOLDER) {
+                    crate::open_safe::open(&h, crate::open_safe::Open::Reveal(p.clone()));
+                } else {
+                    open_saved(&h, &p);
+                }
+                Ok(())
+            });
+        }
+        let r = toast.show();
         if let Err(e) = r {
             log::warn!("[lastshot] notification not shown: {e:?}");
         }

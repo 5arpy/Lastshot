@@ -4,6 +4,7 @@
  * simulated library.
  */
 import { isTauri } from "../lib/bridge";
+import { newWaveTicket, streamWave } from "../viewer/wave";
 import type { ClipMetadata, ShrinkResult } from "../lib/types";
 import type { RenderAudio, RenderJob } from "./project";
 
@@ -33,7 +34,13 @@ export interface Peaks {
   /** Buckets per second. */
   rate: number;
   /** Peak level per bucket, 0-255 (linear). */
-  data: number[];
+  data: ArrayLike<number>;
+  /** Loudness (RMS) per bucket, 0-255 (linear). */
+  rms?: ArrayLike<number>;
+  /** While the wave is still being read: 1 for each bucket that has arrived. */
+  have?: Uint8Array;
+  /** While it is still being read: the scale so far. */
+  shape?: { ref: number; refRms: number };
 }
 
 /** One export from the editor (see `editor_export` in src-tauri/src/editor.rs). */
@@ -74,6 +81,13 @@ export const editorApi = {
   /** Lets the window play these files; gives back the ones that no longer exist. */
   allowMedia: (paths: string[]) => (isTauri() ? invoke<string[]>("allow_media", { paths }) : Promise.resolve([] as string[])),
   peaks: (path: string) => invoke<Peaks>("audio_peaks", { path }),
+  /** The waveform as a stream: `onPart` gets it as it fills (left to right), the promise the whole of it (no data: no sound). Normal priority, as the editor always read it. */
+  peaksStream: (isTauri()
+    ? async (path: string, onPart: (p: Peaks) => void, hint?: number): Promise<Peaks> => {
+        const w = await streamWave(path, { ticket: newWaveTicket(), background: false, hint, onSnapshot: onPart });
+        return w === "none" ? { rate: 1, data: [] } : w;
+      }
+    : undefined) as ((path: string, onPart: (p: Peaks) => void, hint?: number) => Promise<Peaks>) | undefined,
   thumbs: (path: string, times: number[], height: number) => invoke<string[]>("video_thumbs", { path, times, height }),
   render: (project: RenderJob, mode: "save" | "share", name: string) =>
     invoke<ClipMetadata | ShrinkResult>("render_project", { project, mode, name }),

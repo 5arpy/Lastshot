@@ -1,6 +1,6 @@
 /**
  * The top of Home, which is also the new-tab page (APP-MODEL 2.3, B5): the
- * pages of the modules you added, Settings and "Open a file", then what you
+ * pages of the modules you added, Settings and Files (every drive; files open from there), then what you
  * can still add, recent projects and the last closed tab. The address bar
  * above takes paths, places and commands (a new tab focuses it). Picking a
  * page turns this tab into it; Back comes back here.
@@ -13,6 +13,7 @@ import { PAGES } from "../lib/pages";
 import { MODULES, addedModules, costText, type ModuleId } from "../lib/modules";
 import { withKeys } from "../lib/shortcuts";
 import TabIcon from "./TabIcon";
+import { OPEN_HINT } from "../lib/openGesture";
 
 const tile =
   "group flex items-start gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-left transition-colors hover:border-accent hover:bg-surface-2";
@@ -22,7 +23,8 @@ export default function HomeLauncher({
   settings,
   active,
   onPage,
-  onOpenFile,
+  // Opening a single file lives in Files and the tab menu ("Open a clip or picture…").
+  onOpenFile: _onOpenFile,
   onProject,
   onReopen,
   onAdd,
@@ -67,14 +69,17 @@ export default function HomeLauncher({
             onClick={() => onPage(p.address)}
             data-testid={`home-go-${p.icon}`}
             data-kind="button"
-            title={withKeys(isOpen(p.kind) ? `${p.name} is open: go there` : `Open ${p.name}`, "global", `go-${p.icon}`)}
+            data-open={p.address}
+            data-open-name={p.name}
+            title={withKeys(isOpen(p.kind) ? `${p.name} is open: go there` : `Open ${p.name}`, "global", `go-${p.icon}`) + `
+${OPEN_HINT}`}
             className={tile}
           >
             <TabIcon kind={p.icon} className="mt-0.5 h-[18px] w-[18px] shrink-0 text-ink-3 group-hover:text-accent-fg" />
             <span className="min-w-0">
               <span className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
                 {p.name}
-                {isOpen(p.kind) && <span className="rounded bg-surface-3 px-1 text-[9.5px] font-medium text-ink-4">open</span>}
+                {isOpen(p.kind) && <span title={`${p.name} is already open, in a tab here or in another Lastshot window: a click goes to it`} className="rounded bg-surface-3 px-1 text-[9.5px] font-medium text-ink-4">open</span>}
               </span>
               <span className="block text-[11px] leading-snug text-ink-3">{p.about}</span>
             </span>
@@ -86,23 +91,19 @@ export default function HomeLauncher({
             onClick={() => onPage("lastshot://clips/pc")}
             data-testid="home-go-files"
             data-kind="button"
-            title="Browse every drive and folder on the PC, with your clips and shots as places"
+            data-open="lastshot://clips/pc"
+            data-open-name="Files"
+            title={`Files: every drive and folder on the PC, with your clips and shots as places; open any video, song or picture from here (or "Open a clip or picture…" in the tab menu)
+${OPEN_HINT}`}
             className={tile}
           >
             <TabIcon kind="folder" className="mt-0.5 h-[18px] w-[18px] shrink-0 text-ink-3 group-hover:text-accent-fg" />
             <span className="min-w-0">
               <span className="block text-[13px] font-semibold text-ink">Files</span>
-              <span className="block text-[11px] leading-snug text-ink-3">Every drive and folder on the PC</span>
+              <span className="block text-[11px] leading-snug text-ink-3">Every drive and folder; open any video, song or picture</span>
             </span>
           </button>
         )}
-        <button type="button" onClick={onOpenFile} data-testid="home-open-file" title="Open a video, song or picture in the viewer" className={tile}>
-          <TabIcon kind="viewer" className="mt-0.5 h-[18px] w-[18px] shrink-0 text-ink-3 group-hover:text-accent-fg" />
-          <span className="min-w-0">
-            <span className="block text-[13px] font-semibold text-ink">Open a file</span>
-            <span className="block text-[11px] leading-snug text-ink-3">A video, song or picture</span>
-          </span>
-        </button>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12px] text-ink-4">
         {more.length > 0 && <span>Add:</span>}
@@ -123,7 +124,8 @@ export default function HomeLauncher({
         </button>
         <span className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1">
           {projects.map((f) => (
-            <button key={f.path} type="button" title={f.path} onClick={() => onProject(f.path)} className="flex items-center gap-1 text-ink-2 hover:text-accent-fg hover:underline">
+            <button key={f.path} type="button" title={`${f.path}
+${OPEN_HINT}`} data-open={f.path} data-open-name={f.name} onClick={() => onProject(f.path)} className="flex items-center gap-1 text-ink-2 hover:text-accent-fg hover:underline">
               <TabIcon kind="editor" className="h-3.5 w-3.5 text-ink-4" />
               {f.name}
             </button>

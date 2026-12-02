@@ -52,6 +52,8 @@ export interface InspectorProps {
   onFreeze: () => void;
   /** The edit becomes 9:16 with the blurred background. */
   onMakeVertical: () => void;
+  /** Make vertical short: 1080x1920 with a 9:16 window to drag over the picture. */
+  onVerticalShort: () => void;
   onAudioExport: () => void;
   /** A missing file: pick it again / drop its items from the edit. */
   onRelink: (it: EdItem) => void;
@@ -105,6 +107,7 @@ function SpeedSection({ items, onSpeed, onFreeze, patch }: { items: EdItem[]; on
       <label className="flex items-center gap-2 text-[11px] text-ink-3" title={editorTip("Clip speed", "Type a speed from 0.1x to 10x; 1 is normal")}>
         Speed
         <NumberField
+          mixed={!same}
           value={same && r > 0 ? r : 1}
           min={MIN_SPEED}
           max={MAX_SPEED}
@@ -213,6 +216,8 @@ function AudioSection({ items, patch, onDetach, onExport }: { items: EdItem[]; p
   const set = (p: Partial<AudioFx>, commit: boolean, label: string) => patch((it) => (it.kind === "audio" || it.hasAudio ? { audio: { ...DEFAULT_FX, ...it.audio, ...p } } : {}), commit, label);
   const eq = fx.eq ?? [0, 0, 0];
   const db = (v: number) => (v > 0 ? 20 * Math.log10(v) : -Infinity);
+  // A fade is no longer than half the clip (the picture's fades follow the same rule): a 2 s clip cannot get a 10 s fade.
+  const fadeMax = Math.max(0.1, Math.min(10, items[0].duration / 2));
   return (
     <Section id="audio" title="Audio" extra={<span className="font-mono text-[10px] text-ink-4">{fx.muted ? "muted" : `${Math.round(fx.volume * 100)} %`}</span>}>
       <div className="flex flex-wrap gap-1">
@@ -236,12 +241,13 @@ function AudioSection({ items, patch, onDetach, onExport }: { items: EdItem[]; p
         step={1}
         unit="%"
         reset={100}
+        loudness="percent"
         onChange={(v) => set({ volume: v / 100 }, false, "Volume")}
         onCommit={(v) => set({ volume: v / 100 }, true, "Volume")}
       />
       <div className="grid grid-cols-2 gap-2">
-        <Slide label="Fade in" value={fx.fadeIn} min={0} max={10} step={0.1} unit="s" reset={0} onChange={(v) => set({ fadeIn: v }, false, "Fade in")} onCommit={(v) => set({ fadeIn: v }, true, "Fade in")} />
-        <Slide label="Fade out" value={fx.fadeOut} min={0} max={10} step={0.1} unit="s" reset={0} onChange={(v) => set({ fadeOut: v }, false, "Fade out")} onCommit={(v) => set({ fadeOut: v }, true, "Fade out")} />
+        <Slide label="Fade in" value={fx.fadeIn} min={0} max={fadeMax} step={0.1} unit="s" reset={0} onChange={(v) => set({ fadeIn: v }, false, "Fade in")} onCommit={(v) => set({ fadeIn: v }, true, "Fade in")} />
+        <Slide label="Fade out" value={fx.fadeOut} min={0} max={fadeMax} step={0.1} unit="s" reset={0} onChange={(v) => set({ fadeOut: v }, false, "Fade out")} onCommit={(v) => set({ fadeOut: v }, true, "Fade out")} />
       </div>
       <Slide
         label={fx.pan === 0 ? "Pan (centre)" : fx.pan < 0 ? "Pan (left)" : "Pan (right)"}
@@ -508,7 +514,8 @@ function ClipFile({ clip, a, flushMs }: { clip: ClipMetadata; a: ClipActions; fl
       </div>
       <div className="font-mono text-[10px] leading-relaxed text-ink-4" title={clip.path}>
         {clip.width}×{clip.height} · {Math.round(clip.fps)} fps · {formatBytes(clip.size_bytes)}
-        {typeof flushMs === "number" && <span className="ml-1 rounded bg-emerald-500/15 px-1 text-emerald-300">saved in {flushMs.toFixed(1)} ms</span>}
+        {/* A clip that was just saved says so; how long the save took is no use to anyone. */}
+        {typeof flushMs === "number" && <span className="ml-1 rounded bg-emerald-500/15 px-1 text-emerald-300">just saved</span>}
         <div className="truncate">{shownPath(clip.path)}</div>
       </div>
       <div className="flex flex-wrap items-center gap-1">
@@ -661,9 +668,14 @@ export default function Inspector(P: InspectorProps) {
                 {p.size === "auto" ? "Source size" : "Now"} {out.w}×{out.h} · {outputFps(p)} fps
               </div>
               {out.w > out.h && (
-                <button type="button" onClick={P.onMakeVertical} className="self-start rounded border border-line px-2 py-0.5 text-[11px] text-ink-2 hover:text-ink" title="9:16 at 1080×1920 with the picture fitted over a blurred copy of itself (Ctrl+Z undoes it)">
-                  Make it vertical (Shorts, TikTok)
-                </button>
+                <div className="flex flex-wrap gap-1.5">
+                  <button type="button" onClick={P.onVerticalShort} data-testid="insp-vertical-short" className="rounded border border-accent/50 bg-accent/10 px-2 py-0.5 text-[11px] text-accent-fg hover:bg-accent/20" title="1080×1920 with a 9:16 window you drag over the picture, then export for Shorts, TikTok and Reels (Ctrl+Z undoes it)">
+                    Make vertical short
+                  </button>
+                  <button type="button" onClick={P.onMakeVertical} className="rounded border border-line px-2 py-0.5 text-[11px] text-ink-2 hover:text-ink" title="9:16 at 1080×1920 with the whole picture fitted over a blurred copy of itself (Ctrl+Z undoes it)">
+                    Vertical with blurred bars
+                  </button>
+                </div>
               )}
               <div className="text-[11px] text-ink-3">Background</div>
               <Seg

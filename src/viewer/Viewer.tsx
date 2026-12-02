@@ -19,8 +19,13 @@
  * The picture is drawn on one canvas through a transform (see render.ts);
  * nothing is decoded again when zooming.
  */
+import { scrubIdle, scrubSeek } from "../lib/scrub";
+import { FrameStepper, holdStep, keyIsRepeating } from "./frameStep";
 import { StatusPill } from "../components/Popup";
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { getScope, releaseScope, setFocusScope } from "../lib/history/scope";
+import { useScopeVersion } from "../lib/history/panel";
+import { useTabActive } from "../lib/tabActive";
 import { createPortal } from "react-dom";
 import { wheelAction, wheelNotches } from "./wheel";
 import {
@@ -83,8 +88,13 @@ import { onShortcutsChange, splitKeys, effectiveKeys, type Shortcut } from "../l
 import { VIEWER_GESTURES, vk } from "./keys";
 import PopMenu, { type PopMenuItem } from "../components/PopMenu";
 import { PAN_HINT, isPanPress, noteAltUsed, useAltHeld } from "../lib/gestures";
+import { onHandChange, readHand, setHand as storeHand } from "./hand";
+import { useViewerPrefs } from "./prefs";
 import { useShortcuts } from "../lib/useShortcuts";
+import CropBox, { type CropPhase } from "../annotate/CropBox";
 import { errSentence } from "../lib/errors";
+import Histogram from "./Histogram";
+import { nextShotNumber, renderShotName, usesCounter } from "./shotName";
 
 export interface ViewerSettings {
   adjust: Adjust;
@@ -95,6 +105,8 @@ export interface ViewerSettings {
   loopAll: boolean;
   ab: LoopRange;
   onion: 0 | 1 | 2;
+  /** Shape override, width / height; null = the file's own. */
+  aspect?: number | null;
 }
 
 export const DEFAULT_SETTINGS: ViewerSettings = {
@@ -145,10 +157,14 @@ export interface ViewerProps {
   /** When the source is a video: enables frame tools and redraws per frame. */
   video?: HTMLVideoElement | null;
   fps?: number;
+  /** The host has a better crop for this file (a picture: the picture editor's, which saves a copy); else the view crop. */
+  onCropRequest?: () => void;
   /** Bump to redraw after the source (a canvas) changed. */
   version?: number;
   /** Base name for saved frames. */
   name?: string;
+  /** How a saved frame is named (see shotName.ts); without it: the name, the frame and the time. */
+  nameTemplate?: string;
   /** The "reset" placement; default: fit. */
   homeView?: (content: Size, stage: Size, dpr: number) => View;
   /** Start here instead of the home view (a remembered view). */
@@ -214,11 +230,11 @@ export interface ViewerProps {
    */
   frameGestures?: { on: (how: "drag" | "wheel") => boolean; drag: (dx: number, shift: boolean, phase: "move" | "end") => void };
   /**
-   * Prepared frames (the clip viewer): while the video is paused, a picture of the frame on show
+   * Pre-render (the clip viewer): while the video is paused, a picture of the frame on show
    * that is already decoded, at least `minW` device px across (null: draw the video).
    */
   still?: (minW: number) => CanvasImageSource | null;
-  /** Frame steps (keys, wheel, buttons) go to the host, which can show prepared frames at once. */
+  /** Frame steps (keys, wheel, buttons) go to the host, which can show pre-rendered frames at once. */
   stepFrames?: (n: number) => void;
   /** Ctrl+C copies / Ctrl+S saves the frame. */
   exportKeys?: boolean;
@@ -233,7 +249,6 @@ type Drag =
   /** Scrubby zoom around `at` (Photoshop's Z+drag, the editor's Ctrl+drag). */
   | { kind: "zoom"; x0: number; y0: number; v0: View; at: Pt; moved: boolean; byZ: boolean }
   | { kind: "measure"; a: Pt }
-  | { kind: "crop"; a: Pt }
   | { kind: "wipe" }
   | { kind: "host" }
   /** A sideways drag that steps frames (`frameGestures`). */
@@ -242,6 +257,13 @@ type Drag =
 const isTyping = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
   return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+};
+
+const SETTING_WORDS: Record<string, string> = { speed: "Speed", ab: "A to B loop", mono: "Value check", grid: "Grid", crop: "Crop", adjust: "Colour", loopAll: "Loop", onion: "Onion skin" };
+/** "Colour", "Grid"…: what a change of these settings is called in the history. */
+const settingLabel = (p: Partial<ViewerSettings>): string => {
+  const k = Object.keys(p);
+  return k.length ? k.map((x) => SETTING_WORDS[x] ?? x).join(", ") : "Change";
 };
 
 export default function Viewer(props: ViewerProps) {
@@ -275,13 +297,15 @@ export default function Viewer(props: ViewerProps) {
   const settleTimer = useRef(0);
   const [stage, setStage] = useState<Size>({ w: 0, h: 0 });
   const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
-  const [natural, setNatural] = useState<Size>(() => naturalSize(source));
+  const [rawNatural, setNatural] = useState<Size>(() => naturalSize(source));
 
   // ---------------------------------------------------------------- settings
   const [ownSettings, setOwnSettings] = useState<ViewerSettings>(props.settings ?? DEFAULT_SETTINGS);
   const settings = props.settings ?? ownSettings;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
   const applySettings = useCallback(
     (next: ViewerSettings) => {
       settingsRef.current = next;
@@ -294,28 +318,48 @@ export default function Viewer(props: ViewerProps) {
   // Undo / redo of the things a user sets (colour, grid, crop, turn, flips;
   // not zoom and pan). Slider drags count as one step.
   type Snap = { s: ViewerSettings; rot: number; flipH: boolean; flipV: boolean };
-  const undoStack = useRef<Snap[]>([]);
-  const redoStack = useRef<Snap[]>([]);
-  const lastRemember = useRef(0);
+  const sid = useId();
+  const scopeId = `viewer:${sid}`;
+  const hist = getScope<Snap>(scopeId, { title: "Picture", kind: "state", group: "Viewer" });
+  useScopeVersion(hist);
   const viewForSnap = useRef<View | null>(null);
-  const remember = useCallback((coalesce = false) => {
-    const now = performance.now();
-    const merge = coalesce && now - lastRemember.current < 700;
-    lastRemember.current = now;
-    if (merge) return;
+  const snapNow = (): Snap => {
     const v = viewForSnap.current;
-    undoStack.current.push({ s: settingsRef.current, rot: v?.rot ?? 0, flipH: !!v?.flipH, flipV: !!v?.flipV });
-    if (undoStack.current.length > 100) undoStack.current.shift();
-    redoStack.current = [];
-  }, []);
+    return { s: settingsRef.current, rot: v?.rot ?? 0, flipH: !!v?.flipH, flipV: !!v?.flipV };
+  };
+  /**
+   * Call BEFORE a change: the step is recorded once the change has been made
+   * (a moment later, same tick). A slider drag is one step (the group window
+   * in the undo settings); every step is a node of this picture's history tree.
+   */
+  const remember = useCallback(
+    (coalesce = false, label = "Change") => {
+      const prev = snapNow();
+      queueMicrotask(() => {
+        const next = snapNow();
+        if (prev.s === next.s && prev.rot === next.rot && prev.flipH === next.flipH && prev.flipV === next.flipV) return;
+        hist.record(prev, next, label, coalesce ? { group: "settings:" + label } : { noGroup: true });
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [hist],
+  );
+  const tabOn = useTabActive();
+  useEffect(() => {
+    if (undoOn && tabOn) setFocusScope(scopeId);
+  }, [undoOn, tabOn, scopeId]);
+  useEffect(() => () => releaseScope(scopeId), [scopeId]);
   const patch = useCallback(
     (p: Partial<ViewerSettings>) => {
-      remember(true);
+      remember(true, settingLabel(p));
       applySettings({ ...settingsRef.current, ...p });
     },
     [applySettings, remember],
   );
 
+  // An aspect override stretches the picture to that shape (a 4:3 file that is really 16:9); a crop wins over it.
+  const aspect = settings.aspect ?? null;
+  const natural = useMemo<Size>(() => (aspect && !settings.crop && rawNatural.w > 0 && rawNatural.h > 0 ? { w: Math.max(1, Math.round(rawNatural.h * aspect)), h: rawNatural.h } : rawNatural), [rawNatural, aspect, settings.crop]);
   const content = useMemo(() => contentSize(natural, settings.crop), [natural, settings.crop]);
 
   // ---------------------------------------------------------------- view
@@ -346,9 +390,10 @@ export default function Viewer(props: ViewerProps) {
   const [wipe, setWipe] = useState(0.5);
   const [hover, setHover] = useState<{ p: Pt; at: Pt; rgba: [number, number, number, number] | null } | null>(null);
   const [measureLine, setMeasureLine] = useState<{ a: Pt; b: Pt } | null>(null);
-  const [cropDraft, setCropDraft] = useState<Rect | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [pop, setPop] = useState<null | "grid" | "colour" | "rotate" | "compare" | "help" | "zoom">(null);
+  /** The grid's columns and rows move together (square cells on a square picture). */
+  const [gridLink, setGridLink] = useState(false);
   const [status, setStatusMsg] = useState<string | null>(null);
   const [overBar, setOverBar] = useState(false);
   const [inside, setInside] = useState(false);
@@ -360,6 +405,22 @@ export default function Viewer(props: ViewerProps) {
   /** Z is held: a drag zooms. */
   const zRef = useRef(false);
   const [zHeld, setZHeld] = useState(false);
+  // Hand mode: the plain wheel zooms at the pointer and a plain drag pans (no Ctrl or Alt). One value for the session,
+  // shared by every open viewer (main window, own window, hub); "Always start in Hand mode" is its default.
+  const [vPrefs] = useViewerPrefs();
+  const [handRaw, setHandRaw] = useState(() => readHand(vPrefs.handAlways));
+  useEffect(() => onHandChange(setHandRaw), []);
+  /** Not where the host owns the pointer (the snip's drawing tools). */
+  const handAllowed = !props.pointer;
+  const handOn = handRaw && handAllowed;
+  const [zoomFlash, setZoomFlash] = useState(false);
+  const flashTimer = useRef(0);
+  const flashZoom = () => {
+    setZoomFlash(true);
+    window.clearTimeout(flashTimer.current);
+    flashTimer.current = window.setTimeout(() => setZoomFlash(false), 1300);
+  };
+  useEffect(() => () => window.clearTimeout(flashTimer.current), []);
 
   const say = useCallback(
     (msg: string) => {
@@ -459,7 +520,7 @@ export default function Viewer(props: ViewerProps) {
     (v: View) => {
       userMoved.current = true;
       busyUntil.current = performance.now() + 140;
-      setView(clampPan(v, content, stage));
+      setView(clampPan(v, content, stage, { x: Math.max(48, Math.round(stage.w / 2)), y: Math.max(48, Math.round(stage.h / 2)) }));
     },
     [content, stage, setView],
   );
@@ -494,7 +555,6 @@ export default function Viewer(props: ViewerProps) {
     ghostOpacity: 0.45,
     hoverPixel: inspector && hover ? hover.p : null,
     measureLine,
-    cropDraft,
     quality: "high",
   };
   const draw = useCallback(() => {
@@ -683,7 +743,7 @@ export default function Viewer(props: ViewerProps) {
   const zoom100 = useCallback(() => move(actualView(stage, viewRef.current, dpr)), [stage, dpr, move]);
   const fill = useCallback(() => move(fillView(content, stage, viewRef.current)), [content, stage, move]);
   const resetAll = useCallback(() => {
-    remember();
+    remember(false, "Reset the picture");
     userMoved.current = false;
     setView(home(content, stage));
     applySettings({ ...settingsRef.current, adjust: NO_ADJUST, mono: false, crop: null });
@@ -697,35 +757,36 @@ export default function Viewer(props: ViewerProps) {
     else move(v);
   };
   const turn = (deg: number) => {
-    remember();
+    remember(false, deg > 0 ? "Turn right" : "Turn left");
     reorient(rotateBy(viewRef.current, deg));
   };
   const mirror = () => {
-    remember();
+    remember(false, "Flip left to right");
     setView(flipScreenH(viewRef.current));
   };
   const flipVert = () => {
-    remember();
+    remember(false, "Flip top to bottom");
     setView(flipScreenV(viewRef.current));
   };
-  const restore = (from: Snap[], to: Snap[]): boolean => {
-    const sn = from.pop();
-    if (!sn) return false;
-    const v = viewRef.current;
-    to.push({ s: settingsRef.current, rot: v.rot, flipH: v.flipH, flipV: v.flipV });
+  /** Puts a recorded picture state back (the history tree calls this on undo, redo and jumps). */
+  const putBack = useRef<(sn: Snap) => void>(() => undefined);
+  putBack.current = (sn) => {
     applySettings(sn.s);
-    reorient({ ...v, rot: sn.rot, flipH: sn.flipH, flipV: sn.flipV });
-    lastRemember.current = 0;
-    return true;
+    reorient({ ...viewRef.current, rot: sn.rot, flipH: sn.flipH, flipV: sn.flipV });
   };
+  useEffect(() => hist.attach((sn) => putBack.current(sn)), [hist]);
   const undoStep = () => {
-    const ok = restore(undoStack.current, redoStack.current);
-    say(ok ? "Undone" : "Nothing to undo");
+    const ok = hist.canUndo;
+    const label = hist.tree.undoLabel;
+    if (ok) void hist.undo();
+    say(ok ? `Undone: ${label ?? "last change"}` : "Nothing to undo");
     return ok;
   };
   const redoStep = () => {
-    const ok = restore(redoStack.current, undoStack.current);
-    say(ok ? "Redone" : "Nothing to redo");
+    const ok = hist.canRedo;
+    const label = hist.tree.redoLabel;
+    if (ok) void hist.redo();
+    say(ok ? `Redone: ${label ?? "change"}` : "Nothing to redo");
     return ok;
   };
 
@@ -761,15 +822,18 @@ export default function Viewer(props: ViewerProps) {
     }
     try {
       say("Saving…");
-      const suffix = video ? `f${frameIndex(video.currentTime, fps)}` : "";
-      const path = await savePng(await canvasPng(c), stampName(name, suffix));
+      const fr = video ? frameIndex(video.currentTime, fps) : undefined;
+      const file = props.nameTemplate
+        ? renderShotName(props.nameTemplate, { name, frame: fr, timeS: video ? video.currentTime : undefined, w: c.width, h: c.height, n: usesCounter(props.nameTemplate) ? nextShotNumber() : 1 })
+        : stampName(name, fr === undefined ? "" : `f${fr}`);
+      const path = await savePng(await canvasPng(c), file);
       say(`Saved ${path.split(/[\\/]/).pop()}`);
       return path;
     } catch (e) {
       say(`Could not save: ${errSentence(e)}`);
       return null;
     }
-  }, [frame, say, name, video, fps]);
+  }, [frame, say, name, video, fps, props.nameTemplate]);
 
   useImperativeHandle(
     props.apiRef,
@@ -798,15 +862,39 @@ export default function Viewer(props: ViewerProps) {
   );
 
   // Video helpers
+  const fpsRef2 = useRef(fps);
+  fpsRef2.current = fps;
+  const ownStep = useRef<{ v: HTMLVideoElement; st: FrameStepper } | null>(null);
   const step = useCallback(
     (n: number) => {
       if (!video) return;
       if (stepRef.current) return stepRef.current(n);
+      // Hosts without a pre-render (pop-out, live): the same stepper, from the frame last put on show, one seek at a time.
       video.pause();
-      video.currentTime = stepTime(video.currentTime, n, fps, video.duration || 0);
+      if (!ownStep.current || ownStep.current.v !== video) {
+        const st = new FrameStepper({
+          fps: () => fpsRef2.current,
+          duration: () => video.duration || 0,
+          videoTime: () => video.currentTime,
+          neighbour: () => null,
+          has: () => false,
+          seek: (t) => scrubSeek(video, t),
+          idle: () => scrubIdle(video) && !video.seeking,
+          hold: () => undefined,
+          held: () => null,
+          fallback: (t, k) => stepTime(t, k, fpsRef2.current, video.duration || 0),
+        });
+        ownStep.current = { v: video, st };
+      }
+      ownStep.current.st.step(n, keyIsRepeating());
     },
-    [video, fps],
+    [video],
   );
+  /** Hold-to-repeat handlers of the four step buttons (made once, calling the latest step). */
+  const stepNow = useRef(step);
+  stepNow.current = step;
+  const holds = useRef<Record<number, ReturnType<typeof holdStep>>>({});
+  for (const n of [-10, -1, 1, 10]) holds.current[n] ??= holdStep(() => stepNow.current(n));
   const setSpeed = (s: number) => patch({ speed: s });
   const markA = () => video && patch({ ab: { ...settingsRef.current.ab, a: video.currentTime } });
   const markB = () => video && patch({ ab: { ...settingsRef.current.ab, b: video.currentTime } });
@@ -865,6 +953,7 @@ export default function Viewer(props: ViewerProps) {
     setHover({ p: px, at: p, rgba: readPixel(source, sx, sy) });
   };
 
+  const leftPans = leftDragPans || handOn;
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button === 1) e.preventDefault();
     const p = stagePt(e);
@@ -893,18 +982,12 @@ export default function Viewer(props: ViewerProps) {
       setMeasureLine({ a, b: a });
       return;
     }
-    if (cropping) {
-      const a = toContent(viewRef.current, content, p);
-      dragRef.current = { kind: "crop", a };
-      setCropDraft({ x: a.x, y: a.y, w: 0, h: 0 });
-      return;
-    }
     if (props.pointer) {
       dragRef.current = { kind: "host" };
       props.pointer.down(picPt(p), e);
       return;
     }
-    if (props.frameGestures?.on("drag") && !inspector) {
+    if (props.frameGestures?.on("drag") && !inspector && !handOn) {
       dragRef.current = { kind: "frames", x0: e.clientX, y0: e.clientY, moved: false, vertical: false };
       return;
     }
@@ -932,7 +1015,7 @@ export default function Viewer(props: ViewerProps) {
       const dx = e.clientX - d.x0;
       const dy = e.clientY - d.y0;
       if (!d.moved && Math.hypot(dx, dy) < 4) return;
-      if (!leftDragPans && d.tap) {
+      if (!leftPans && d.tap) {
         // A plain drag never moves the picture, and is not a click either (no play / pause on release).
         d.moved = true;
         // On a zoomed picture: say once which key moves it.
@@ -955,9 +1038,6 @@ export default function Viewer(props: ViewerProps) {
         b = { x: d.a.x + Math.cos(snap) * len, y: d.a.y + Math.sin(snap) * len };
       }
       setMeasureLine({ a: d.a, b });
-    } else if (d.kind === "crop") {
-      const b = toContent(viewRef.current, content, p);
-      setCropDraft({ x: d.a.x, y: d.a.y, w: b.x - d.a.x, h: b.y - d.a.y });
     } else if (d.kind === "wipe") {
       setWipe(Math.min(1, Math.max(0, p.x / Math.max(1, stage.w))));
     } else if (d.kind === "host") {
@@ -985,7 +1065,6 @@ export default function Viewer(props: ViewerProps) {
   const endDragQuietly = (e: React.PointerEvent) => {
     const d = dragRef.current;
     dragRef.current = null;
-    if (d?.kind === "crop") setCropDraft(null);
     if (d?.kind === "frames" && d.moved) props.frameGestures?.drag(e.clientX - d.x0, false, "end");
   };
 
@@ -1006,19 +1085,27 @@ export default function Viewer(props: ViewerProps) {
         setPicked((l) => [h, ...l.filter((x) => x !== h)].slice(0, 10));
         say(`Copied ${h}`);
       } else props.onTap?.();
-    } else if (d.kind === "crop" && cropDraft) {
-      const r = cropDraft;
-      if (Math.abs(r.w) >= 4 && Math.abs(r.h) >= 4) {
-        const base = settingsRef.current.crop;
-        const abs = { x: r.x + (base?.x ?? 0), y: r.y + (base?.y ?? 0), w: r.w, h: r.h };
-        patch({ crop: clampCrop(abs, natural) });
-        userMoved.current = false;
-        placed.current = true;
-      }
-      setCropDraft(null);
-      setCropping(false);
     } else if (d.kind === "host") {
       props.pointer?.up(picPt(p), e);
+    }
+  };
+
+  /** The crop box changed: live while dragging (one undo step per drag), or a step at once. */
+  const cropStart = useRef<Snap | null>(null);
+  const cropChange = (r: Rect | null, phase: CropPhase) => {
+    if (phase === "start") {
+      cropStart.current = snapNow();
+      return;
+    }
+    if (phase === "once") remember(false, "Crop");
+    applySettings({ ...settingsRef.current, crop: r ? clampCrop(r, natural) : null });
+    if (phase === "end") {
+      const prev = cropStart.current;
+      cropStart.current = null;
+      if (prev) queueMicrotask(() => {
+        const next = snapNow();
+        if (prev.s.crop !== next.s.crop) hist.record(prev, next, "Crop", { noGroup: true });
+      });
     }
   };
 
@@ -1036,7 +1123,8 @@ export default function Viewer(props: ViewerProps) {
     e.preventDefault();
     const p = stagePt(e);
     // See wheel.ts: on a paused clip the plain wheel steps frames (while not zoomed) and Ctrl+wheel always zooms.
-    const act = wheelAction({ video: !!video, framesMode: !!props.frameGestures?.on("wheel"), fitted: !userMoved.current, ctrl: e.ctrlKey, alt: e.altKey });
+    // Hand mode: the wheel only zooms (Ctrl+wheel is a touchpad pinch there); Alt still turns.
+    const act = handOn ? (e.altKey ? "turn" : "zoom") : wheelAction({ video: !!video, framesMode: !!props.frameGestures?.on("wheel"), fitted: !userMoved.current, ctrl: e.ctrlKey, alt: e.altKey });
     if (act === "frames") {
       // Shift+wheel arrives as a sideways scroll on Windows; a touchpad's small deltas add up to whole steps.
       const n = notches.current(e.deltaY || e.deltaX, e.deltaMode);
@@ -1049,6 +1137,7 @@ export default function Viewer(props: ViewerProps) {
       return;
     }
     move(zoomAt(viewRef.current, p, wheelFactor(e.deltaY, e.deltaMode), dpr, fitView(content, stage).scale / 4));
+    if (handOn) flashZoom();
     updateHover(p);
   };
   // On the root (which never changes): the stage below it may be re-made, and a host may send a
@@ -1082,11 +1171,17 @@ export default function Viewer(props: ViewerProps) {
     const order: CompareMode[] = ["off", "wipe", "diff", "side"];
     setCompare(order[(order.indexOf(compare) + 1) % order.length]);
   };
+  const toggleHand = () => {
+    const on = !handOn;
+    storeHand(on);
+    flashZoom();
+  };
   const hasVideo = () => !!video;
   const shortcuts: Shortcut[] = [
     { ...vk("fit"), run: fit },
     { ...vk("actual"), run: zoom100 },
     { ...vk("fill"), run: fill },
+    { ...vk("hand"), run: toggleHand, when: () => handAllowed },
     { ...vk("zoom-in"), run: () => zoomBy(1.5) },
     { ...vk("zoom-out"), run: () => zoomBy(1 / 1.5) },
     { ...vk("turn-right"), run: () => turn(90) },
@@ -1104,7 +1199,7 @@ export default function Viewer(props: ViewerProps) {
         setMeasuring(false);
       },
     },
-    { ...vk("crop"), run: () => setCropping((c) => !c) },
+    { ...vk("crop"), run: () => (props.onCropRequest ? props.onCropRequest() : setCropping((c) => !c)) },
     {
       ...vk("measure"),
       run: () => {
@@ -1118,8 +1213,8 @@ export default function Viewer(props: ViewerProps) {
     { ...vk("copy"), run: () => void copyFrame(), when: () => exportKeys && !window.getSelection()?.toString() },
     { ...vk("save"), run: () => void saveFrame(), when: () => exportKeys },
     { ...vk("reset"), run: resetAll },
-    { ...vk("undo"), run: () => void undoStep(), when: () => undoOn && undoStack.current.length > 0 },
-    { ...vk("redo"), run: () => void redoStep(), when: () => undoOn && redoStack.current.length > 0 },
+    { ...vk("undo"), run: () => void undoStep(), when: () => undoOn && hist.canUndo },
+    { ...vk("redo"), run: () => void redoStep(), when: () => undoOn && hist.canRedo },
     { ...vk("play"), when: hasVideo, run: () => (setSpeed(1), toggleVideo()) },
     { ...vk("slower"), when: hasVideo, run: () => setSpeed(nextSpeed(settingsRef.current.speed, -1)) },
     { ...vk("faster"), when: hasVideo, run: () => setSpeed(nextSpeed(settingsRef.current.speed, 1)) },
@@ -1134,7 +1229,7 @@ export default function Viewer(props: ViewerProps) {
     { ...vk("onion"), when: hasVideo, run: () => patch({ onion: ((settingsRef.current.onion + 1) % 3) as 0 | 1 | 2 }) },
   ];
   // The mouse gestures, for the cheat sheet (never matched to keys).
-  const gestures: Shortcut[] = VIEWER_GESTURES.filter((g) => leftDragPans || !g.leftDrag).map(({ id, keys, label }) => ({ id, keys, label, group: "Mouse", mouse: true, run: () => undefined }));
+  const gestures: Shortcut[] = VIEWER_GESTURES.filter((g) => leftPans || !g.leftDrag).map(({ id, keys, label }) => ({ id, keys, label, group: "Mouse", mouse: true, run: () => undefined }));
   const keysWhenRef = useRef(props.keysWhen);
   keysWhenRef.current = props.keysWhen;
   const gated = shortcuts
@@ -1256,10 +1351,7 @@ export default function Viewer(props: ViewerProps) {
         ))}
       </div>
     ) : null;
-  const hint =
-    cropping && !cropDraft ? (
-      <div className={cn("pointer-events-none z-20 rounded-md bg-black/75 px-2 py-1 text-[11px] text-white", rowBar ? "w-fit" : "absolute bottom-2 right-2")}>Drag a box over the part to keep · Esc cancels</div>
-    ) : null;
+  const hint = null;
   const barEl =
     bar !== "none" ? (
         <div
@@ -1293,17 +1385,29 @@ export default function Viewer(props: ViewerProps) {
               <Btn wide title="Zoom: Z+drag at the cursor (or Ctrl+wheel). Click for presets, + and −" onClick={() => setPop(pop === "zoom" ? null : "zoom")}>
                 <span className="w-11 font-mono">{pct}%</span>
               </Btn>
-              <Pop open={pop === "zoom"} onClose={() => setPop(null)} className="min-w-[160px]">
+              <Pop open={pop === "zoom"} onClose={() => setPop(null)} className="min-w-[300px]">
                 <div className="mb-1.5 flex items-center gap-1">
                   <Chip onClick={() => zoomBy(1 / 1.5)} title={tip("zoom-out", "Zoom out")}>
                     −
                   </Chip>
-                  <span className="min-w-[44px] text-center font-mono">{pct}%</span>
+                  <span className="min-w-[24px]" />
                   <Chip onClick={() => zoomBy(1.5)} title={tip("zoom-in", "Zoom in")}>
                     +
                   </Chip>
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <Slider
+                  label="Zoom"
+                  reset={100}
+                  value={pct}
+                  min={2}
+                  max={6400}
+                  step={1}
+                  curve={3}
+                  fmt={(v) => `${Math.round(v)}%`}
+                  onChange={(v) => move(zoomAt(viewRef.current, centre(), v / 100 / dpr / viewRef.current.scale, dpr))}
+                  title="Drag to zoom (Shift: fine). Double-click: 100 %. Right-click: type a value"
+                />
+                <div className="mt-1 flex flex-wrap gap-1">
                   {[25, 50, 100, 200, 400, 800, 1600, 3200, 6400].map((z) => (
                     <Chip key={z} on={pct === z} onClick={() => move(zoomAt(viewRef.current, centre(), z / 100 / dpr / viewRef.current.scale, dpr))}>
                       {z}%
@@ -1321,6 +1425,11 @@ export default function Viewer(props: ViewerProps) {
             <Btn title={tip("fill", "Fill the view")} onClick={fill}>
               <Icon d={I.fill} />
             </Btn>
+            {handAllowed && (
+              <Btn title={tip("hand", "Hand: the wheel zooms at the pointer and a drag moves the picture, no Ctrl or Alt")} on={handOn} onClick={toggleHand} testid="viewer-hand">
+                <Icon d={I.hand} />
+              </Btn>
+            )}
             <Sep />
             <Btn title={tip("turn-left", "Turn left 90°")} onClick={() => turn(-90)}>
               <Icon d={I.rotL} />
@@ -1333,7 +1442,7 @@ export default function Viewer(props: ViewerProps) {
                 <Icon d={I.free} />
               </Btn>
               <Pop open={pop === "rotate"} onClose={() => setPop(null)}>
-                <Slider label="Angle" value={view.rot} min={-180} max={180} step={0.5} fmt={(v) => `${v}°`} onChange={(v) => move({ ...viewRef.current, rot: v })} />
+                <Slider label="Angle" reset={0} value={view.rot} min={-180} max={180} step={0.5} fmt={(v) => `${v}°`} onChange={(v) => move({ ...viewRef.current, rot: v })} />
                 <div className="mt-1 flex gap-1">
                   <Chip onClick={() => turn(-15)} title={tip("turn-left-15", "Turn left 15°")}>
                     ↺ 15°
@@ -1375,11 +1484,16 @@ export default function Viewer(props: ViewerProps) {
                 </div>
                 {s.grid.kind === "custom" && (
                   <>
-                    <Slider label="Columns" value={s.grid.cols} min={1} max={32} step={1} onChange={(v) => patch({ grid: { ...s.grid, cols: v } })} />
-                    <Slider label="Rows" value={s.grid.rows} min={1} max={32} step={1} onChange={(v) => patch({ grid: { ...s.grid, rows: v } })} />
+                    <Slider label="Columns" reset={4} value={s.grid.cols} min={1} max={32} step={1} onChange={(v) => patch({ grid: { ...s.grid, cols: v, ...(gridLink ? { rows: v } : {}) } })} />
+                    <Slider label="Rows" reset={4} value={s.grid.rows} min={1} max={32} step={1} onChange={(v) => patch({ grid: { ...s.grid, rows: v, ...(gridLink ? { cols: v } : {}) } })} />
+                    <div className="flex justify-end pb-0.5">
+                      <Chip on={gridLink} onClick={() => setGridLink((l) => !l)} title="Columns and rows move together">
+                        Link
+                      </Chip>
+                    </div>
                   </>
                 )}
-                <Slider label="Opacity" value={s.grid.opacity} min={0.1} max={1} step={0.05} fmt={fmtPct} onChange={(v) => patch({ grid: { ...s.grid, opacity: v } })} />
+                <Slider label="Opacity" reset={0.7} value={s.grid.opacity} min={0.1} max={1} step={0.05} fmt={fmtPct} onChange={(v) => patch({ grid: { ...s.grid, opacity: v } })} />
                 <div className="mt-1 flex items-center gap-2">
                   <span className="w-[74px] text-white/65">Colour</span>
                   {["#00e5ff", "#ff3b6b", "#ffd60a", "#7cff6b", "#ffffff", "#000000"].map((c) => (
@@ -1421,13 +1535,13 @@ export default function Viewer(props: ViewerProps) {
             >
               <Icon d={I.measure} />
             </Btn>
-            <Btn title={tip("crop", s.crop ? "Crop: drag a new box, or right-click to remove the crop" : "Crop: drag a box over the part to keep")} on={cropping || !!s.crop} onClick={() => setCropping(!cropping)}>
+            <Btn title={tip("crop", s.crop ? "Crop: drag a new box, or right-click to remove the crop" : "Crop: drag a box over the part to keep")} on={cropping || !!s.crop} onClick={() => (props.onCropRequest ? props.onCropRequest() : setCropping(!cropping))}>
               <span onContextMenu={(e) => (e.preventDefault(), patch({ crop: null }))}>
                 <Icon d={I.crop} />
               </span>
             </Btn>
             <div className="relative">
-              <Btn title={tip("compare", "Compare two pictures: wipe, difference or side by side")} on={compare !== "off"} onClick={() => setPop(pop === "compare" ? null : "compare")}>
+              <Btn title={tip("compare", "Compare two pictures: wipe, difference or side by side")} on={compare !== "off" && !!compareWith} onClick={() => setPop(pop === "compare" ? null : "compare")}>
                 <Icon d={I.compare} />
               </Btn>
               <Pop open={pop === "compare"} onClose={() => setPop(null)} className="min-w-[260px]">
@@ -1465,7 +1579,7 @@ export default function Viewer(props: ViewerProps) {
                     </Chip>
                   ))}
                 </div>
-                {compare === "wipe" && <Slider label="Wipe" value={wipe} min={0} max={1} step={0.01} fmt={fmtPct} onChange={setWipe} title="Or drag the line on the picture" />}
+                {compare === "wipe" && <Slider label="Wipe" reset={0.5} value={wipe} min={0} max={1} step={0.01} fmt={fmtPct} onChange={setWipe} title="Or drag the line on the picture" />}
                 {!compareWith && compare !== "off" && <div className="mt-1.5 text-amber-300/90">Pick a picture B first.</div>}
                 <input
                   ref={fileInput}
@@ -1481,11 +1595,12 @@ export default function Viewer(props: ViewerProps) {
               </Pop>
             </div>
             <div className="relative">
-              <Btn title={tip("colour", "Colour: brightness, contrast, saturation, hue, invert, tint")} on={!isNeutral(s.adjust)} onClick={() => setPop(pop === "colour" ? null : "colour")}>
+              <Btn title={tip("colour", "Colour: brightness, contrast, saturation, gamma, sharpness, hue, invert, tint")} on={!isNeutral(s.adjust)} onClick={() => setPop(pop === "colour" ? null : "colour")}>
                 <Icon d={I.colour} />
               </Btn>
               <Pop open={pop === "colour"} onClose={() => setPop(null)} className="min-w-[270px]">
                 <AdjustPanel value={s.adjust} onChange={(adjust) => patch({ adjust })} />
+                <Histogram source={() => sourceRef.current} filter={pictureFilter} playing={!!video && !video.paused} version={`${playing ? 0 : time}:${version}`} />
               </Pop>
             </div>
             <Sep />
@@ -1495,10 +1610,10 @@ export default function Viewer(props: ViewerProps) {
             <Btn title={exportKeys ? tip("save", "Save this frame as a lossless PNG in the Screenshots folder") : "Save this frame as a lossless PNG"} onClick={() => void saveFrame()}>
               <Icon d={I.save} />
             </Btn>
-            <Btn title={tip("undo", "Undo")} disabled={!undoStack.current.length} onClick={() => void undoStep()}>
+            <Btn title={tip("undo", "Undo")} disabled={!hist.canUndo} onClick={() => void undoStep()}>
               <Icon d={I.undo} />
             </Btn>
-            <Btn title={tip("redo", "Redo")} disabled={!redoStack.current.length} onClick={() => void redoStep()}>
+            <Btn title={tip("redo", "Redo")} disabled={!hist.canRedo} onClick={() => void redoStep()}>
               <Icon d={I.redo} />
             </Btn>
             <Btn title={tip("reset", "Reset zoom, turn, flip, colour and crop")} onClick={resetAll}>
@@ -1528,20 +1643,20 @@ export default function Viewer(props: ViewerProps) {
               <Btn title={tip("play", video.paused ? "Play at normal speed" : "Pause")} onClick={() => (setSpeed(1), toggleVideo())}>
                 <Icon d={video.paused ? "M5 3l8 5-8 5z" : "M5 3h2v10H5zM9 3h2v10H9z"} />
               </Btn>
-              <Btn title={tip("frame-back-10", "Back 10 frames")} onClick={() => step(-10)}>
+              <Btn title={tip("frame-back-10", "Back 10 frames")} onClick={() => step(-10)} hold={holds.current[-10]}>
                 <Icon d={I.prev10} />
               </Btn>
-              <Btn title={tip("frame-back", "Back one frame") + " · Ctrl+wheel scrubs"} onClick={() => step(-1)}>
+              <Btn title={tip("frame-back", "Back one frame") + " · Ctrl+wheel scrubs"} onClick={() => step(-1)} hold={holds.current[-1]}>
                 <Icon d={I.prev} />
               </Btn>
               <span className="px-1 font-mono text-[10px] text-white/75" title="Frame number">
                 {frameIndex(time, fps)}
                 {total ? ` / ${total}` : ""}
               </span>
-              <Btn title={tip("frame-on", "Forward one frame")} onClick={() => step(1)}>
+              <Btn title={tip("frame-on", "Forward one frame")} onClick={() => step(1)} hold={holds.current[1]}>
                 <Icon d={I.next} />
               </Btn>
-              <Btn title={tip("frame-on-10", "Forward 10 frames")} onClick={() => step(10)}>
+              <Btn title={tip("frame-on-10", "Forward 10 frames")} onClick={() => step(10)} hold={holds.current[10]}>
                 <Icon d={I.next10} />
               </Btn>
               <Sep />
@@ -1593,7 +1708,7 @@ export default function Viewer(props: ViewerProps) {
     return out;
   };
   const altHeld = useAltHeld(inside);
-  const cursor = zHeld || dragRef.current?.kind === "zoom" ? "zoom-in" : dragRef.current?.kind === "pan" && dragRef.current.moved ? "grabbing" : altHeld ? "grab" : measuring || cropping || inspector || props.pointer ? "crosshair" : dragRef.current?.kind === "frames" || props.frameGestures?.on("drag") ? "ew-resize" : leftDragPans ? "grab" : "default";
+  const cursor = zHeld || dragRef.current?.kind === "zoom" ? "zoom-in" : dragRef.current?.kind === "pan" && dragRef.current.moved ? "grabbing" : altHeld ? "grab" : measuring || cropping || inspector || props.pointer ? "crosshair" : handOn ? "grab" : dragRef.current?.kind === "frames" || props.frameGestures?.on("drag") ? "ew-resize" : leftPans ? "grab" : "default";
 
   const stageEl = (
     <div
@@ -1612,6 +1727,12 @@ export default function Viewer(props: ViewerProps) {
       }}
       onDoubleClick={(e) => {
         if ((e.target as HTMLElement).closest("[data-viewer-ui]")) return;
+        // Hand mode: a double-click on a zoomed or moved picture goes back to the fit (a fitted one: the host's own action).
+        if (handOn && !measuring && !cropping && userMoved.current) {
+          fit();
+          flashZoom();
+          return;
+        }
         if (props.onDoubleClick) return props.onDoubleClick();
         if (props.pointer || measuring || cropping) return;
         const p = stagePt(e);
@@ -1648,6 +1769,11 @@ export default function Viewer(props: ViewerProps) {
 
       {!rowBar && swatches}
 
+      {zoomFlash && stage.w > 0 && (
+        <div data-testid="viewer-zoom-readout" className="pointer-events-none absolute right-2 top-2 z-30 rounded-md bg-black/60 px-2 py-0.5 font-mono text-[11px] text-white/90">
+          {handOn ? `Hand · ${pct}%` : `Hand off · ${pct}%`}
+        </div>
+      )}
       {status && (
         <StatusPill onClose={() => setStatusMsg(null)} className="absolute bottom-2 left-1/2 z-30 -translate-x-1/2 text-[11px]">{status}</StatusPill>
       )}
@@ -1658,7 +1784,40 @@ export default function Viewer(props: ViewerProps) {
           <PopMenu at={ctxAt} label="Picture" items={ctxItems()} onClose={() => setCtxAt(null)} />
         </div>
       )}
-      <EscCancel active={cropping || measuring} onCancel={() => (setCropping(false), setMeasuring(false), setMeasureLine(null), setCropDraft(null))} />
+      <EscCancel active={measuring} onCancel={() => (setMeasuring(false), setMeasureLine(null))} />
+      {cropping && natural.w > 0 && (
+        // The one crop tool (the picture editor's and the video editor's): the whole picture, the box over it.
+        <div data-viewer-ui className="absolute inset-0 z-[40]" onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onWheel={(e) => e.stopPropagation()}>
+          <CropBox
+            size={natural}
+            value={settings.crop}
+            title={video ? "Crop the video's view" : "Crop"}
+            paint={(c) => {
+              const src = sourceRef.current;
+              if (src) c.getContext("2d")?.drawImage(src, 0, 0, c.width, c.height);
+            }}
+            subscribe={
+              video
+                ? (f) => {
+                    video.addEventListener("seeked", f);
+                    video.addEventListener("timeupdate", f);
+                    return () => {
+                      video.removeEventListener("seeked", f);
+                      video.removeEventListener("timeupdate", f);
+                    };
+                  }
+                : undefined
+            }
+            onChange={(r, phase) => cropChange(r, phase)}
+            onDone={() => {
+              userMoved.current = false;
+              placed.current = true;
+              setCropping(false);
+            }}
+            onCancel={() => setCropping(false)}
+          />
+        </div>
+      )}
     </div>
   );
   // One tree for every bar: the stage is always the root's second child, so opening or closing a
@@ -1722,12 +1881,14 @@ function AdjustPanel({ value, onChange }: { value: Adjust; onChange: (a: Adjust)
   const pc = (v: number) => `${Math.round(v * 100)}%`;
   return (
     <div>
-      <Slider label="Brightness" value={value.brightness} min={0} max={3} step={0.01} fmt={pc} onChange={(v) => set({ brightness: v })} />
-      <Slider label="Contrast" value={value.contrast} min={0} max={3} step={0.01} fmt={pc} onChange={(v) => set({ contrast: v })} />
-      <Slider label="Saturation" value={value.saturation} min={0} max={3} step={0.01} fmt={pc} onChange={(v) => set({ saturation: v })} />
-      <Slider label="Hue" value={value.hue} min={-180} max={180} step={1} fmt={(v) => `${v}°`} onChange={(v) => set({ hue: v })} />
-      <Slider label="Grayscale" value={value.grayscale} min={0} max={1} step={0.01} fmt={pc} onChange={(v) => set({ grayscale: v })} />
-      <Slider label="Tint" value={value.tintAmount} min={0} max={1} step={0.01} fmt={pc} onChange={(v) => set({ tintAmount: v })} />
+      <Slider label="Brightness" value={value.brightness} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => set({ brightness: v })} />
+      <Slider label="Contrast" value={value.contrast} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => set({ contrast: v })} />
+      <Slider label="Saturation" value={value.saturation} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => set({ saturation: v })} />
+      <Slider label="Gamma" value={value.gamma} min={0.3} max={3} step={0.01} reset={1} fmt={(v) => v.toFixed(2)} title="Mid-tones: above 1 lifts dark scenes without washing out the highlights" onChange={(v) => set({ gamma: v })} />
+      <Slider label="Sharpness" value={value.sharpness} min={0} max={1} step={0.01} reset={0} fmt={pc} onChange={(v) => set({ sharpness: v })} />
+      <Slider label="Hue" value={value.hue} min={-180} max={180} step={1} reset={0} fmt={(v) => `${v}°`} onChange={(v) => set({ hue: v })} />
+      <Slider label="Grayscale" reset={0} value={value.grayscale} min={0} max={1} step={0.01} fmt={pc} onChange={(v) => set({ grayscale: v })} />
+      <Slider label="Tint" reset={0} value={value.tintAmount} min={0} max={1} step={0.01} fmt={pc} onChange={(v) => set({ tintAmount: v })} />
       <div className="mt-1 flex items-center gap-2">
         <label className="flex items-center gap-1.5 text-white/75">
           <input type="checkbox" checked={value.invert} onChange={(e) => set({ invert: e.target.checked })} />

@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { t } from "../lib/i18n";
 
 /**
  * Last-resort error boundary.
@@ -51,8 +52,8 @@ export default class ErrorBoundary extends Component<Props, State> {
         <div className="panel-elevated w-full max-w-lg rounded-xl border border-line-2 bg-surface p-6">
           <div className="text-[15px] font-semibold">Lastshot hit an unexpected error</div>
           <p className="mt-2 text-[12px] leading-relaxed text-ink-3">
-            Instant replay keeps running in the background: nothing was lost.
-            Reload the window to get the interface back.
+            Only this window broke: instant replay runs in the background and keeps what it has.
+            Reload the window to get the interface back. If it happens again, restart Lastshot (replay starts again by itself, but begins empty).
           </p>
 
           <pre className="mt-3 max-h-32 overflow-auto rounded-lg border border-line bg-surface-2 p-3 font-mono text-[10px] leading-relaxed text-ink-3">
@@ -75,6 +76,25 @@ export default class ErrorBoundary extends Component<Props, State> {
               className="rounded-lg border border-line bg-surface-2 px-3.5 py-1.5 text-[12px] text-ink hover:border-line-3"
             >
               Copy diagnostics
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void import("@tauri-apps/plugin-process").then((m) => m.relaunch()).catch(() => window.location.reload());
+              }}
+              className="rounded-lg border border-line bg-surface-2 px-3.5 py-1.5 text-[12px] text-ink hover:border-line-3"
+              data-testid="error-restart"
+            >
+              {t("error.restart")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void import("../lib/bridge").then((m) => m.lastshot.openLogFolder()).catch(() => undefined);
+              }}
+              className="rounded-lg border border-line bg-surface-2 px-3.5 py-1.5 text-[12px] text-ink hover:border-line-3"
+            >
+              {t("error.log")}
             </button>
           </div>
         </div>

@@ -8,9 +8,11 @@
  */
 
 import { simEngine } from "./simEngine";
+import { fileRoute } from "./fileKinds";
 import type { DeleteReport } from "./permDelete";
 import { endDragOut, noteDragOut } from "./dragOut";
 import type { DrawBarCmd, DrawBarState } from "../present/DrawToolbar";
+import { recordShared } from "./shareLog";
 import type {
   RecentShot,
   LibraryDelta,
@@ -22,10 +24,10 @@ import type {
   ClipSavedPayload,
   EngineStats,
   BackgroundStatus,
+  DiscordStatus,
   ForegroundGame,
   MonitorInfo,
   CaptureSource,
-  CameraInfo,
   WindowInfo,
   PowerState,
   ProfileMapEntry,
@@ -44,8 +46,8 @@ import type {
   BarState,
   MediaInfo,
   EmbeddedSubtitleTrack,
+  FileMediaInfo,
   RenderProject,
-  ScreenShot,
   DiskInfo,
   RecordingStatus,
   SplitResult,
@@ -166,19 +168,47 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 }
 
 /**
- * Converts an absolute Windows path into something the webview may load.
- * Under Tauri this is the `asset:` custom protocol (scoped to the Lastshot
- * output folder in `tauri.conf.json`); in the browser there is no such thing,
- * so callers fall back to the simulated blob URL.
+ * The app's local media server (`media_server.rs`): files stream from worker
+ * threads over 127.0.0.1 instead of the `asset:` protocol, whose handler runs
+ * on the app's main thread and read up to 1 MB per request before answering
+ * (a 700 MB fragmented MP4 never showed a frame in 60 s that way). Asked once
+ * per page; until it answers (or when it could not start) files go through
+ * `asset:` as before.
+ */
+let mediaBase: string | null = null;
+let mediaBaseAsk: Promise<string | null> | null = null;
+export function mediaReady(): Promise<string | null> {
+  if (mediaBase) return Promise.resolve(mediaBase);
+  if (!isTauri()) return Promise.resolve(null);
+  mediaBaseAsk ??= tauri()
+    .core.invoke<string | null>("media_base")
+    .then((b) => (mediaBase = typeof b === "string" && b.startsWith("http://127.0.0.1:") ? b : null))
+    .catch(() => null);
+  return mediaBaseAsk;
+}
+/** Whether files already go through the media server (else `asset:`). */
+export function mediaServed(): boolean {
+  return !!mediaBase;
+}
+if (typeof window !== "undefined" && isTauri()) void mediaReady();
+
+/**
+ * Converts an absolute Windows path into something the webview may load:
+ * the media server's URL, or the `asset:` custom protocol (scoped to the
+ * Lastshot output folder and the files the user opened) before it answers.
+ * In the browser there is no such thing, so callers fall back to the
+ * simulated blob URL.
  */
 export function assetUrl(path: string): string {
   if (!path) return "";
   if (isTauri()) {
+    if (mediaBase) return mediaBase + encodeURIComponent(path);
     const convert = window.__TAURI__?.core.convertFileSrc;
     if (convert) return convert(path);
     return `http://asset.localhost/${encodeURIComponent(path)}`;
   }
-  return "";
+  // A test page (progress/proof-viewer-m4) serves its own media: it sets this to map a name to a URL.
+  return (window as unknown as { __lsAssetUrl?: (p: string) => string }).__lsAssetUrl?.(path) ?? "";
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +217,16 @@ export function assetUrl(path: string): string {
 
 type Handler<T> = (payload: T) => void;
 const localBus = new Map<string, Set<Handler<unknown>>>();
+
+/** When this page got each capture open (Unix ms): the open's timeline in perf.log. */
+const openGotAt = new Map<number, number>();
+function noteOpenGot(seq: number) {
+  openGotAt.set(seq, Date.now());
+  if (openGotAt.size > 20) {
+    const first = openGotAt.keys().next().value;
+    if (first !== undefined) openGotAt.delete(first);
+  }
+}
 
 function emitLocal<T>(channel: string, payload: T) {
   localBus.get(channel)?.forEach((h) => h(payload as unknown));
@@ -239,7 +279,37 @@ export const CHANNELS = {
 } as const;
 
 export const RELEASES_URL = "https://github.com/5arpy/Lastshot/releases";
-const LATEST_RELEASE_API = "https://api.github.com/repos/5arpy/Lastshot/releases/latest";
+/** Both tracks (stable and pre-releases); `/releases/latest` skips betas. */
+export const RELEASES_API = "https://api.github.com/repos/5arpy/Lastshot/releases?per_page=20";
+
+/** A download's progress; the last event has `done` or `error`. */
+interface UpdateProgressEvent {
+  version: string;
+  received: number;
+  total: number;
+  done?: { path: string; manual: boolean };
+  error?: string;
+}
+
+/** The updater's one Rust command. */
+function updateCmd<T = unknown>(what: string, a?: Record<string, unknown>): Promise<T> {
+  return invoke<T>("update", { what, a: a ?? null });
+}
+
+/** How this copy of Lastshot updates (Rust `update`, action "info"). */
+export interface UpdateInstallInfo {
+  version: string;
+  kind: "portable" | "installed" | "scoop" | "managed" | "dev";
+  exe: string;
+  writable: boolean;
+  asset: "portable" | "installer" | "";
+  kept: { version: string; path: string } | null;
+  ready: { version: string; file: string; kind: string; when: string; older: boolean } | null;
+  last: { phase: string; from: string; to: string; kind: string; message: string; unix: number } | null;
+  downloading: boolean;
+  test: boolean;
+  testFeed: string | null;
+}
 
 /** Compares dotted versions ("1.10.0" > "1.9.2"). */
 export function isNewerVersion(candidate: string, current: string): boolean {
@@ -302,10 +372,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   openTrimmerAfterSave: true,
   minimizeToTray: true,
   keepWindowWarm: false,
+  warmLoading: true,
+  warmSkip: [],
   mediaDoubleClick: "none",
   autostartBuffer: true,
   playSaveSound: true,
   notifySound: false,
+  notifyInfo: true,
   idleHubMinutes: 2,
   showUiInCaptures: false,
   clipWarn: "both",
@@ -324,7 +397,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     },
     {
       id: "competitivo",
-      name: "Competitivo",
+      name: "Competitive",
       bufferSeconds: 30,
       targetFps: 60,
       bitrateKbps: 12_000,
@@ -332,7 +405,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     },
     {
       id: "cine",
-      name: "Cine",
+      name: "Cinematic",
       bufferSeconds: 120,
       targetFps: 60,
       bitrateKbps: 25_000,
@@ -346,8 +419,23 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cleanupMaxGb: 0,
   organizeByGame: true,
   autosaveOnGameExit: false,
+  saveCard: "auto",
+  saveCardSize: "normal",
+  saveCardSeconds: 2,
+  marksPreroll: 5,
+  marksSaveClip: false,
+  marksChime: false,
+  saveCardCorner: "bottom-right",
+  saveCardOpacity: 80,
+  saveCardOff: [],
+  saveCardNeverGames: [],
+  replayStore: "auto",
   performanceMode: true,
   privacyPauseWhenUnfocused: false,
+  discordPresence: true,
+  discordShowGame: true,
+  discordShowButton: true,
+  discordShowIdle: false,
   gameVolume: 100,
   micVolume: 100,
   micDeviceId: null,
@@ -356,6 +444,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ecoBatteryThresholdPct: 30,
   ecoRamFreeGbs: 4,
   checkUpdatesOnStartup: false,
+  updateTrack: "auto",
   shareSizeMb: 10,
   hotkeySnip: "Ctrl+Alt+S",
   snipSaveToFolder: true,
@@ -367,7 +456,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   hotkeyRecord: "Alt+R",
   hotkeyPause: "Alt+Shift+R",
   hotkeyMark: "",
+  hotkeyUnmark: "",
   hotkeyRecMic: "",
+  hotkeyLastOpen: "",
+  hotkeyLastDelete: "",
+  hotkeyCardHide: "",
   recordCountdown: 0,
   recordMaxMinutes: 0,
   recordMaxGb: 0,
@@ -383,10 +476,24 @@ export const DEFAULT_SETTINGS: AppSettings = {
   appAudio: { kind: "all" },
   captureCursor: true,
   explorerOpenWith: false,
+  registerFileTypes: true,
+  openOutsideIn: "window",
+  reuseViewerWindow: false,
+  pcIndex: { on: false, drives: [], capMb: 256 },
   screenshotDir: "",
   screenshotFormat: "png",
   screenshotQuality: 90,
   screenshotCopy: true,
+  screenshotCopyPath: false,
+  screenshotName: "",
+  screenshotAfter: "",
+  snipAfterArea: "",
+  snipAfterLast: "",
+  snipAfterWindow: "",
+  snipWindowShadow: false,
+  snipResize: "",
+  snipPointer: false,
+  snipDelaySecs: 5,
   recordingDir: "",
   streamerMode: false,
   shortcuts: {},
@@ -395,6 +502,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 };
 
 // Browser preview stand-in for screen recording.
+const simMarks = { rec: 0, replay: 0 };
 const simRec = { startedAt: 0, pausedAt: 0, pausedMs: 0, on: false, muted: false, countdownUntil: 0, cancelled: false };
 /** Browser preview: about 12 Mbit/s, like the default bitrate. */
 const SIM_BYTES_PER_S = 1_500_000;
@@ -437,6 +545,8 @@ function simBarState(): BarState {
     micMuted: simRec.muted,
     micOn: s.captureMicrophone,
     replayOn: simEngine.isRunning(),
+    markers: simRec.on ? simMarks.rec : 0,
+    replayMarks: simMarks.replay,
     hotkeyRecord: s.hotkeyRecord,
     hotkeyPause: s.hotkeyPause,
     hotkeyMark: s.hotkeyMark,
@@ -502,6 +612,23 @@ export const lastshot = {
     return null;
   },
 
+  /** Shows the save card as a save would (Settings' "Show me"). */
+  async previewSaveCard(over: { corner?: string; size?: string; opacity?: number } = {}): Promise<boolean> {
+    if (isTauri()) return invoke<boolean>("preview_save_card", { corner: over.corner ?? null, size: over.size ?? null, opacity: over.opacity ?? null });
+    return false;
+  },
+
+  /** Takes the save card (a preview) off the screen at once. */
+  async hideSaveCard(): Promise<void> {
+    if (isTauri()) await invoke("hide_save_card");
+  },
+
+  /** The game folders of the clips, for "Never show over these games". */
+  async noticeGames(): Promise<string[]> {
+    if (isTauri()) return invoke<string[]>("notice_games");
+    return ["Valorant", "Counter-Strike 2", "Minecraft"];
+  },
+
   async setBufferSeconds(seconds: number): Promise<void> {
     if (isTauri()) {
       await invoke("set_buffer_seconds", { seconds });
@@ -534,7 +661,7 @@ export const lastshot = {
     return clip;
   },
 
-  async getClips(withThumbnails = true): Promise<ClipMetadata[]> {
+  async getClips(withThumbnails = false): Promise<ClipMetadata[]> {
     if (isTauri()) return invoke<ClipMetadata[]>("get_recorded_clips", { withThumbnails });
     return simEngine.list();
   },
@@ -645,6 +772,7 @@ export const lastshot = {
   async copyClips(paths: string[]): Promise<void> {
     if (isTauri()) {
       await invoke("copy_clips_to_clipboard", { paths });
+      recordShared(paths);
       return;
     }
     await navigator.clipboard?.writeText(paths.join("\n"));
@@ -824,6 +952,26 @@ export const lastshot = {
   },
 
   /** Manual check for updates — opens the GitHub Releases page, nothing else. */
+  /** What About shows that only the engine knows (exe size, folders, Windows version). */
+  async aboutInfo(): Promise<{ exeBytes: number; exePath: string; dataDir: string; clipsDir: string; os: string; edition: string; arch: string } | null> {
+    return isTauri() ? invoke("about_info") : null;
+  },
+  /** The playlist the engine made for a viewer tab (several files opened at once from Explorer). */
+  async takeViewerQueue(tab: string): Promise<string[]> {
+    return isTauri() ? invoke("take_viewer_queue", { tab }) : [];
+  },
+  async openDataFolder(): Promise<void> {
+    if (isTauri()) await invoke("open_data_folder");
+  },
+  /** One of About's fixed links (repo, issues, notices, licence). */
+  async openAboutLink(which: "repo" | "issues" | "notices" | "licence"): Promise<void> {
+    if (isTauri()) await invoke("open_about_link", { which });
+    else window.open(which === "issues" ? "https://github.com/5arpy/Lastshot/issues" : "https://github.com/5arpy/Lastshot", "_blank");
+  },
+  /** Settings > Default apps (only on the user's click; Windows never lets an app set itself). */
+  async openDefaultApps(): Promise<void> {
+    if (isTauri()) await invoke("open_default_apps");
+  },
   async openReleasesPage(): Promise<void> {
     if (isTauri()) {
       await invoke("open_releases_page");
@@ -832,20 +980,81 @@ export const lastshot = {
     window.open(RELEASES_URL, "_blank");
   },
 
-  /**
-   * Asks GitHub for the newest Lastshot release. Returns its version when it
-   * is newer than `current`, otherwise null. One HTTPS request, only when
-   * called; nothing is installed automatically.
-   */
-  async checkLatestRelease(current: string): Promise<string | null> {
-    const res = await fetch(LATEST_RELEASE_API, {
-      headers: { Accept: "application/vnd.github+json" },
+  // ------------------------------------------------------------- updates
+  // One Rust command (`update`, an action name and its fields) keeps the free exe small.
+  /** How this copy updates, a download waiting, the last update's outcome. */
+  async updateInstallInfo(): Promise<UpdateInstallInfo | null> {
+    return isTauri() ? updateCmd<UpdateInstallInfo>("info").catch(() => null) : null;
+  },
+  /** The page showed the last update's outcome. */
+  async updateAck(): Promise<void> {
+    if (isTauri()) await updateCmd("ack").catch(() => undefined);
+  },
+  /** Why an automatic check waits now ("game", "recording"), or null. */
+  async updateQuietReason(): Promise<string | null> {
+    return isTauri() ? updateCmd<string | null>("quiet").catch(() => null) : null;
+  },
+  /** GitHub's release list (both tracks). Revalidated with its ETag, so an unchanged list costs no body. */
+  async fetchReleases(url: string = RELEASES_API): Promise<unknown> {
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: { Accept: "application/vnd.github+json" }, cache: "no-cache", signal: AbortSignal.timeout(15_000) });
+    } catch {
+      throw new Error("Couldn't reach GitHub. Check your connection and try again.");
+    }
+    if (res.status === 403 || res.status === 429) {
+      const reset = Number(res.headers.get("x-ratelimit-reset") ?? 0);
+      const at = reset > 0 ? new Date(reset * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      throw new Error(at ? `GitHub asks to wait until ${at} before the next check.` : "GitHub asks to wait a while before the next check.");
+    }
+    if (!res.ok) throw new Error(`GitHub answered ${res.status}. Try again later.`);
+    return res.json();
+  },
+  /** Downloads and checks a release file. Progress comes on lastshot://update-progress; its last event carries the result. */
+  async updateDownload(a: { url: string; name: string; version: string; size: number; sha256?: string; sumsUrl?: string; older?: boolean }): Promise<{ path: string; manual: boolean }> {
+    if (!isTauri()) throw new Error("Updates work in the app, not in the browser preview.");
+    let stop: (() => void) | undefined;
+    try {
+      return await new Promise<{ path: string; manual: boolean }>((resolve, reject) => {
+        listen<UpdateProgressEvent>("lastshot://update-progress", (p) => {
+          if (p.version !== a.version) return;
+          if (p.done) resolve(p.done);
+          else if (p.error) reject(new Error(p.error));
+        }).then((un) => {
+          stop = un;
+          updateCmd("download", { ...a, sha256: a.sha256 ?? null, sumsUrl: a.sumsUrl ?? null, older: a.older ?? false }).catch(reject);
+        }, reject);
+      });
+    } finally {
+      stop?.();
+    }
+  },
+  async updateCancel(): Promise<void> {
+    if (isTauri()) await updateCmd("cancel");
+  },
+  /** "now": Lastshot restarts into the download. "quit": when Lastshot quits. "": waiting again. */
+  async updateApply(when: "now" | "quit" | ""): Promise<void> {
+    if (isTauri()) await updateCmd("apply", { when });
+  },
+  /** Back to the kept copy of the other version (portable). */
+  async updateRollback(): Promise<void> {
+    if (isTauri()) await updateCmd("rollback");
+  },
+  /** Shows the download that went to Downloads. */
+  async updateReveal(): Promise<void> {
+    if (isTauri()) await updateCmd("reveal");
+  },
+  /** A release's page on GitHub. */
+  async openRelease(tag: string): Promise<void> {
+    if (isTauri()) await updateCmd("release", { tag });
+    else window.open(`${RELEASES_URL}/tag/${encodeURIComponent(tag)}`, "_blank");
+  },
+  /** Download progress (the last event, with `done` or `error`, ends it). */
+  onUpdateProgress(handler: (p: { version: string; received: number; total: number }) => void): Promise<() => void> {
+    if (!isTauri()) return Promise.resolve(() => undefined);
+    return listen<UpdateProgressEvent>("lastshot://update-progress", (p) => {
+      if (!p.done && !p.error) handler(p);
     });
-    if (res.status === 404) return null; // no release published yet
-    if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
-    const body = (await res.json()) as { tag_name?: string };
-    const tag = body.tag_name ?? "";
-    return tag && isNewerVersion(tag, current) ? tag.replace(/^v/i, "") : null;
   },
 
   // ------------------------------------------------------------- sharing
@@ -855,16 +1064,19 @@ export const lastshot = {
    */
   async shrinkClip(
     path: string,
-    opts: { start?: number; end?: number; copy: boolean; keep: boolean },
+    opts: { start?: number; end?: number; copy: boolean; keep: boolean; limitMb?: number },
   ): Promise<ShrinkResult> {
     if (isTauri()) {
-      return invoke<ShrinkResult>("shrink_clip", {
+      const r = await invoke<ShrinkResult>("shrink_clip", {
         path,
         start: opts.start ?? null,
         end: opts.end ?? null,
         copy: opts.copy,
         keep: opts.keep,
+        limitMb: opts.limitMb ?? null,
       });
+      if (opts.copy) recordShared([path]);
+      return r;
     }
     // Browser preview: pretend, with progress, so the UI flow is testable.
     for (let i = 1; i <= 10; i++) {
@@ -887,6 +1099,19 @@ export const lastshot = {
   },
 
   /**
+   * Saves a GIF the page encoded (base64): next to its clip when `keep`, else in the share temp
+   * folder; `copy` puts it on the clipboard. The browser preview has no disk: it only reports.
+   */
+  async saveGif(opts: { data: string; source?: string; stem: string; keep: boolean; copy: boolean }): Promise<{ path: string; file_name: string; size_bytes: number; copy_warning?: string }> {
+    if (isTauri()) {
+      const r = await invoke<{ path: string; file_name: string; size_bytes: number; copy_warning?: string }>("save_gif", { data: opts.data, source: opts.source ?? null, stem: opts.stem, keep: opts.keep, copy: opts.copy });
+      if (opts.copy && opts.source) recordShared([opts.source]);
+      return r;
+    }
+    return { path: `${opts.stem}.gif`, file_name: `${opts.stem}.gif`, size_bytes: Math.round((opts.data.length * 3) / 4) };
+  },
+
+  /**
    * The clip editor's export: joins `segments` in order, optionally crops,
    * and re-encodes. `save` keeps full quality as a new clip; `share` fits the
    * size limit from Settings (and `copy` puts it on the clipboard).
@@ -900,13 +1125,15 @@ export const lastshot = {
     progressKey: string;
   }): Promise<ShrinkResult> {
     if (isTauri()) {
-      return invoke<ShrinkResult>("export_clip", {
+      const r = await invoke<ShrinkResult>("export_clip", {
         segments: opts.segments,
         crop: opts.crop,
         mode: opts.mode,
         copy: opts.copy,
         progressKey: opts.progressKey,
       });
+      if (opts.copy) recordShared(opts.segments.map((s) => s.path));
+      return r;
     }
     for (let i = 1; i <= 10; i++) {
       await new Promise((r) => setTimeout(r, 150));
@@ -1047,7 +1274,16 @@ export const lastshot = {
   /** Marks this moment of the recording; returns how many marks there are. */
   async addMarker(): Promise<number> {
     if (isTauri()) return invoke<number>("add_marker");
-    return 1;
+    if (simRec.on) simMarks.rec++;
+    simMarks.replay++; // (the sim has no replay switch: the Mark buttons only show while it is on)
+    return simRec.on ? simMarks.rec : simMarks.replay;
+  },
+  /** Takes back the last mark; what happened in words, or null when there was none. */
+  async undoMark(): Promise<string | null> {
+    if (isTauri()) return invoke<string | null>("undo_mark");
+    if (simMarks.replay > 0) simMarks.replay--;
+    if (simMarks.rec > 0) simMarks.rec--;
+    return "Last mark taken back from the replay";
   },
   /** Hides the control bar until the next recording. */
   async hideBar(): Promise<void> {
@@ -1098,26 +1334,15 @@ export const lastshot = {
   async dismissSavedCard(): Promise<void> {
     if (isTauri()) await invoke("dismiss_saved_card");
   },
-  /** Opens a clip in Lastshot's own window (a viewer tab shows it). */
+  /**
+   * Opens a file in a Lastshot tab where the open router (lib/openRouter.ts)
+   * says: a viewer, Notes, text or PDF tab. A file Lastshot cannot show goes to
+   * Windows' default app, so "Open" never ends in a tab that cannot show it.
+   */
   async openInLastshot(path: string): Promise<void> {
-    if (isTauri()) await invoke("shell_open", { address: path, at: "tab", from: null, after: null });
-  },
-  // --------------------------------------------------------------- studio
-  async screenSnapshot(): Promise<ScreenShot> {
-    if (isTauri()) return invoke<ScreenShot>("screen_snapshot");
-    return { image: "", width: 1920, height: 1080, name: "Screen" };
-  },
-  async syncLayers(): Promise<void> {
-    if (isTauri()) await invoke("sync_layers");
-  },
-  /** Studio layers drawn by the engine into the video. */
-  async setStudioLayers(layers: unknown[]): Promise<void> {
-    if (isTauri()) await invoke("set_studio_layers", { layers });
-  },
-  /** Layers the engine has (null when Studio never saved any). */
-  async getStudioLayers<T>(): Promise<T[] | null> {
-    if (isTauri()) return invoke<T[] | null>("get_studio_layers");
-    return null;
+    if (!isTauri()) return;
+    if (fileRoute(path) === "windows") await invoke("open_clip_external", { path });
+    else await invoke("shell_open", { address: path, at: "tab", from: null, after: null });
   },
   /**
    * Loudest PC sound / mic level since the last call, in dBFS (-100 = silence),
@@ -1128,23 +1353,6 @@ export const lastshot = {
     if (isTauri()) return invoke<{ gameDb: number; micDb: number; clipDb?: number; limitDb?: number }>("get_audio_levels");
     return { gameDb: -100, micDb: -100, clipDb: -100, limitDb: 0 };
   },
-  async listCameras(): Promise<CameraInfo[]> {
-    if (isTauri()) return invoke<CameraInfo[]>("list_cameras");
-    return [];
-  },
-  /** Newest live preview frame (RGBA) from the engine, or null. */
-  async getPreviewFrame(): Promise<{ width: number; height: number; seq: number; rgba: Uint8ClampedArray<ArrayBuffer> } | null> {
-    if (!isTauri()) return null;
-    const buf = await invoke<ArrayBuffer | number[]>("get_preview_frame");
-    const bytes = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf);
-    if (bytes.length < 12) return null;
-    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const width = v.getUint32(0, true);
-    const height = v.getUint32(4, true);
-    const seq = v.getUint32(8, true);
-    if (bytes.length < 12 + width * height * 4) return null;
-    return { width, height, seq, rgba: new Uint8ClampedArray(bytes.slice(12, 12 + width * height * 4).buffer) };
-  },
 
   // --------------------------------------------------------------- editor
   /** What a file is (video/audio, length, size); also lets the window play it. */
@@ -1154,12 +1362,27 @@ export const lastshot = {
   },
   /** Lets the window show pictures picked from anywhere. */
   async allowMedia(paths: string[]): Promise<void> {
-    if (isTauri()) await invoke("allow_media", { paths });
+    if (isTauri()) await Promise.all([invoke("allow_media", { paths }), mediaReady()]);
   },
   /** Text subtitle tracks stored inside a video file (MKV, WebM, MP4); picture tracks come with `image: true`. */
   async embeddedSubtitles(path: string): Promise<EmbeddedSubtitleTrack[]> {
     if (isTauri()) return invoke<EmbeddedSubtitleTrack[]>("embedded_subtitles", { path });
     return [];
+  },
+  /** Fonts attached to an MKV: where their bytes are in the file (read by range). */
+  async embeddedFonts(path: string): Promise<{ name: string; offset: number; len: number }[]> {
+    if (isTauri()) return invoke<{ name: string; offset: number; len: number }[]>("embedded_fonts", { path });
+    return [];
+  },
+  /** Tracks and chapters inside a video file (MKV, WebM, MP4); empty for other files. */
+  async fileMediaInfo(path: string): Promise<FileMediaInfo> {
+    if (isTauri()) return invoke<FileMediaInfo>("viewer_media_info", { path });
+    return { container: "", duration: 0, tracks: [], chapters: [] };
+  },
+  /** A temp copy of the video with only the n-th sound track (no re-encode): the audio-track switch. */
+  async audioVariant(path: string, pick: number): Promise<string> {
+    if (isTauri()) return invoke<string>("audio_variant", { path, pick });
+    throw new Error("Switching the sound track works in the installed app.");
   },
   /** Renders the timeline into a new clip (lands in Clips). */
   async renderProject(project: RenderProject): Promise<ClipMetadata> {
@@ -1260,6 +1483,7 @@ export const lastshot = {
     if (!isTauri()) return;
     const paths = Array.isArray(path) ? path : [path];
     noteDragOut(paths);
+    recordShared(paths);
     try {
       await invoke("start_clip_drag", { paths });
     } finally {
@@ -1323,10 +1547,12 @@ export const lastshot = {
   },
   /** The layer's page is listening: the open in flight, if any. */
   async snipReady(): Promise<SnipOpen | null> {
-    return invoke<SnipOpen | null>("snip_ready");
+    const o = await invoke<SnipOpen | null>("snip_ready");
+    if (o) noteOpenGot(o.seq);
+    return o;
   },
   /** The quick bar's Snip, Record, Hub, Copy text or Pick a colour: the layer grows over the screen. */
-  async snipExpand(mode: "shot" | "rec" | "hub" | "text" | "colour" | "free"): Promise<SnipCapture> {
+  async snipExpand(mode: "shot" | "rec" | "hub" | "text" | "colour" | "free" | "live"): Promise<SnipCapture> {
     return invoke<SnipCapture>("snip_expand", { mode });
   },
   /** The quick bar's "Clip last N s" (undefined: all of the buffer); the bar closes first. */
@@ -1349,13 +1575,35 @@ export const lastshot = {
   onHubMouse(handler: Handler<{ t: "move" | "down" | "up" | "wheel" | "hwheel" | "leave"; x: number; y: number; b: number; d: number; n?: number }>) {
     return listen<{ t: "move" | "down" | "up" | "wheel" | "hwheel" | "leave"; x: number; y: number; b: number; d: number; n?: number }>("lastshot://hub-mouse", handler);
   },
+  /** The hidden hub renders itself once, unseen, so the first open over a game finds it in memory (answer with snipRehearsed). */
+  onSnipRehearse(handler: Handler<null>) {
+    return listen<null>("lastshot://snip-rehearse", handler);
+  },
+  /** The unseen render took `ms` (logged: a slow one means the hub had been paged out). */
+  async snipRehearsed(ms: number): Promise<void> {
+    if (isTauri()) await invoke("snip_rehearsed", { ms });
+  },
   /** Esc over the live hub (its key, not the page's: the hub has no focus). Answer with snipLive("kept") or snipLive("close") within 700 ms. */
   onHubEsc(handler: Handler<null>) {
     return listen<null>("lastshot://hub-esc", handler);
   },
   /** Open `seq` is painted: show the layer (and log the time from the press). */
   async snipShown(seq: number): Promise<void> {
-    await invoke("snip_shown", { seq });
+    // The open's timeline (perf.log): when this page got it, and its first frame.
+    await invoke("snip_shown", { seq, got: openGotAt.get(seq) ?? null, painted: Date.now() });
+  },
+  /** Over a game: the layer takes the focus to type (the user's click; the game may minimise behind its picture). */
+  async snipTakeFocus(): Promise<void> {
+    await invoke("snip_take_focus");
+  },
+  /** Every floating bar (recording bar, Draw tools, the capture bars) back to its default place, expanded and unlocked. */
+  async floatResetAll(): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("float_reset_all");
+  },
+  /** One of the layer's keys over a game (Enter, Ctrl+C...): its name. */
+  onLayerKey(handler: Handler<string>) {
+    return listen<string>("lastshot://layer-key", handler);
   },
   /** Open `seq` was dropped and the empty page painted: the layer may hide. */
   async snipCleared(seq: number): Promise<void> {
@@ -1392,6 +1640,35 @@ export const lastshot = {
   /** The text in an area of the frozen screens (Windows' own OCR). */
   async snipOcr(region: { x: number; y: number; w: number; h: number }, lang?: string): Promise<OcrResult> {
     return invoke<OcrResult>("snip_ocr", { region, lang: lang ?? null });
+  },
+  /** A saved picture's kept objects (scene JSON + the original pixels' file), when it has not changed since. */
+  /** Whether this Windows draws windows with rounded corners (Windows 11). */
+  async roundedWindows(): Promise<boolean> {
+    return isTauri() ? invoke<boolean>("rounded_windows").catch(() => false) : false;
+  },
+  async markupGet(path: string): Promise<{ scene: string; base: string } | null> {
+    if (!isTauri()) return null;
+    return invoke<{ scene: string; base: string } | null>("markup_get", { path }).catch(() => null);
+  },
+  /** Saves a marked-up picture (over `over`, else a new numbered file in `dir`); keeps its objects when `scene` and `base` are given. */
+  async markupSave(o: { png: string; stem: string; dir?: string | null; over?: string | null; scene?: string | null; base?: string | null }): Promise<string> {
+    return invoke<string>("markup_save", { png: o.png, stem: o.stem, dir: o.dir ?? null, over: o.over ?? null, scene: o.scene ?? null, base: o.base ?? null });
+  },
+  /** Puts a picture (PNG data URL) on the clipboard. */
+  async copyPng(png: string): Promise<void> {
+    if (isTauri()) await invoke("viewer_copy_png", { png });
+  },
+  /** Keeps a saved picture's objects (scene JSON) and its original pixels (PNG data URL) so it can be edited again. */
+  async markupPut(path: string, scene: string, base: string): Promise<void> {
+    if (isTauri()) await invoke("markup_put", { path, scene, base });
+  },
+  /** Forgets a picture's kept objects. */
+  async markupForget(path: string): Promise<void> {
+    if (isTauri()) await invoke("markup_forget", { path }).catch(() => undefined);
+  },
+  /** The text in a picture (PNG data URL) or a part of it, with each word's box. */
+  async markupOcr(png: string, region?: { x: number; y: number; w: number; h: number } | null, lang?: string): Promise<OcrResult> {
+    return invoke<OcrResult>("markup_ocr", { png, region: region ?? null, lang: lang ?? null });
   },
   /** The QR codes in an area of the frozen screens. */
   async snipQr(region: { x: number; y: number; w: number; h: number }): Promise<string[]> {
@@ -1447,6 +1724,10 @@ export const lastshot = {
   async presentInfo(): Promise<PresentInfo> {
     return invoke<PresentInfo>("present_info");
   },
+  /** A still of a part of the drawing window's screen (its physical pixels) as a data URL: the zoom. */
+  async presentGrab(x: number, y: number, w: number, h: number): Promise<string> {
+    return invoke<string>("present_grab", { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) });
+  },
   // The Draw toolbar's own window: the drawing page says what it shows, the
   // toolbar page says what was clicked.
   async drawBarInfo(): Promise<DrawBarInfo> {
@@ -1496,7 +1777,10 @@ export const lastshot = {
   },
   /** The capture layer opens (its number). */
   onSnipOpen(handler: Handler<SnipOpen>) {
-    return listen<SnipOpen>("lastshot://snip-open", handler);
+    return listen<SnipOpen>("lastshot://snip-open", (o) => {
+      noteOpenGot(o.seq);
+      handler(o);
+    });
   },
   /** The capture layer was hidden (the open it closed; 0 = whichever). */
   onSnipClosed(handler: Handler<number>) {
@@ -1513,6 +1797,7 @@ export const lastshot = {
   async copyClip(path: string): Promise<void> {
     if (isTauri()) {
       await invoke("copy_clip_to_clipboard", { path });
+      recordShared([path]);
       return;
     }
     // Browsers cannot put a file on the OS clipboard; copy the path instead so
@@ -1613,6 +1898,14 @@ export const lastshot = {
   async settingsExport(path: string): Promise<void> {
     await invoke("settings_export", { path });
   },
+  /** Saves the settings with the page's own extras (viewer and Files preferences) in the same file. */
+  async settingsExportWith(path: string, extra: unknown): Promise<void> {
+    await invoke("settings_export_with", { path, extra });
+  },
+  /** The page-side extras of a settings file (null for a file without them). */
+  async settingsReadExtra(path: string): Promise<unknown> {
+    return invoke<unknown>("settings_read_extra", { path });
+  },
   /** Reads and checks a settings file (nothing is applied). */
   async settingsReadFile(path: string): Promise<AppSettings> {
     return invoke<AppSettings>("settings_read_file", { path });
@@ -1673,6 +1966,12 @@ export const lastshot = {
   async getForegroundGame(): Promise<ForegroundGame | null> {
     if (isTauri()) return invoke<ForegroundGame | null>("get_foreground_game");
     return simEngine.foregroundGame();
+  },
+
+  /** What the Discord status shows right now. */
+  async getDiscordStatus(): Promise<DiscordStatus> {
+    if (isTauri()) return invoke<DiscordStatus>("get_discord_status");
+    return { enabled: true, connected: false, details: "Clipping Roblox", state: "Instant replay on" };
   },
 
   async getProfiles(): Promise<CaptureProfile[]> {

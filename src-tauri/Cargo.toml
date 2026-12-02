@@ -1,6 +1,9 @@
+[workspace]
+members = ["crates/px"]
+
 [package]
 name = "lastshot"
-version = "2.0.0-beta.2"
+version = "2.0.0-beta.4"
 description = "Lastshot - free instant replay & snipping tool for Windows. No account, fully local."
 authors = ["5arpy", "jaimitus", "drexjgobgt"]
 license = "MIT"
@@ -19,7 +22,12 @@ tauri-build = { version = "2.0.4", features = [] }
 
 [dependencies]
 # ---------------------------------------------------------------- Tauri core
-tauri = { version = "2.1.1", features = [
+# default-features off (size): drops dynamic-acl (runtime permission manifests; the app adds
+# no capabilities at run time) and the Linux-only x11/dbus. Keeps wry, compression, common-controls-v6.
+tauri = { version = "2.1.1", default-features = false, features = [
+    "wry",
+    "compression",
+    "common-controls-v6",
     "tray-icon",
     "image-png",
     "protocol-asset",
@@ -34,6 +42,8 @@ tauri-plugin-process = "2"
 
 # ---------------------------------------------------------- Serialization/IO
 serde = { version = "1.0.215", features = ["derive"] }
+# Export maths (compose_px / compose_fx), built at a faster opt-level than this crate.
+lastshot-px = { path = "crates/px" }
 serde_json = "1.0.133"
 tokio = { version = "1.42.0", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
@@ -68,6 +78,10 @@ features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",
+    # Discord status: PeekNamedPipe on Discord's local pipe (no waiting reads).
+    "Win32_System_Pipes",
+    # One-click updates: the download (WinHTTP, Windows' own client and proxy).
+    "Win32_Networking_WinHttp",
     "Win32_System_Recovery",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
@@ -188,4 +202,14 @@ strip = true
 
 # Dependencies (Tauri, serde, tokio, image...) are built for size too.
 [profile.release.package."*"]
+opt-level = "s"
+
+# The app crate is built for size ("z": about 1.6 MB smaller than "s"; live paths
+# measured in progress/opt-z-measurement.md: far inside every budget).
+[profile.release.package.lastshot]
+opt-level = "z"
+
+# ...except the export maths, which is only fast at "s" (blurred-fill upscale 2.1x
+# and the audio time stretch 5x slower at "z"): its own crate, its own level.
+[profile.release.package.lastshot-px]
 opt-level = "s"

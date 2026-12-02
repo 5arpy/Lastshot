@@ -101,11 +101,16 @@ export function uniq(items: string[]): string[] {
   });
 }
 
-export type SortBy = "name" | "folder" | "type" | "reverse";
+export type SortBy = "name" | "folder" | "type" | "reverse" | "date" | "size";
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
 /** A sorted copy: by file name, by folder then name, by kind then name, or reversed. */
-export function sortItems(items: string[], by: SortBy): string[] {
+export function sortItems(items: string[], by: SortBy, facts?: Map<string, { size: number; modifiedMs: number }>): string[] {
   const out = items.slice();
+  if ((by === "date" || by === "size") && facts) {
+    // Newest and biggest first; files without facts go last.
+    const v = (p: string) => (by === "date" ? facts.get(p)?.modifiedMs : facts.get(p)?.size) ?? -1;
+    return out.sort((a, b) => v(b) - v(a) || byName(baseName(a), baseName(b)));
+  }
   if (by === "reverse") return out.reverse();
   const kindRank = { video: 0, audio: 1, picture: 2 } as const;
   return out.sort((a, b) => {

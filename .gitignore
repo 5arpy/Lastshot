@@ -23,3 +23,6 @@ src-tauri/target/
 
 # OS temporary
 Thumbs.db
+
+# Agent handoffs and notes live in the private workspace, never in this repo
+progress/

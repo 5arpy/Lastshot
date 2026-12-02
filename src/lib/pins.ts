@@ -13,6 +13,7 @@
  */
 import { useEffect, useState } from "react";
 import { baseName, samePath } from "./explorer";
+import { recordFiles } from "./history/ops";
 
 const KEY = "lastshot.pins.v2";
 const OLD_KEY = "lastshot.explorer.pins";
@@ -115,12 +116,20 @@ function save(s: PinStore) {
   listeners.forEach((f) => f());
 }
 
-function edit(f: (s: PinStore) => void): PinStore {
+/** One change to the pins; `label` names its undo step (null = a side effect of another step, such as a rename: no step of its own). */
+function edit(f: (s: PinStore) => void, label: string | null = "Change the pins"): PinStore {
   const s = loadStore();
+  const before = JSON.parse(JSON.stringify(s)) as PinStore;
   f(s);
   const n = normalize(s);
   save(n);
+  if (label && JSON.stringify(before) !== JSON.stringify(n)) recordFiles(label, { kind: "pins.store", data: { before, after: n } });
   return n;
+}
+
+/** Puts a whole pin store back (Undo / Redo of a pins step). */
+export function applyStore(s: PinStore): void {
+  save(normalize(s));
 }
 
 /** Every pin, in sidebar order. */
@@ -147,7 +156,7 @@ export function addPin(path: string, section?: string, before?: string) {
     if (at >= 0) target.pins.splice(at, 0, pin);
     else target.pins.push(pin);
     if (s.state[target.id] === "folded") delete s.state[target.id];
-  });
+  }, `Pin “${pinLabel(path)}”`);
 }
 
 /** Moves a pin into `section`, before `before` (or to its end), keeping its name. */
@@ -160,20 +169,20 @@ export function movePin(path: string, section: string, before?: string) {
     const at = before ? target.pins.findIndex((p) => samePath(p.path, before)) : -1;
     if (at >= 0) target.pins.splice(at, 0, pin);
     else target.pins.push(pin);
-  });
+  }, "Move a pin");
 }
 
 export function removePin(path: string) {
   edit((s) => {
     for (const x of s.sections) x.pins = x.pins.filter((p) => !samePath(p.path, path));
-  });
+  }, `Unpin “${pinLabel(path)}”`);
 }
 
 export function renamePin(path: string, name: string) {
   const n = name.trim();
   edit((s) => {
     for (const x of s.sections) for (const p of x.pins) if (samePath(p.path, path)) p.name = n || pinLabel(p.path);
-  });
+  }, "Rename a pin");
 }
 
 /** After a pinned folder was renamed or moved. */
@@ -186,7 +195,7 @@ export function repointPin(from: string, to: string) {
           if (p.name === pinLabel(p.path)) p.name = pinLabel(to);
           p.path = to;
         }
-  });
+  }, null);
 }
 
 /** A new, empty section after `after` (or at the end); returns its id. */
@@ -197,7 +206,7 @@ export function addSection(name: string, after?: string): string {
     const at = after ? s.order.indexOf(after) : -1;
     if (at >= 0) s.order.splice(at + 1, 0, id);
     else s.order.push(id);
-  });
+  }, "New pin section");
   return id;
 }
 
@@ -205,7 +214,7 @@ export function renameSection(id: string, name: string) {
   edit((s) => {
     const x = s.sections.find((y) => y.id === id);
     if (x && name.trim()) x.name = name.trim();
-  });
+  }, "Rename a pin section");
 }
 
 /** Deletes a user section; its pins move to the section above it (nothing is lost). */
@@ -219,7 +228,7 @@ export function deleteSection(id: string) {
     into.pins.push(...x.pins.filter((p) => !into.pins.some((q) => samePath(q.path, p.path))));
     s.sections = s.sections.filter((y) => y.id !== id);
     s.order = s.order.filter((o) => o !== id);
-  });
+  }, "Delete a pin section");
 }
 
 /** Moves a section (user or built-in) before `before`, or to the end. */
@@ -230,7 +239,7 @@ export function moveSection(id: string, before?: string) {
     const at = before ? s.order.indexOf(before) : -1;
     if (at >= 0) s.order.splice(at, 0, id);
     else s.order.push(id);
-  });
+  }, "Move a pin section");
 }
 
 /** One step up (-1) or down (+1) among the visible sections. */
@@ -247,20 +256,20 @@ export function setSectionState(id: string, st: "hidden" | "folded" | null) {
   edit((s) => {
     if (st) s.state[id] = st;
     else delete s.state[id];
-  });
+  }, null);
 }
 
 export function setOnBar(id: string, on: boolean) {
   edit((s) => {
     const x = s.sections.find((y) => y.id === id);
     if (x) x.bar = on;
-  });
+  }, "Show a section on the bookmarks bar");
 }
 
 export function setShowBar(on: boolean) {
   edit((s) => {
     s.showBar = on;
-  });
+  }, "Show or hide the bookmarks bar");
 }
 
 /** The pins on the bookmarks bar (sections marked for it, in order). */

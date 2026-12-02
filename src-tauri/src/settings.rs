@@ -98,6 +98,8 @@ pub struct SnipKeys {
     pub live: String,
     /// Collapse or expand the floating bars (the recording bar): a tiny button and back. Works over a game, takes no focus.
     pub bars: String,
+    /// A screenshot after a countdown (Settings › Screenshots: the seconds); the key again cancels it.
+    pub delay: String,
 }
 
 impl SnipKeys {
@@ -113,6 +115,7 @@ impl SnipKeys {
             "hub" => Some(&self.hub),
             "live" => Some(&self.live),
             "bars" => Some(&self.bars),
+            "delay" => Some(&self.delay),
             _ => None,
         }
     }
@@ -128,11 +131,12 @@ impl SnipKeys {
             "hub" => Some(&mut self.hub),
             "live" => Some(&mut self.live),
             "bars" => Some(&mut self.bars),
+            "delay" => Some(&mut self.delay),
             _ => None,
         }
     }
     /// (action, what it does, keys) for every action.
-    pub fn all(&self) -> [(&'static str, &'static str, String); 10] {
+    pub fn all(&self) -> [(&'static str, &'static str, String); 11] {
         [
             ("area", crate::actions::label("area"), self.area.clone()),
             ("draw", crate::actions::label("draw"), self.draw.clone()),
@@ -144,6 +148,7 @@ impl SnipKeys {
             ("hub", crate::actions::label("hub"), self.hub.clone()),
             ("live", crate::actions::label("live"), self.live.clone()),
             ("bars", crate::actions::label("bars"), self.bars.clone()),
+            ("delay", crate::actions::label("delay"), self.delay.clone()),
         ]
     }
 }
@@ -152,7 +157,9 @@ impl Default for SnipKeys {
     fn default() -> Self {
         // Snip an area has its own key from the start (the capture hub's
         // key opens the hub); the others are set in Settings.
-        SnipKeys { area: "Alt+Shift+S".into(), draw: String::new(), text: String::new(), colour: String::new(), last: String::new(), window: String::new(), rec: String::new(), hub: String::new(), live: String::new(), bars: "Ctrl+Alt+B".into() }
+        // The bars key: Ctrl+Alt+B, or Alt+Shift+B where AltGr+B types a character (CAP-051, like the hub key).
+        let bars = if crate::hotkeys::altgr_types(0x42) { "Alt+Shift+B" } else { "Ctrl+Alt+B" };
+        SnipKeys { area: "Alt+Shift+S".into(), draw: String::new(), text: String::new(), colour: String::new(), last: String::new(), window: String::new(), rec: String::new(), hub: String::new(), live: String::new(), bars: bars.into(), delay: String::new() }
     }
 }
 
@@ -203,11 +210,19 @@ pub struct Settings {
     /// user never chose (2026-11-20); version 2 starts everyone light once.
     #[serde(default)]
     pub start_modules_rule: u8,
+    /// Version of the "new modules are added once" rule: 1 = Notes (2026-12-02) was added to
+    /// the Home of everyone who had picked modules before it existed; removing it later sticks.
+    #[serde(default)]
+    pub modules_rule: u8,
     pub autostart_buffer: bool,
     pub play_save_sound: bool,
     /// Our Windows notifications make Windows' ding (off by default: silent).
     #[serde(default)]
     pub notify_sound: bool,
+    /// Lastshot tells you about what went fine ("Clip saved", something put back). Off: only problems and
+    /// warnings show as Windows notifications (Settings > App > Notifications).
+    #[serde(default = "default_true")]
+    pub notify_info: bool,
     /// Our bars, frames and overlays are drawn into screenshots and recordings (off by default: they are left out).
     #[serde(default)]
     pub show_ui_in_captures: bool,
@@ -266,9 +281,61 @@ pub struct Settings {
     /// Save clips into per-game subfolders and tag them with the game.
     #[serde(default = "default_true")]
     pub organize_by_game: bool,
-    /// When the foreground game leaves focus, save its last 30 s automatically.
+    /// When a game that was played closes, save what was played of it (up to
+    /// the replay's length) automatically.
     #[serde(default)]
     pub autosave_on_game_exit: bool,
+    /// The save card (a small card in a corner of a screen, left out of
+    /// captures): "auto" (never over a full-screen game: another free screen,
+    /// else the chime and a "While you played" summary), "always" (over
+    /// borderless and windowed games too) or "off".
+    #[serde(default = "default_save_card")]
+    pub save_card: String,
+    /// The save card's size: "small", "normal" or "large".
+    #[serde(default = "default_save_card_size")]
+    pub save_card_size: String,
+    /// A mark lands this many seconds before the press (people react late).
+    #[serde(default = "default_marks_preroll")]
+    pub marks_preroll: f32,
+    /// Also save a replay clip when a mark is made (off: a mark only marks).
+    #[serde(default)]
+    pub marks_save_clip: bool,
+    /// A short sound when a mark is made (off by default).
+    #[serde(default)]
+    pub marks_chime: bool,
+    /// Seconds the save card stays (1-10; a problem stays longer).
+    #[serde(default = "default_save_card_seconds")]
+    pub save_card_seconds: f32,
+    /// Where the save card goes: "bottom-right" (default, the user's ask of
+    /// 2026-12-02), "bottom-left", "bottom-middle", "top-left", "top-middle"
+    /// or "top-right".
+    #[serde(default = "default_save_card_corner")]
+    pub save_card_corner: String,
+    /// How strong the save card is at full show, percent (30-100; 80: a bit
+    /// see-through).
+    #[serde(default = "default_save_card_opacity")]
+    pub save_card_opacity: u32,
+    /// The kinds of notice whose card is off: "clip", "recording",
+    /// "screenshot", "mark" (none by default). A file still gets its
+    /// Windows notification; a failure always shows.
+    #[serde(default)]
+    pub save_card_off: Vec<String>,
+    /// Games the card never shows over (their name or exe): the sound and the
+    /// "Saved while you played" summary only.
+    #[serde(default)]
+    pub save_card_never_games: Vec<String>,
+    /// The save card's update rule this file went through: 1 = a file from
+    /// before, to be told what is new; 3 = the same, and its corner moved
+    /// from the old default (top right) to the new one (bottom right), so
+    /// the news names it with a "Keep top right" button; 2 = said once in
+    /// Lastshot's window. A new install starts at 2; a file from before
+    /// reads 0.
+    #[serde(default)]
+    pub save_card_rule: u8,
+    /// Where the replay keeps its history: "auto" (memory for the usual
+    /// lengths, disk for a length memory can't hold), "memory" or "disk".
+    #[serde(default = "default_replay_store")]
+    pub replay_store: String,
     /// Game Mode: favours the game when the machine is busy. Caps capture at
     /// 1080p/60, lowers the encoder quality-vs-speed bias and keeps background
     /// UI work quiet. Enabled by default so existing users get the fix after
@@ -280,6 +347,19 @@ pub struct Settings {
     /// content — only gameplay.
     #[serde(default)]
     pub privacy_pause_when_unfocused: bool,
+    /// Discord status ("Clipping Roblox") while Lastshot is in use. Talks only
+    /// to the Discord app on this PC (src/discord.rs).
+    #[serde(default = "default_true")]
+    pub discord_presence: bool,
+    /// Name the game in the Discord status.
+    #[serde(default = "default_true")]
+    pub discord_show_game: bool,
+    /// A "Get Lastshot" button on the Discord status.
+    #[serde(default = "default_true")]
+    pub discord_show_button: bool,
+    /// Also show a status while nothing is being captured.
+    #[serde(default)]
+    pub discord_show_idle: bool,
     /// System (game) audio volume in the mix, 0-100. Applies live.
     #[serde(default = "default_100")]
     pub game_volume: u32,
@@ -311,6 +391,10 @@ pub struct Settings {
     /// probe. See README "Zero Telemetry".
     #[serde(default)]
     pub check_updates_on_startup: bool,
+    /// Which versions the update check tells about: "auto" (betas while you
+    /// run a beta), "stable" or "beta" (both tracks).
+    #[serde(default = "default_update_track")]
+    pub update_track: String,
     /// "Shrink & copy" size limit in MB (Discord's free cap is 10 MB). Kept as
     /// a setting so a platform change needs no app update.
     #[serde(default = "default_share_mb")]
@@ -356,6 +440,17 @@ pub struct Settings {
     /// saves memory but takes a second or two).
     #[serde(default = "default_true")]
     pub snip_keep_ready: bool,
+    /// Games (exe names, lower case) the user was told the hub cannot show
+    /// over (exclusive full screen): said once per game.
+    #[serde(default)]
+    pub hub_blind_told: Vec<String>,
+    /// Get ready in the background (warm.rs): load the hub, pages and lists
+    /// ahead while the PC is idle, so nothing is slow the first time.
+    #[serde(default = "default_true")]
+    pub warm_loading: bool,
+    /// Warm items switched off in Advanced ("hub", "chunks").
+    #[serde(default)]
+    pub warm_skip: Vec<String>,
     /// Extra folders whose videos show up in Clips too (edit, share, star),
     /// e.g. another recorder's folder. Lastshot only saves to `output_dir`,
     /// and auto-cleanup / "Delete all" never touch these.
@@ -374,6 +469,18 @@ pub struct Settings {
     /// "Open with Lastshot" on MP4 files in Explorer's right-click menu.
     #[serde(default)]
     pub explorer_open_with: bool,
+    /// Lastshot appears in Windows' "Open with" list and Default apps (per user; nothing becomes the default by itself).
+    #[serde(default = "yes")]
+    pub register_file_types: bool,
+    /// Files opened from outside (Explorer, Open with, a double-click): "window" (their own light window) or "tab" (a tab in the main window).
+    #[serde(default = "default_open_outside")]
+    pub open_outside_in: String,
+    /// Files opened from outside go into the one viewer window that is already open (else each gets a window).
+    #[serde(default)]
+    pub reuse_viewer_window: bool,
+    /// Files' "This PC" search index (off until the user turns it on).
+    #[serde(default)]
+    pub pc_index: PcIndexSettings,
     /// Where screenshots are saved; empty = `<save location>\Screenshots`.
     #[serde(default)]
     pub screenshot_dir: String,
@@ -386,6 +493,42 @@ pub struct Settings {
     /// Put screenshots on the clipboard (otherwise they are only saved).
     #[serde(default = "default_true")]
     pub screenshot_copy: bool,
+    /// Also put the saved file's path on the clipboard as text, next to the
+    /// picture: a chat or an editor takes the picture, a terminal or a code
+    /// editor takes the path (off by default).
+    #[serde(default)]
+    pub screenshot_copy_path: bool,
+    /// File name template for screenshots ({app} {date} {clock} {stamp} {w}
+    /// {h} {n}); empty = "{app} {date} {clock}".
+    #[serde(default)]
+    pub screenshot_name: String,
+    /// What also happens to a finished screenshot: "" nothing, "pin" the
+    /// picture is pinned on screen (a frame). More later (editor, folder).
+    #[serde(default)]
+    pub screenshot_after: String,
+    /// What a capture key does when the capture is made, per key ("area", "last",
+    /// "window"): "copy", "save", "pin", "markup" (opens with the pen ready) or
+    /// "ask" (waits for the user's click). Empty = the key's usual behaviour.
+    #[serde(default)]
+    pub snip_after_area: String,
+    #[serde(default)]
+    pub snip_after_last: String,
+    #[serde(default)]
+    pub snip_after_window: String,
+    /// A window capture keeps Windows' drop shadow round the window (off by default).
+    #[serde(default)]
+    pub snip_window_shadow: bool,
+    /// Screenshots are resized as they are saved: "" (as taken), "50%", or a width in pixels ("1280w"). The ratio is kept.
+    #[serde(default)]
+    pub snip_resize: String,
+    /// Screenshots include the mouse pointer where it was at the press
+    /// (off by default, like Windows' Snipping Tool; ShareX and Greenshot
+    /// offer it). Switched in the capture layer's More menu too.
+    #[serde(default)]
+    pub snip_pointer: bool,
+    /// Seconds before a delayed screenshot (its key; the layer has 3, 5 and 10).
+    #[serde(default = "default_delay_secs")]
+    pub snip_delay_secs: u32,
     /// More screenshot hotkeys (Draw on screen, text, colour, last area,
     /// active window). None by default: each would take its keys from every
     /// app, so the user picks them (Settings › Screenshots).
@@ -415,9 +558,23 @@ pub struct Settings {
     /// Optional: marks a moment while recording (none by default).
     #[serde(default)]
     pub hotkey_mark: String,
+    /// Optional: takes back the last mark (none by default).
+    #[serde(default)]
+    pub hotkey_unmark: String,
     /// Optional: mutes the mic in the recording (none by default).
     #[serde(default)]
     pub hotkey_rec_mic: String,
+    /// Optional: opens the last save (clip, recording or screenshot) in
+    /// Lastshot (none by default).
+    #[serde(default)]
+    pub hotkey_last_open: String,
+    /// Optional: the last save to the Recycle Bin; again within 10 s puts it
+    /// back (none by default).
+    #[serde(default)]
+    pub hotkey_last_delete: String,
+    /// Optional: hides the save card now (none by default).
+    #[serde(default)]
+    pub hotkey_card_hide: String,
     /// Seconds counted down before a recording starts (0 = off).
     pub record_countdown: u32,
     /// The recording stops and saves by itself after this many minutes (0 = no limit).
@@ -443,6 +600,13 @@ pub struct Settings {
     /// the app starts.
     #[serde(default)]
     pub app_outputs: Vec<crate::audio_routing::AppOutputRule>,
+    /// Old rules on a shared runtime (msedgewebview2.exe hit every app built
+    /// on it): moved aside, kept.
+    #[serde(default)]
+    pub app_outputs_retired: Vec<crate::audio_routing::AppOutputRule>,
+    /// Show the one-time "those rules were moved aside" notice.
+    #[serde(default)]
+    pub app_outputs_notice: bool,
     /// Where each popped-out tab's window was last (logical pixels).
     /// Read once to seed `shell` from older settings; no longer written.
     #[serde(default, skip_serializing)]
@@ -478,6 +642,14 @@ pub struct WindowPlace {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+fn default_delay_secs() -> u32 {
+    5
+}
+
+fn default_update_track() -> String {
+    "auto".into()
 }
 
 fn default_share_mb() -> f32 {
@@ -587,7 +759,7 @@ impl Settings {
             return;
         }
         let k = &self.snip_keys;
-        let others = [&k.draw, &k.text, &k.colour, &k.last, &k.window, &k.rec, &k.hub, &k.live, &k.bars, &self.hotkey_save, &self.hotkey_toggle, &self.hotkey_snip, &self.hotkey_record, &self.hotkey_pause, &self.hotkey_mark, &self.hotkey_rec_mic];
+        let others = [&k.draw, &k.text, &k.colour, &k.last, &k.window, &k.rec, &k.hub, &k.live, &k.bars, &self.hotkey_save, &self.hotkey_toggle, &self.hotkey_snip, &self.hotkey_record, &self.hotkey_pause, &self.hotkey_mark, &self.hotkey_unmark, &self.hotkey_rec_mic, &self.hotkey_last_open, &self.hotkey_last_delete, &self.hotkey_card_hide];
         if others.iter().any(|o| o.trim().to_ascii_lowercase() == a) {
             self.snip_keys.area.clear();
         }
@@ -607,8 +779,62 @@ fn default_ui_scale() -> f64 {
     1.0
 }
 
+/// Files' whole-PC search index (Lastshot Plus; the index code is in the private overlay). Off by default: it keeps a
+/// list of every file name on the chosen drives in memory and in the app-data
+/// folder, so only the user turns it on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PcIndexSettings {
+    pub on: bool,
+    /// The drive roots (`C:\`) indexed; empty = the internal fixed drives (not USB, SD or virtual ones).
+    pub drives: Vec<String>,
+    /// The most memory the index may use, in MB (128, 256 or 512; it says "full" at the limit).
+    pub cap_mb: u32,
+}
+
+impl Default for PcIndexSettings {
+    fn default() -> Self {
+        PcIndexSettings { on: false, drives: Vec::new(), cap_mb: 256 }
+    }
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_open_outside() -> String {
+    "window".into()
+}
+
+fn default_save_card() -> String {
+    "auto".into()
+}
+
+fn default_save_card_size() -> String {
+    "normal".into()
+}
+
+fn default_marks_preroll() -> f32 {
+    5.0
+}
+
+fn default_save_card_seconds() -> f32 {
+    2.0
+}
+
+fn default_save_card_corner() -> String {
+    "bottom-right".into()
+}
+
+fn default_save_card_opacity() -> u32 {
+    80
+}
+
+fn default_replay_store() -> String {
+    "auto".into()
 }
 
 impl Default for Settings {
@@ -635,9 +861,11 @@ impl Default for Settings {
             modules: None,
             start_modules: None,
             start_modules_rule: 0,
+            modules_rule: 1,
             autostart_buffer: true,
             play_save_sound: true,
             notify_sound: false,
+            notify_info: true,
             show_ui_in_captures: false,
             clip_warn: default_clip_warn(),
             idle_hub_minutes: default_idle_hub(),
@@ -656,8 +884,24 @@ impl Default for Settings {
             cleanup_max_gb: 0.0,
             organize_by_game: true,
             autosave_on_game_exit: false,
+            save_card: default_save_card(),
+            save_card_size: default_save_card_size(),
+            marks_preroll: default_marks_preroll(),
+            marks_save_clip: false,
+            marks_chime: false,
+            save_card_seconds: default_save_card_seconds(),
+            save_card_corner: default_save_card_corner(),
+            save_card_opacity: default_save_card_opacity(),
+            save_card_off: Vec::new(),
+            save_card_never_games: Vec::new(),
+            save_card_rule: 2,
+            replay_store: default_replay_store(),
             performance_mode: true,
             privacy_pause_when_unfocused: false,
+            discord_presence: true,
+            discord_show_game: true,
+            discord_show_button: true,
+            discord_show_idle: false,
             game_volume: 100,
             mic_volume: 100,
             mic_device_id: None,
@@ -666,6 +910,7 @@ impl Default for Settings {
             eco_battery_threshold_pct: 30,
             eco_ram_free_gbs: 4,
             check_updates_on_startup: false,
+            update_track: default_update_track(),
             share_size_mb: default_share_mb(),
             hotkey_snip: default_snip_hotkey(),
             snip_save_to_folder: true,
@@ -675,15 +920,32 @@ impl Default for Settings {
             hub_opens: default_hub_opens(),
             quick_bar_at: None,
             snip_keep_ready: true,
+            hub_blind_told: Vec::new(),
+            warm_loading: true,
+            warm_skip: Vec::new(),
             library_folders: Vec::new(),
             hotkey_record: default_record_hotkey(),
             control_bar: default_control_bar(),
             studio_layers: default_studio_layers(),
             explorer_open_with: false,
+            register_file_types: true,
+            open_outside_in: default_open_outside(),
+            reuse_viewer_window: false,
+            pc_index: PcIndexSettings::default(),
             screenshot_dir: String::new(),
             screenshot_format: default_screenshot_format(),
             screenshot_quality: default_screenshot_quality(),
             screenshot_copy: true,
+            screenshot_copy_path: false,
+            screenshot_name: String::new(),
+            screenshot_after: String::new(),
+            snip_after_area: String::new(),
+            snip_after_last: String::new(),
+            snip_after_window: String::new(),
+            snip_window_shadow: false,
+            snip_resize: String::new(),
+            snip_pointer: false,
+            snip_delay_secs: 5,
             snip_keys: SnipKeys::default(),
             save_keys: Vec::new(),
             recording_dir: String::new(),
@@ -696,7 +958,11 @@ impl Default for Settings {
             encoder_backend: Default::default(),
             hotkey_pause: default_pause_hotkey(),
             hotkey_mark: String::new(),
+            hotkey_unmark: String::new(),
             hotkey_rec_mic: String::new(),
+            hotkey_last_open: String::new(),
+            hotkey_last_delete: String::new(),
+            hotkey_card_hide: String::new(),
             record_countdown: 0,
             record_max_minutes: 0.0,
             record_max_gb: 0.0,
@@ -708,6 +974,8 @@ impl Default for Settings {
             disk_reserve_mb: 1024,
             streamer_mode: false,
             app_outputs: Vec::new(),
+            app_outputs_retired: Vec::new(),
+            app_outputs_notice: false,
             popout_places: Vec::new(),
             shell: crate::shell::ShellLayout::first_run(),
             shortcuts: Default::default(),
@@ -724,6 +992,15 @@ impl Settings {
     /// whatever the user's global capture settings currently are, so applying
     /// it later is a true "back to my baseline" action.
     pub fn seed_default_profiles(&mut self) {
+        // The stock presets were seeded with Spanish names once; a name the
+        // user never changed reads in English now (the ids stay).
+        for p in &mut self.profiles {
+            match (p.id.as_str(), p.name.as_str()) {
+                ("competitivo", "Competitivo") => p.name = "Competitive".into(),
+                ("cine", "Cine") => p.name = "Cinematic".into(),
+                _ => {}
+            }
+        }
         if !self.profiles.is_empty() {
             return;
         }
@@ -738,7 +1015,7 @@ impl Settings {
             },
             CaptureProfile {
                 id: "competitivo".into(),
-                name: "Competitivo".into(),
+                name: "Competitive".into(),
                 buffer_seconds: 30,
                 target_fps: 60,
                 bitrate_kbps: 12_000,
@@ -746,7 +1023,7 @@ impl Settings {
             },
             CaptureProfile {
                 id: "cine".into(),
-                name: "Cine".into(),
+                name: "Cinematic".into(),
                 buffer_seconds: 120,
                 target_fps: 60,
                 bitrate_kbps: 25_000,
@@ -827,6 +1104,7 @@ impl Settings {
             encoder_preset: self.encoder_preset,
             encoder_backend: self.encoder_backend,
             ram_limit_mb: self.replay_ram_limit_mb,
+            replay_store: self.replay_store.clone(),
             audio_kbps: crate::media::audio::snap_aac_kbps(self.audio_kbps),
             audio_mono: self.audio_mono,
         };
@@ -921,7 +1199,23 @@ impl Settings {
         LOAD_NOTES.lock().unwrap_or_else(|e| e.into_inner()).extend(s.clean_save_keys());
         s.apply_start_modules();
         s.apply_snip_rule();
+        s.apply_save_card_rule();
         s
+    }
+
+    /// The save card moved to the bottom right (the user's ask, 2026-12-02).
+    /// The top right was only the old default, never a choice (no page wrote
+    /// it unless picked, but every saved file carries it), so a file still on
+    /// it moves once, like `apply_snip_rule`; any other corner the user
+    /// picked stays. Lastshot's window says so once (`announce_once`).
+    pub fn apply_save_card_rule(&mut self) {
+        if self.save_card_rule < 1 {
+            let moved = self.save_card_corner == "top-right";
+            if moved {
+                self.save_card_corner = default_save_card_corner();
+            }
+            self.save_card_rule = if moved { 3 } else { 1 };
+        }
     }
 
     /// The capture layer covered every screen by default; it now covers the
@@ -958,6 +1252,15 @@ impl Settings {
             self.start_modules = Some(Vec::new());
             self.start_modules_rule = 2;
         }
+        // New modules everyone uses are added once to an existing pick (Notes, rule 1).
+        if self.modules_rule < 1 {
+            if let Some(m) = self.modules.as_mut() {
+                if !m.iter().any(|x| x == "notes") {
+                    m.push("notes".into());
+                }
+            }
+            self.modules_rule = 1;
+        }
         let on = self.start_modules.clone().unwrap_or_default();
         if self.modules.is_some() {
             self.shell = self.shell.without_heavy_off(&on);
@@ -979,7 +1282,30 @@ impl Settings {
                 log::warn!("[lastshot] settings parse error ({e}); using defaults, old file kept as {}", bad.display());
                 Self::default()
             }),
-            Err(_) => Self::default(),
+            Err(_) => {
+                // A fresh install: start light on a PC with little memory.
+                let mut s = Self::default();
+                if let Ok(p) = crate::power::read_power_state() {
+                    s.weak_pc_defaults(p.total_ram_bytes);
+                }
+                s
+            }
+        }
+    }
+
+    /// First-run defaults for a PC with little memory (never applied to a saved file, so a
+    /// choice the user made stays): up to 8 GB, unused tabs sleep after 10 min and nothing is
+    /// loaded ahead while idle; about 4 GB or less, the capture hub is built on each press
+    /// instead of staying loaded (a second or two to open, about 100 MB less held).
+    pub fn weak_pc_defaults(&mut self, total_ram: u64) {
+        const GB: u64 = 1024 * 1024 * 1024;
+        if total_ram == 0 || total_ram > 8 * GB + GB / 2 {
+            return;
+        }
+        self.tab_unload_minutes = 10;
+        self.warm_loading = false;
+        if total_ram <= 4 * GB + GB / 2 {
+            self.snip_keep_ready = false;
         }
     }
 
@@ -994,6 +1320,26 @@ impl Settings {
 pub fn settings_export(state: tauri::State<'_, crate::commands::AppState>, path: String) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&*state.settings.read()).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+/// Export with the page's own extras (the viewer and Files preferences live in the page, not in
+/// the settings): they travel in the same file under "modulePrefs".
+#[tauri::command]
+pub fn settings_export_with(state: tauri::State<'_, crate::commands::AppState>, path: String, extra: Option<serde_json::Value>) -> Result<(), String> {
+    let mut v = serde_json::to_value(&*state.settings.read()).map_err(|e| e.to_string())?;
+    if let (Some(x), Some(o)) = (extra, v.as_object_mut()) {
+        o.insert("modulePrefs".into(), x);
+    }
+    let json = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+/// The page-side extras of a settings file made by `settings_export_with` (None for older files).
+#[tauri::command]
+pub fn settings_read_extra(path: String) -> Result<Option<serde_json::Value>, String> {
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|_| "That file isn't a Lastshot settings file.".to_string())?;
+    Ok(v.get("modulePrefs").cloned())
 }
 
 /// Reads a settings file made by Export (or a copy of `settings.json`).
@@ -1022,6 +1368,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_small_pc_starts_light_and_a_big_one_does_not_change() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let mut big = Settings::default();
+        big.weak_pc_defaults(16 * GB);
+        assert_eq!((big.tab_unload_minutes, big.warm_loading, big.snip_keep_ready), (0, true, true));
+        let mut unknown = Settings::default();
+        unknown.weak_pc_defaults(0);
+        assert_eq!(unknown.tab_unload_minutes, 0);
+        let mut eight = Settings::default();
+        eight.weak_pc_defaults(8 * GB);
+        assert_eq!((eight.tab_unload_minutes, eight.warm_loading, eight.snip_keep_ready), (10, false, true));
+        let mut four = Settings::default();
+        four.weak_pc_defaults(4 * GB - 100_000_000);
+        assert!(four.tab_unload_minutes == 10 && !four.warm_loading && !four.snip_keep_ready);
+    }
+
+    /// J5 / A20: values a Plus build saved (the This PC index, Auto-duck, Studio's layer mode) stay in the file the free build writes back, untouched.
+    #[test]
+    fn plus_values_survive_a_free_session() {
+        let mut s = Settings::default();
+        s.pc_index = PcIndexSettings { on: true, drives: vec!["D:\\".into()], cap_mb: 512 };
+        s.audio_guard.duck.enabled = true;
+        s.audio_guard.duck.amount_db = 18.0;
+        s.studio_layers = "always".into();
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pc_index, s.pc_index);
+        assert!(back.audio_guard.duck.enabled);
+        assert_eq!(back.audio_guard.duck.amount_db, 18.0);
+        assert_eq!(back.studio_layers, "always");
+        assert_eq!(serde_json::to_string(&back).unwrap(), json);
+    }
+
+    #[test]
+    fn extras_travel_in_the_settings_file_and_come_back() {
+        let dir = std::env::temp_dir().join(format!("lastshot-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("s.json");
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().insert("modulePrefs".into(), serde_json::json!({"openInPlace": false}));
+        std::fs::write(&f, v.to_string()).unwrap();
+        // The settings still read (the extra key is not a setting), and the extras come back.
+        assert!(settings_read_file(f.display().to_string()).is_ok());
+        let extra = settings_read_extra(f.display().to_string()).unwrap().unwrap();
+        assert_eq!(extra["openInPlace"], false);
+        // An older file has none.
+        let old = dir.join("old.json");
+        std::fs::write(&old, r#"{"shareSizeMb": 25}"#).unwrap();
+        assert!(settings_read_extra(old.display().to_string()).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_info_is_on_by_default_and_an_older_file_keeps_it_on() {
+        assert!(Settings::default().notify_info);
+        let s: Settings = serde_json::from_str(r#"{"notifySound": true}"#).unwrap();
+        assert!(s.notify_info);
+    }
+
+    #[test]
     fn snip_scope_moves_off_the_old_default_once() {
         // An older file on the old default "all": one screen from now on.
         let mut s: Settings = serde_json::from_str(r#"{"snipScope": "all"}"#).unwrap();
@@ -1037,6 +1443,29 @@ mod tests {
         assert_eq!(c.snip_scope, "monitor:2");
         assert_eq!(Settings::default().snip_scope, "auto");
         assert_eq!(Settings::default().snip_in_fullscreen, "shot");
+    }
+
+    #[test]
+    fn the_save_card_moves_to_the_bottom_right_once_and_keeps_every_choice() {
+        // An old file on the old default (top right, "auto"): bottom right, once.
+        let mut s: Settings = serde_json::from_str(r#"{"saveCard": "auto", "saveCardCorner": "top-right", "saveCardSeconds": 4}"#).unwrap();
+        assert_eq!(s.save_card_rule, 0);
+        s.apply_save_card_rule();
+        assert_eq!((s.save_card_corner.as_str(), s.save_card.as_str(), s.save_card_rule), ("bottom-right", "auto", 3), "moved, and the news names it");
+        assert_eq!(s.save_card_seconds, 4.0, "the user's own values stay");
+        assert_eq!(s.save_card_opacity, 80);
+        // Top right picked again later stays.
+        s.save_card_corner = "top-right".into();
+        s.apply_save_card_rule();
+        assert_eq!(s.save_card_corner, "top-right");
+        // Any other corner and "off" are never touched.
+        let mut c: Settings = serde_json::from_str(r#"{"saveCard": "off", "saveCardCorner": "top-left"}"#).unwrap();
+        c.apply_save_card_rule();
+        assert_eq!((c.save_card.as_str(), c.save_card_corner.as_str(), c.save_card_rule), ("off", "top-left", 1));
+        // New installs start on the bottom right and are not announced to.
+        let d = Settings::default();
+        assert_eq!((d.save_card_corner.as_str(), d.save_card_rule), ("bottom-right", 2));
+        assert!(d.hotkey_last_open.is_empty() && d.hotkey_last_delete.is_empty() && d.hotkey_card_hide.is_empty());
     }
 
     #[test]

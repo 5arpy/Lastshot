@@ -59,8 +59,6 @@ export interface Scene {
   hoverPixel: Pt | null;
   /** Measuring line, in picture px. */
   measureLine: { a: Pt; b: Pt } | null;
-  /** Crop being dragged, in picture px. */
-  cropDraft: Rect | null;
   /** "low" while zooming / panning / playing, "high" once settled. */
   quality: "low" | "high";
 }
@@ -354,27 +352,6 @@ function drawOverlays(g: CanvasRenderingContext2D, s: Scene, view: View, c: Size
     }
   }
 
-  if (s.cropDraft) {
-    const r = s.cropDraft;
-    const pts = [dev({ x: r.x, y: r.y }), dev({ x: r.x + r.w, y: r.y }), dev({ x: r.x + r.w, y: r.y + r.h }), dev({ x: r.x, y: r.y + r.h })];
-    g.beginPath();
-    g.rect(0, 0, s.stage.w * s.dpr, s.stage.h * s.dpr);
-    g.moveTo(pts[0].x, pts[0].y);
-    for (const p of [...pts].reverse()) g.lineTo(p.x, p.y);
-    g.closePath();
-    g.fillStyle = "rgba(0,0,0,0.55)";
-    g.fill("evenodd");
-    g.beginPath();
-    g.moveTo(pts[0].x, pts[0].y);
-    for (const p of pts.slice(1)) g.lineTo(p.x, p.y);
-    g.closePath();
-    g.setLineDash([6, 4]);
-    g.strokeStyle = "#fff";
-    g.lineWidth = 1.5;
-    g.stroke();
-    g.setLineDash([]);
-  }
-
   if (s.measureLine) {
     const { a, b } = s.measureLine;
     const p = dev(a);
@@ -443,6 +420,7 @@ export function frameCanvas(src: CanvasImageSource, natural: Size, crop: Rect | 
   const sw = (src as { width?: number }).width;
   const k = !(src instanceof HTMLVideoElement) && sw && natural.w > 0 && Math.abs(sw - natural.w) > 1 ? sw / natural.w : 1;
   if (crop) g.drawImage(src, crop.x * k, crop.y * k, crop.w * k, crop.h * k, 0, 0, c.w, c.h);
+  else if (src instanceof HTMLVideoElement && src.videoWidth > 0) g.drawImage(src, 0, 0, src.videoWidth, src.videoHeight, 0, 0, natural.w, natural.h); // an aspect override stretches the whole frame
   else g.drawImage(src, 0, 0, natural.w * k, natural.h * k, 0, 0, natural.w, natural.h);
   return out;
 }

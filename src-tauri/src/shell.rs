@@ -144,6 +144,10 @@ pub enum Where {
 pub fn instance_key(address: &str) -> Option<String> {
     let a = address.trim();
     if let Some(rest) = a.strip_prefix("lastshot://") {
+        // A search's own Files tab ("results in a new tab"): one per ask, like Home.
+        if rest.to_ascii_lowercase().starts_with("clips/find/") {
+            return None;
+        }
         let page = rest.split(['/', '#', '?']).next().unwrap_or("").to_ascii_lowercase();
         return match page.as_str() {
             "" | "home" => None,
@@ -427,7 +431,15 @@ impl ShellLayout {
     /// after `from`). A page that may exist once goes to the tab that has it.
     /// Returns (tab id, window label).
     pub fn open(&mut self, address: &str, at: Where, from: Option<&str>, label: &str, after: Option<&str>) -> Result<(String, String), String> {
+        self.open_dup(address, at, from, label, after, false)
+    }
+
+    /// `open`, and with `dup` a file, folder, library place or Settings page
+    /// that is already open gets ANOTHER tab (a new-tab gesture with the
+    /// setting "open it again"). The Editor, Studio and Audio exist once.
+    pub fn open_dup(&mut self, address: &str, at: Where, from: Option<&str>, label: &str, after: Option<&str>, dup: bool) -> Result<(String, String), String> {
         let address = address.trim();
+        let dup = dup && !matches!(instance_key(address).as_deref(), Some("editor" | "studio" | "audio"));
         if address.is_empty() {
             return Err("Nothing to open.".into());
         }
@@ -436,15 +448,18 @@ impl ShellLayout {
         }
         // Already open: that tab shows it (at this address, when it is the
         // same page somewhere else, like another Settings section).
-        if let Some(t) = self.showing(address) {
+        if let Some(t) = self.showing(address).filter(|_| !dup) {
             // A bare page (lastshot://settings, lastshot://clips) just shows
             // that tab where it is; anything more goes there.
             let bare = address.trim().strip_prefix("lastshot://").is_some_and(|r| !r.trim_end_matches('/').contains(['/', '#', '?']));
-            if let Some(x) = self.tabs.get_mut(&t).filter(|_| !bare) {
+            if let Some(x) = self.tabs.get_mut(&t).filter(|_| !bare && at != Where::Background) {
                 x.visit(address, false);
             }
             let host = self.host_of(&t).unwrap_or(MAIN).to_string();
-            self.set_active(&host, &t);
+            // A background open (Ctrl+click, middle-click) never switches tabs.
+            if at != Where::Background {
+                self.set_active(&host, &t);
+            }
             return Ok((t, host));
         }
         if at == Where::Here {
@@ -823,6 +838,27 @@ fn work_areas(app: &AppHandle) -> Vec<(i32, i32, i32, i32)> {
     screens(app).into_iter().map(|(x, y, w, h)| (x, y, w as i32, h as i32)).collect()
 }
 
+/// The size (and minimum size) a window may have on a work area of
+/// `work_w` x `work_h` physical pixels at `scale`: never more than 96% of it,
+/// so a 1366x768 laptop at 150% (910x512 logical) still gets a whole window
+/// with its title bar and bottom edge on the screen. Logical in and out.
+pub fn fit_logical(work_w: f64, work_h: f64, scale: f64, size: (f64, f64), min: (f64, f64)) -> ((f64, f64), (f64, f64)) {
+    let s = if scale > 0.0 { scale } else { 1.0 };
+    let (mw, mh) = ((work_w / s * 0.96).floor(), (work_h / s * 0.96).floor());
+    ((size.0.min(mw), size.1.min(mh)), (min.0.min(mw), min.1.min(mh)))
+}
+
+/// `fit_logical` for the main screen's work area (or the one the cursor is on).
+pub fn fit_to_work_area(app: &AppHandle, size: (f64, f64), min: (f64, f64)) -> ((f64, f64), (f64, f64)) {
+    let Some(m) = app.primary_monitor().ok().flatten() else { return (size, min) };
+    let (px, py) = (m.position().x, m.position().y);
+    let area = work_areas(app).into_iter().find(|&(x, y, w, h)| px >= x && px < x + w && py >= y && py < y + h);
+    match area {
+        Some((_, _, w, h)) => fit_logical(w as f64, h as f64, m.scale_factor(), size, min),
+        None => (size, min),
+    }
+}
+
 /// Moves a window back where its tab strip can be reached (after a drop, a
 /// restore, a screen unplugged). Never for test copies (they live off-screen).
 pub fn keep_on_screen(app: &AppHandle, win: &WebviewWindow) {
@@ -922,7 +958,8 @@ pub fn bring_to_front(win: &WebviewWindow) {
     }
     // Never over a game in full screen: it would minimise, and a window
     // shown over it would cover it. Nothing happens; the log says why.
-    if let Some(k) = crate::frames::front().and_then(|f| f.kind).filter(|_| !crate::snip::live_hub_recent()) {
+    // Only a click that asked for it (on the hub or the layer) lets it.
+    if let Some(k) = crate::frames::front().and_then(|f| f.kind).filter(|_| !crate::snip::front_asked()) {
         log::info!("[focus] {} not brought to the front: a full-screen app is in front ({})", win.label(), k.name());
         return;
     }
@@ -1000,7 +1037,7 @@ fn build(app: &AppHandle, label: &str, at: Option<(i32, i32)>, size: (f64, f64),
             let _ = win.center();
         }
     }
-    crate::studio::allow_camera(&win);
+    crate::ext::allow_camera(&win);
     // File paths for drops on the page (the Editor's media bin and timeline), in any window that can show the Editor tab.
     crate::editor_media::install_drop_bridge(&win);
     apply_scale(&win, ui_scale(app));
@@ -1289,6 +1326,9 @@ pub async fn shell_move_tab(app: AppHandle, window: tauri::Window, tab: String, 
     if from != to {
         if let Some(w) = app.get_webview_window(&to) {
             bring_to_front(&w);
+        } else if to == MAIN {
+            // Docked into a main window that is not open (it was never made, or closed to the tray).
+            crate::startup::show_main(&app);
         }
     }
     Ok(to)
@@ -1322,11 +1362,16 @@ async fn show_window(app: &AppHandle, label: &str) -> Result<(), String> {
 /// `from`: the tab it was opened from (its window and the opener rule).
 /// A new window is made for [`Where::Window`]. Returns (tab id, window).
 pub async fn open(app: &AppHandle, address: &str, at: Where, from: Option<&str>, after: Option<&str>) -> Result<(String, String), String> {
+    open_dup(app, address, at, from, after, false).await
+}
+
+/// `open`; `dup`: see [`ShellLayout::open_dup`].
+pub async fn open_dup(app: &AppHandle, address: &str, at: Where, from: Option<&str>, after: Option<&str>, dup: bool) -> Result<(String, String), String> {
     if !gate(app, address, at, from, after) {
         return Err(MODULE_OFF.into());
     }
     let l = layout(app);
-    let new_window = at == Where::Window && l.showing(address).is_none();
+    let new_window = at == Where::Window && (dup || l.showing(address).is_none());
     let label = if new_window {
         let mut making = MAKING.lock();
         let x = l.new_label(&making);
@@ -1337,7 +1382,7 @@ pub async fn open(app: &AppHandle, address: &str, at: Where, from: Option<&str>,
     };
     let mut got = (String::new(), String::new());
     let r = change(app, true, |l| {
-        got = l.open(address, at, from, &label, after)?;
+        got = l.open_dup(address, at, from, &label, after, dup)?;
         Ok(true)
     });
     if let Err(e) = r {
@@ -1368,8 +1413,33 @@ pub async fn open(app: &AppHandle, address: &str, at: Where, from: Option<&str>,
 
 /// `open` for the windows: `from` is the calling window's tab.
 #[tauri::command]
-pub async fn shell_open(app: AppHandle, address: String, at: Option<Where>, from: Option<String>, after: Option<String>) -> Result<String, String> {
-    open(&app, &address, at.unwrap_or(Where::Tab), from.as_deref(), after.as_deref()).await.map(|(id, _)| id)
+pub async fn shell_open(app: AppHandle, window: WebviewWindow, address: String, at: Option<Where>, from: Option<String>, after: Option<String>, dup: Option<bool>) -> Result<String, String> {
+    // A page opened from the capture layer or hub (a clip, Clips, the
+    // editor): the user's click asked for Lastshot, even over a game.
+    if window.label() == crate::snip::SNIP_LABEL {
+        crate::snip::ask_front(&format!("open {address} from the capture hub"));
+    }
+    open_dup(&app, &address, at.unwrap_or(Where::Tab), from.as_deref(), after.as_deref(), dup.unwrap_or(false)).await.map(|(id, _)| id)
+}
+
+/// "Reuse one viewer window": the file goes into the existing viewer window
+/// of its own (one window, one tab, showing a file), which comes to the
+/// front. False when there is none.
+pub fn reuse_viewer(app: &AppHandle, address: &str, is_file: impl Fn(&str) -> bool) -> bool {
+    let l = layout(app);
+    let found = l
+        .windows
+        .iter()
+        .filter(|w| w.label != MAIN && w.tabs.len() == 1)
+        .find_map(|w| l.tabs.get(&w.tabs[0]).filter(|t| is_file(&t.address)).map(|_| (w.label.clone(), w.tabs[0].clone())));
+    let Some((label, tab)) = found else { return false };
+    if app.get_webview_window(&label).is_none() || change(app, true, |l| l.navigate(&tab, address, false)).is_err() {
+        return false;
+    }
+    if let Some(w) = app.get_webview_window(&label) {
+        bring_to_front(&w);
+    }
+    true
 }
 
 /// Opens `address` from the engine side (tray, command line, a file opened
@@ -1633,7 +1703,18 @@ pub fn main_place(app: &AppHandle) -> Option<Place> {
 
 #[cfg(test)]
 mod place_tests {
-    use super::on_screen_place;
+    use super::{fit_logical, on_screen_place};
+
+    #[test]
+    fn a_small_laptop_screen_gets_a_window_that_fits() {
+        // 1366x768 at 150%, taskbar taking 48 px: 910x480 logical.
+        let (size, min) = fit_logical(1366.0, 720.0, 1.5, (1280.0, 820.0), (1040.0, 680.0));
+        assert!(size.0 <= 910.0 && size.1 <= 480.0, "{size:?}");
+        assert!(min.0 <= size.0 && min.1 <= size.1);
+        // A big screen keeps the configured size.
+        assert_eq!(fit_logical(2560.0, 1400.0, 1.0, (1280.0, 820.0), (1040.0, 680.0)), ((1280.0, 820.0), (1040.0, 680.0)));
+    }
+
     const ONE: [(i32, i32, i32, i32); 1] = [(0, 0, 1920, 1040)];
 
     #[test]
@@ -1872,6 +1953,7 @@ mod tests {
         assert_eq!(instance_key("C:/Clips/").as_deref(), Some("c:\\clips"));
         assert_eq!(instance_key("D:\\x.LSPROJ").as_deref(), Some("editor"));
         assert_eq!(instance_key("lastshot://clips/recent").as_deref(), Some("lastshot://clips/recent"));
+        assert_eq!(instance_key("lastshot://clips/find/17"), None);
         let mut l = ShellLayout::default();
         l.windows.push(ShellWin { label: "main".into(), tabs: vec!["t1".into(), "t2".into()], active: "t1".into(), ..Default::default() });
         l.tabs.insert("t1".into(), Tab::at(HOME));
@@ -1882,6 +1964,27 @@ mod tests {
         // "All clips" takes the Clips tab to the library.
         assert_eq!(l.open("lastshot://clips/all", Where::Tab, None, "main", None).map(|r| r.0).as_deref(), Ok("t2"));
         assert_eq!(l.tabs["t2"].address, "lastshot://clips/all");
+    }
+
+    #[test]
+    fn new_tab_gestures_background_and_again() {
+        let mut l = ShellLayout::default();
+        l.windows.push(ShellWin { label: "main".into(), tabs: vec!["t1".into(), "t2".into()], active: "t1".into(), ..Default::default() });
+        l.tabs.insert("t1".into(), Tab::at(HOME));
+        l.tabs.insert("t2".into(), Tab::at("C:\\Clips"));
+        // A background open of what is already open stays where it is (no switch).
+        let r = l.open("C:\\Clips", Where::Background, Some("t1"), "main", None).unwrap();
+        assert_eq!(r.0, "t2");
+        assert_eq!(l.win("main").unwrap().active, "t1");
+        // "Open it again": another tab right after the opener, not shown yet.
+        let r = l.open_dup("C:\\Clips", Where::Background, Some("t1"), "main", None, true).unwrap();
+        assert_ne!(r.0, "t2");
+        assert_eq!(l.win("main").unwrap().tabs[1], r.0);
+        assert_eq!(l.win("main").unwrap().active, "t1");
+        // The Editor exists once, whatever the gesture.
+        let a = l.open_dup("lastshot://editor", Where::Tab, Some("t1"), "main", None, true).unwrap().0;
+        let b = l.open_dup("lastshot://editor", Where::Tab, Some("t1"), "main", None, true).unwrap().0;
+        assert_eq!(a, b);
     }
 
     #[test]

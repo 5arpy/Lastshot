@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import * as X from "./explorer";
 import type { ClipMetadata } from "./types";
 import {
   allClips,
@@ -265,5 +266,60 @@ describe("systemPath (any folder but Windows' own)", () => {
     expect(systemPath("\\\\nas\\share", true)).toBe(true);
     expect(systemPath("\\\\nas\\share\\clips", true)).toBe(false);
     expect(systemPath("C:\\x\\..\\Windows")).toBe(true);
+  });
+});
+
+describe("search query syntax", () => {
+  const m = (q: string, name: string, dir = false) => X.nameMatches(X.parseQuery(q), name, dir);
+  it("needs every word, any case, any order", () => {
+    expect(m("beach sun", "Sunset Beach.mp4")).toBe(true);
+    expect(m("beach moon", "Sunset Beach.mp4")).toBe(false);
+  });
+  it("phrases, exclusions, wildcards, extensions and kinds", () => {
+    expect(m('"red skin"', "red skin.png")).toBe(true);
+    expect(m('"red skin"', "skin red.png")).toBe(false);
+    expect(m("skin -blue", "blue_skin.png")).toBe(false);
+    expect(m("*.mp4", "a.MP4")).toBe(true);
+    expect(m("r?d*", "red_skin.png")).toBe(true);
+    expect(m("ext:png,jpg", "a.jpg")).toBe(true);
+    expect(m("ext:png", "a.txt")).toBe(false);
+    expect(m("ext:png", "folder.png", true)).toBe(false);
+    expect(m("is:folder", "x", true)).toBe(true);
+    expect(m("is:file", "x", true)).toBe(false);
+  });
+  it("is empty until there is something to look for", () => {
+    expect(X.queryEmpty(X.parseQuery("  "))).toBe(true);
+    expect(X.queryEmpty(X.parseQuery("-x"))).toBe(true);
+    expect(X.queryEmpty(X.parseQuery("ext:mp4"))).toBe(false);
+  });
+});
+
+describe("group by", () => {
+  const f = (name: string, modified = 0): X.Entry => ({ kind: "file", path: "C:\a\\" + name, name, size: 1, modified });
+  const d = (name: string): X.Entry => ({ kind: "folder", path: "C:\a\\" + name, name, count: 0, bytes: 0, latest: null });
+  it("gathers by type with folders first and a header row per group", () => {
+    const list = X.groupSort([f("a.txt"), f("b.mp4"), d("z"), f("c.png"), f("d.mp4")], "type");
+    expect(list.map((e) => X.entryName(e))).toEqual(["z", "b.mp4", "d.mp4", "c.png", "a.txt"]);
+    const rows = X.groupRows(list, "type");
+    expect(rows.filter((r) => "header" in r).map((r) => (r as { header: string; count: number }).header + (r as { count: number }).count)).toEqual(["Folders1", "Videos2", "Pictures1", "Documents (.txt)1"]);
+    expect(rows.length).toBe(list.length + 4);
+  });
+  it("buckets dates", () => {
+    const now = new Date(2026, 10, 30, 12).getTime();
+    expect(X.groupOf(f("x", now - 3600_000), "date", now).label).toBe("Today");
+    expect(X.groupOf(f("x", now - 86400_000), "date", now).label).toBe("Yesterday");
+    expect(X.groupOf(f("x", new Date(2020, 1, 1).getTime()), "date", now).label).toBe("Older");
+  });
+  it("by folder uses the parent path", () => {
+    expect(X.groupOf(f("x"), "folder").label).toBe("C:\a");
+  });
+});
+
+describe("sort per folder default", () => {
+  const f = (name: string): X.Entry => ({ kind: "file", path: "C:\a\\" + name, name, size: 1, modified: 1 });
+  it("plain folders open on Name, media places on Date", () => {
+    expect(X.autoSort([f("a.txt"), f("b.docx"), f("c.png")])).toEqual({ col: "name", desc: false });
+    expect(X.autoSort([f("a.mp4"), f("b.mp4"), f("c.txt")])).toEqual({ col: "date", desc: true });
+    expect(X.autoSort([])).toEqual({ col: "name", desc: false });
   });
 });

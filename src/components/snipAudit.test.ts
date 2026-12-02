@@ -28,12 +28,6 @@ describe("capture finish: names come from the registry", () => {
     const keyless = [...SNIP_KEYS, ...HUB_KEYS].filter((s) => !s.mouse && !s.keys).map((s) => s.label).sort();
     expect(keyless).toEqual(
       [
-        "Crosshair lines on / off",
-        "Screenshot in 3 seconds",
-        "Screenshot in 5 seconds",
-        "Screenshot in 10 seconds",
-        "Copy the text as a table",
-        "Hide e-mails, phone and card numbers",
         "Scrolling screenshot: I scroll it myself",
         "Open Home",
         "Open Clips",

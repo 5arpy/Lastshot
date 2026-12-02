@@ -6,13 +6,27 @@ export interface Cue {
   end: number;
   text: string;
   italic: boolean;
+  /** A styled (.ass) line: "Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text" with the override tags, for the styled renderer. */
+  ass?: string;
+  /** Numpad alignment asked for by {\anN} in the line (7-9 top, 4-6 middle); plain renderers use it. */
+  an?: number;
 }
 
 const TIME = /(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?/;
 const toSec = (m: RegExpExecArray) => Number(m[1] ?? 0) * 3600 + Number(m[2]) * 60 + Number(m[3]) + (m[4] ? Number(m[4].padEnd(3, "0")) / 1000 : 0);
 
-function clean(text: string): { text: string; italic: boolean } {
+/** SSA \a alignment (1-3 bottom, 5-7 top, 9-11 middle) as numpad. */
+export function legacyAn(a: number): number {
+  const col = ((a - 1) & 3) + 1;
+  const row = a >= 9 ? 2 : a >= 5 ? 1 : 0;
+  return [col, col + 6, col + 3][row];
+}
+
+function clean(text: string): { text: string; italic: boolean; an?: number } {
   const italic = /^\s*(<i>|\{\\i1\})/i.test(text);
+  const anM = /\{[^}]*\\an([1-9])/.exec(text);
+  const aM = anM ? null : /\{[^}]*\\a(\d{1,2})(?![\d])/.exec(text);
+  const an = anM ? Number(anM[1]) : aM ? legacyAn(Number(aM[1])) : undefined;
   const out = text
     .replace(/\{\\[^}]*\}/g, "")
     .replace(/<[^>]+>/g, "")
@@ -24,7 +38,7 @@ function clean(text: string): { text: string; italic: boolean } {
     .map((l) => l.trim())
     .filter(Boolean)
     .join("\n");
-  return { text: out, italic };
+  return { text: out, italic, ...(an ? { an } : {}) };
 }
 
 /** ASS / SSA: the Dialogue lines of [Events] (times and text; styling and positions are dropped, \N is a line break). */
@@ -51,18 +65,35 @@ export function parseAss(text: string): Cue[] {
       const mb = TIME.exec(fields[cols.indexOf("end")] ?? "");
       if (!ma || !mb) continue;
       const italic = /\{[^}]*\\i1/.test(body);
-      const { text: t } = clean(body.replace(/\\[Nn]/g, "\n").replace(/\\h/g, " "));
-      if (t) cues.push({ start: toSec(ma), end: toSec(mb), text: t, italic });
+      const { text: t, an } = clean(body.replace(/\\[Nn]/g, "\n").replace(/\\h/g, " "));
+      const f = (n: string) => (fields[cols.indexOf(n)] ?? "").trim();
+      const ass = [f("layer") || "0", f("style"), f("name"), f("marginl") || "0", f("marginr") || "0", f("marginv") || "0", f("effect"), body].join(",");
+      if (t) cues.push({ start: toSec(ma), end: toSec(mb), text: t, italic, ass, ...(an ? { an } : {}) });
     }
   }
   return cues.sort((x, y) => x.start - y.start);
+}
+
+/** An ASS file's header: everything before [Events] (Script Info, styles). */
+export function assHeader(source: string): string {
+  const text = source.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+  const at = text.search(/^\[Events\]/im);
+  return at < 0 ? text : text.slice(0, at);
+}
+
+const isAss = (text: string) => /^\s*\[Script Info\]/i.test(text) || /^\[Events\]/im.test(text);
+
+/** Like parseSubs, plus the ASS header when the file is a styled one. */
+export function parseSubsFull(source: string): { cues: Cue[]; header?: string } {
+  const text = source.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+  return isAss(text) ? { cues: parseAss(text), header: assHeader(text) } : { cues: parseSubs(source) };
 }
 
 /** Cues sorted by start. Reads SRT and VTT (cue ids, settings after the times, NOTE / STYLE blocks). */
 export function parseSubs(source: string): Cue[] {
   const text = source.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
   const cues: Cue[] = [];
-  if (/^\s*\[Script Info\]/i.test(text) || /^\[Events\]/im.test(text)) return parseAss(text);
+  if (isAss(text)) return parseAss(text);
   // A "blank" line may hold spaces; it still ends the cue.
   for (const block of text.split(/\n(?:[ \t]*\n)+/)) {
     const lines = block.split("\n");
@@ -72,9 +103,9 @@ export function parseSubs(source: string): Cue[] {
     const ma = TIME.exec(a);
     const mb = TIME.exec(b ?? "");
     if (!ma || !mb) continue;
-    const { text: t, italic } = clean(lines.slice(at + 1).join("\n"));
+    const { text: t, italic, an } = clean(lines.slice(at + 1).join("\n"));
     if (!t) continue;
-    cues.push({ start: toSec(ma), end: toSec(mb), text: t, italic });
+    cues.push({ start: toSec(ma), end: toSec(mb), text: t, italic, ...(an ? { an } : {}) });
   }
   return cues.sort((x, y) => x.start - y.start);
 }
@@ -90,8 +121,21 @@ export function activeCues(cues: Cue[], t: number, delay = 0): Cue[] {
     else hi = mid;
   }
   const out: Cue[] = [];
-  for (let i = lo - 1; i >= 0 && i >= lo - 40; i--) if (cues[i].end > tt) out.unshift(cues[i]);
+  // Long signs start long before they end: look back as far as the longest line of the file.
+  const floor = tt - longest(cues);
+  for (let i = lo - 1; i >= 0 && i >= lo - 400 && cues[i].start >= floor - 1e-9; i--) if (cues[i].end > tt) out.unshift(cues[i]);
   return out;
+}
+
+const longestOf = new WeakMap<Cue[], number>();
+function longest(cues: Cue[]): number {
+  let n = longestOf.get(cues);
+  if (n === undefined) {
+    n = 0;
+    for (const c of cues) n = Math.max(n, c.end - c.start);
+    longestOf.set(cues, n);
+  }
+  return n;
 }
 
 export interface SubFile {

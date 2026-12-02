@@ -101,3 +101,18 @@ describe("parseColour", () => {
     expect(parseColour("rgb(300,0,0)")).toBeNull();
   });
 });
+
+import { pushColour, rgbOfHex } from "./snipText";
+
+describe("colour history", () => {
+  it("puts the newest first, moves a repeat up and stops at the limit", () => {
+    expect(pushColour(["#111111", "#222222"], "#222222")).toEqual(["#222222", "#111111"]);
+    expect(pushColour(["#111111"], "#abcdef")).toEqual(["#ABCDEF", "#111111"]);
+    const many = Array.from({ length: 12 }, (_, i) => `#0000${i.toString(16).padStart(2, "0")}`);
+    expect(pushColour(many, "#ffffff")).toHaveLength(12);
+  });
+  it("reads a hex back into numbers", () => {
+    expect(rgbOfHex("#FF8800")).toEqual([255, 136, 0]);
+    expect(rgbOfHex("nope")).toBeNull();
+  });
+});

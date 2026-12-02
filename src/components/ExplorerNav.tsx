@@ -1,3 +1,4 @@
+import { openInTab } from "../lib/openGesture";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { attachDismiss, useFitInWindow } from "../lib/popupDismiss";
 import { fs, type DriveInfo } from "../lib/files";
@@ -246,7 +247,7 @@ function ExplorerNav(props: Props) {
       out.push({ key: "h:tags", type: "header", depth: 0, label: "Tags", toggle: "tags" });
       if (open["h:tags"] !== false) for (const t of tags) out.push({ key: `t:${t.tag}`, type: "tag", depth: 0, label: t.tag, count: t.count, loc: { kind: "tag", tag: t.tag } });
     }
-    out.push({ key: "h:pc", type: "header", depth: 0, label: "This PC" });
+    out.push({ key: "h:pc", type: "header", depth: 0, label: "Drives" });
     out.push({ key: "pc|this", type: "node", depth: 0, label: "This PC", icon: "pc", path: "", loc: { kind: "pc" }, root: "pc", hint: "All drives" });
     if (open["pc|this"]) {
       for (const d of drives) {
@@ -381,6 +382,10 @@ function ExplorerNav(props: Props) {
     const mine = props.inLibrary(r.path);
     const items: ({ label: string; run: () => void; off?: boolean } | "-")[] = [
       { label: "Open", run: () => props.onGo(r.loc) },
+      { label: "Open in new tab", run: () => openInTab(X.locText(r.loc), "background", r.label) },
+      { label: "Open in new tab (front)", run: () => openInTab(X.locText(r.loc), "front", r.label) },
+      { label: "Open in new window", run: () => openInTab(X.locText(r.loc), "window", r.label) },
+      { label: "Copy link", run: () => void navigator.clipboard?.writeText(X.locText(r.loc)).catch(() => undefined) },
       { label: open[r.key] ? "Collapse" : "Expand", run: () => toggle(r.key, r.path) },
       "-",
       { label: pinned ? "Unpin from Quick access" : "Pin to Quick access", run: () => props.onTogglePin(r.path) },
@@ -435,6 +440,8 @@ function ExplorerNav(props: Props) {
           aria-selected={here}
           aria-expanded={empty || !known0 ? undefined : !!open[r.key]}
           title={r.hint}
+          data-open={X.locText(r.loc)}
+          data-open-menu="own"
           className={cn(base, dropTarget && props.dropOn && X.samePath(props.dropOn, r.path) && "ring-1 ring-accent")}
           style={{ height: ROW, paddingLeft: 4 + r.depth * 14 }}
           onClick={() => {
@@ -485,7 +492,7 @@ function ExplorerNav(props: Props) {
     }
     if (r.type === "tag") {
       return (
-        <div key={r.key} data-nav={r.key} role="treeitem" aria-selected={here} className={base} style={{ height: ROW, paddingLeft: 24 }} onClick={() => { setFocusKey(r.key); go(r); }}>
+        <div key={r.key} data-nav={r.key} data-open={X.locText(r.loc)} role="treeitem" aria-selected={here} className={base} style={{ height: ROW, paddingLeft: 24 }} onClick={() => { setFocusKey(r.key); go(r); }}>
           <Icon name="tag" />
           <span className="min-w-0 flex-1 truncate">#{r.label}</span>
           <span className="font-mono text-[10px] text-ink-4">{r.count}</span>
@@ -496,6 +503,7 @@ function ExplorerNav(props: Props) {
       <div
         key={r.key}
         data-nav={r.key}
+        data-open={r.key === "linked:none" ? undefined : X.locText(r.loc)}
         role="treeitem"
         aria-selected={here}
         title={r.hint}

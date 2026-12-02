@@ -214,3 +214,26 @@ mod tests {
         assert!(shape_to_bgra(9, 1, 1, 4, &[0; 4]).is_none());
     }
 }
+
+/// Timings for the release opt-level check (ignored by default). The
+/// per-frame cursor draw is on the GPU; the CPU only converts a new shape.
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::bench_util::{bench, Lcg};
+
+    #[test]
+    #[ignore]
+    fn bench_cursor_shape_convert() {
+        let mut r = Lcg(9);
+        let (w, h) = (64u32, 64u32);
+        let colour: Vec<u8> = (0..(w * h * 4) as usize).map(|_| r.next() as u8).collect();
+        bench("shape_to_bgra_colour_64x64", 20, 500, || {
+            std::hint::black_box(shape_to_bgra(SHAPE_COLOR, w, h, w * 4, &colour));
+        });
+        let mono: Vec<u8> = (0..(w / 8 * h * 2) as usize).map(|_| r.next() as u8).collect();
+        bench("shape_to_bgra_mono_64x64", 20, 500, || {
+            std::hint::black_box(shape_to_bgra(SHAPE_MONOCHROME, w, h * 2, w / 8, &mono));
+        });
+    }
+}

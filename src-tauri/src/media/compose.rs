@@ -730,13 +730,33 @@ pub fn media_info(path: &Path) -> RResult<MediaInfo> {
 /// Waveform of a file's sound: `(buckets per second, peak 0-255 each)`.
 /// Empty for files without sound.
 pub fn audio_peaks(path: &Path) -> RResult<(f64, Vec<u8>)> {
-    imp::audio_peaks(path, &|| false)
+    imp::audio_peaks(path, &|| false).map(|(r, p, _)| (r, p))
 }
 
 /// The same, stopping (with an error) as soon as `stop` says so: a viewer
 /// that moved on or closed does not keep a whole-file decode going.
 pub fn audio_peaks_until(path: &Path, stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>)> {
+    imp::audio_peaks(path, stop).map(|(r, p, _)| (r, p))
+}
+
+/// Peaks and loudness (RMS) per bucket from one decode: `(rate, peaks, rms)`.
+pub fn audio_wave_until(path: &Path, stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>, Vec<u8>)> {
     imp::audio_peaks(path, stop)
+}
+
+/// The wave of a file streamed in chunks by `workers` readers: see `imp::wave_stream`. Returns the
+/// bucket rate (0: no sound).
+pub fn wave_stream(
+    path: &Path,
+    workers: usize,
+    bg: bool,
+    hint: Option<f64>,
+    front: &(dyn Fn() -> Option<f64> + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
+    on_start: &(dyn Fn(f64, usize) + Sync),
+    emit: &(dyn Fn(usize, &[u8], &[u8]) + Sync),
+) -> RResult<f64> {
+    imp::wave_stream(path, workers, bg, hint, front, stop, on_start, emit)
 }
 
 /// PNG data URLs of the frames at `times` (source seconds), `height` px
@@ -1103,10 +1123,10 @@ mod imp {
 
     // -------------------------------------------------------------- peaks
 
-    pub(super) fn audio_peaks(path: &Path, stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>)> {
+    pub(super) fn audio_peaks(path: &Path, stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>, Vec<u8>)> {
         let _mf = Mf::enter()?;
         unsafe {
-            let Some((r, idx, rate, ch)) = pcm_reader(path)? else { return Ok((100.0, Vec::new())) };
+            let Some((r, idx, rate, ch)) = pcm_reader(path)? else { return Ok((100.0, Vec::new(), Vec::new())) };
             let rate_b = compose_fx::peaks_rate(duration_of(&r));
             let mut pb = compose_fx::PeakBucketer::new(rate, rate_b);
             let mut first = true;
@@ -1136,7 +1156,197 @@ mod imp {
                 pb.push_pcm16(std::slice::from_raw_parts(ptr, len as usize), ch);
                 let _ = buf.Unlock();
             }
-            Ok((rate_b, pb.finish()))
+            let (pk, rms) = pb.finish_both();
+            Ok((rate_b, pk, rms))
+        }
+    }
+
+    /// A file's sound, opened for wave decoding: one reader per worker.
+    struct WaveSrc {
+        r: IMFSourceReader,
+        idx: u32,
+        rate: u32,
+        ch: usize,
+        /// The reader has been read from (a later chunk, even the first, has to seek).
+        used: std::cell::Cell<bool>,
+        /// Last: the reader is released before Media Foundation shuts down.
+        _mf: Mf,
+    }
+
+    impl WaveSrc {
+        unsafe fn open(path: &Path) -> RResult<Option<WaveSrc>> {
+            let mf = Mf::enter()?;
+            Ok(pcm_reader(path)?.map(|(r, idx, rate, ch)| WaveSrc { used: std::cell::Cell::new(false), _mf: mf, r, idx, rate, ch }))
+        }
+
+        /// Decodes the buckets `k0..k1` (`k1` = usize::MAX: to the end of the sound) and hands them
+        /// out every ~250 ms as `(first bucket, peaks, rms)`. True when the sound ended in it.
+        unsafe fn decode(
+            &self,
+            rate_b: f64,
+            k0: usize,
+            k1: usize,
+            stop: &(dyn Fn() -> bool + Sync),
+            emit: &(dyn Fn(usize, &[u8], &[u8]) + Sync),
+        ) -> RResult<bool> {
+            let crop = |first: usize, d: &[u8], m: &[u8]| {
+                let (lo, hi) = (k0.max(first), k1.min(first + d.len()));
+                if hi > lo {
+                    emit(lo, &d[lo - first..hi - first], &m[lo - first..hi - first]);
+                }
+            };
+            if k0 > 0 || self.used.get() {
+                // A little before, so the decoder has run in when the chunk starts.
+                seek_hns(&self.r, (((k0 as f64 / rate_b) - 0.5).max(0.0) * HNS_PER_SECOND as f64) as i64)?;
+            }
+            self.used.set(true);
+            let mut pb = compose_fx::PeakBucketer::new(self.rate, rate_b);
+            let mut first = true;
+            let mut last = std::time::Instant::now();
+            let mut ended = false;
+            loop {
+                if stop() {
+                    return Err(RecorderError::Other("cancelled".into()));
+                }
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample: Option<IMFSample> = None;
+                self.r.ReadSample(self.idx, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(err)?;
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    ended = true;
+                    break;
+                }
+                let Some(sample) = sample else { continue };
+                if first {
+                    first = false;
+                    if ts > 0 {
+                        pb.offset((ts as f64 / HNS_PER_SECOND as f64 * self.rate as f64) as u64);
+                    }
+                }
+                let buf = sample.ConvertToContiguousBuffer().map_err(err)?;
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                let mut len = 0u32;
+                buf.Lock(&mut ptr, None, Some(&mut len)).map_err(err)?;
+                pb.push_pcm16(std::slice::from_raw_parts(ptr, len as usize), self.ch);
+                let _ = buf.Unlock();
+                if pb.done() >= k1 {
+                    break;
+                }
+                if last.elapsed() >= std::time::Duration::from_millis(250) {
+                    last = std::time::Instant::now();
+                    let (f, d, m) = pb.drain();
+                    crop(f, &d, &m);
+                }
+            }
+            if ended {
+                pb.tail();
+            }
+            let (f, d, m) = pb.drain();
+            crop(f, &d, &m);
+            Ok(ended)
+        }
+    }
+
+    /// The wave of a file in chunks, `workers` readers at once (each on its own thread, at
+    /// below-normal priority when `bg`). `on_start(rate, expected buckets)` comes first; `emit` gets
+    /// `(first bucket, peaks, rms)` as buckets are done, roughly left to right. `hint` is the
+    /// length in seconds when the file does not say (a fragmented MP4 often has none). Returns
+    /// the bucket rate (0 when the file has no sound).
+    pub(super) fn wave_stream(
+        path: &Path,
+        workers: usize,
+        bg: bool,
+        hint: Option<f64>,
+        front: &(dyn Fn() -> Option<f64> + Sync),
+        stop: &(dyn Fn() -> bool + Sync),
+        on_start: &(dyn Fn(f64, usize) + Sync),
+        emit: &(dyn Fn(usize, &[u8], &[u8]) + Sync),
+    ) -> RResult<f64> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let _bg0 = bg.then(crate::bg_work::LowPriority::enter);
+        let head = unsafe { WaveSrc::open(path)? };
+        let Some(head) = head else { return Ok(0.0) };
+        let said = unsafe { duration_of(&head.r) };
+        let known = said > 0.0;
+        let dur = if known { said } else { hint.filter(|h| h.is_finite() && *h > 0.0).unwrap_or(0.0) };
+        let rate_b = compose_fx::peaks_rate(dur);
+        let total = (dur * rate_b).ceil() as usize;
+        on_start(rate_b, total);
+        // About 20 s of sound per chunk. With a length the chunks are counted and the last one reads
+        // to the end; without, chunks are tried until one reaches the end of the sound.
+        let chunk = ((20.0 * rate_b) as usize).max(1);
+        let chunks = if known { total.div_ceil(chunk).max(1) } else { usize::MAX };
+        let workers = if known && chunks < 3 { 1 } else { workers.clamp(1, 8) };
+        // Which chunk a reader takes next: in order, but a part the page asked for first (a scrub or
+        // a jump into the unread) goes to the front; skipped chunks are picked up afterwards.
+        let claimed = std::sync::Mutex::new((std::collections::HashSet::<usize>::new(), 0usize));
+        let end_at = AtomicUsize::new(usize::MAX);
+        let pick = || -> Option<usize> {
+            let limit = chunks.min(end_at.load(SeqCst));
+            let mut g = claimed.lock().ok()?;
+            if let Some(sec) = front() {
+                let c = ((sec.max(0.0) * rate_b) as usize) / chunk;
+                if c < limit && g.0.insert(c) {
+                    g.1 = c + 1;
+                    return Some(c);
+                }
+            }
+            let mut c = g.1;
+            while c < limit && g.0.contains(&c) {
+                c += 1;
+            }
+            if c >= limit {
+                // Past the end: pick up what a jump skipped.
+                c = (0..limit).find(|c| !g.0.contains(c))?;
+            }
+            g.0.insert(c);
+            g.1 = c + 1;
+            Some(c)
+        };
+        let failed = std::sync::Mutex::new(None::<RecorderError>);
+        let run = |src: &WaveSrc| loop {
+            let Some(c) = pick() else { return };
+            if failed.lock().map(|f| f.is_some()).unwrap_or(true) {
+                return;
+            }
+            let k1 = if known && c + 1 == chunks { usize::MAX } else { (c + 1) * chunk };
+            match unsafe { src.decode(rate_b, c * chunk, k1, stop, emit) } {
+                Ok(true) => {
+                    end_at.fetch_min(c + 1, SeqCst);
+                }
+                Ok(false) => {}
+                // A seek past the end of a file of unknown length is the end.
+                Err(_) if !known && c > 0 && !stop() => {
+                    end_at.fetch_min(c, SeqCst);
+                }
+                Err(e) => {
+                    if let Ok(mut f) = failed.lock() {
+                        f.get_or_insert(e);
+                    }
+                    return;
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..workers {
+                s.spawn(|| {
+                    let _bg = bg.then(crate::bg_work::LowPriority::enter);
+                    match unsafe { WaveSrc::open(path) } {
+                        Ok(Some(src)) => run(&src),
+                        Ok(None) => {}
+                        Err(e) => {
+                            if let Ok(mut f) = failed.lock() {
+                                f.get_or_insert(e);
+                            }
+                        }
+                    }
+                });
+            }
+            run(&head);
+        });
+        match failed.into_inner().ok().flatten() {
+            Some(e) => Err(e),
+            None => Ok(rate_b),
         }
     }
 
@@ -1564,7 +1774,7 @@ mod imp {
         if dw < nw & !1 || dh < nh & !1 {
             img = image::imageops::resize(&img, dw, dh, image::imageops::FilterType::Triangle);
         }
-        let Some(planes) = Planes::from_rgba(&img) else { return Ok(Source::Nothing) };
+        let Some(planes) = Planes::from_rgba(img.width() as usize, img.height() as usize, img.as_raw()) else { return Ok(Source::Nothing) };
         let pl = pl.rescaled_source(img.width() as f64 / nw as f64, img.height() as f64 / nh as f64);
         Ok(Source::Still { planes, pl })
     }
@@ -1616,7 +1826,7 @@ mod imp {
         let duration = p.duration();
         let mix = || (!p.audio.is_empty()).then(|| mix_stream(&p.audio, duration));
         // The user's game and apps go first; an export only takes what is spare.
-        let _prio = compose_px::BelowNormal::enter();
+        let _prio = crate::media::below_normal::BelowNormal::enter();
         let r = unsafe { encode(p, dest, mix().as_mut(), true, progress) };
         match r {
             Ok(bps) => Ok(bps),
@@ -1896,7 +2106,19 @@ mod imp {
     pub(super) fn media_info(_path: &Path) -> RResult<MediaInfo> {
         no()
     }
-    pub(super) fn audio_peaks(_path: &Path, _stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>)> {
+    pub(super) fn audio_peaks(_path: &Path, _stop: &dyn Fn() -> bool) -> RResult<(f64, Vec<u8>, Vec<u8>)> {
+        no()
+    }
+    pub(super) fn wave_stream(
+        _path: &Path,
+        _workers: usize,
+        _bg: bool,
+        _hint: Option<f64>,
+        _front: &(dyn Fn() -> Option<f64> + Sync),
+        _stop: &(dyn Fn() -> bool + Sync),
+        _on_start: &(dyn Fn(f64, usize) + Sync),
+        _emit: &(dyn Fn(usize, &[u8], &[u8]) + Sync),
+    ) -> RResult<f64> {
         no()
     }
     pub(super) fn video_thumbs(_path: &Path, _times: &[f64], _height: u32) -> RResult<Vec<String>> {
@@ -2201,5 +2423,131 @@ mod tests {
         assert_eq!(i16::from_le_bytes([bytes[46], bytes[47]]), (0.5 * 32767.0) as i16);
         assert_eq!(i16::from_le_bytes([bytes[44 + 20_000 * 4], bytes[45 + 20_000 * 4]]), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod wave_timing {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A 70 s stereo WAV whose level climbs from 0.1 to 0.9: the chunked, parallel read must give
+    /// the same buckets as the plain read, fill every bucket once, and stop on request.
+    #[test]
+    fn chunks_in_parallel_match_the_plain_read() {
+        let rate = 48_000u32;
+        let frames = rate * 70;
+        let dir = std::env::temp_dir().join(format!("lastshot-wave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("ramp.wav");
+        let mut bytes = compose_fx::wav_header(frames, rate, 2).to_vec();
+        for i in 0..frames {
+            let amp = 0.1 + 0.8 * (i as f64 / frames as f64);
+            let v = ((i as f64 * 440.0 * std::f64::consts::TAU / rate as f64).sin() * amp * 32767.0) as i16;
+            bytes.extend_from_slice(&v.to_le_bytes());
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&f, &bytes).unwrap();
+        let read = |workers: usize| {
+            let got = Mutex::new((Vec::<u8>::new(), Vec::<u8>::new(), 0usize, 0usize));
+            let started = Mutex::new(None::<(f64, usize)>);
+            let rate_b = wave_stream(&f, workers, false, None, &|| None, &|| false, &|r, t| *started.lock().unwrap() = Some((r, t)), &|at, d, m| {
+                let mut g = got.lock().unwrap();
+                if g.0.len() < at + d.len() {
+                    g.0.resize(at + d.len(), 0);
+                    g.1.resize(at + d.len(), 0);
+                }
+                for k in 0..d.len() {
+                    // a bucket arrives once (a second arrival would overwrite a real value)
+                    assert_eq!(g.0[at + k], 0, "bucket {} twice", at + k);
+                    g.0[at + k] = d[k].max(1);
+                    g.1[at + k] = m[k];
+                }
+                g.2 += 1;
+            })
+            .unwrap();
+            let g = got.into_inner().unwrap();
+            (rate_b, started.into_inner().unwrap(), g.0, g.1, g.2)
+        };
+        let (r1, s1, p1, m1, parts1) = read(1);
+        let (r3, _, p3, m3, parts3) = read(3);
+        assert_eq!(r1, r3);
+        assert_eq!(s1.map(|s| s.0), Some(r1));
+        assert_eq!(p1.len(), p3.len());
+        assert!(p1.len() >= (70.0 * r1) as usize - 1, "{} buckets", p1.len());
+        assert!(p1.iter().all(|&v| v > 0), "every bucket is filled");
+        let d = p1.iter().zip(&p3).filter(|(a, b)| a != b).count() + m1.iter().zip(&m3).filter(|(a, b)| a != b).count();
+        assert!(d <= 6, "{d} buckets differ between one and three readers");
+        // Parts are sent on a timer, so three faster readers may send fewer of them.
+        assert!(parts1 >= 1 && parts3 >= 1);
+        // It climbs: the end is louder than the start.
+        let n = p1.len();
+        assert!(p1[n - 5] > p1[5] + 100, "{} vs {}", p1[5], p1[n - 5]);
+        // A stop request ends it with an error and no more parts after it.
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let parts = std::sync::atomic::AtomicUsize::new(0);
+        let r = wave_stream(&f, 2, false, None, &|| None, &|| stopped.load(std::sync::atomic::Ordering::SeqCst), &|_, _| {}, &|_, _, _| {
+            parts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(r.is_err());
+        // A part asked for first is read first; the rest follows, and nothing is read twice.
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let order = Mutex::new(Vec::<usize>::new());
+        let count = Mutex::new(std::collections::HashSet::<usize>::new());
+        wave_stream(&f, 1, false, None, &|| if asked.swap(true, std::sync::atomic::Ordering::SeqCst) { None } else { Some(60.0) }, &|| false, &|_, _| {}, &|at, d, _| {
+            order.lock().unwrap().push(at);
+            for k in 0..d.len() {
+                assert!(count.lock().unwrap().insert(at + k), "bucket read twice");
+            }
+        })
+        .unwrap();
+        let o = order.into_inner().unwrap();
+        assert!(o[0] >= 5900, "first part at {}", o[0]);
+        assert!(count.into_inner().unwrap().len() >= 6990);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run by hand: `LASTSHOT_WAVE_FILE=<media file> cargo test --lib wave_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn compare_sequential_and_parallel() {
+        let Ok(f) = std::env::var("LASTSHOT_WAVE_FILE") else { return };
+        let p = Path::new(&f);
+        let run = |workers: usize, bg: bool| {
+            let t0 = std::time::Instant::now();
+            let got = Mutex::new((Vec::<u8>::new(), Vec::<u8>::new()));
+            let first = Mutex::new(None::<f64>);
+            let rate = wave_stream(p, workers, bg, std::env::var("LASTSHOT_WAVE_HINT").ok().and_then(|v| v.parse().ok()), &|| None, &|| false, &|_, _| {}, &|at, d, m| {
+                first.lock().unwrap().get_or_insert(t0.elapsed().as_secs_f64());
+                let mut g = got.lock().unwrap();
+                if g.0.len() < at + d.len() {
+                    g.0.resize(at + d.len(), 0);
+                    g.1.resize(at + d.len(), 0);
+                }
+                g.0[at..at + d.len()].copy_from_slice(d);
+                g.1[at..at + m.len()].copy_from_slice(m);
+            })
+            .unwrap();
+            let g = got.into_inner().unwrap();
+            println!("workers {workers} bg {bg}: {:.2} s total, first part at {:.2} s, rate {rate}, {} buckets", t0.elapsed().as_secs_f64(), first.lock().unwrap().unwrap_or(-1.0), g.0.len());
+            g
+        };
+        let t0 = std::time::Instant::now();
+        let old = audio_wave_until(p, &|| false).unwrap();
+        println!("old whole-file call (no bg): {:.2} s, {} buckets", t0.elapsed().as_secs_f64(), old.1.len());
+        let t0 = std::time::Instant::now();
+        let _ = crate::bg_work::wave_job(|| audio_wave_until(p, &|| false)).unwrap();
+        println!("old app path (whole file, background mode): {:.2} s", t0.elapsed().as_secs_f64());
+        let a = run(1, false);
+        let _ = run(1, true);
+        let b = run(3, true);
+        let c = run(4, false);
+        for (name, x) in [("3 bg", &b), ("4", &c)] {
+            let n = a.0.len().min(x.0.len());
+            let diff = (0..n).filter(|&i| (a.0[i] as i32 - x.0[i] as i32).abs() > 3 || (a.1[i] as i32 - x.1[i] as i32).abs() > 3).count();
+            let big = (0..n).map(|i| (a.0[i] as i32 - x.0[i] as i32).abs()).max().unwrap_or(0);
+            println!("{name}: len {} vs seq {}, buckets differing >3: {diff}, max peak diff {big}", x.0.len(), a.0.len());
+        }
     }
 }

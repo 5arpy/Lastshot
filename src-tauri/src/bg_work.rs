@@ -54,6 +54,33 @@ fn os_begin() {}
 #[cfg(not(windows))]
 fn os_end() {}
 
+/// Below-normal thread priority until dropped: yields CPU to playback and games but, unlike
+/// `BgMode`, keeps normal disk priority (a background-mode reader starves behind the very
+/// file that is playing, which made a wave take 10-20 s).
+pub struct LowPriority;
+
+impl LowPriority {
+    pub fn enter() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        LowPriority
+    }
+}
+
+impl Drop for LowPriority {
+    fn drop(&mut self) {
+        // Pool threads are reused: back to normal.
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        }
+    }
+}
+
 /// A counting semaphore (std only): `acquire` waits for a free slot.
 pub struct Slots {
     free: Mutex<usize>,
@@ -91,6 +118,8 @@ static LOGGED: std::sync::Once = std::sync::Once::new();
 pub fn thumbnail_job<T>(f: impl FnOnce() -> T) -> T {
     LOGGED.call_once(|| log::info!("[lastshot] thumbnail workers: background, max parallel {THUMB_PARALLEL}"));
     let _slot = THUMBS.acquire();
+    // Pictures nobody waits for step aside while the PC is critically short (a game first).
+    crate::guard::wait_if_pressed(std::time::Duration::from_secs(5));
     let _bg = BgMode::enter();
     f()
 }
@@ -99,6 +128,11 @@ pub fn thumbnail_job<T>(f: impl FnOnce() -> T) -> T {
 /// decode, so at most this many at once, apart from the thumbnail slots.
 pub const WAVE_PARALLEL: usize = 2;
 static WAVES: Slots = Slots::new(WAVE_PARALLEL);
+
+/// A wave slot only (the caller sets background mode on its own threads).
+pub fn wave_slot() -> Slot<'static> {
+    WAVES.acquire()
+}
 
 /// Runs one sound-wave decode: waits for a wave slot, then runs in background mode.
 pub fn wave_job<T>(f: impl FnOnce() -> T) -> T {

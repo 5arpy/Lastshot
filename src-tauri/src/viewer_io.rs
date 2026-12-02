@@ -137,9 +137,18 @@ pub struct VideoIndex {
     pub width: u32,
     pub height: u32,
     pub samples: Vec<(f64, u32, u8, u64)>,
+    /// Only a part of the clip (a fragmented file read around the place asked for).
+    pub partial: bool,
 }
 
 pub fn video_index(p: &Path) -> Result<VideoIndex, String> {
+    video_index_part(p, None)
+}
+
+/// The same for only `from`..`to` seconds when the file is a fragmented MP4 without an index:
+/// only the fragments there are read (from the key fragment before `from`), never the whole
+/// file. `partial` then says the table is that part, not the whole clip.
+pub fn video_index_part(p: &Path, part: Option<(f64, f64)>) -> Result<VideoIndex, String> {
     use crate::media::container::{mkv, mp4, CodecId, TrackData};
     use base64::Engine;
     if !MEDIA_EXTS.contains(&ext_of(p).as_str()) {
@@ -151,8 +160,13 @@ pub fn video_index(p: &Path) -> Result<VideoIndex, String> {
         let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
         let _ = f.read(&mut head).map_err(|e| e.to_string())?;
     }
+    let mut partial = false;
+    let frag = if mkv::is_mkv(&head) { None } else { crate::media::container::fragindex::cached(p) };
     let tracks: Vec<TrackData> = if mkv::is_mkv(&head) {
         mkv::read(p).map_err(|e| e.to_string())?.tracks
+    } else if let (Some(ix), Some((from, to))) = (frag, part) {
+        partial = true;
+        mp4::read_fragments(p, &ix.moofs_between(from, to + 0.5)).map_err(|e| e.to_string())?
     } else {
         mp4::read(p).map_err(|e| e.to_string())?.tracks
     };
@@ -175,12 +189,14 @@ pub fn video_index(p: &Path) -> Result<VideoIndex, String> {
         width: t.config.width,
         height: t.config.height,
         samples,
+        partial,
     })
 }
 
 #[tauri::command]
-pub async fn viewer_video_index(path: String) -> Result<VideoIndex, String> {
-    tauri::async_runtime::spawn_blocking(move || video_index(Path::new(&path))).await.map_err(|e| e.to_string())?
+pub async fn viewer_video_index(path: String, from: Option<f64>, to: Option<f64>) -> Result<VideoIndex, String> {
+    let part = from.zip(to).filter(|(a, b)| a.is_finite() && b.is_finite() && b >= a);
+    tauri::async_runtime::spawn_blocking(move || video_index_part(Path::new(&path), part)).await.map_err(|e| e.to_string())?
 }
 
 /// At most this much in one read (the viewer reads a few seconds of samples at a time).
@@ -320,6 +336,21 @@ mod tests {
         assert!(read_span(&d.join("x.txt"), 0, 4).is_err());
         assert!(read_span(&p, 0, MAX_SPAN + 1).is_err());
         assert!(video_index(&d.join("x.exe")).is_err());
+        assert!(!idx.partial);
+        // A fragmented file (a recording cut off by a crash): only the part asked for is read.
+        let fp = d.join("frag.mp4");
+        let mut w = crate::media::container::mp4::tests::write_av(&fp, Mode::Hybrid, 6, true);
+        w.flush().unwrap();
+        drop(w);
+        let whole = video_index(&fp).unwrap();
+        let part = video_index_part(&fp, Some((3.0, 3.5))).unwrap();
+        assert!(part.partial && !whole.partial);
+        assert!(part.samples.len() < whole.samples.len() && part.samples.len() >= 15, "{} of {}", part.samples.len(), whole.samples.len());
+        assert!(part.samples[0].2 == 1 && part.samples[0].0 <= 3.0 + 1e-6, "starts on a key frame at or before 3 s");
+        assert!(part.samples.iter().any(|s| (s.0 - 3.5).abs() < 0.05), "reaches 3.5 s");
+        for s in &part.samples {
+            assert!(whole.samples.contains(s), "the same samples as the whole table");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

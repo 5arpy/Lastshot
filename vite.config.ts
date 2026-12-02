@@ -12,7 +12,9 @@ const __dirname = path.dirname(__filename);
 // The version and the commit a build comes from, shown in Settings > App > About.
 const pkg = JSON.parse(readFileSync(path.resolve(__dirname, "package.json"), "utf8")) as { version: string };
 let commit = "";
+let commitDate = "";
 try {
+  commitDate = execSync("git log -1 --format=%cs", { cwd: __dirname, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
   commit = execSync("git rev-parse --short HEAD", { cwd: __dirname, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
   if (execSync("git status --porcelain --untracked-files=no", { cwd: __dirname, stdio: ["ignore", "pipe", "ignore"] }).toString().trim()) commit += "+";
 } catch {
@@ -25,6 +27,9 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
     __APP_COMMIT__: JSON.stringify(commit),
+    __APP_DATE__: JSON.stringify(commitDate),
+    // True in the Pro build (it adds its modules through the `lastshot-pro` seam); false in the free build.
+    __PRO__: JSON.stringify(process.env.VITE_PRO === "1" || process.env.VITE_PRO_BOARD === "1"),
   },
   resolve: {
     alias: {

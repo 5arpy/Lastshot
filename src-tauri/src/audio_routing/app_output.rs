@@ -87,6 +87,12 @@ mod imp {
     pub fn processes() -> Vec<(u32, String)> {
         Vec::new()
     }
+    pub fn raw_processes() -> Vec<super::super::owner::ProcInfo> {
+        Vec::new()
+    }
+    pub fn render_session_pids() -> std::collections::HashSet<u32> {
+        Default::default()
+    }
 }
 
 #[cfg(windows)]
@@ -119,8 +125,8 @@ mod imp {
         }
     }
 
-    /// All processes: pid → exe file name.
-    pub fn processes() -> Vec<(u32, String)> {
+    /// Every process with its parent, as the snapshot has it.
+    pub fn raw_processes() -> Vec<super::super::owner::ProcInfo> {
         let mut out = Vec::new();
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
@@ -128,12 +134,29 @@ mod imp {
             let mut ok = Process32FirstW(snap, &mut e).is_ok();
             while ok {
                 let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-                out.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..n])));
+                out.push(super::super::owner::ProcInfo {
+                    pid: e.th32ProcessID,
+                    ppid: e.th32ParentProcessID,
+                    exe: String::from_utf16_lossy(&e.szExeFile[..n]),
+                });
                 ok = Process32NextW(snap, &mut e).is_ok();
             }
             let _ = CloseHandle(snap);
         }
         out
+    }
+
+    /// All processes: pid → the exe name the user knows it by (a WebView2
+    /// helper is named after the app that started it).
+    pub fn processes() -> Vec<(u32, String)> {
+        let raw = raw_processes();
+        let names = super::super::owner::resolve(&raw);
+        raw.iter().map(|p| (p.pid, names.get(&p.pid).cloned().unwrap_or_else(|| p.exe.clone()))).collect()
+    }
+
+    /// Pids that have a playback session on any active output.
+    pub fn render_session_pids() -> std::collections::HashSet<u32> {
+        session_pids().into_keys().collect()
     }
 
     fn enumerator() -> Result<IMMDeviceEnumerator, String> {
@@ -205,6 +228,9 @@ mod imp {
         let mut by_exe: BTreeMap<String, AudioApp> = BTreeMap::new();
         for (pid, active) in sessions {
             let Some(exe) = names.get(&pid) else { continue };
+            if super::super::owner::is_shared_host(exe) || exe.eq_ignore_ascii_case(&super::super::owner::own_exe()) {
+                continue;
+            }
             let app = by_exe.entry(exe.to_lowercase()).or_insert_with(|| AudioApp {
                 exe: exe.clone(),
                 pids: Vec::new(),
@@ -293,6 +319,9 @@ mod imp {
 
     /// Sets (Some) or clears (None) the app's own output or microphone.
     pub fn set_app_device(pid: u32, render: bool, id: Option<&str>) -> Result<(), String> {
+        if super::super::blocked() {
+            return Err("A test copy never changes the real outputs".into());
+        }
         let f = Factory::new()?;
         let flow = if render { eRender } else { eCapture };
         let h = id.map(|i| HSTRING::from(pack_device_id_flow(i, render)));

@@ -192,9 +192,95 @@ pub fn test_pixel(monitors: &[MonRect], p: (i32, i32)) -> [u8; 3] {
     }
 }
 
+/// Which edge of a screen holds the taskbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// The edge a taskbar rectangle sits on, on `mon` (visible or hidden away:
+/// only its shape and middle count). None when it is not near the screen.
+pub fn taskbar_edge(mon: MonRect, tray: MonRect) -> Option<Edge> {
+    let c = (tray.x + tray.w / 2, tray.y + tray.h / 2);
+    let reach = tray.w.min(tray.h).max(8) * 2;
+    let near = MonRect::new(mon.x - reach, mon.y - reach, mon.w + 2 * reach, mon.h + 2 * reach);
+    if !near.contains(c) {
+        return None;
+    }
+    Some(if tray.w >= tray.h {
+        if c.1 < mon.y + mon.h / 2 { Edge::Top } else { Edge::Bottom }
+    } else if c.0 < mon.x + mon.w / 2 {
+        Edge::Left
+    } else {
+        Edge::Right
+    })
+}
+
+/// Where the live hub's window goes on the desktop (no full-screen app in
+/// front). A window that covers its whole monitor and has the focus makes
+/// Windows treat it as a full-screen app and hide the taskbar, so the hub
+/// never does: it takes the work area (the taskbar stays visible and
+/// clickable on any edge). With the taskbar hidden away (auto-hide, or none
+/// on this screen) the work area is the whole screen, and the window then
+/// leaves one pixel on the taskbar's edge (else the bottom): not
+/// full-screen to Windows, and the edge still reveals an auto-hidden bar.
+/// Pure and tested; over a game the hub keeps the whole screen.
+pub fn live_hub_rect(mon: MonRect, work: Option<MonRect>, tray_edge: Option<Edge>) -> MonRect {
+    if let Some(w) = work.filter(|w| *w != mon && w.w > 0 && w.h > 0) {
+        return w;
+    }
+    match tray_edge.unwrap_or(Edge::Bottom) {
+        Edge::Top => MonRect::new(mon.x, mon.y + 1, mon.w, mon.h - 1),
+        Edge::Bottom => MonRect::new(mon.x, mon.y, mon.w, mon.h - 1),
+        Edge::Left => MonRect::new(mon.x + 1, mon.y, mon.w - 1, mon.h),
+        Edge::Right => MonRect::new(mon.x, mon.y, mon.w - 1, mon.h),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_live_hub_leaves_the_taskbar_on_every_edge() {
+        let m = MonRect::new(0, 0, 1920, 1080);
+        // Bottom, top, left and right taskbars: the work area.
+        for w in [MonRect::new(0, 0, 1920, 1032), MonRect::new(0, 48, 1920, 1032), MonRect::new(60, 0, 1860, 1080), MonRect::new(0, 0, 1860, 1080)] {
+            let r = live_hub_rect(m, Some(w), None);
+            assert_eq!(r, w);
+            assert!(r != m && r.w * r.h < m.w * m.h, "never as big as the screen");
+        }
+        // 150 % and a second monitor higher up: still its own work area.
+        let m2 = MonRect::new(1920, -200, 2560, 1440);
+        let w2 = MonRect::new(1920, -200, 2560, 1392);
+        assert_eq!(live_hub_rect(m2, Some(w2), None), w2);
+    }
+
+    #[test]
+    fn a_hidden_taskbar_still_leaves_one_pixel() {
+        let m = MonRect::new(0, 0, 1920, 1080);
+        // Work area = the screen: auto-hide or no taskbar here.
+        assert_eq!(live_hub_rect(m, Some(m), Some(Edge::Left)), MonRect::new(1, 0, 1919, 1080));
+        assert_eq!(live_hub_rect(m, Some(m), Some(Edge::Top)), MonRect::new(0, 1, 1920, 1079));
+        assert_eq!(live_hub_rect(m, Some(m), Some(Edge::Right)), MonRect::new(0, 0, 1919, 1080));
+        assert_eq!(live_hub_rect(m, Some(m), None), MonRect::new(0, 0, 1920, 1079));
+        assert_eq!(live_hub_rect(m, None, None), MonRect::new(0, 0, 1920, 1079));
+    }
+
+    #[test]
+    fn the_taskbar_edge_is_found_visible_or_hidden_away() {
+        let m = MonRect::new(0, 0, 1920, 1080);
+        assert_eq!(taskbar_edge(m, MonRect::new(0, 1032, 1920, 48)), Some(Edge::Bottom));
+        assert_eq!(taskbar_edge(m, MonRect::new(0, 1078, 1920, 48)), Some(Edge::Bottom), "hidden: mostly off screen");
+        assert_eq!(taskbar_edge(m, MonRect::new(0, 0, 1920, 48)), Some(Edge::Top));
+        assert_eq!(taskbar_edge(m, MonRect::new(0, 0, 62, 1080)), Some(Edge::Left));
+        assert_eq!(taskbar_edge(m, MonRect::new(1858, 0, 62, 1080)), Some(Edge::Right));
+        // Another screen's taskbar is not this one's.
+        assert_eq!(taskbar_edge(m, MonRect::new(1920, 1032, 1920, 48)), None);
+    }
 
     // Left: 1920×1080 at 0,0 (primary). Right: 1280×1024 at 1920,-200 (higher up).
     const L: MonRect = MonRect::new(0, 0, 1920, 1080);

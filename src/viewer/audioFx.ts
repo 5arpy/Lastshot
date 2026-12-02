@@ -122,8 +122,19 @@ export interface FxGraph {
   dispose: () => void;
 }
 
+/** The soft limiter's transfer curve over -2..2: identity up to the knee (-3 dBFS), then tanh toward full scale. */
+export function softLimitCurve(n = 4097, knee = 0.708): Float32Array<ArrayBuffer> {
+  const c = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * 4 - 2;
+    const a = Math.abs(x);
+    c[i] = Math.sign(x) * (a <= knee ? a : knee + (1 - knee) * Math.tanh((a - knee) / (1 - knee)));
+  }
+  return c;
+}
+
 /**
- * Builds the chain `input -> preamp -> bands -> mono -> balance -> dynamics -> boost -> limiter -> delay -> dest`.
+ * Builds the chain `input -> preamp -> bands -> mono -> balance -> dynamics -> boost -> soft limiter -> delay -> dest`.
  * Mono and balance both go through a stereo panner stage, so `input` should be stereo (the browser upmixes).
  */
 export function buildFxGraph(ctx: BaseAudioContext, input: AudioNode, dest: AudioNode, fx: AudioFx = DEFAULT_FX): FxGraph {
@@ -137,17 +148,16 @@ export function buildFxGraph(ctx: BaseAudioContext, input: AudioNode, dest: Audi
   const comp = ctx.createDynamicsCompressor();
   const makeup = ctx.createGain();
   const boost = ctx.createGain();
-  const limiter = ctx.createDynamicsCompressor();
+  // The limiter: a soft clipper (no look-ahead, so no delay and no pumping). Transparent up to -3 dBFS, then a smooth knee that
+  // never passes full scale, so a 200 % boost on loud music rounds its peaks instead of clipping the output.
+  const preLim = ctx.createGain();
+  preLim.gain.value = 1; // 0.5 while the limiter is on (the shaper's input range is -1..1: this makes it cover -2..2
+  const limiter = ctx.createWaveShaper();
+  limiter.oversample = "none";
   const delay = ctx.createDelay(MAX_DELAY_MS / 1000 + 0.1);
 
-  // A hard limiter after the boost: ratio 20, threshold just under full scale.
-  limiter.threshold.value = -1.5;
-  limiter.knee.value = 0;
-  limiter.ratio.value = 20;
-  limiter.attack.value = 0.001;
-  limiter.release.value = 0.08;
-
-  const nodes: AudioNode[] = [pre, ...bands, monoGain, pan, comp, makeup, boost, limiter, delay];
+  const softCurve = softLimitCurve();
+  const nodes: AudioNode[] = [pre, ...bands, monoGain, pan, comp, makeup, boost, preLim, limiter, delay];
   let prev: AudioNode = input;
   for (const n of nodes) {
     prev.connect(n);
@@ -186,8 +196,8 @@ export function buildFxGraph(ctx: BaseAudioContext, input: AudioNode, dest: Audi
     boost.gain.setValueAtTime(f.boost, t);
     // The limiter only works when something can exceed full scale: boost, EQ gain or make-up gain.
     const hot = f.boost > 1 || f.eqOn || !!d;
-    limiter.threshold.setValueAtTime(hot ? -1.5 : 0, t);
-    limiter.ratio.setValueAtTime(hot ? 20 : 1, t);
+    limiter.curve = hot ? softCurve : null;
+    preLim.gain.setValueAtTime(hot ? 0.5 : 1, t);
     delay.delayTime.setValueAtTime(f.delayMs / 1000, t);
   };
   apply(fx);

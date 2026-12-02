@@ -88,7 +88,7 @@ export class SimEngine {
     },
     {
       id: "competitivo",
-      name: "Competitivo",
+      name: "Competitive",
       bufferSeconds: 30,
       targetFps: 60,
       bitrateKbps: 12_000,
@@ -96,7 +96,7 @@ export class SimEngine {
     },
     {
       id: "cine",
-      name: "Cine",
+      name: "Cinematic",
       bufferSeconds: 120,
       targetFps: 60,
       bitrateKbps: 25_000,

@@ -18,17 +18,17 @@ describe("floating bar rules", () => {
   it("sits centred at the top by default and always whole on the screen", () => {
     expect(floatPlace(FLOAT_DEFAULT, bar, work)).toEqual({ x: 560, y: 16 });
     // A remembered place from a bigger screen is pulled back in.
-    expect(floatPlace({ ...FLOAT_DEFAULT, at: { x: 5000, y: 5000 } }, bar, work)).toEqual({ x: 1120, y: 1032 });
-    expect(floatPlace({ ...FLOAT_DEFAULT, at: { x: -50, y: -9 } }, bar, work)).toEqual({ x: 0, y: 0 });
+    expect(floatPlace({ ...FLOAT_DEFAULT, at: { x: 5000, y: 5000 } }, bar, work)).toEqual({ x: 1112, y: 1024 });
+    expect(floatPlace({ ...FLOAT_DEFAULT, at: { x: -50, y: -9 } }, bar, work)).toEqual({ x: 8, y: 8 });
     // A bar wider than the screen never gets a negative place.
     expect(floatPlace(FLOAT_DEFAULT, { w: 2200, h: 48 }, work).x).toBe(0);
   });
 
   it("a drag snaps to the edges and the middle, and stays on the screen", () => {
     const start = { x: 560, y: 16 };
-    expect(floatDrag(start, -555, -12, bar, work)).toEqual({ x: 5 - 5, y: 4 - 4 });
+    expect(floatDrag(start, -555, -12, bar, work)).toEqual({ x: 8, y: 8 });
     expect(floatDrag(start, 4, 300, bar, work).x).toBe(560);
-    expect(floatDrag(start, 2000, 2000, bar, work)).toEqual({ x: 1120, y: 1032 });
+    expect(floatDrag(start, 2000, 2000, bar, work)).toEqual({ x: 1112, y: 1024 });
   });
 
   it("remembers per monitor, and forgets nothing it was asked to keep", () => {

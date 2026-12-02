@@ -22,6 +22,8 @@ export interface PresetOrCustomProps {
   emptyValue?: number;
   /** The minimum means "off": nudging never steps away from it. */
   offAtMin?: boolean;
+  /** Double-click in the typed field and its menu reset to this (stored units). */
+  defaultValue?: number;
   disabled?: boolean;
   /** Fill the row (the list grows, the field keeps its size). */
   wide?: boolean;
@@ -42,6 +44,7 @@ export default function PresetOrCustom({
   value,
   presets,
   onChange,
+  defaultValue,
   min,
   max,
   step,
@@ -92,6 +95,7 @@ export default function PresetOrCustom({
             disabled={disabled}
             emptyValue={emptyValue}
             offAtMin={offAtMin}
+            defaultValue={defaultValue === undefined ? undefined : defaultValue / scale}
             // Picked "Custom…" from the list: the cursor goes straight into the field.
             autoFocus={custom}
             // Whole numbers of the stored unit; with scale 1 the shown decimals are kept.

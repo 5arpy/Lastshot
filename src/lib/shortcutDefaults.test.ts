@@ -9,6 +9,9 @@ import { APP_KEYS, APP_SCOPE } from "./appKeys";
 import "../components/clipsKeys";
 import "../viewer/keys";
 import "../viewer/clipKeys";
+import "../annotate/markupKeys";
+import "../notes/notesKeys";
+import "../textview/textKeys";
 import "../popout/frameKeys";
 import { DRAW_KEYS, EDITOR_KEYS, SNIP_KEYS } from "../editor/keyTables";
 
@@ -17,6 +20,7 @@ const defaults = () => allShortcuts().map((s) => ({ scope: s.scope, id: s.id, la
 describe("default shortcuts", () => {
   it("covers every scope's table", () => {
     const scopes = new Set(allShortcuts().map((s) => s.scope));
+    // "draw" (Draw on screen) is in Plus only.
     for (const s of [APP_SCOPE, "clips", "viewer", "clipview", "frame", "editor", "snip", "draw"]) expect(scopes.has(s), s).toBe(true);
     expect(EDITOR_KEYS.length).toBeGreaterThan(80);
     expect(SNIP_KEYS.length).toBeGreaterThan(20);
@@ -36,7 +40,7 @@ describe("default shortcuts", () => {
 
   it("app-wide keys are standards or three-key Ctrl+Shift combos (no Ctrl+Alt+letter)", () => {
     const standard = /^(F1|F6|\/|\?|Ctrl\+W|Ctrl\+F4|Ctrl\+T|Ctrl\+L|Alt\+D|Ctrl\+[1-9]|Ctrl\+(Shift\+)?Tab|Ctrl\+Page(Up|Down)|Ctrl\+Shift\+Page(Up|Down)|Ctrl\+N|Ctrl\+O|Browser(Back|Forward)|Alt\+(Left|Right)|Ctrl\+\+|Ctrl\+_)$/;
-    for (const k of APP_KEYS)
+    for (const k of APP_KEYS.filter((x) => !x.mouse))
       for (const c of splitKeys(k.keys)) {
         expect(/^Ctrl\+Alt\+[A-Z]$/.test(c), `${k.id}: ${c}`).toBe(false);
         expect(standard.test(c) || /^Ctrl\+Shift\+[A-Z0-9]$/.test(c), `${k.id}: ${c}`).toBe(true);

@@ -71,3 +71,16 @@ describe("audio effects settings", () => {
     expect(readFx(s)).toMatchObject({ boost: 2, mono: true, night: false });
   });
 });
+
+import { softLimitCurve } from "./audioFx";
+describe("soft limiter curve", () => {
+  const c = softLimitCurve();
+  const at = (x: number) => c[Math.round(((x + 2) / 4) * (c.length - 1))];
+  it("is transparent below the knee and never passes full scale", () => {
+    expect(at(0.5)).toBeCloseTo(0.5, 3);
+    expect(at(-0.7)).toBeCloseTo(-0.7, 3);
+    expect(at(2)).toBeLessThanOrEqual(1);
+    expect(at(1.2)).toBeGreaterThan(at(0.9));
+    expect(at(-1.5)).toBeCloseTo(-at(1.5), 6);
+  });
+});

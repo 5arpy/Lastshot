@@ -3,7 +3,7 @@ import { FrameCache, codecString, forgetIndex, frameIndexAt, planHot, planSize, 
 
 const bmp = (w = 640, h = 360) => ({ width: w, height: h, close: () => undefined }) as unknown as ImageBitmap;
 
-describe("prepared frames: sizes and budget", () => {
+describe("pre-render: sizes and budget", () => {
   it("makes pictures at the size they are seen, never bigger than the clip", () => {
     expect(planSize({ w: 1920, h: 1080 }, { w: 960, h: 540 }, 10, 1e9)).toEqual({ w: 960, h: 540, fits: true });
     expect(planSize({ w: 1280, h: 720 }, { w: 3840, h: 2160 }, 10, 1e9)).toEqual({ w: 1280, h: 720, fits: true });
@@ -24,7 +24,7 @@ describe("prepared frames: sizes and budget", () => {
   });
 });
 
-describe("prepared frames: finding a frame", () => {
+describe("pre-render: finding a frame", () => {
   it("finds the frame that starts at or before a time", () => {
     const p = [0, 0.1, 0.2, 0.3];
     expect(frameIndexAt(p, 0.15)).toBe(1);
@@ -57,7 +57,7 @@ describe("prepared frames: finding a frame", () => {
   });
 });
 
-describe("prepared frames: codec strings for the GPU decoder", () => {
+describe("pre-render: codec strings for the GPU decoder", () => {
   it("H.264 from avcC", () => expect(codecString("h264", new Uint8Array([1, 0x64, 0x00, 0x2a, 0xff]))).toBe("avc1.64002a"));
   it("HEVC from hvcC", () => {
     const h = new Uint8Array([1, 0x01, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 120, 0xf0]);
@@ -73,7 +73,7 @@ describe("prepared frames: codec strings for the GPU decoder", () => {
   });
 });
 
-describe("prepared frames: the budget counts everything it holds", () => {
+describe("pre-render: the budget counts everything it holds", () => {
   const MB = 1024 * 1024;
   it("reserves the pictures near the playhead and the canvases, never more than 30 % of the budget", () => {
     const raw = 1300 * 730 * 4; // a 1080p clip seen at 1300x730

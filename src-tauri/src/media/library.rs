@@ -614,7 +614,7 @@ mod imp {
                 if let Ok(rate) = t.GetUINT64(&MF_MT_FRAME_RATE) {
                     let num = (rate >> 32) as u32;
                     let den = (rate & 0xFFFF_FFFF) as u32;
-                    out.fps = num.checked_div(den).unwrap_or(num);
+                    out.fps = if den == 0 { num } else { (num as f64 / den as f64).round() as u32 }; // 30000/1001 is 30, not 29
                 }
             }
             out.has_audio = reader
@@ -922,7 +922,16 @@ mod imp {
 // ---------------------------------------------------------------------------
 
 pub fn probe(path: &Path) -> RResult<ProbeResult> {
-    imp::probe(path)
+    let mut r = imp::probe(path)?;
+    // The container's own frame rate beats the system reader's (it said 15 for a 30 fps MKV).
+    #[cfg(not(feature = "headless-sim"))]
+    if let Ok(info) = crate::media::container::probe::read(path) {
+        let f = info.fps();
+        if (1.0..1000.0).contains(&f) {
+            r.fps = f.round() as u32;
+        }
+    }
+    Ok(r)
 }
 
 /// Small (~<=400 px) PNG for the gallery cards.

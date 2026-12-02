@@ -6,6 +6,7 @@
  * opening the list marks them seen. Hidden until there is something to show,
  * and never a window of its own (nothing to take focus from a game).
  */
+import { VIEWABLE } from "../viewer/viewable";
 import { useEffect, useRef, useState } from "react";
 import { useFitInWindow } from "../lib/popupDismiss";
 import { CloseX, usePopupLayer } from "./Popup";
@@ -38,7 +39,7 @@ function Row({ n, onOpen }: { n: Notice; onOpen: (path: string) => void }) {
             <div className="-ml-1.5 mt-1 flex flex-wrap gap-0.5">
               {n.file && (
                 <>
-                  <button type="button" className={linkBtn} onClick={() => onOpen(n.file!)}>
+                  <button type="button" className={linkBtn} data-open={VIEWABLE.test(n.file) ? n.file : undefined} onClick={() => onOpen(n.file!)}>
                     Open
                   </button>
                   <button type="button" className={linkBtn} onClick={() => void lastshot.revealClip(n.file!).catch(() => undefined)}>

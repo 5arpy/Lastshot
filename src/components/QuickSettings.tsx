@@ -5,6 +5,7 @@ import { QUALITIES, bitrateText, lengthText, matchQuality, qualityBitrate, sizeP
 import type { AppSettings, AudioDevice, MonitorInfo, WindowInfo } from "../lib/types";
 import { sourceLabel } from "./SourcePicker";
 import { cn } from "../utils/cn";
+import NumberField from "./NumberField";
 
 /**
  * The settings people change most, one click away: quality, frames a
@@ -169,23 +170,18 @@ export default function QuickSettings({ settings, picture, onPatch, onAdvanced, 
   const typed = (label: string, value: number, unit: string, min: number, max: number, commit: (v: number) => void, step = 1) => (
     <label className={cn("flex items-center gap-2 px-2 py-1.5", t.dim)}>
       <span className="flex-1">{label}</span>
-      <input
-        type="number"
+      <span onKeyDown={(e) => e.stopPropagation()}>
+      <NumberField
+        value={value}
         min={min}
         max={max}
         step={step}
-        defaultValue={value}
-        key={value}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-        }}
-        onBlur={(e) => {
-          const v = Number(e.target.value);
-          if (Number.isFinite(v) && v !== value) commit(Math.min(max, Math.max(min, v)));
-        }}
+        digits={step < 1 ? 2 : 0}
+        aria-label={label}
+        onChange={commit}
         className={cn("h-7 w-20 rounded-md border px-1.5 text-right outline-none", t.field)}
       />
+      </span>
       <span className="w-12">{unit}</span>
     </label>
   );

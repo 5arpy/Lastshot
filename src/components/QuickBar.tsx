@@ -18,7 +18,7 @@ import { replayStatus } from "../lib/replayState";
  * time.
  */
 
-export type BarExpand = "shot" | "rec" | "hub" | "text" | "colour" | "free";
+export type BarExpand = "shot" | "rec" | "hub" | "text" | "colour" | "free" | "live";
 
 /** Ready lengths (s); the ones shorter than the buffer show, then "All". */
 const PRESETS = [15, 30, 60, 120, 300];

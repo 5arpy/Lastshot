@@ -24,10 +24,30 @@
     "label": "Mark a moment while recording",
     "about": "Puts a marker in the recording, to find the moment later."
   },
+  "unmark": {
+    "name": "Undo mark",
+    "label": "Undo the last mark",
+    "about": "Takes back the last mark (in the replay and in a recording)."
+  },
   "recmic": {
     "name": "Mute mic in clips",
     "label": "Mute mic in clips",
     "about": "Your mic goes silent in clips and recordings until you press it again. Other apps (Discord) still hear you."
+  },
+  "lastopen": {
+    "name": "Open the last clip",
+    "label": "Open the last clip",
+    "about": "Opens the clip, recording or screenshot you saved last, in Lastshot (where you can trim it). Over a full-screen game it opens when you leave the game."
+  },
+  "lastdelete": {
+    "name": "Delete the last clip",
+    "label": "Delete the last clip",
+    "about": "Moves the clip, recording or screenshot you saved last to the Recycle Bin, without leaving the game. Press it again within 10 s to put it back."
+  },
+  "cardhide": {
+    "name": "Hide the card now",
+    "label": "Hide the card now",
+    "about": "Takes the save card off the screen at once (it also goes by itself after a few seconds)."
   },
   "hub": {
     "name": "Capture hub",
@@ -77,6 +97,11 @@
   "bars": {
     "name": "Floating bars",
     "label": "Collapse or expand the floating bar",
-    "about": "The recording bar shrinks to a tiny button so it never covers what you need, and back. Works over a game and takes no focus; in the capture layer the same key is Q."
+    "about": "The recording bar shrinks to a tiny button so it never covers what you need, and back. Works over a game and takes no focus; in the capture hub the same key is Q."
+  },
+  "delay": {
+    "name": "Delayed screenshot",
+    "label": "Take a screenshot after a countdown",
+    "about": "A big countdown on the screen, then the screenshot opens on what is there (open a menu or a tooltip meanwhile). The key again cancels it."
   }
 }

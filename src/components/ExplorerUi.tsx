@@ -26,6 +26,8 @@ const PATHS: Record<string, string> = {
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
   details: "M4 6h16M4 12h16M4 18h16",
   undo: "M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3",
+  redo: "M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3",
+  history: "M6 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4M6 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4M18 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4M6 8v8M6 12h10",
   close: "M6 6l12 12M18 6 6 18",
   check: "m5 12 5 5 9-10",
   chevron: "m6 9 6 6 6-6",
@@ -39,7 +41,7 @@ export function Ic({ name, className }: { name: keyof typeof PATHS | string; cla
   );
 }
 
-export type DropItem = { label: string; key?: string; run: (ev?: { shiftKey: boolean }) => void; off?: boolean; check?: boolean; danger?: boolean } | "-";
+export type DropItem = { title?: string; label: string; key?: string; run: (ev?: { shiftKey: boolean }) => void; off?: boolean; check?: boolean; danger?: boolean } | "-";
 
 /** A menu under a button or at the pointer: arrows move, Enter picks, Esc and an outside click close it. */
 export function DropMenu({ x, y, items, onClose, width = 224, label }: { x: number; y: number; items: DropItem[]; onClose: (refocus: boolean) => void; width?: number; label?: string }) {
@@ -83,6 +85,7 @@ export function DropMenu({ x, y, items, onClose, width = 224, label }: { x: numb
             role={m.check === undefined ? "menuitem" : "menuitemcheckbox"}
             aria-checked={m.check}
             disabled={m.off}
+            title={m.title}
             onClick={(e) => {
               onClose(true);
               m.run({ shiftKey: e.shiftKey });

@@ -3,7 +3,7 @@
 //! PNG or JPG only, and the bytes must be what the extension says.
 
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 /// "png" or "jpg" for a path; None for anything else (no other file is written).
 pub(crate) fn image_ext(path: &Path) -> Option<&'static str> {
@@ -132,7 +132,7 @@ pub async fn save_image_as(app: AppHandle, data: String, path: String, png: Opti
         crate::toast::show(&app, "Saved, but not copied", &format!("The picture is saved; the clipboard said: {e}"));
     }
     if announce {
-        let _ = app.emit(crate::snip::EVT_SNIP_DONE, crate::snip::SnipDone { path: Some(saved.clone()), copied, ..Default::default() });
+        crate::snip::announce_done(&app, &crate::snip::SnipDone { path: Some(saved.clone()), copied, ..Default::default() }, false);
     }
     Ok(saved)
 }

@@ -15,15 +15,15 @@ import { barIdOf, frameIdOf } from "./popout/frames";
 // testing. It is loaded separately so the main window does not carry its code.
 const SnipHost = lazy(() => import("./components/SnipHost"));
 const ControlBar = lazy(() => import("./components/ControlBar"));
-const SceneWindow = lazy(() => import("./components/StudioLayers"));
 const FrameWindow = lazy(() => import("./popout/FrameWindow"));
 const FrameBar = lazy(() => import("./popout/FrameBar"));
 const PresentWindow = lazy(() => import("./present/PresentWindow"));
+const HistoryPanel = lazy(() => import("./components/HistoryPanel"));
+const TextAskHost = lazy(() => import("./components/TextAskHost"));
 const DrawBarWindow = lazy(() => import("./present/DrawBarWindow"));
 const params = new URLSearchParams(location.search);
 const isSnip = currentWindowLabel() === "snip" || params.has("snip");
 const isBar = currentWindowLabel() === "bar" || params.has("bar");
-const isScene = currentWindowLabel() === "scene" || params.has("scene");
 // Draw on screen ("present"), `?present` in a browser.
 const isPresent = currentWindowLabel() === "present" || params.has("present");
 // Draw on screen's toolbar in its own window ("drawbar"), `?drawbar` in a browser.
@@ -39,7 +39,7 @@ installBrowserKeyGuard();
 // Every window: a right-click while a menu is open only closes it.
 installRightClickCancel();
 // Windows with keys (the app's, frames): the user's rebound shortcuts, kept current.
-if (lastshot.isTauri() && !isSnip && !isBar && !isScene && !isPresent && !isDrawBar) {
+if (lastshot.isTauri() && !isSnip && !isBar && !isPresent && !isDrawBar) {
   void lastshot.getSettings().then((s) => setShortcutOverrides(s.shortcuts)).catch(() => undefined);
   void lastshot.onSettings((s) => setShortcutOverrides(s.shortcuts));
 }
@@ -62,10 +62,8 @@ createRoot(document.getElementById("root")!).render(
       ) : isPresent ? (
         <Suspense fallback={null}>
           <PresentWindow />
-        </Suspense>
-      ) : isScene ? (
-        <Suspense fallback={null}>
-          <SceneWindow />
+          <HistoryPanel />
+          <TextAskHost />
         </Suspense>
       ) : isBar ? (
         <Suspense fallback={null}>

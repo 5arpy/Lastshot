@@ -9,10 +9,13 @@
  * - a click when a press and its release land on the same element, a
  *   dblclick after a double press, a contextmenu for the right button;
  * - the wheel (and the side wheel) scrolls the nearest scrollable box, and
- *   steps a number field, a slider or a dropdown under the mouse;
+ *   steps a number field, a slider (native or the app's own) or a dropdown under the mouse;
+ * - the app's own sliders and knobs (`role="slider"`) drive themselves from the pointer events and
+ *   the capture patch, like a real drag;
  * - a slider follows the mouse while it is held (a native one would not:
  *   the browser drags it only for a real press);
- * - a dropdown steps to its next choice on a click (its list needs the focus).
+ * - a dropdown opens the host's own list on a click (`onSelect`; its native
+ *   list needs the focus), else steps to its next choice.
  * CSS :hover and :active cannot be set from script, so the clickable thing
  * under the mouse gets `data-hub-hover`, every `.group` around it
  * `data-hub-group`, and a pressed one `data-hub-active` (LiveHub styles them
@@ -35,12 +38,12 @@ export const LIVE_CSS = [
   ".live-hub [data-hub-group] .group-hover\\:opacity-100{opacity:1}",
   ".live-hub [data-hub-group].group{border-color:rgba(255,255,255,.4)}",
   ".live-hub [data-hub-current]{border-color:rgba(142,160,255,.5);box-shadow:0 18px 60px rgba(0,0,0,.55),0 0 0 1px rgba(142,160,255,.25)}",
-  ".live-hub input[type=range][data-hub-hover],.live-hub input[data-hub-hover]{box-shadow:none;background-color:transparent}",
+  ".live-hub input[type=range][data-hub-hover],.live-hub input[data-hub-hover],.live-hub [role=slider][data-hub-hover]{box-shadow:none;background-color:transparent}",
 ].join("");
 
 export type HubMouseEv = { t: "move" | "down" | "up" | "wheel" | "hwheel" | "leave"; x: number; y: number; b: number; d: number; n?: number };
 
-const CLICKABLE = 'button, a, [role="button"], [role="tab"], [role="menuitem"], [role="option"], label, select, input, textarea, [data-clickable], [draggable="true"]';
+const CLICKABLE = 'button, a, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="slider"], label, select, input, textarea, [data-clickable], [draggable="true"]';
 const CURSORS = new Set(["pointer", "text", "crosshair", "cell", "move", "grab", "grabbing", "all-scroll", "not-allowed", "ew-resize", "col-resize", "e-resize", "w-resize", "ns-resize", "row-resize", "n-resize", "s-resize", "nwse-resize", "nw-resize", "se-resize", "nesw-resize", "ne-resize", "sw-resize"]);
 const TYPED = new Set(["text", "search", "email", "url", "password", "tel", ""]);
 
@@ -92,6 +95,18 @@ export function stepField(el: Element, up: boolean): boolean {
   return false;
 }
 
+/**
+ * One wheel notch on the app's own slider or knob (`role="slider"`, `data-value-control`): they take
+ * the wheel only with the keyboard focus, and a hub over a game has none, so the notch is played as
+ * the arrow key they already handle (up = more). False when `el` is not one of them.
+ */
+export function stepSlider(el: Element, up: boolean): boolean {
+  const sl = el.closest<HTMLElement>('[role="slider"]');
+  if (!sl || sl.getAttribute("aria-disabled") === "true") return false;
+  sl.dispatchEvent(new KeyboardEvent("keydown", { key: up ? "ArrowUp" : "ArrowDown", bubbles: true, cancelable: true }));
+  return true;
+}
+
 /** One instance's pointer capture (the latest started instance gets it). */
 export type CapUser = { set: (el: Element) => void; release: (el: Element) => void; has: (el: Element) => boolean };
 let capUsers: CapUser[] = [];
@@ -138,10 +153,12 @@ export interface HubMouseHooks {
   onTip: (tip: { text: string; x: number; y: number } | null) => void;
   /** A click in a field that needs typing (it cannot get the focus here). */
   onNeedsTyping?: (el: Element) => void;
+  /** A click on a dropdown: the host shows its choices (HubSelectList); without it the click steps to the next one. */
+  onSelect?: (el: HTMLSelectElement) => void;
 }
 
 export function startHubMouse(hooks: HubMouseHooks): { ready: Promise<void>; stop: () => void } {
-  const { onTip, onNeedsTyping } = hooks;
+  const { onTip, onNeedsTyping, onSelect } = hooks;
   let hovered: Element | null = null;
   let hoverMark: Element | null = null;
   let groups: Element[] = [];
@@ -283,7 +300,7 @@ export function startHubMouse(hooks: HubMouseHooks): { ready: Promise<void>; sto
     if (m) doMove(m.x, m.y);
   };
 
-  const off = lastshot.onHubMouse((ev: HubMouseEv) => {
+  const handle = (ev: HubMouseEv) => {
     const r = window.devicePixelRatio || 1;
     const x = ev.x / r;
     const y = ev.y / r;
@@ -336,22 +353,31 @@ export function startHubMouse(hooks: HubMouseHooks): { ready: Promise<void>; sto
           fire(t, "pointerup", x, y, ev.b, { detail: clicks } as PointerEventInit);
           fire(t, "mouseup", x, y, ev.b, { detail: clicks } as PointerEventInit);
         }
+        // A real release ends a pointer capture with lostpointercapture (drags that end on it rely on it).
+        const lost = captured;
+        captured = null;
+        if (lost) lost.dispatchEvent(new PointerEvent("lostpointercapture", init(x, y, ev.b, { bubbles: true })));
         const wasSlider = slider;
         slider = null;
-        captured = null;
         setActive(null);
         // A click: the press and the release on the same element (or inside
         // it), and not a drag that came back (4 px of slack).
         const moved = Math.hypot(x - downAt.x, y - downAt.y) > 4;
         if (at && down && !wasSlider && (down === at || down.contains(at) || at.contains(down)) && !(moved && down !== at)) {
           const el = down.contains(at) ? at : down;
-          if (ev.b === 0) {
+          if (ev.b === 0 && el.closest("[data-needs-keys]")) {
+            // A shortcut recorder waits for a key press, and none can reach the hub over a game.
+            onNeedsTyping?.(el);
+          } else if (ev.b === 0) {
             const ctl = el.closest("input, select, textarea") as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
             if (ctl instanceof HTMLInputElement && (ctl.type === "checkbox" || ctl.type === "radio")) ctl.click();
             else if (ctl instanceof HTMLSelectElement) {
-              // Its list needs the focus: a click steps to the next choice
-              // (the wheel steps both ways).
-              if (!ctl.disabled && ctl.options.length) setFieldValue(ctl, ctl.options[(ctl.selectedIndex + 1) % ctl.options.length].value);
+              // Its native list needs the focus: the host's own list, else a
+              // click steps to the next choice (the wheel steps both ways).
+              if (!ctl.disabled && ctl.options.length) {
+                if (onSelect) onSelect(ctl);
+                else setFieldValue(ctl, ctl.options[(ctl.selectedIndex + 1) % ctl.options.length].value);
+              }
             } else if (ctl && !ctl.disabled && (ctl instanceof HTMLTextAreaElement || TYPED.has(ctl.type) || ctl.type === "number")) {
               fire(el, "click", x, y, 0, { detail: clicks } as PointerEventInit);
               onNeedsTyping?.(ctl);
@@ -381,12 +407,17 @@ export function startHubMouse(hooks: HubMouseHooks): { ready: Promise<void>; sto
         if (!ok) break;
         const field = at.closest("select, input");
         if (!horizontal && field && stepField(field, ev.d > 0)) break;
+        if (!horizontal && stepSlider(at, ev.d > 0)) break;
         const box = scrollable(at, d, horizontal);
         if (box) box.scrollBy(horizontal ? { left: (d / 120) * 60 } : { top: (d / 120) * 60 });
         break;
       }
     }
-  });
+  };
+  const off = lastshot.onHubMouse(handle);
+  // The e2e probe drives the hub exactly as the input window does (progress/proof-hubmouse).
+  const w = window as unknown as { __lastshotHubMouse?: (ev: HubMouseEv) => void };
+  w.__lastshotHubMouse = handle;
 
   return {
     ready: off.then(() => undefined),
@@ -399,6 +430,7 @@ export function startHubMouse(hooks: HubMouseHooks): { ready: Promise<void>; sto
       current?.removeAttribute("data-hub-current");
       setActive(null);
       capDrop(cap);
+      if (w.__lastshotHubMouse === handle) delete w.__lastshotHubMouse;
     },
   };
 }

@@ -4,8 +4,11 @@
 //!
 //! - **Auto profiles:** the capture profile mapped to the game in front is
 //!   applied; an unmapped app goes back to Default (4 s anti-flap).
-//! - **Auto-save on game exit:** a game that had the focus for 10 s and then
-//!   loses it gets its last 30 s saved (60 s apart at most), tagged with it.
+//! - **Auto-save on game exit:** a game played for at least 10 s whose
+//!   process really ends (within 20 s of leaving the front: quitting from
+//!   its menu) gets what was played of it saved, up to the replay's length,
+//!   tagged with it (60 s apart at most). An Alt+Tab never saves (it used
+//!   to: every focus change of a game saved 30 s).
 //! - **Privacy pause:** capture pauses while Lastshot itself or the desktop
 //!   is in front (5 s of stability first, so an Alt+Tab never wipes the ring).
 //! - **Adaptive ECO:** on low battery or low free RAM the buffer drops to
@@ -34,6 +37,9 @@ const PRIVACY_STABLE: Duration = Duration::from_secs(5);
 const ECO_STABLE: Duration = Duration::from_secs(6);
 const AUTOSAVE_FOCUS: Duration = Duration::from_secs(10);
 const AUTOSAVE_GAP: Duration = Duration::from_secs(60);
+/// A game that ends this long after it left the front was quit from outside
+/// (the taskbar, a launcher): what the replay holds by then is not the game.
+const EXIT_WITHIN: Duration = Duration::from_secs(20);
 const SWITCH_GAP: Duration = Duration::from_secs(4);
 const ECO_BUFFER_SECONDS: u32 = 30;
 
@@ -134,9 +140,39 @@ impl<T: PartialEq + Copy> Settle<T> {
     }
 }
 
+/// The app in front, played since `since` (game exit auto-save).
+#[derive(Debug, Clone)]
+struct Played {
+    exe: String,
+    pid: u32,
+    since: Instant,
+    /// A game: a known or launcher-installed one, or it filled its screen
+    /// at some point (not a browser in a window).
+    full: bool,
+}
+
+/// A game that left the front, watched for its process to end.
+#[derive(Debug, Clone)]
+struct Left {
+    played: Played,
+    at: Instant,
+}
+
+/// How many seconds the game-exit save keeps: what was played plus the
+/// moments since it left the front (its closing), up to the replay's
+/// length. None when it was not played long enough or ended too late.
+pub fn exit_save_seconds(played: Duration, since_left: Duration, buffer_seconds: u32) -> Option<f32> {
+    if played < AUTOSAVE_FOCUS || since_left > EXIT_WITHIN {
+        return None;
+    }
+    Some(((played + since_left).as_secs_f32() + 1.0).min(buffer_seconds as f32))
+}
+
 struct Run {
-    last_exe: String,
-    focused_since: Instant,
+    played: Option<Played>,
+    /// Games that left the front and are watched for their end (a few: two
+    /// games left in turn lose neither save).
+    left: Vec<Left>,
     last_autosave: Option<Instant>,
     last_switch_exe: String,
     last_apply: Option<Instant>,
@@ -147,8 +183,8 @@ struct Run {
 
 fn run(app: &AppHandle) {
     let mut r = Run {
-        last_exe: String::new(),
-        focused_since: Instant::now(),
+        played: None,
+        left: Vec::new(),
         last_autosave: None,
         last_switch_exe: String::new(),
         last_apply: None,
@@ -175,6 +211,8 @@ fn run(app: &AppHandle) {
 
 /// Everything off: give back what the watcher changed.
 fn undo(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings) {
+    r.played = None;
+    r.left.clear();
     if r.privacy.applied == Some(true) {
         state.engine.set_privacy_gate(false);
     }
@@ -185,27 +223,90 @@ fn undo(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings) {
 }
 
 fn autosave(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings, exe: &str, now: Instant) {
-    let left = r.last_exe.clone();
-    if exe != left {
-        r.last_exe = exe.to_string();
-        let held = now.duration_since(r.focused_since);
-        r.focused_since = now;
-        let gap_ok = r.last_autosave.map_or(true, |t| now.duration_since(t) >= AUTOSAVE_GAP);
-        if !s.autosave_on_game_exit || left.is_empty() || crate::hotkeys::is_own_or_desktop(&left) || held < AUTOSAVE_FOCUS || !gap_ok {
-            return;
-        }
-        r.last_autosave = Some(now);
-        let folder = crate::commands::prepare_save(state, Some(&left));
-        // Never waits behind a manual Save: this loop also runs the privacy
-        // gate and the profiles.
-        match state.engine.flush_to_disk_now(Some(30.0)) {
-            Ok(write) => {
-                crate::hotkeys::publish_saved_clip(app, &write, folder, "autosave", false, false);
-                crate::recording::notice(app, format!("Auto-saved on game exit: the last 30 s of {left}"), "info");
+    if !s.autosave_on_game_exit {
+        r.played = None;
+        r.left.clear();
+        return;
+    }
+    let pid = crate::foreground::foreground_pid().unwrap_or(0);
+    let real = !exe.is_empty() && !crate::hotkeys::is_own_or_desktop(exe) && pid != 0;
+    let same = r.played.as_ref().is_some_and(|p| p.pid == pid && p.exe == exe);
+    if !same {
+        // The app in front changed: the one that was played is watched for
+        // its end; back in front again, it simply goes on.
+        if let Some(p) = r.played.take() {
+            if now.duration_since(p.since) >= AUTOSAVE_FOCUS {
+                if r.left.len() >= 4 {
+                    r.left.remove(0);
+                }
+                r.left.push(Left { played: p, at: now });
             }
-            // Instant replay is off: nothing to save.
-            Err(e) => log::info!("[background] auto-save for {left} skipped: {e}"),
         }
+        if real {
+            let back = r.left.iter().position(|l| l.played.pid == pid && l.played.exe == exe);
+            r.played = match back {
+                Some(i) => Some(r.left.remove(i).played),
+                // Read now: once the process ends its path is gone.
+                None => Some(Played { exe: exe.to_string(), pid, since: now, full: crate::appname::is_game(pid, exe) }),
+            };
+        }
+    }
+    if let Some(p) = r.played.as_mut() {
+        if !p.full && !crate::appname::never_a_game(&p.exe) && crate::frames::front().is_some_and(|f| f.kind.is_some()) {
+            p.full = true;
+        }
+    }
+    // Each watched game: gone (its save), still running (kept for a while),
+    // or running too long after it left (let go).
+    let mut ended: Vec<Left> = Vec::new();
+    r.left.retain(|l| {
+        let alive = crate::foreground::exe_of_pid(l.played.pid).is_some_and(|e| e.eq_ignore_ascii_case(&l.played.exe));
+        if alive {
+            return now.duration_since(l.at) <= EXIT_WITHIN;
+        }
+        ended.push(l.clone());
+        false
+    });
+    for l in ended {
+        exit_save(app, state, r, s, l, now);
+    }
+}
+
+/// A watched game's process ended: its save, when it was a game played long
+/// enough and quit soon enough.
+fn exit_save(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings, l: Left, now: Instant) {
+    let since_left = now.duration_since(l.at);
+    let game = l.played.full;
+    let played = l.at.duration_since(l.played.since);
+    if game {
+        let exe = l.played.exe.clone();
+        std::thread::spawn(move || crate::notes::on_game_exit(&exe, played.as_secs()));
+    }
+    if !s.autosave_on_game_exit {
+        return;
+    }
+    let gap_ok = r.last_autosave.map_or(true, |t| now.duration_since(t) >= AUTOSAVE_GAP);
+    let Some(secs) = exit_save_seconds(played, since_left, s.buffer_seconds).filter(|_| game && gap_ok) else {
+        log::info!(
+            "[background] {} ended ({:.0} s played, {:.0} s after it left the front, a game: {game}): no auto-save",
+            l.played.exe,
+            played.as_secs_f32(),
+            since_left.as_secs_f32()
+        );
+        return;
+    };
+    r.last_autosave = Some(now);
+    let left = l.played.exe;
+    let folder = crate::commands::prepare_save(state, Some(&left));
+    // Never waits behind a manual Save: this loop also runs the privacy
+    // gate and the profiles.
+    match state.engine.flush_to_disk_now(Some(secs)) {
+        Ok(write) => {
+            crate::hotkeys::publish_saved_clip(app, &write, folder, "autosave", false, false);
+            crate::recording::notice(app, format!("Saved as {left} closed: the last {:.0} s", write.duration_seconds), "info");
+        }
+        // Instant replay is off: nothing to save.
+        Err(e) => log::info!("[background] auto-save for {left} skipped: {e}"),
     }
 }
 
@@ -265,6 +366,17 @@ fn profiles(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings, exe: &
     crate::recording::notice(app, format!("{} profile active ({exe})", applied.0), "info");
 }
 
+/// Free memory (bytes) below which ECO counts the PC as short: the chosen GB, but never more than
+/// 15 % of the PC's RAM, so "4 GB" on a 4 GB PC does not mean "always" (the settings row shows this number).
+pub fn eco_ram_floor(gbs: u32, total: u64) -> u64 {
+    let want = gbs as u64 * 1024 * 1024 * 1024;
+    if total == 0 {
+        want
+    } else {
+        want.min(total / 100 * 15)
+    }
+}
+
 fn eco(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings, now: Instant) {
     if !s.adaptive_eco {
         if r.eco_buffer.take().is_some() {
@@ -276,7 +388,7 @@ fn eco(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings, now: Instan
     }
     let Ok(p) = crate::power::read_power_state() else { return };
     let low_battery = p.on_battery && (p.battery_percent as u32) <= s.eco_battery_threshold_pct;
-    let low_ram = p.available_ram_bytes < s.eco_ram_free_gbs as u64 * 1024 * 1024 * 1024;
+    let low_ram = p.available_ram_bytes < eco_ram_floor(s.eco_ram_free_gbs, p.total_ram_bytes);
     let active = low_battery || low_ram;
     let reason = if low_battery { "battery" } else if low_ram { "ram" } else { "off" };
     set_eco(app, Some(Eco { active, reason }));
@@ -290,9 +402,9 @@ fn eco(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings, now: Instan
             crate::recording::notice(
                 app,
                 if a {
-                    format!("ECO: {}. Replay length {target} s for now", if low_battery { "battery low" } else { "little free memory" })
+                    format!("Shorter replay for now ({}): {target} s", if low_battery { "battery low" } else { "little free memory" })
                 } else {
-                    format!("ECO off: the full {} s replay is back", s.buffer_seconds)
+                    format!("The full {} s replay is back", s.buffer_seconds)
                 },
                 "info",
             );
@@ -307,6 +419,14 @@ fn eco(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings, now: Instan
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn eco_ram_floor_is_never_more_than_a_sixth_of_the_pc() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(super::eco_ram_floor(4, 32 * GB), 4 * GB);
+        assert!(super::eco_ram_floor(4, 4 * GB) < GB);
+        assert_eq!(super::eco_ram_floor(4, 0), 4 * GB);
+    }
+
     use super::*;
 
     #[test]
@@ -323,5 +443,19 @@ mod tests {
         assert_eq!(s.tick(true, Duration::from_secs(5), t0 + Duration::from_secs(12)), None);
         assert_eq!(s.tick(false, Duration::from_secs(5), t0 + Duration::from_secs(13)), None);
         assert_eq!(s.tick(false, Duration::from_secs(5), t0 + Duration::from_secs(18)), Some(false));
+    }
+
+    #[test]
+    fn a_game_that_closes_saves_what_was_played_and_an_alt_tab_saves_nothing() {
+        let s = Duration::from_secs;
+        // Played 45 s, closed 3 s after leaving the front: 49 s (+1 s lead).
+        assert_eq!(exit_save_seconds(s(45), s(3), 120), Some(49.0));
+        // A long match: the replay's length at most.
+        assert_eq!(exit_save_seconds(s(3600), s(2), 120), Some(120.0));
+        // Barely played: nothing.
+        assert_eq!(exit_save_seconds(s(5), s(1), 120), None);
+        // Quit long after it left the front (from the taskbar): the replay
+        // holds the desktop by then, not the game.
+        assert_eq!(exit_save_seconds(s(600), s(45), 120), None);
     }
 }

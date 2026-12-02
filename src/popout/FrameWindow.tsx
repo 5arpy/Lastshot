@@ -18,6 +18,7 @@ import { CloseX, StatusPill, usePopupLayer } from "../components/Popup";
 import { scrubSeek } from "../lib/scrub";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import pro from "lastshot-pro";
+import { readPrefs } from "../viewer/prefs";
 import Viewer, { DEFAULT_SETTINGS, type ViewerApi, type ViewerSettings } from "../viewer/Viewer";
 import { Btn, Icon } from "../viewer/ui";
 import { actualView, fitView, flipScreenH, flipScreenV, zoomAt, type Size, type View } from "../viewer/math";
@@ -100,9 +101,12 @@ export interface Ask {
   danger?: boolean;
 }
 
-const readTools = () => {
+// The view tools bar is remembered per kind: pictures and videos each keep their own choice (the old shared key is the fallback).
+const toolsKey = (video: boolean) => `${TOOLS_KEY}.${video ? "video" : "picture"}`;
+const readTools = (video: boolean) => {
   try {
-    return localStorage.getItem(TOOLS_KEY) === "1";
+    const own = localStorage.getItem(toolsKey(video));
+    return (own ?? localStorage.getItem(TOOLS_KEY)) === "1";
   } catch {
     return false;
   }
@@ -368,7 +372,10 @@ function FrameChrome({
   }, []);
   const leave = useCallback(() => {
     window.clearTimeout(leaveTimer.current);
-    leaveTimer.current = window.setTimeout(() => setHover(false), HIDE_MS);
+    // The same "hide after" the viewer's bars use (Settings > App > Viewer): 0 keeps the controls up.
+    const d = readPrefs().barsDelay;
+    if (d === 0) return;
+    leaveTimer.current = window.setTimeout(() => setHover(false), Math.max(HIDE_MS, d * 450));
   }, []);
   useEffect(() => {
     document.documentElement.addEventListener("mouseleave", leave);
@@ -425,15 +432,15 @@ function FrameChrome({
     if (takesKeys || !inApp()) return;
     void frames.keys(id, menuOpen).catch(() => undefined);
   }, [menuOpen, takesKeys, id]);
-  const [tools, setToolsState] = useState(readTools);
+  const [tools, setToolsState] = useState(() => readTools(frame.kind === "video"));
   const setTools = useCallback((on: boolean) => {
     setToolsState(on);
     try {
-      localStorage.setItem(TOOLS_KEY, on ? "1" : "0");
+      localStorage.setItem(toolsKey(frame.kind === "video"), on ? "1" : "0");
     } catch {
       /* a preference only */
     }
-  }, []);
+  }, [frame.kind]);
   const [dragging, setDragging] = useState(false);
 
   const stripRef = useRef<HTMLDivElement | null>(null);
@@ -859,6 +866,12 @@ function FrameChrome({
         style={stripStyle}
         data-testid="frame-strip"
         onPointerEnter={loadHotkey}
+        // The wheel on the controls seeks a video (a picture has nothing to scroll).
+        onWheel={(e) => {
+          const v = document.querySelector("video");
+          if (!v || !Number.isFinite(v.duration) || (e.target as HTMLElement).closest("input, select, [role=slider]")) return;
+          v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + (e.deltaY > 0 ? 1 : -1) * (e.shiftKey ? 1 : 5)));
+        }}
       >
         {peek && frame.clickThrough && (
           <div className="flex items-center gap-1.5 bg-[#5d72db]/30 px-1.5 py-1 text-[11px]" data-testid="frame-peek">
@@ -874,6 +887,15 @@ function FrameChrome({
           </div>
         )}
         <div className="flex items-center gap-0.5 pl-1 pr-1" style={{ height: STRIP_H }}>
+          <Btn
+            title="Hide these controls (they come back when the mouse enters the frame)"
+            onClick={() => {
+              window.clearTimeout(leaveTimer.current);
+              setHover(false);
+            }}
+          >
+            <Icon d="M3 6l5 4 5-4" />
+          </Btn>
           <div
             onPointerDown={startDrag("move")}
             onPointerMove={onDragMove}
@@ -1501,6 +1523,7 @@ function MediaBody({
         video={source instanceof HTMLVideoElement ? source : null}
         fps={60}
         name={frame.title}
+        nameTemplate={readPrefs().shotName}
         background="none"
         bar={tools && toolTarget ? "show" : "none"}
         barTarget={tools ? toolTarget : null}

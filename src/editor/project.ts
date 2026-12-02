@@ -84,6 +84,11 @@ export interface EdItem extends Item {
   shape?: Shape;
   /** Moments marked while recording, seconds into the source. */
   srcMarkers?: number[];
+  /**
+   * A caption: this text object belongs to the Captions panel (listed, retimed and restyled with the
+   * others). `text` is the words as typed; the shape holds them wrapped and styled.
+   */
+  caption?: { style: "classic" | "box" | "hype" | "tiktok" | "marker" | "soft"; pos: "bottom" | "middle" | "top"; scale: number; text: string };
   missing?: boolean;
 }
 
@@ -666,3 +671,6 @@ export function exportStem(p: EdProject): string {
   const base = stem(p.source) || (p.name !== "Untitled" && p.name.trim() ? p.name : stem(first?.path)) || "Lastshot_Edit";
   return base.replace(/[<>:"/\\|?*]+/g, "_").slice(0, 80);
 }
+
+/** The first overlay lane (where new captions and objects go first). */
+export const overlayTrackId = (p: EdProject): string | null => tracksOf(p.tl, "overlay")[0]?.id ?? null;

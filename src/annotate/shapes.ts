@@ -28,7 +28,11 @@ export type ShapeKind =
   | "pixelate"
   | "redact"
   /** Dims everything outside its box. */
-  | "spotlight";
+  | "spotlight"
+  /** A rhombus in its box (flow charts). */
+  | "diamond"
+  /** A round lens that shows what is under it, enlarged `zoom` times (Snagit's Magnify). */
+  | "magnifier";
 
 export type Pt = [number, number];
 export const DEFAULT_TAIL: Pt = [0.18, 1.45];
@@ -149,16 +153,39 @@ export interface Shape {
   strength?: number;
   locked?: boolean;
   hidden?: boolean;
+  /** Dotted line (round dots); wins over `dash`. */
+  dot?: boolean;
+  /** Hand-drawn look (seeded by the id, so it never wobbles between redraws). */
+  sketch?: boolean;
+  /** Sketchy fill drawn as hatching instead of solid. */
+  hatch?: boolean;
+  /** Line / arrow bend: how far the curve's control point sits from the middle, across the line (content px, + = left of a→b). */
+  curve?: number;
+  /** Line / arrow drawn with right angles (an elbow connector). */
+  elbow?: boolean;
+  /** Line / arrow ends tied to objects: they follow them when those move or change size. */
+  bind?: { a?: Bind | null; b?: Bind | null };
+  /** Objects with the same group id select, move and copy together. */
+  group?: string;
+  /** Magnifier: how many times it enlarges (1.5-8). */
+  zoom?: number;
+}
+
+/** Where an end of a line sits on an object: fractions of that object's own (unturned) box. */
+export interface Bind {
+  id: string;
+  fx: number;
+  fy: number;
 }
 
 /** "emoji" places a sticker: a text shape drawn in the emoji font. */
-export type Tool = "select" | "emoji" | ShapeKind;
+export type Tool = "select" | "emoji" | "eraser" | "eyedropper" | ShapeKind;
 
 /** Kinds whose box cannot turn (they read the picture under them straight). */
-export const NO_ROTATE: ReadonlySet<ShapeKind> = new Set(["blur", "pixelate", "redact", "spotlight"]);
+export const NO_ROTATE: ReadonlySet<ShapeKind> = new Set(["blur", "pixelate", "redact", "spotlight", "magnifier"]);
 export const IS_LINE = (k: ShapeKind) => k === "line" || k === "arrow";
 /** Kinds that keep their shape on corner drags unless Shift is held. */
-const KEEP_ASPECT: ReadonlySet<ShapeKind> = new Set(["image", "text", "step"]);
+const KEEP_ASPECT: ReadonlySet<ShapeKind> = new Set(["image", "text", "step", "magnifier"]);
 
 export const MIN_SIDE = 4;
 
@@ -180,6 +207,16 @@ export interface Style {
   double: boolean;
   /** The sticker the emoji tool places. */
   emoji: string;
+  /** Dotted lines (wins over dash). */
+  dot: boolean;
+  /** Hand-drawn look for new shapes. */
+  sketch: boolean;
+  /** Sketchy fills are hatched (else solid). */
+  hatch: boolean;
+  /** Corner radius for new rectangles and spotlights. */
+  radius: number;
+  /** New lines and arrows: straight, curved (drag the middle to bend) or elbow. */
+  line: "straight" | "curved" | "elbow";
 }
 
 export const DEFAULT_STYLE: Style = {
@@ -199,6 +236,11 @@ export const DEFAULT_STYLE: Style = {
   head: "filled",
   double: false,
   emoji: "👍",
+  dot: false,
+  sketch: false,
+  hatch: true,
+  radius: 0,
+  line: "straight",
 };
 
 export const PALETTE = ["#ff4d4f", "#ffc53d", "#52c41a", "#4096ff", "#b37feb", "#ffffff", "#111111"];
@@ -252,9 +294,9 @@ export function corners(s: Shape): Pt[] {
 
 /** Axis-aligned bounds of what the shape draws (stroke included). */
 export function drawnBounds(s: Shape): { x: number; y: number; w: number; h: number } {
-  const pad = s.kind === "text" ? (s.size ?? 64) * 0.15 : s.width * 2 + (s.kind === "arrow" ? s.width * 4 + 8 : 2);
+  const pad = s.kind === "text" ? (s.size ?? 64) * 0.15 : s.width * 2 + (s.kind === "arrow" ? s.width * 4 + 8 : 2) + (s.sketch ? s.width + 3 : 0);
   const tail = s.kind === "callout" ? calloutGeom(s).tail : null;
-  const b = IS_LINE(s.kind) && s.pts ? bounds(s.pts) : bounds([...corners(s), ...(tail ? [rotatePt(tail.tip, centre(s), s.rot)] : [])]);
+  const b = IS_LINE(s.kind) && s.pts ? bounds(linePath(s)) : bounds([...corners(s), ...(tail ? [rotatePt(tail.tip, centre(s), s.rot)] : [])]);
   return { x: b.x - pad, y: b.y - pad, w: b.w + pad * 2, h: b.h + pad * 2 };
 }
 
@@ -269,7 +311,11 @@ function segDist(p: Pt, a: Pt, b: Pt): number {
 /** Is content point `p` on the shape? `tol` is in content pixels. */
 export function hit(s: Shape, p: Pt, tol: number): boolean {
   if (s.hidden) return false;
-  if (IS_LINE(s.kind) && s.pts) return segDist(p, s.pts[0], s.pts[1]) <= tol + s.width / 2;
+  if (IS_LINE(s.kind) && s.pts) {
+    const path = linePath(s);
+    for (let k = 1; k < path.length; k++) if (segDist(p, path[k - 1], path[k]) <= tol + s.width / 2) return true;
+    return false;
+  }
   const [lx, ly] = toLocal(s, p);
   if (s.kind === "callout") {
     const t = calloutGeom(s).tail;
@@ -303,15 +349,18 @@ function st1(s: Shape, p: Pt, tol: number): boolean {
   return !!s.strokes?.some((st) => st.length === 1 && Math.hypot(p[0] - (s.x + st[0][0] * s.w), p[1] - (s.y + st[0][1] * s.h)) <= tol + s.width);
 }
 
-export type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "rot" | "p0" | "p1" | "tail";
+export type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "rot" | "p0" | "p1" | "tail" | "mid";
 
 /** Handle positions in content pixels (turned with the shape). */
 export function handlePoints(s: Shape, rotGap: number): { h: Handle; p: Pt }[] {
   if (IS_LINE(s.kind) && s.pts) {
-    return [
+    const out: { h: Handle; p: Pt }[] = [
       { h: "p0", p: s.pts[0] },
       { h: "p1", p: s.pts[1] },
     ];
+    // The bend handle sits on the curve's middle (a straight line bends from there too).
+    if (!s.elbow) out.push({ h: "mid", p: curveMid(s) });
+    return out;
   }
   const c = centre(s);
   const { x, y, w, h } = s;
@@ -349,6 +398,55 @@ export function fromPts(s: Shape, pts: Pt[]): Shape {
   return { ...s, pts, x: b.x, y: b.y, w: b.w, h: b.h, rot: 0 };
 }
 
+/** The unit normal of a→b (left of the direction); [0, -1] for a zero-length line. */
+export function normalOf(a: Pt, b: Pt): Pt {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const l = Math.hypot(dx, dy);
+  return l ? [dy / l, -dx / l] : [0, -1];
+}
+
+/** A curved line's control point (the quadratic's middle point pulls toward it). */
+export function curveCtrl(s: Pick<Shape, "pts" | "curve">): Pt {
+  const [a, b] = s.pts!;
+  const n = normalOf(a, b);
+  const c = s.curve ?? 0;
+  return [(a[0] + b[0]) / 2 + n[0] * c, (a[1] + b[1]) / 2 + n[1] * c];
+}
+
+/** The point halfway along a curved (or straight) line. */
+export function curveMid(s: Pick<Shape, "pts" | "curve">): Pt {
+  const [a, b] = s.pts!;
+  const c = curveCtrl(s);
+  return [0.25 * a[0] + 0.5 * c[0] + 0.25 * b[0], 0.25 * a[1] + 0.5 * c[1] + 0.25 * b[1]];
+}
+
+/** The corners an elbow connector goes through: across first when the line is wider than tall, else down first. */
+export function elbowPts(a: Pt, b: Pt): Pt[] {
+  if (Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1])) {
+    const mx = (a[0] + b[0]) / 2;
+    return [a, [mx, a[1]], [mx, b[1]], b];
+  }
+  const my = (a[1] + b[1]) / 2;
+  return [a, [a[0], my], [b[0], my], b];
+}
+
+/** What a line or arrow draws, as a polyline (curves sampled): hit tests, bounds, the eraser. */
+export function linePath(s: Pick<Shape, "pts" | "curve" | "elbow">): Pt[] {
+  if (!s.pts) return [];
+  const [a, b] = s.pts;
+  if (s.elbow) return elbowPts(a, b);
+  if (!s.curve) return [a, b];
+  const c = curveCtrl(s);
+  const out: Pt[] = [];
+  for (let k = 0; k <= 20; k++) {
+    const t = k / 20;
+    const u = 1 - t;
+    out.push([u * u * a[0] + 2 * u * t * c[0] + t * t * b[0], u * u * a[1] + 2 * u * t * c[1] + t * t * b[1]]);
+  }
+  return out;
+}
+
 export interface ResizeOpts {
   /** Shift: keeps the shape (or frees it, for kinds that keep it by default). */
   shift?: boolean;
@@ -358,6 +456,15 @@ export interface ResizeOpts {
 
 /** Drags handle `h` of the shape as it was at drag start (`s0`) to content point `p`. */
 export function resize(s0: Shape, h: Handle, p: Pt, o: ResizeOpts = {}): Shape {
+  if (IS_LINE(s0.kind) && s0.pts && h === "mid") {
+    // Bend: the curve's middle follows the pointer (its control point is twice as far out). Near straight snaps straight.
+    const [a, b] = s0.pts;
+    const n = normalOf(a, b);
+    const m: Pt = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    const off = (p[0] - m[0]) * n[0] + (p[1] - m[1]) * n[1];
+    const curve = Math.abs(off) < 4 ? 0 : Math.round(off * 2 * 10) / 10;
+    return fromPts({ ...s0, curve: curve || undefined }, s0.pts);
+  }
   if (IS_LINE(s0.kind) && s0.pts) {
     const pts = s0.pts.slice() as Pt[];
     let q = p;
@@ -463,8 +570,9 @@ export function rotateBy(s: Shape, deg: number): Shape {
 export function flip(s: Shape, axis: "x" | "y"): Shape {
   if (IS_LINE(s.kind) && s.pts) {
     const [cx, cy] = centre(s);
+    // A mirror turns the bend to the other side of the line.
     return fromPts(
-      s,
+      s.curve ? { ...s, curve: -s.curve } : s,
       s.pts.map(([x, y]) => (axis === "x" ? [2 * cx - x, y] : [x, 2 * cy - y]) as Pt),
     );
   }
@@ -584,5 +692,175 @@ export function align(shapes: Shape[], how: "left" | "centre" | "right" | "top" 
     if (how === "bottom") dy = ref.y + ref.h - (b.y + b.h);
     if (how === "middle") dy = ref.y + ref.h / 2 - (b.y + b.h / 2);
     return moveBy(s, dx, dy);
+  });
+}
+
+/** Spreads 3+ objects so the gaps between them are equal (across or down), the outer two stay. */
+export function distribute(shapes: Shape[], axis: "x" | "y"): Shape[] {
+  if (shapes.length < 3) return shapes;
+  const boxes = shapes.map((s, i) => ({ i, b: bounds(IS_LINE(s.kind) && s.pts ? linePath(s) : corners(s)) }));
+  const lo = (q: { b: ReturnType<typeof bounds> }) => (axis === "x" ? q.b.x : q.b.y);
+  const len = (q: { b: ReturnType<typeof bounds> }) => (axis === "x" ? q.b.w : q.b.h);
+  boxes.sort((p, q) => lo(p) - lo(q));
+  const first = boxes[0];
+  const last = boxes.reduce((m, q) => (lo(q) + len(q) > lo(m) + len(m) ? q : m), boxes[0]);
+  const span = lo(last) + len(last) - lo(first);
+  const total = boxes.reduce((t, q) => t + len(q), 0);
+  const gap = (span - total) / (boxes.length - 1);
+  const out = shapes.slice();
+  let at = lo(first);
+  for (const q of boxes) {
+    const d = at - lo(q);
+    out[q.i] = moveBy(shapes[q.i], axis === "x" ? d : 0, axis === "y" ? d : 0);
+    at += len(q) + gap;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ groups
+
+/** The ids plus every object grouped with one of them (in list order). */
+export function withGroups(shapes: Shape[], ids: string[]): string[] {
+  const want = new Set(ids);
+  const groups = new Set(shapes.filter((s) => want.has(s.id) && s.group).map((s) => s.group!));
+  if (!groups.size) return ids;
+  return shapes.filter((s) => want.has(s.id) || (s.group && groups.has(s.group))).map((s) => s.id);
+}
+
+let gseq = 0;
+/** Puts the objects into one new group (a group inside is merged into it). */
+export function groupShapes(shapes: Shape[], ids: string[]): Shape[] {
+  const all = new Set(withGroups(shapes, ids));
+  if (all.size < 2) return shapes;
+  const g = `g${Date.now().toString(36)}${(++gseq).toString(36)}`;
+  return shapes.map((s) => (all.has(s.id) ? { ...s, group: g } : s));
+}
+
+/** Takes the objects (and their groups) apart. */
+export function ungroupShapes(shapes: Shape[], ids: string[]): Shape[] {
+  const all = new Set(withGroups(shapes, ids));
+  return shapes.map((s) => (all.has(s.id) && s.group ? { ...s, group: undefined } : s));
+}
+
+// ------------------------------------------------------------------ arrows tied to objects
+
+/** Kinds an arrow can be tied to (things with an outline). */
+export const BINDABLE: ReadonlySet<ShapeKind> = new Set(["rect", "ellipse", "diamond", "text", "callout", "step", "image", "magnifier"]);
+
+/** Is a point (in the shape's own unturned frame) inside its outline? */
+export function insideLocal(s: Shape, [lx, ly]: Pt, pad = 0): boolean {
+  const cx = s.x + s.w / 2;
+  const cy = s.y + s.h / 2;
+  const rx = s.w / 2 + pad;
+  const ry = s.h / 2 + pad;
+  if (rx <= 0 || ry <= 0) return false;
+  const dx = Math.abs(lx - cx) / rx;
+  const dy = Math.abs(ly - cy) / ry;
+  if (s.kind === "ellipse" || s.kind === "step" || s.kind === "magnifier") return dx * dx + dy * dy <= 1;
+  if (s.kind === "diamond") return dx + dy <= 1;
+  return dx <= 1 && dy <= 1;
+}
+
+/** The object an end dropped at `p` ties to: the top one whose outline (plus `tol`) holds it. */
+export function bindTarget(shapes: Shape[], p: Pt, tol: number, skip: Set<string>): Shape | null {
+  for (let k = shapes.length - 1; k >= 0; k--) {
+    const s = shapes[k];
+    if (skip.has(s.id) || s.hidden || !BINDABLE.has(s.kind)) continue;
+    if (insideLocal(s, toLocal(s, p), tol)) return s;
+  }
+  return null;
+}
+
+/** The absolute point of a tie on its object. */
+export function bindPoint(t: Shape, b: Bind): Pt {
+  return rotatePt([t.x + b.fx * t.w, t.y + b.fy * t.h], centre(t), t.rot);
+}
+
+/**
+ * Ties an end that lands on `t`: when it lands inside, it moves out to the
+ * object's edge along the line from the other end (with a small gap), the way
+ * a diagram arrow stops at the box it points at.
+ */
+export function makeBind(t: Shape, end: Pt, other: Pt, gap = 4): { bind: Bind; at: Pt } {
+  let at = end;
+  const inside = (q: Pt) => insideLocal(t, toLocal(t, q));
+  if (inside(end) && !inside(other)) {
+    // Binary search for the edge between the end (in) and the other end (out).
+    let lo: Pt = end;
+    let hi: Pt = other;
+    for (let k = 0; k < 24; k++) {
+      const m: Pt = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2];
+      if (inside(m)) lo = m;
+      else hi = m;
+    }
+    const d = Math.hypot(other[0] - hi[0], other[1] - hi[1]) || 1;
+    at = [hi[0] + ((other[0] - hi[0]) / d) * Math.min(gap, d / 2), hi[1] + ((other[1] - hi[1]) / d) * Math.min(gap, d / 2)];
+  }
+  const [lx, ly] = toLocal(t, at);
+  return { bind: { id: t.id, fx: (lx - t.x) / Math.max(t.w, 1e-6), fy: (ly - t.y) / Math.max(t.h, 1e-6) }, at };
+}
+
+/** Ties (or unties) the ends of a line that were just drawn or dragged. `which` = the ends that moved. */
+export function bindEnds(shapes: Shape[], line: Shape, tol: number, which: ("a" | "b")[] = ["a", "b"]): Shape {
+  if (!IS_LINE(line.kind) || !line.pts) return line;
+  const pts = line.pts.slice() as Pt[];
+  const bind = { ...(line.bind ?? {}) };
+  const skip = new Set([line.id]);
+  for (const end of which) {
+    const i = end === "a" ? 0 : 1;
+    const t = bindTarget(shapes, pts[i], tol, skip);
+    if (!t) {
+      bind[end] = null;
+      continue;
+    }
+    const r = makeBind(t, pts[i], pts[1 - i]);
+    bind[end] = r.bind;
+    pts[i] = r.at;
+  }
+  const has = !!(bind.a || bind.b);
+  return fromPts({ ...line, bind: has ? bind : undefined }, pts);
+}
+
+/**
+ * Lines tied to objects that just changed: their ends moved to follow.
+ * `changed` holds the new versions; lines that are themselves in it are left alone.
+ */
+export function followBinds(all: Shape[], changed: Shape[]): Shape[] {
+  const by = new Map(changed.map((s) => [s.id, s]));
+  const out: Shape[] = [];
+  for (const s of all) {
+    if (!IS_LINE(s.kind) || !s.pts || !s.bind || by.has(s.id)) continue;
+    const ta = s.bind.a ? by.get(s.bind.a.id) : undefined;
+    const tb = s.bind.b ? by.get(s.bind.b.id) : undefined;
+    if (!ta && !tb) continue;
+    const pts = s.pts.slice() as Pt[];
+    if (ta && s.bind.a) pts[0] = bindPoint(ta, s.bind.a);
+    if (tb && s.bind.b) pts[1] = bindPoint(tb, s.bind.b);
+    out.push(fromPts(s, pts));
+  }
+  return out;
+}
+
+/** A line moved on its own (not with what it is tied to) lets go of those objects. */
+export function untieMoved(s: Shape, movedIds: Set<string>): Shape {
+  if (!s.bind) return s;
+  const a = s.bind.a && movedIds.has(s.bind.a.id) ? s.bind.a : null;
+  const b = s.bind.b && movedIds.has(s.bind.b.id) ? s.bind.b : null;
+  return { ...s, bind: a || b ? { a, b } : undefined };
+}
+
+/** Copies of objects with new ids; ties and groups inside the set are kept (renamed), ties to anything else dropped. */
+export function cloneShapes(list: Shape[], dx = 0, dy = 0): Shape[] {
+  const ids = new Map(list.map((s) => [s.id, shapeId()]));
+  const groups = new Map<string, string>();
+  const newGroup = (g: string) => {
+    if (!groups.has(g)) groups.set(g, `g${Date.now().toString(36)}${(++gseq).toString(36)}`);
+    return groups.get(g)!;
+  };
+  return list.map((s) => {
+    const m = moveBy(s, dx, dy);
+    const tie = (b: Bind | null | undefined) => (b && ids.has(b.id) ? { ...b, id: ids.get(b.id)! } : null);
+    const bind = s.bind ? { a: tie(s.bind.a), b: tie(s.bind.b) } : undefined;
+    return { ...m, id: ids.get(s.id)!, locked: false, group: s.group ? newGroup(s.group) : undefined, bind: bind && (bind.a || bind.b) ? bind : undefined };
   });
 }

@@ -20,6 +20,7 @@
 //!   Questions never expire into an answer: they wait for the user, and are
 //!   withdrawn only when the situation they ask about is gone.
 
+pub mod calm;
 pub mod keys;
 pub mod model;
 pub mod recovery;
@@ -42,6 +43,16 @@ pub use model::*;
 use store::{now_ms, SnapshotMeta, Store};
 use win::Event;
 
+// Lastshot Plus: the guard's History and Snapshots commands and Auto-duck live in
+// the private overlay (`pro/guard_plus.rs`), compiled here as a child module so it
+// sees the guard's own state. The free build has no such module: the values the
+// user saved for them stay in the settings file and nothing else happens.
+#[cfg(feature = "pro")]
+#[path = "../pro/guard_plus.rs"]
+pub mod plus;
+/// Whether this build ducks other apps while the mic is in use (the Plus overlay does).
+const DUCK_BUILT: bool = cfg!(feature = "pro");
+
 pub const EVT_GUARD: &str = "lastshot://audio-guard";
 /// One automatic change, as it happens (payload: `AutoChange`), for the
 /// in-app toast with Undo.
@@ -55,8 +66,12 @@ pub const EVT_AUTO: &str = "lastshot://audio-auto";
 enum Question {
     /// Windows (or someone) moved a default: `roles` of `flow` now on `new`.
     Default { flow: Flow, roles: Vec<Role>, mine: String, mine_name: String, new: String, new_name: String },
-    /// An app's session is on `now` instead of `mine`.
-    App { exe: String, pid: u32, render: bool, mine: String, mine_name: String, now_name: String },
+    /// An app's sessions are on `now` instead of `mine`: ONE question per
+    /// app and output pair, however many of its processes are there.
+    App { exe: String, pid: u32, pids: Vec<u32>, render: bool, mine: String, mine_name: String, now: String, now_name: String },
+    /// The app keeps flipping between outputs (its own settings and our rule
+    /// fight): Lastshot stopped and asks which one wins.
+    Conflict { exe: String, pids: Vec<u32>, render: bool, mine: String, mine_name: String, others: String },
 }
 
 struct Pending {
@@ -78,12 +93,20 @@ pub struct PendingView {
     pub keep: String,
     pub always_restore: String,
     pub always_keep: String,
+    /// "default" | "app" | "conflict" (a conflict has its own wording).
+    pub kind: &'static str,
+    pub title: String,
 }
 
 fn pending_view(p: &Pending) -> PendingView {
     let (restore, keep, always_restore) = question_buttons(&p.q);
-    let always_keep = format!("Always {keep}");
-    PendingView { id: p.id, text: question_text(&p.q).1, asked: p.asked, restore, keep, always_restore, always_keep }
+    let (kind, always_keep) = match &p.q {
+        Question::Default { .. } => ("default", format!("Always {}", lower_first(&keep))),
+        Question::App { .. } => ("app", format!("Always {}", lower_first(&keep))),
+        Question::Conflict { .. } => ("conflict", String::new()),
+    };
+    let (title, text) = question_text(&p.q);
+    PendingView { id: p.id, text, asked: p.asked, restore, keep, always_restore, always_keep, kind, title }
 }
 
 #[derive(Default)]
@@ -93,6 +116,8 @@ struct GState {
     last_device_event: Option<Instant>,
     pending: Vec<Pending>,
     next_id: u64,
+    /// Keeps the guard calm: settle, answered, flips.
+    calm: calm::Calm,
     /// pid → exe, muted by strict mode.
     strict_muted: HashMap<u32, String>,
     /// (pid, render) → the wrong device we already dealt with.
@@ -632,7 +657,9 @@ fn still_applies(q: &Question, defaults: &HashMap<(Flow, Role), String>, alive: 
         // The default is still the one it asks about (not back on the user's, not moved on).
         Question::Default { flow, roles, new, .. } => roles.iter().any(|r| defaults.get(&(*flow, *r)) == Some(new)),
         // The process still runs and is still not on its device.
-        Question::App { pid, render, mine, .. } => alive.contains(pid) && app_now(*pid, *render).as_deref() != Some(mine.as_str()),
+        Question::App { pids, render, mine, .. } => pids.iter().any(|p| alive.contains(p) && app_now(*p, *render).as_deref() != Some(mine.as_str())),
+        // A conflict stays until the app is gone (or the user answers).
+        Question::Conflict { pids, .. } => pids.iter().any(|p| alive.contains(p)),
     }
 }
 
@@ -654,6 +681,21 @@ fn withdraw_stale(app: &AppHandle) {
             .map(|p| (p.id, if let Question::App { pid, .. } = &p.q { *pid } else { 0 }, question_text(&p.q).1))
             .collect()
     };
+    // An app that ended takes its conflict (and its pause) with it.
+    let ended: Vec<String> = {
+        let st = g.st.lock();
+        st.pending
+            .iter()
+            .filter(|p| gone.iter().any(|x| x.0 == p.id))
+            .filter_map(|p| if let Question::Conflict { exe, .. } = &p.q { Some(exe.clone()) } else { None })
+            .collect()
+    };
+    for exe in &ended {
+        g.st.lock().calm.forget_app(exe);
+        if let Some(e) = app.try_state::<crate::audio_routing::EngineState>() {
+            e.lock().resume(exe);
+        }
+    }
     if gone.is_empty() {
         return;
     }
@@ -722,6 +764,27 @@ fn ask_toast(app: &AppHandle, id: u64, title: &str, body: &str, labels: (String,
 }
 
 /// A device name short enough for a notification button.
+/// The two device names for a pair of buttons: when their first words differ
+/// ("VB1 (VB-Audio Voicemeeter VAIO)" vs "VB3 (...)"), just those, so a button
+/// reads in full; otherwise the usual shortening.
+fn button_pair(a: &str, b: &str) -> (String, String) {
+    let head = |n: &str| n.trim().split(" (").next().unwrap_or("").trim().to_string();
+    let (ha, hb) = (head(a), head(b));
+    if !ha.is_empty() && !hb.is_empty() && ha != hb && ha.chars().count() <= 22 && hb.chars().count() <= 22 {
+        (ha, hb)
+    } else {
+        (button_name(a), button_name(b))
+    }
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
 fn button_name(name: &str) -> String {
     let n = name.trim();
     if n.chars().count() > 22 {
@@ -735,8 +798,12 @@ fn button_name(name: &str) -> String {
 /// without reading the body: "Use {mine}", "Keep {new}", "Always use {mine}".
 fn question_buttons(q: &Question) -> (String, String, String) {
     let (mine, new) = match q {
-        Question::Default { mine_name, new_name, .. } => (button_name(mine_name), button_name(new_name)),
-        Question::App { mine_name, now_name, .. } => (button_name(mine_name), button_name(now_name)),
+        Question::Default { mine_name, new_name, .. } => button_pair(mine_name, new_name),
+        Question::App { mine_name, now_name, .. } => button_pair(mine_name, now_name),
+        Question::Conflict { exe, mine_name, .. } => {
+            let app = short(exe);
+            return (format!("Use {}", button_name(mine_name.split(" (").next().filter(|h| !h.is_empty()).unwrap_or(mine_name))), format!("Leave {} alone", button_name(app)), "Remove the rule".to_string());
+        }
     };
     (format!("Use {mine}"), format!("Keep {new}"), format!("Always use {mine}"))
 }
@@ -752,16 +819,65 @@ fn question_text(q: &Question) -> (String, String) {
                 mine_name
             ),
         ),
-        Question::App { exe, render, now_name, mine_name, .. } => (
+        Question::Conflict { exe, render, mine_name, others, .. } => (
+            format!("{} uses two outputs", short(exe)),
+            format!(
+                "{app} keeps switching between {others} ({verb}). Lastshot stopped moving it. Your rule says {mine_name}.",
+                app = short(exe),
+                verb = if *render { "playback" } else { "recording" },
+            ),
+        ),
+        Question::App { exe, render, now_name, mine_name, .. } => {
+            // "VB3 instead of VB1" when the first words tell them apart; the full names otherwise.
+            let (now_s, mine_s) = {
+                let (m, n) = button_pair(mine_name, now_name);
+                if m.ends_with('…') || n.ends_with('…') { (now_name.clone(), mine_name.clone()) } else { (n, m) }
+            };
+            (
             format!("{} moved", short(exe)),
             format!(
                 "{} now {} {} instead of {}.",
                 short(exe),
                 if *render { "plays on" } else { "records from" },
-                now_name,
-                mine_name
+                now_s,
+                mine_s
             ),
-        ),
+        )}
+    }
+}
+
+/// If an open question already covers `q`'s app and output pair, folds `q`
+/// into it (its id stays) and says whether anything changed; None = a new
+/// question is needed.
+fn merge_question(pending: &mut [Pending], q: &Question) -> Option<bool> {
+    match q {
+        Question::App { exe, render, mine, pids, now, now_name, .. } => {
+            for p in pending.iter_mut() {
+                if let Question::App { exe: e2, render: r2, mine: m2, pids: ps, now: n2, now_name: nn2, .. } = &mut p.q {
+                    if e2.eq_ignore_ascii_case(exe) && r2 == render && m2 == mine {
+                        let mut changed = false;
+                        for x in pids {
+                            if !ps.contains(x) {
+                                ps.push(*x);
+                                changed = true;
+                            }
+                        }
+                        if n2 != now {
+                            *n2 = now.clone();
+                            *nn2 = now_name.clone();
+                            changed = true;
+                        }
+                        return Some(changed);
+                    }
+                }
+            }
+            None
+        }
+        Question::Conflict { exe, render, .. } => pending
+            .iter()
+            .any(|p| matches!(&p.q, Question::Conflict { exe: e2, render: r2, .. } if e2.eq_ignore_ascii_case(exe) && r2 == render))
+            .then_some(false),
+        Question::Default { .. } => None,
     }
 }
 
@@ -783,6 +899,18 @@ fn ask(app: &AppHandle, q: Question) {
                     }
                 }
             }
+        }
+    }
+    // One question per app and output pair: more processes join it, a new
+    // output replaces its text, and the id (so the banner) stays.
+    {
+        let mut st = g.st.lock();
+        if let Some(changed) = merge_question(&mut st.pending, &q) {
+            drop(st);
+            if changed {
+                emit(app);
+            }
+            return;
         }
     }
     let id = {
@@ -809,6 +937,9 @@ pub fn answer(app: &AppHandle, id: u64, choice: &str) -> Result<(), String> {
         st.pending.remove(i)
     };
     save_questions(app);
+    if let Question::Conflict { exe, pids, render, mine, mine_name, .. } = &p.q {
+        return answer_conflict(app, exe, pids, *render, mine, mine_name, choice);
+    }
     let restore = choice == "restore" || choice == "alwaysRestore";
     let always = choice.starts_with("always");
     if always {
@@ -820,6 +951,7 @@ pub fn answer(app: &AppHandle, id: u64, choice: &str) -> Result<(), String> {
                 gs.device_rules.push(DeviceRule { device_id: new.clone(), policy: pol });
             }
             Question::App { exe, .. } => gs.app_mut(exe).policy = Some(pol),
+            Question::Conflict { .. } => {}
         }
         auto_snapshot(app, "Before remembering your answer", None);
         save_settings(app, gs)?;
@@ -834,17 +966,34 @@ pub fn answer(app: &AppHandle, id: u64, choice: &str) -> Result<(), String> {
             }
             log(app, "default", what, new_name.clone(), if restore { mine_name.clone() } else { new_name.clone() }, Cause::User, if restore { "restored (your answer)" } else { "kept (your answer)" });
         }
-        Question::App { exe, pid, render, mine, mine_name, now_name, .. } => {
+        Question::Conflict { .. } => {}
+        Question::App { exe, pids, render, mine, mine_name, now, now_name, .. } => {
+            // The answer is final for this app and output pair.
+            g.st.lock().calm.answered(now_ms(), &calm::Pair::new(exe, *render, mine, now));
             if restore {
                 auto_snapshot(app, &format!("Before moving {} back", short(exe)), None);
-                if let Err(e) = set_app_device(app, *pid, *render, Some(mine)) {
+                let mut last_err = None;
+                let mut moved = 0;
+                for pid in pids {
+                    match set_app_device(app, *pid, *render, Some(mine)) {
+                        Ok(()) => moved += 1,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if moved == 0 {
                     // Never leave the app muted because the move failed.
-                    unmute_strict(app, *pid);
-                    return Err(e);
+                    for pid in pids {
+                        unmute_strict(app, *pid);
+                    }
+                    if let Some(e) = last_err {
+                        return Err(e);
+                    }
                 }
                 fixed(app, format!("Moved {} back to {mine_name}", short(exe)));
             }
-            unmute_strict(app, *pid);
+            for pid in pids {
+                unmute_strict(app, *pid);
+            }
             log(
                 app,
                 if *render { "app-output" } else { "app-input" },
@@ -858,6 +1007,89 @@ pub fn answer(app: &AppHandle, id: u64, choice: &str) -> Result<(), String> {
     }
     emit(app);
     Ok(())
+}
+
+/// The user's choice after an app was found fighting its rule.
+fn answer_conflict(app: &AppHandle, exe: &str, pids: &[u32], render: bool, mine: &str, mine_name: &str, choice: &str) -> Result<(), String> {
+    let g = guard(app).ok_or("Not ready")?;
+    let kind = if render { "app-output" } else { "app-input" };
+    let name = short(exe).to_string();
+    g.st.lock().calm.settle(exe, render);
+    let engine = app.try_state::<crate::audio_routing::EngineState>();
+    match choice {
+        "restore" => {
+            if let Some(e) = &engine {
+                e.lock().resume(exe);
+            }
+            auto_snapshot(app, &format!("Before moving {name} to {mine_name}"), None);
+            for pid in pids {
+                let _ = set_app_device(app, *pid, render, Some(mine));
+            }
+            fixed(app, format!("Moved {name} to {mine_name}"));
+            log(app, kind, name, "two outputs".into(), mine_name.to_string(), Cause::User, "your rule wins (your answer)");
+        }
+        "alwaysRestore" => {
+            // Stop sending it: the rule goes, the app uses its own output.
+            let st = app.state::<AppState>();
+            let mut s = st.settings.read().clone();
+            if crate::audio_routing::upsert_rule(&mut s.app_outputs, exe, None) {
+                s.save()?;
+                *st.settings.write() = s;
+            }
+            if let Some(e) = &engine {
+                e.lock().resume(exe);
+            }
+            log(app, kind, name, mine_name.to_string(), "its own output".into(), Cause::User, "rule removed (your answer)");
+        }
+        _ => {
+            log(app, kind, name, mine_name.to_string(), "left alone".into(), Cause::User, "left alone (your answer)");
+        }
+    }
+    emit(app);
+    Ok(())
+}
+
+/// A per-app output rule was added, changed or removed: what the guard
+/// learned about that app (answers, conflicts) starts over.
+pub fn rule_changed(app: &AppHandle, exe: &str) {
+    if let Some(g) = guard(app) {
+        g.st.lock().calm.forget_app(exe);
+        let had = g.st.lock().pending.iter().any(|p| matches!(&p.q, Question::Conflict { exe: e, .. } | Question::App { exe: e, .. } if e.eq_ignore_ascii_case(exe)));
+        if had {
+            g.st.lock().pending.retain(|p| !matches!(&p.q, Question::Conflict { exe: e, .. } | Question::App { exe: e, .. } if e.eq_ignore_ascii_case(exe)));
+            save_questions(app);
+            emit(app);
+        }
+    }
+}
+
+/// The app keeps flipping between outputs: stop acting on it (both the rule
+/// and the guard) and ask once which one wins.
+fn raise_conflict(app: &AppHandle, exe: &str, render: bool, want: &DevicePick, want_id: &str, sessions: &[win::Session]) {
+    let mine_name = want.name.clone();
+    let mut others: Vec<String> = Vec::new();
+    let mut pids = Vec::new();
+    for s in sessions.iter().filter(|s| s.render == render && s.exe.eq_ignore_ascii_case(exe)) {
+        let n = name_of(&s.device_id);
+        if !others.contains(&n) {
+            others.push(n);
+        }
+        pids.push(s.pid);
+    }
+    if let Some(e) = app.try_state::<crate::audio_routing::EngineState>() {
+        e.lock().pause(exe);
+    }
+    log::warn!("[audio-guard] {exe} keeps flipping between {}: stopped fighting", others.join(" / "));
+    log(app, if render { "app-output" } else { "app-input" }, short(exe).to_string(), mine_name.clone(), others.join(" / "), Cause::Guard, "keeps flipping: stopped, asked");
+    // "VB1 and VB3" when the first words tell the outputs apart.
+    let heads: Vec<String> = others.iter().map(|n| n.split(" (").next().unwrap_or(n).trim().to_string()).collect();
+    let distinct = heads.iter().all(|h| !h.is_empty() && h.chars().count() <= 22) && heads.iter().collect::<HashSet<_>>().len() == heads.len();
+    let (others_txt, mine_txt) = if distinct {
+        (heads.join(" and "), mine_name.split(" (").next().unwrap_or(&mine_name).trim().to_string())
+    } else {
+        (others.join(" and "), mine_name)
+    };
+    ask(app, Question::Conflict { exe: exe.to_string(), pids, render, mine: want_id.to_string(), mine_name: mine_txt, others: others_txt });
 }
 
 fn unmute_strict(app: &AppHandle, pid: u32) {
@@ -1029,6 +1261,17 @@ fn check_apps(app: &AppHandle) {
     }
     // An app that ended takes its mute with it: forget it in the recovery file too.
     persist(app);
+    // ...and what the guard learned about it (answers, flips).
+    {
+        let live: HashSet<String> = procs.iter().map(|(_, e)| e.to_lowercase()).collect();
+        let mut st = g.st.lock();
+        for a in st.calm.apps() {
+            if !live.contains(&a) {
+                st.calm.forget_app(&a);
+            }
+        }
+    }
+    let now_t = now_ms();
     // Remembered microphones: once per new process (like "Send to").
     for (pid, exe) in &procs {
         let Some(pick) = gs.app(exe).and_then(|a| a.input.clone()) else { continue };
@@ -1070,9 +1313,11 @@ fn check_apps(app: &AppHandle) {
     // Solo is the user's own switch: kept whether or not the guard is on.
     solo_keep(app, &sessions);
     if !gs.enabled {
+        g.st.lock().calm.sweep(now_t, &HashSet::new());
         return;
     }
     let (act_r, act_c) = (active(0), active(1));
+    let mut present: HashSet<calm::Pair> = HashSet::new();
     for s in &sessions {
         if g.st.lock().hands_off.contains(&(s.pid, s.render)) {
             continue;
@@ -1086,6 +1331,19 @@ fn check_apps(app: &AppHandle) {
             }
             g.st.lock().handled.remove(&(s.pid, s.render));
             continue;
+        }
+        // Settled? answered? flipping? One verdict per app and output pair.
+        let pair = calm::Pair::new(&s.exe, s.render, &want_id, &s.device_id);
+        present.insert(pair.clone());
+        let verdict = g.st.lock().calm.observe(now_t, &pair);
+        match verdict {
+            calm::Verdict::Wait | calm::Verdict::Quiet => continue,
+            calm::Verdict::Conflict => {
+                raise_conflict(app, &s.exe, s.render, &want, &want_id, &sessions);
+                emit(app);
+                continue;
+            }
+            calm::Verdict::Act => {}
         }
         // Already handled this exact situation.
         {
@@ -1126,6 +1384,18 @@ fn check_apps(app: &AppHandle) {
                     continue;
                 }
             };
+            let pair = calm::Pair::new(exe, render, &want_id, &routed);
+            present.insert(pair.clone());
+            let verdict = g.st.lock().calm.observe(now_t, &pair);
+            match verdict {
+                calm::Verdict::Wait | calm::Verdict::Quiet => continue,
+                calm::Verdict::Conflict => {
+                    raise_conflict(app, exe, render, &want, &want_id, &sessions);
+                    emit(app);
+                    continue;
+                }
+                calm::Verdict::Act => {}
+            }
             {
                 let mut st = g.st.lock();
                 if st.handled_setting.get(&key) == Some(&routed) {
@@ -1137,6 +1407,7 @@ fn check_apps(app: &AppHandle) {
             misrouted(app, &gs, &m, Some(&routed), false);
         }
     }
+    g.st.lock().calm.sweep(now_t, &present);
 }
 
 /// One app on a device it should not be on.
@@ -1170,7 +1441,12 @@ fn misrouted(app: &AppHandle, gs: &GuardSettings, m: &Misroute, routed: Option<&
     let (now_name, mine_name) = (name_of(m.now), m.want.name.clone());
     let kind = if m.render { "app-output" } else { "app-input" };
     let app_name = short(m.exe).to_string();
-    auto_snapshot(app, &format!("Before: {app_name} moved"), None);
+    // More processes of an app already asked about join its question: no new snapshot or log line.
+    let joins = matches!(decision, Decision::Ask)
+        && g.st.lock().pending.iter().any(|p| matches!(&p.q, Question::App { exe, render, mine, .. } if exe.eq_ignore_ascii_case(m.exe) && *render == m.render && mine == m.want_id));
+    if !joins {
+        auto_snapshot(app, &format!("Before: {app_name} moved"), None);
+    }
     match decision {
         Decision::Ignore => {}
         Decision::Restore => {
@@ -1224,15 +1500,19 @@ fn misrouted(app: &AppHandle, gs: &GuardSettings, m: &Misroute, routed: Option<&
                     true,
                 );
             }
-            log(app, kind, app_name, mine_name.clone(), now_name.clone(), cause, if strict { "asked; muted until answered (strict)" } else { "asked" });
+            if !joins {
+                log(app, kind, app_name, mine_name.clone(), now_name.clone(), cause, if strict { "asked; muted until answered (strict)" } else { "asked" });
+            }
             ask(
                 app,
                 Question::App {
                     exe: m.exe.to_string(),
                     pid: m.pid,
+                    pids: vec![m.pid],
                     render: m.render,
                     mine: m.want_id.to_string(),
                     mine_name,
+                    now: m.now.to_string(),
                     now_name,
                 },
             );
@@ -1240,97 +1520,6 @@ fn misrouted(app: &AppHandle, gs: &GuardSettings, m: &Misroute, routed: Option<&
         Decision::Accept => log(app, kind, app_name, mine_name, now_name, cause, "kept (your setting)"),
     }
     emit(app);
-}
-
-/// Auto-duck: one step. Lowers every other app while the mic is in use.
-/// Every ducked app with the volume it had before, whether or not it is still
-/// in this tick's session list.
-fn restore_list(ducked: &HashMap<u32, (String, f32)>) -> Vec<(u32, f32)> {
-    ducked.iter().map(|(p, (_, v))| (*p, *v)).collect()
-}
-
-fn duck_step(app: &AppHandle, gs: &GuardSettings, dt_ms: u32) {
-    let Some(g) = guard(app) else { return };
-    if !gs.duck.enabled {
-        let restore: Vec<(u32, (String, f32))> = g.st.lock().ducked.drain().collect();
-        for (pid, (_, v)) in restore {
-            win::set_pid_volume(pid, Some(v), None, false);
-        }
-        {
-            let mut st = g.st.lock();
-            st.ducker = Ducker::default();
-            st.duck_last.clear();
-            st.duck_hands_off.clear();
-        }
-        persist(app);
-        return;
-    }
-    let (_, mic) = win::device_peaks();
-    let (before, after) = {
-        let mut st = g.st.lock();
-        let b = st.ducker.gain;
-        (b, st.ducker.step(&gs.duck, mic, dt_ms))
-    };
-    if (after - before).abs() < 0.005 && !(after == 1.0 && before != 1.0) {
-        return;
-    }
-    let me = std::process::id();
-    let hands_off = g.st.lock().duck_hands_off.clone();
-    let todo: Vec<win::Session> = win::sessions(false)
-        .into_iter()
-        .filter(|s| s.render && s.pid != me && !hands_off.contains(&s.pid) && !gs.app(&s.exe).is_some_and(|a| a.no_duck))
-        .collect();
-    // New apps are written to the recovery file BEFORE their volume is lowered.
-    let mut fresh_pids = Vec::new();
-    for s in &todo {
-        if !g.st.lock().ducked.contains_key(&s.pid) {
-            note_ident(&g, s.pid);
-            g.st.lock().ducked.insert(s.pid, (s.exe.clone(), s.volume));
-            fresh_pids.push(s.pid);
-        }
-    }
-    let fresh = !fresh_pids.is_empty();
-    if fresh && !persist(app) {
-        // Cannot be written down: put the new ones back and do not duck them.
-        let known: HashSet<u32> = g.pend.lock().entries.iter().filter(|e| e.kind == recovery::Kind::Duck).map(|e| e.pid).collect();
-        g.st.lock().ducked.retain(|p, _| known.contains(p));
-        return;
-    }
-    // A slider the user (or the app) moved while ducked is theirs: it leaves
-    // the duck, is not written again, and keeps its new value at the release.
-    let live: Vec<(u32, String, f32)> = todo.iter().map(|s| (s.pid, s.exe.clone(), s.volume)).collect();
-    let plan = {
-        let mut st = g.st.lock();
-        let st = &mut *st;
-        let p = duck_plan(&live, &mut st.ducked, &mut st.duck_last, after);
-        st.duck_hands_off.extend(p.touched.iter().map(|t| t.0));
-        p
-    };
-    if !plan.touched.is_empty() {
-        persist(app);
-        for (_, exe) in &plan.touched {
-            note_auto(app, format!("You changed {}'s volume while Lastshot had it lowered: it stays where you put it", short(exe)), None, true);
-        }
-    }
-    for (pid, v) in &plan.writes {
-        win::set_pid_volume(*pid, Some(*v), None, false);
-    }
-    if after >= 1.0 {
-        // Every ducked app gets its own volume back, including ones that fell
-        // out of `todo` (no_duck set meanwhile, session missing for a tick).
-        let written: HashSet<u32> = plan.writes.iter().map(|w| w.0).collect();
-        let restore = restore_list(&g.st.lock().ducked);
-        for (pid, v) in restore.into_iter().filter(|(p, _)| !written.contains(p)) {
-            win::set_pid_volume(pid, Some(v), None, false);
-        }
-        {
-            let mut st = g.st.lock();
-            st.ducked.clear();
-            st.duck_last.clear();
-            st.duck_hands_off.clear();
-        }
-        persist(app);
-    }
 }
 
 /// Solo stays solo: an app that starts playing while solo is on is muted
@@ -1425,7 +1614,7 @@ fn run(app: AppHandle, rx: std::sync::mpsc::Receiver<Event>, tx: Sender<Event>) 
     let mut device_settle: Option<Instant> = None;
     loop {
         let gs = settings(&app);
-        let wait = if gs.duck.enabled { Duration::from_millis(50) } else { Duration::from_millis(1000) };
+        let wait = if DUCK_BUILT && gs.duck.enabled { Duration::from_millis(50) } else { Duration::from_millis(1000) };
         match rx.recv_timeout(wait) {
             Ok(Event::DefaultChanged(f, r, id)) => on_default_changed(&app, f, r, id),
             Ok(Event::DeviceEvent) => {
@@ -1455,8 +1644,9 @@ fn run(app: AppHandle, rx: std::sync::mpsc::Receiver<Event>, tx: Sender<Event>) 
             check_apps(&app);
             emit(&app);
         }
+        #[cfg(feature = "pro")]
         if gs.duck.enabled || guard(&app).is_some_and(|g| !g.st.lock().ducked.is_empty()) {
-            duck_step(&app, &gs, 50);
+            plus::duck_step(&app, &gs, 50);
         }
         if last_tick.elapsed() >= Duration::from_secs(3) {
             last_tick = Instant::now();
@@ -2085,7 +2275,11 @@ pub async fn guard_apps(app: AppHandle) -> Result<Vec<AppView>, String> {
         let solo = guard(&app).and_then(|g| g.st.lock().solo.as_ref().map(|s| s.0.clone()));
         let me = std::process::id();
         let mut by: Vec<AppView> = Vec::new();
-        for s in win::sessions(true).into_iter().filter(|s| s.pid != me) {
+        let own = crate::audio_routing::owner::own_exe();
+        for s in win::sessions(true)
+            .into_iter()
+            .filter(|s| s.pid != me && !s.exe.eq_ignore_ascii_case(&own) && !crate::audio_routing::owner::is_shared_host(&s.exe))
+        {
             let i = match by.iter().position(|a| a.exe.eq_ignore_ascii_case(&s.exe)) {
                 Some(i) => i,
                 None => {
@@ -2294,218 +2488,59 @@ pub async fn guard_mic_mute(app: AppHandle, mute: bool) -> Result<bool, String> 
     .await?
 }
 
-#[tauri::command]
-pub async fn guard_log(app: AppHandle, limit: Option<usize>) -> Result<Vec<LogEntry>, String> {
-    blocking(move || guard(&app).map(|g| g.store.read_log(limit.unwrap_or(500).min(5000))).unwrap_or_default()).await
-}
-
-#[tauri::command]
-pub async fn guard_export_log(app: AppHandle, path: String) -> Result<usize, String> {
-    blocking(move || {
-        let p = store::check_user_path(&path, &["jsonl", "json", "txt"])?;
-        guard(&app).ok_or("Not ready")?.store.export_log(&p)
-    })
-    .await?
-}
-
-#[tauri::command]
-pub async fn guard_snapshots(app: AppHandle) -> Result<Vec<SnapshotMeta>, String> {
-    blocking(move || guard(&app).map(|g| g.store.list()).unwrap_or_default()).await
-}
-
-/// Saves the setup now, under a name (a scene) or as an automatic one.
-#[tauri::command]
-pub async fn guard_snapshot_take(app: AppHandle, name: Option<String>) -> Result<SnapshotMeta, String> {
-    blocking(move || {
-        let g = guard(&app).ok_or("Not ready")?;
-        let name = name.map(|n| clean_snapshot_name(&n)).transpose()?;
-        let mut s = live_snapshot(&app, if name.is_some() { "Saved by you" } else { "Taken by you" }, None);
-        s.id = g.store.new_id(name.is_some());
-        s.name = name;
-        g.store.save(&s)?;
-        log(&app, "snapshot", s.name.clone().unwrap_or_else(|| "Snapshot".into()), String::new(), String::new(), Cause::Lastshot, "saved");
-        Ok(SnapshotMeta { id: s.id, name: s.name, time: s.time, reason: s.reason })
-    })
-    .await?
-}
-
-/// What restoring a snapshot would change.
-#[tauri::command]
-pub async fn guard_snapshot_preview(app: AppHandle, id: String) -> Result<Vec<Change>, String> {
-    blocking(move || {
-        let g = guard(&app).ok_or("Not ready")?;
-        let to = g.store.load(&id)?;
-        Ok(diff(&live_snapshot(&app, "", None), &to))
-    })
-    .await?
-}
-
-/// Restores a snapshot (after saving the current setup, so it can be undone).
-#[tauri::command]
-pub async fn guard_snapshot_restore(app: AppHandle, id: String) -> Result<Vec<Change>, String> {
-    blocking(move || restore_snapshot(&app, &id)).await?
-}
-
-fn restore_snapshot(app: &AppHandle, id: &str) -> Result<Vec<Change>, String> {
-    let g = guard(app).ok_or("Not ready")?;
-    let to = g.store.load(id)?;
-    let label = to.name.clone().unwrap_or_else(|| "a snapshot".into());
-    let before = live_snapshot(app, &format!("Before restoring {label}"), None);
-    let changes = diff(&before, &to);
-    // Always keep the way back, even when nothing seems to change.
-    let mut b = before.clone();
-    b.id = g.store.new_id(false);
-    g.store.save(&b)?;
-    let mut errors = Vec::new();
-    // Settings first (the guard then holds what is restored).
-    {
-        let state = app.state::<AppState>();
-        let mut s = state.settings.read().clone();
-        // The guard's remembered choices (microphones, volumes, policies)
-        // and the "Send to" rules come back exactly as they were; apps that
-        // were only running at the time get no new rule.
-        if let Some(gs) = &to.guard {
-            s.audio_guard = gs.clone();
-        }
-        s.app_outputs = to
-            .apps
-            .iter()
-            .filter(|a| a.ruled)
-            .filter_map(|a| {
-                a.output.as_ref().map(|d| crate::audio_routing::AppOutputRule {
-                    exe: a.exe.clone(),
-                    device_id: d.id.clone(),
-                    device_name: d.name.clone(),
-                })
-            })
-            .collect();
-        s.audio_guard.tidy();
-        let cables_changed = to.cables.clone().filter(|c| *c != s.cables);
-        if let Some(c) = &cables_changed {
-            s.cables = c.clone();
-        }
-        s.save()?;
-        *state.settings.write() = s;
-        if cables_changed.is_some() {
-            let h = app.clone();
-            std::thread::spawn(move || {
-                if let Some(c) = CABLE_HOOKS.get() {
-                    c.reload(&h);
-                }
-            });
-        }
-    }
-    // Defaults.
-    let (act_r, act_c) = (active(0), active(1));
-    for d in &to.defaults {
-        let acts = if d.flow == 0 { &act_r } else { &act_c };
-        let pick = DevicePick { id: d.id.clone(), name: d.name.clone() };
-        let Some((_, id)) = pick_connected(std::slice::from_ref(&pick), acts) else {
-            errors.push(format!("{} is not connected", if d.name.is_empty() { "A device" } else { &d.name }));
-            continue;
-        };
-        if before.defaults.iter().any(|b| b.flow == d.flow && b.role == d.role && b.id == id) {
-            continue;
-        }
-        if let Err(e) = set_default(app, d.flow, &[d.role], &id) {
-            errors.push(e);
-        }
-    }
-    // Running apps: only what differs from now (never touch the rest).
-    let procs = app_output::processes();
-    for a in &to.apps {
-        let empty = SnapApp::default();
-        let cur = before.apps.iter().find(|b| b.exe.eq_ignore_ascii_case(&a.exe)).unwrap_or(&empty);
-        let id = |d: &Option<DevicePick>| d.as_ref().map(|d| d.id.clone());
-        let out_differs = id(&a.output) != id(&cur.output);
-        let in_differs = id(&a.input) != id(&cur.input);
-        let vol = a.volume.filter(|v| cur.volume.map(|c| (c - v).abs() > 0.005).unwrap_or(true));
-        let mute = a.mute.filter(|m| cur.mute != Some(*m));
-        for (pid, _) in procs.iter().filter(|(_, e)| e.eq_ignore_ascii_case(&a.exe)) {
-            if out_differs {
-                let _ = set_app_device(app, *pid, true, a.output.as_ref().map(|d| d.id.as_str()));
-            }
-            if in_differs {
-                let _ = set_app_device(app, *pid, false, a.input.as_ref().map(|d| d.id.as_str()));
-            }
-            if vol.is_some() || mute.is_some() {
-                win::set_pid_volume(*pid, vol, mute, false);
-            }
-        }
-    }
-    log(app, "snapshot", label.clone(), String::new(), format!("{} change(s)", changes.len()), Cause::Restore, if errors.is_empty() { "restored" } else { "restored in part" });
-    fixed(app, format!("Restored {label}"));
-    emit(app);
-    if errors.is_empty() {
-        Ok(changes)
-    } else {
-        Err(format!("Restored, except: {}", errors.join("; ")))
-    }
-}
-
-#[tauri::command]
-pub async fn guard_snapshot_delete(app: AppHandle, id: String) -> Result<(), String> {
-    // Into the bin (30 days), so the toast's Undo can bring it back.
-    blocking(move || guard(&app).ok_or("Not ready")?.store.trash(&id)).await?
-}
-
-#[tauri::command]
-pub async fn guard_snapshot_undelete(app: AppHandle, id: String) -> Result<(), String> {
-    blocking(move || guard(&app).ok_or("Not ready")?.store.untrash(&id)).await?
-}
-
-#[tauri::command]
-pub async fn guard_snapshot_rename(app: AppHandle, id: String, name: String) -> Result<(), String> {
-    blocking(move || {
-        let g = guard(&app).ok_or("Not ready")?;
-        let mut s = g.store.load(&id)?;
-        s.name = Some(clean_snapshot_name(&name)?);
-        g.store.save(&s)
-    })
-    .await?
-}
-
-#[tauri::command]
-pub async fn guard_snapshot_export(app: AppHandle, id: String, path: String) -> Result<(), String> {
-    blocking(move || {
-        let p = store::check_user_path(&path, &["json"])?;
-        let s = guard(&app).ok_or("Not ready")?.store.load(&id)?;
-        let bytes = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
-        crate::paths::write_atomic(&p, &bytes).map_err(|e| format!("Lastshot could not write {}: {e}", p.display()))
-    })
-    .await?
-}
-
-#[tauri::command]
-pub async fn guard_snapshot_import(app: AppHandle, path: String) -> Result<SnapshotMeta, String> {
-    blocking(move || {
-        let p = store::check_user_path(&path, &["json"])?;
-        if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 4 * 1024 * 1024 {
-            return Err("That file is too big to be a Lastshot snapshot".into());
-        }
-        let b = std::fs::read(&p).map_err(|e| e.to_string())?;
-        let mut s = serde_json::from_slice::<Snapshot>(&b).map_err(|_| "That file is not a Lastshot audio snapshot".to_string())?;
-        let g = guard(&app).ok_or("Not ready")?;
-        s.id = g.store.new_id(true);
-        s.name = Some(clean_snapshot_name(s.name.as_deref().unwrap_or("Imported"))?);
-        g.store.save(&s)?;
-        Ok(SnapshotMeta { id: s.id, name: s.name, time: s.time, reason: "Imported".into() })
-    })
-    .await?
-}
-
 #[cfg(test)]
 mod fixd_tests {
     use super::*;
 
+
+    fn app_q(pid: u32, now: &str) -> Question {
+        Question::App { exe: "Widgets.exe".into(), pid, pids: vec![pid], render: true, mine: "vb1".into(), mine_name: "VB1".into(), now: now.into(), now_name: now.to_uppercase() }
+    }
+
     #[test]
-    fn restore_list_covers_every_ducked_pid() {
-        let mut m = HashMap::new();
-        m.insert(1u32, ("a.exe".to_string(), 0.8f32));
-        m.insert(2u32, ("b.exe".to_string(), 0.5f32));
-        let mut r = restore_list(&m);
-        r.sort_by_key(|x| x.0);
-        assert_eq!(r, vec![(1, 0.8), (2, 0.5)]);
+    fn several_processes_of_one_app_are_one_question_with_a_stable_id() {
+        let mut pending = vec![Pending { id: 7, q: app_q(4101, "vb3"), at: Instant::now(), asked: 1 }];
+        // The user's case: more WebView2 processes of the same app on the same other output.
+        for pid in [4102, 4103, 4104] {
+            assert_eq!(merge_question(&mut pending, &app_q(pid, "vb3")), Some(true));
+        }
+        assert_eq!(merge_question(&mut pending, &app_q(4102, "vb3")), Some(false), "the same again changes nothing: no emit, no flash");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, 7);
+        // The app moves to a third output: the same question, new text.
+        assert_eq!(merge_question(&mut pending, &app_q(4101, "aux")), Some(true));
+        assert_eq!(pending.len(), 1);
+        assert!(question_text(&pending[0].q).1.contains("AUX"));
+        // Another app is a new question.
+        let other = Question::App { exe: "Discord.exe".into(), pid: 1, pids: vec![1], render: true, mine: "vb1".into(), mine_name: "VB1".into(), now: "vb3".into(), now_name: "VB3".into() };
+        assert_eq!(merge_question(&mut pending, &other), None);
+    }
+
+    #[test]
+    fn buttons_read_in_full_and_tell_the_outputs_apart() {
+        let q = app_q(1, "vb3");
+        let q = if let Question::App { exe, pid, pids, render, mine, now, .. } = q {
+            Question::App { exe, pid, pids, render, mine, mine_name: "VB1 (VB-Audio Voicemeeter VAIO)".into(), now, now_name: "VB3 (VB-Audio Voicemeeter VAIO)".into() }
+        } else {
+            unreachable!()
+        };
+        let (a, b, c) = question_buttons(&q);
+        assert_eq!((a.as_str(), b.as_str(), c.as_str()), ("Use VB1", "Keep VB3", "Always use VB1"));
+        let v = pending_view(&Pending { id: 1, q, at: Instant::now(), asked: 1 });
+        assert_eq!(v.always_keep, "Always keep VB3");
+    }
+
+    #[test]
+    fn a_conflict_is_asked_once_and_reads_calmly() {
+        let c = Question::Conflict { exe: "Widgets.exe".into(), pids: vec![1, 2], render: true, mine: "vb1".into(), mine_name: "VB1".into(), others: "VB1 and VB3".into() };
+        let mut pending = vec![Pending { id: 3, q: c.clone(), at: Instant::now(), asked: 1 }];
+        assert_eq!(merge_question(&mut pending, &c), Some(false));
+        let (title, body) = question_text(&c);
+        assert_eq!(title, "Widgets uses two outputs");
+        assert!(body.contains("keeps switching between VB1 and VB3") && body.contains("stopped moving it"), "{body}");
+        let v = pending_view(&pending[0]);
+        assert_eq!((v.kind, v.always_keep.as_str()), ("conflict", ""));
+        assert_eq!(v.keep, "Leave Widgets alone");
     }
 
     #[test]
@@ -2518,7 +2553,7 @@ mod fixd_tests {
         assert!(still_applies(&q, &d, &alive, &none), "still on the TV: the question stays, however old");
         d.insert((0, 0), "arctis".into());
         assert!(!still_applies(&q, &d, &alive, &none), "back on the user's own: withdrawn");
-        let a = Question::App { exe: "Discord.exe".into(), pid: 9, render: true, mine: "arctis".into(), mine_name: "Arctis".into(), now_name: "TV".into() };
+        let a = Question::App { exe: "Discord.exe".into(), pid: 9, pids: vec![9], render: true, mine: "arctis".into(), mine_name: "Arctis".into(), now: "tv".into(), now_name: "TV".into() };
         let alive: HashSet<u32> = [9].into_iter().collect();
         let on_tv = |_: u32, _: bool| Some("tv".to_string());
         let home = |_: u32, _: bool| Some("arctis".to_string());

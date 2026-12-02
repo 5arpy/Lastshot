@@ -10,18 +10,20 @@ import { activeShortcuts, allShortcuts, keyLabel, onShortcutsChange, splitKeys, 
 import { cn } from "../utils/cn";
 import { readAddress } from "../lib/pages";
 import { shownPath } from "../lib/pathDisplay";
+import { parseCommandText, type OmniRow } from "../lib/omnibox";
+import TabIcon from "./TabIcon";
 
 export const SCOPE_NAMES: Record<string, string> = {
   global: "App-wide",
   clips: "Clips",
   viewer: "Viewer",
-  frame: "Frames",
+  frame: "Frame windows",
   snip: "Screenshot",
   editor: "Editor",
 };
 export const scopeName = (s: string) => SCOPE_NAMES[s] ?? s.charAt(0).toUpperCase() + s.slice(1);
 
-type Row = ShortcutInfo & { run?: () => void };
+type Row = ShortcutInfo & { run?: () => void; /** Plain grey text instead of keys (a path). */ hint?: string; head?: string; icon?: string };
 
 export function Keys({ keys, dim, mouse }: { keys: string; dim?: boolean; mouse?: boolean }) {
   // Gestures stay as written ("Ctrl+Space+drag" is no key combo).
@@ -47,7 +49,10 @@ export function Keys({ keys, dim, mouse }: { keys: string; dim?: boolean; mouse?
 export default function ShortcutsOverlay({
   mode,
   initial,
+  filterInitial,
   onGo,
+  lookup,
+  onSearchPc,
   onClose,
   onEdit,
   context,
@@ -55,6 +60,12 @@ export default function ShortcutsOverlay({
   mode: "keys" | "commands";
   /** The address bar: starts on this text (the tab's location), selected. */
   initial?: string;
+  /** `initial` is what the user typed (filter by it), not the tab's own address. */
+  filterInitial?: boolean;
+  /** Folders and files for a typed path or name (the same resolver as the address bar). */
+  lookup?: (text: string, stale: () => boolean) => Promise<OmniRow[]>;
+  /** "Search the PC for ..." when nothing matches. */
+  onSearchPc?: (text: string) => void;
   /** Opens a typed path or `lastshot://` place; false when it is neither. */
   onGo?: (text: string) => Promise<boolean> | boolean;
   onClose: () => void;
@@ -97,7 +108,27 @@ export default function ShortcutsOverlay({
     const rank = (x: string) => (x === context ? 0 : x === "global" ? 1 : 2);
     return scopes.sort((a, b) => rank(a) - rank(b) || scopeName(a).localeCompare(scopeName(b)));
   }, [everything, context]);
-  const words = useMemo(() => (q === initial ? "" : q).toLowerCase().split(/\s+/).filter(Boolean), [q, initial]);
+  // The tab's own address (opened without typing) filters nothing; typed words and ">" do.
+  const asked = useMemo(() => parseCommandText(filterInitial || q !== initial ? q : ""), [q, initial, filterInitial]);
+  const words = useMemo(() => asked.words.toLowerCase().split(/\s+/).filter(Boolean), [asked]);
+  // Disk rows (a path, a folder name): after a pause, dropped when the text changes.
+  const [disk, setDisk] = useState<OmniRow[]>([]);
+  const lookupRef = useRef(lookup);
+  lookupRef.current = lookup;
+  const hasLookup = !!lookup;
+  useEffect(() => {
+    const t = q.trim();
+    if (!hasLookup || !t || asked.command) {
+      setDisk([]);
+      return;
+    }
+    let stale = false;
+    const id = window.setTimeout(() => void lookupRef.current?.(t, () => stale).then((r) => !stale && setDisk(r)), 120);
+    return () => {
+      stale = true;
+      window.clearTimeout(id);
+    };
+  }, [q, hasLookup, asked.command]);
   const match = (s: ShortcutInfo) => {
     const hay = `${s.label} ${s.keys} ${s.group ?? ""} ${scopeName(s.scope)}`.toLowerCase();
     return words.every((w) => hay.includes(w));
@@ -106,20 +137,24 @@ export default function ShortcutsOverlay({
     const base: Row[] = section === null ? active : section === "*" ? everything : everything.filter((s) => s.scope === section);
     const hits = base.filter(match);
     // A path or a lastshot:// place: "Open …" comes first.
+    const diskRows: Row[] = disk.map((d, i) => ({ scope: "global", id: `__disk${i}`, label: d.label, keys: "", hint: d.hint, icon: d.icon, head: d.section, active: !d.info, run: d.info ? undefined : d.run }) as Row);
     const go: Row[] =
-      onGo && q.trim() && "open" in readAddress(q)
+      onGo && !diskRows.length && !asked.command && q.trim() && "open" in readAddress(q)
         ? [{ scope: "global", id: "__go", label: `Open ${shownPath(q.trim())}`, keys: "Enter", active: true, run: () => void onGo(q) } as Row]
         : [];
     // Commands: things to run first; the cheat sheet keeps groups together.
-    return [...go, ...hits.sort((a, b) =>
+    const sorted = hits.sort((a, b) =>
       mode === "commands" && !!a.run !== !!b.run
         ? a.run
           ? -1
           : 1
         : sections.indexOf(a.scope) - sections.indexOf(b.scope) || (a.group ?? "").localeCompare(b.group ?? ""),
-    )];
+    );
+    // Under folders and files, the commands say what they are.
+    const tail = diskRows.length && mode === "commands" ? sorted.map((r) => ({ ...r, head: "Commands" })) : sorted;
+    return [...go, ...diskRows, ...tail];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, section, active, everything, mode, onGo, sections, words]);
+  }, [q, section, active, everything, mode, onGo, sections, words, disk, asked.command]);
   /** Hits outside the section, for "search everywhere". */
   const elsewhere = useMemo(() => (words.length && section !== "*" ? everything.filter(match).length : 0),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -216,9 +251,26 @@ export default function ShortcutsOverlay({
           </button>
         )}
         <div ref={list} id={`${uid}-list`} className="min-h-0 flex-1 overflow-y-auto py-1" role="listbox" aria-label="Shortcuts">
-          {rows.length === 0 && !elsewhere && <div className="px-4 py-6 text-center text-[12px] text-ink-3">Nothing matches “{q}”.</div>}
+          {rows.length === 0 && !elsewhere && (
+            <div className="px-4 py-6 text-center text-[12px] text-ink-3">
+              Nothing matches “{q.trim()}”.
+              {onSearchPc && q.trim() && !asked.command && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onSearchPc(q.trim());
+                  }}
+                  data-testid="palette-search-pc"
+                  className="mx-auto mt-3 block rounded-md border border-line-3 bg-surface-2 px-3 py-1.5 text-[12px] text-ink hover:border-accent"
+                >
+                  Search the PC for “{q.trim()}”
+                </button>
+              )}
+            </div>
+          )}
           {rows.map((r, i) => {
-            const head = mode === "commands" ? "" : `${scopeName(r.scope)}${r.group ? ` · ${r.group}` : ""}`;
+            const head = r.head ?? (mode === "commands" ? "" : `${scopeName(r.scope)}${r.group ? ` · ${r.group}` : ""}`);
             const showHead = head && head !== lastHead;
             lastHead = head;
             return (
@@ -241,11 +293,12 @@ export default function ShortcutsOverlay({
                     r.active ? "text-ink" : "text-ink-4",
                   )}
                 >
-                  <span className="min-w-0 truncate">
+                  <span className="flex min-w-0 items-center gap-2 truncate">
+                    {r.icon && <TabIcon kind={r.icon} className="h-3.5 w-3.5 shrink-0 text-ink-4" />}
                     {r.label}
-                    {mode === "commands" && r.id !== "__go" && <span className="ml-2 text-[10px] text-ink-4">{scopeName(r.scope)}</span>}
+                    {mode === "commands" && r.id !== "__go" && r.hint === undefined && <span className="ml-2 text-[10px] text-ink-4">{scopeName(r.scope)}</span>}
                   </span>
-                  <Keys keys={r.keys} dim={!r.active} mouse={r.mouse} />
+                  {r.hint !== undefined ? <span className="min-w-0 max-w-[55%] shrink truncate text-[11px] text-ink-4">{r.hint}</span> : <Keys keys={r.keys} dim={!r.active} mouse={r.mouse} />}
                 </button>
               </div>
             );

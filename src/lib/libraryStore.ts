@@ -21,6 +21,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { lastshot } from "./bridge";
 import type { ClipMetadata, LibraryDelta, LibrarySnapshot } from "./types";
 import { errText } from "./errors";
+import { withCover } from "./covers";
 
 export type LibraryStatus = "idle" | "loading" | "ready" | "error";
 
@@ -137,7 +138,7 @@ export class LibraryStore {
         const snap = await this.api.getLibrary(rescan);
         // An older list than the one already shown (two reads crossed): keep ours.
         if (this.state.status !== "ready" || snap.seq >= this.seq) {
-          this.byKey = new Map(snap.clips.map((c) => [keyOf(c.path), c]));
+          this.byKey = new Map(snap.clips.map((c) => [keyOf(c.path), withCover(c)]));
           this.seq = snap.seq;
         }
         const later = this.queued ?? [];
@@ -200,7 +201,7 @@ export class LibraryStore {
       const from = keyOf(r.from);
       const to = keyOf(r.clip.path);
       this.byKey.delete(from);
-      this.byKey.set(to, r.clip);
+      this.byKey.set(to, withCover(r.clip));
       const f = this.freshAt.get(from);
       if (f !== undefined) {
         this.freshAt.delete(from);
@@ -216,13 +217,13 @@ export class LibraryStore {
     for (const c of d.added) {
       const k = keyOf(c.path);
       if (!this.byKey.has(k)) fresh.push(c);
-      this.byKey.set(k, c);
+      this.byKey.set(k, withCover(c));
       order = true;
     }
     for (const c of d.changed) {
       const k = keyOf(c.path);
       const old = this.byKey.get(k);
-      this.byKey.set(k, c);
+      this.byKey.set(k, withCover(c));
       if (!old || old.created_unix_ms !== c.created_unix_ms) order = true;
       if (old?.writing && !c.writing) settled.push(c);
     }

@@ -214,6 +214,7 @@ export function VideoQualityRows({ settings, stats, onChange: patchRaw }: { sett
                 max={MAX_MBIT}
                 step={1}
                 digits={1}
+                defaultValue={12}
                 onChange={(v) => onChange({ bitrateKbps: Math.round(v * 1000) })}
                 aria-label="Bitrate in Mbit/s"
                 className={FIELD}

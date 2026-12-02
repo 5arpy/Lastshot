@@ -16,6 +16,47 @@ static CHECKS: Mutex<Vec<Check>> = Mutex::new(Vec::new());
 /// would not know that the only thing at risk is in another window.
 static WINDOW_WORK: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
 
+/// The tray tooltip: the state line the tray menu code sets, and a line about running jobs
+/// ("Exporting 42%, 2 waiting") a page sets while it has any.
+static TIP_BASE: Mutex<String> = Mutex::new(String::new());
+static TIP_JOB: Mutex<Option<String>> = Mutex::new(None);
+/// A line the save notice sets while saves wait for a game to end ("2 saved while you played").
+static TIP_NOTE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The save notice's tooltip line (None: gone).
+pub fn set_tip_note(app: &tauri::AppHandle, note: Option<String>) {
+    *TIP_NOTE.lock() = note;
+    apply_tip(app, None);
+}
+
+/// Sets the tooltip: `base` when given (the replay/recording state), plus the job line.
+pub fn apply_tip(app: &tauri::AppHandle, base: Option<&str>) {
+    if let Some(b) = base {
+        *TIP_BASE.lock() = b.to_string();
+    }
+    let base = TIP_BASE.lock().clone();
+    let job = TIP_JOB.lock().clone();
+    let mut tip = match job {
+        Some(j) if !j.is_empty() => format!("{base}
+{j}"),
+        _ => base,
+    };
+    if let Some(n) = TIP_NOTE.lock().clone() {
+        tip = format!("{tip}
+{n}");
+    }
+    if let Some(tray) = app.tray_by_id(crate::TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+/// The main page says what its jobs are doing (null: nothing), for the tray tooltip.
+#[tauri::command]
+pub fn set_tray_job(app: tauri::AppHandle, text: Option<String>) {
+    *TIP_JOB.lock() = text.map(|t| t.chars().take(80).collect()).filter(|t: &String| !t.trim().is_empty());
+    apply_tip(&app, None);
+}
+
 /// A page says what it has running ("An export is running. Quitting stops it."); empty = nothing.
 #[tauri::command]
 pub fn set_window_work(window: tauri::Window, reasons: Vec<String>) {

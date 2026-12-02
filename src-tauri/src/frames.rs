@@ -475,17 +475,18 @@ fn save_soon() {
             if RETRYING.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            // A failed save (disk full, folder locked) is retried every 5 s,
-            // then every 30 s, and said once after the third failure.
+            // A failed save (disk full, folder locked) is retried every 5 s, then every 30 s, then
+            // every 5 min (the changes stay marked, so nothing is lost), and said once after the
+            // third failure.
             let mut fails = 0u32;
             while !save_now() {
                 fails += 1;
                 if fails == 3 {
                     if let Some(app) = NOTICE_APP.get() {
-                        crate::toast::show(app, "Frames not saved", "Lastshot could not save your pinned pictures. It keeps trying; check that the disk has room.");
+                        crate::toast::show(app, "Pinned pictures not saved", "Lastshot could not save your pinned pictures. It keeps trying; check that the disk has room.");
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_secs(if fails < 3 { 5 } else { 30 }));
+                std::thread::sleep(std::time::Duration::from_secs(if fails < 3 { 5 } else if fails < 8 { 30 } else { 300 }));
                 if !store().lock().dirty {
                     break; // saved by someone else meanwhile (the save at quit)
                 }
@@ -712,7 +713,7 @@ pub fn frame_bar(app: AppHandle, id: String, on: bool) -> Result<(), String> {
         .focused(false)
         .visible(false)
         .drag_and_drop(false)
-        .inner_size(420.0, 36.0)
+        .inner_size(470.0, 36.0)
         .build()
         .map_err(|e| e.to_string())?;
     crate::recording::hide_from_alt_tab(&win);
@@ -720,19 +721,183 @@ pub fn frame_bar(app: AppHandle, id: String, on: bool) -> Result<(), String> {
     crate::floating::exclude(&win);
     crate::frame_quiet::install(&win);
     let scale = win.scale_factor().unwrap_or(1.0);
-    let (bw, bh) = (((420.0 * scale) as u32).min(f.w.max(300)), (36.0 * scale) as u32);
-    let (bw, bh) = (bw.max((300.0 * scale) as u32), bh);
-    let below = f.y + f.h as i32 + 6;
-    let room = screens(&app)
-        .iter()
-        .any(|&(sx, sy, sw, sh)| f.x >= sx - 1 && f.x < sx + sw as i32 && below + bh as i32 <= sy + sh as i32);
-    let y = if room || crate::startup::test_offscreen() { below } else { (f.y - bh as i32 - 6).max(0) };
-    place(&win, f.x, y, bw, bh);
+    let (x, y, bw, bh) = bar_rect(&app, &f, scale, bar_places(|p| p.mini));
+    bar_placed(&id, (x, y));
+    place(&win, x, y, bw, bh);
     if !f.hidden && over_its_app(&f) {
         show_quietly(&win);
     }
     start_follow(&app);
     Ok(())
+}
+
+/// The floating-bar store entry of the frame bars (one for all frames: where
+/// the user put it relative to its frame, per screen, collapsed, locked).
+const BAR_KIND: &str = "frame-bar";
+
+fn bar_places<R>(f: impl FnOnce(&crate::floating::Places) -> R) -> R {
+    crate::floating::with_kind(BAR_KIND, |p| f(p))
+}
+
+/// The work area (x, y, w, h) holding the frame's centre, else the first.
+fn frame_screen(app: &AppHandle, f: &Frame) -> (i32, i32, u32, u32) {
+    let list = screens(app);
+    let (cx, cy) = (f.x + f.w as i32 / 2, f.y + f.h as i32 / 2);
+    list.iter()
+        .copied()
+        .find(|&(sx, sy, sw, sh)| cx >= sx && cx < sx + sw as i32 && cy >= sy && cy < sy + sh as i32)
+        .or_else(|| list.first().copied())
+        .unwrap_or((0, 0, 1920, 1040))
+}
+
+/// The bar's default place: under the frame, this far off it (the offset kept is relative to the frame's bottom left).
+const BAR_GAP: i32 = 6;
+
+/// Where the frame bar goes and how big it is (physical px): the remembered
+/// offset from the frame's bottom left on its screen, else under the frame
+/// (above it when there is no room); whole on the screen; `mini` = the tiny button.
+fn bar_rect(app: &AppHandle, f: &Frame, scale: f64, mini: bool) -> (i32, i32, u32, u32) {
+    let (bw, bh) = if mini {
+        ((34.0 * scale) as u32, (30.0 * scale) as u32)
+    } else {
+        let bw = ((470.0 * scale) as u32).min(f.w.max(380)).max((380.0 * scale) as u32);
+        (bw, (36.0 * scale) as u32)
+    };
+    let scr = frame_screen(app, f);
+    let kept = bar_places(|p| p.at.get(&crate::floating::monitor_key(scr)).copied());
+    let (x, y) = match kept {
+        Some((dx, dy)) => (f.x + dx, f.y + f.h as i32 + dy),
+        None => {
+            let below = f.y + f.h as i32 + BAR_GAP;
+            let room = below + bh as i32 <= scr.1 + scr.3 as i32;
+            (f.x, if room || crate::startup::test_offscreen() { below } else { (f.y - bh as i32 - BAR_GAP).max(0) })
+        }
+    };
+    if crate::startup::test_offscreen() {
+        return (x, y, bw, bh);
+    }
+    let (x, y) = crate::floating::clamp_into((x, y), (bw as i32, bh as i32), (scr.0, scr.1, scr.2 as i32, scr.3 as i32));
+    (x, y, bw, bh)
+}
+
+/// Where Lastshot itself last put each frame bar: a Moved event to exactly that place is ours, any other is the user's drag
+/// (however late the event arrives: no timer to race).
+static BAR_PLACED: Mutex<Vec<(String, (i32, i32))>> = Mutex::new(Vec::new());
+/// A drag in progress: (frame id, window x, y, when it last moved).
+static BAR_DRAG: Mutex<Option<(String, i32, i32, std::time::Instant)>> = Mutex::new(None);
+
+fn bar_placed(id: &str, at: (i32, i32)) {
+    let mut v = BAR_PLACED.lock();
+    v.retain(|(i, _)| i != id);
+    v.push((id.to_string(), at));
+}
+
+/// Whether a Moved event to `at` is the place Lastshot gave this bar.
+pub(crate) fn is_own_bar_move(id: &str, at: (i32, i32)) -> bool {
+    BAR_PLACED.lock().iter().any(|(i, p)| i == id && *p == at)
+}
+
+/// A frame bar window moved. A move Lastshot did not make is the user's drag:
+/// the offset from its frame is remembered for that screen once the drag settles.
+pub fn on_bar_moved(app: &AppHandle, label: &str, x: i32, y: i32) {
+    if crate::startup::test_offscreen() || x <= -20000 {
+        return;
+    }
+    let Some(id) = label.strip_prefix(BAR_PREFIX) else { return };
+    if is_own_bar_move(id, (x, y)) {
+        return;
+    }
+    let started = {
+        let mut d = BAR_DRAG.lock();
+        let was = d.is_some();
+        *d = Some((id.to_string(), x, y, std::time::Instant::now()));
+        !was
+    };
+    if !started {
+        return;
+    }
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("frame-bar-save".into()).spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let cur = BAR_DRAG.lock().clone();
+        let Some((id, x, y, at)) = cur else { return };
+        if at.elapsed() < std::time::Duration::from_millis(250) {
+            continue;
+        }
+        *BAR_DRAG.lock() = None;
+        if let Some(f) = get(&id) {
+            if !bar_places(|p| p.locked) {
+                let scr = frame_screen(&app, &f);
+                let off = (x - f.x, y - (f.y + f.h as i32));
+                crate::floating::with_kind(BAR_KIND, |p| {
+                    p.at.insert(crate::floating::monitor_key(scr), off);
+                });
+            }
+        }
+        return;
+    });
+}
+
+/// What the frame bar page shows: collapsed, locked.
+#[derive(Serialize, Clone, Copy)]
+pub struct BarState {
+    pub mini: bool,
+    pub locked: bool,
+}
+
+pub const EVT_BAR_STATE: &str = "lastshot://frame-bar-state";
+
+#[tauri::command]
+pub fn frame_bar_state() -> BarState {
+    bar_places(|p| BarState { mini: p.mini, locked: p.locked })
+}
+
+/// The bar's collapse / lock / reset (one state for every frame's bar): `mini`
+/// and `locked` set what they say, `reset` puts the bar back under its frame.
+#[tauri::command]
+pub fn frame_bar_set(app: AppHandle, id: String, mini: Option<bool>, locked: Option<bool>, reset: bool) {
+    let scr = get(&id).map(|f| frame_screen(&app, &f));
+    crate::floating::with_kind(BAR_KIND, |p| {
+        if let Some(m) = mini {
+            p.mini = m;
+        }
+        if let Some(l) = locked {
+            p.locked = l;
+        }
+        if reset {
+            if let Some(scr) = scr {
+                p.reset(scr);
+            }
+        }
+    });
+    refresh_bars(&app);
+}
+
+/// Every frame bar takes the shared state (size and place), and its page is told.
+fn refresh_bars(app: &AppHandle) {
+    let st = frame_bar_state();
+    let ids: Vec<String> = store().lock().file.frames.iter().map(|f| f.id.clone()).collect();
+    for id in ids {
+        let (Some(win), Some(f)) = (bar_window(app, &id), get(&id)) else { continue };
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let (x, y, w, h) = bar_rect(app, &f, scale, st.mini);
+        bar_placed(&id, (x, y));
+        let w2 = win.clone();
+        let _ = app.run_on_main_thread(move || place(&w2, x, y, w, h));
+    }
+    let _ = app.emit(EVT_BAR_STATE, st);
+}
+
+/// Whether some frame bar is on screen now, and if so whether it is collapsed.
+pub fn bars_mini_state(app: &AppHandle) -> Option<bool> {
+    let ids: Vec<String> = store().lock().file.frames.iter().map(|f| f.id.clone()).collect();
+    ids.iter().any(|id| bar_window(app, id).is_some_and(|w| w.is_visible().unwrap_or(false))).then(|| bar_places(|p| p.mini))
+}
+
+/// The collapse key (global) sets every frame bar to `mini` (collapsed or expanded).
+pub fn set_bars_mini(app: &AppHandle, mini: bool) {
+    crate::floating::with_kind(BAR_KIND, |p| p.mini = mini);
+    refresh_bars(app);
 }
 
 /// Moves and sizes in one step, without activating or changing the z-order.
@@ -989,7 +1154,8 @@ pub async fn frame_open(app: AppHandle, req: OpenFrame) -> Result<Frame, String>
     let kind = match req.kind.as_str() {
         // A live view of a screen part is free (src/live_view.rs); reference
         // boards are Lastshot Pro (src/pro_board.rs).
-        "image" | "video" | "live" => req.kind.clone(),
+        "image" | "video" => req.kind.clone(),
+        "live" => req.kind.clone(),
         "board" if cfg!(feature = "pro-board") => req.kind.clone(),
         k => return Err(format!("Unknown frame kind: {k}")),
     };
@@ -1837,10 +2003,18 @@ pub(crate) fn fullscreen_app() -> Option<((i32, i32, i32, i32), bool)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
     use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsZoomed, GWL_STYLE};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, GWL_STYLE};
     unsafe {
-        let h = GetForegroundWindow();
-        if h.is_invalid() || crate::appname::foreground_pid() == Some(std::process::id()) {
+        let mut h = GetForegroundWindow();
+        if h.is_invalid() {
+            return None;
+        }
+        if crate::appname::foreground_pid() == Some(std::process::id()) {
+            // One of ours is in front: over a game, the open capture layer
+            // covers it, and the game still counts (CAP-002).
+            h = covered_hwnd()?;
+        }
+        if IsIconic(h).as_bool() {
             return None;
         }
         let mut cls = [0u16; 64];
@@ -1913,6 +2087,8 @@ pub struct Front {
     pub kind: Option<FullKind>,
     /// "valorant-win64-shipping.exe [UnrealWindow]".
     pub what: String,
+    /// Windows' raw "who has the screen" state (QUNS; -1: unknown).
+    pub quns: i32,
 }
 
 /// Whether a window in front counts as full screen for the focus rule:
@@ -1951,16 +2127,22 @@ pub(crate) fn front() -> Option<Front> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, GWL_STYLE};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsZoomed, GWL_STYLE};
     unsafe {
-        let h = GetForegroundWindow();
+        let mut h = GetForegroundWindow();
         if h.is_invalid() {
             return None;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
         if pid == std::process::id() {
-            return None;
+            // One of ours is in front. Over a game the open capture layer
+            // covers it with its picture: the game is still what fills the
+            // screen, for every full-screen check (CAP-002: they all said
+            // "nothing" while our layer was in front, so a bar could show
+            // over the game and a window could take its focus).
+            h = covered_hwnd()?;
+            GetWindowThreadProcessId(h, Some(&mut pid));
         }
         let mut cls = [0u16; 64];
         let n = GetClassNameW(h, &mut cls).max(0) as usize;
@@ -1989,7 +2171,30 @@ pub(crate) fn front() -> Option<Front> {
         // The raw "who has the screen" state, for the log (QUNS: 1 not
         // present, 2 busy, 3 D3D full screen, 4 presentation, 5 accepts...).
         let raw = state.map_or(-1, |s| s.0);
-        Some(Front { hwnd: h.0 as isize, monitor: m, kind: full_kind(&win, m, d3d, busy), what: format!("{exe} [{class}], QUNS {raw}") })
+        // A minimised game fills nothing (it comes back when the layer closes).
+        let kind = if IsIconic(h).as_bool() { None } else { full_kind(&win, m, d3d, busy) };
+        Some(Front { hwnd: h.0 as isize, monitor: m, kind, what: format!("{exe} [{class}], QUNS {raw}"), quns: raw })
+    }
+}
+
+/// The game the open capture layer covers, while it is another app's window
+/// that still exists (None: no layer over a game).
+#[cfg(windows)]
+fn covered_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+    let g = crate::snip::covered_game();
+    if g == 0 {
+        return None;
+    }
+    let h = HWND(g as _);
+    unsafe {
+        if !IsWindow(h).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        (pid != 0 && pid != std::process::id()).then_some(h)
     }
 }
 
@@ -2124,6 +2329,8 @@ fn start_follow(app: &AppHandle) {
         let mut last_pid = 0u32;
         let mut last_exe: Option<String> = None;
         let mut shown: std::collections::HashMap<String, bool> = Default::default();
+        // Where each frame was when its bar was last placed: a frame that moved or resized takes its bar along.
+        let mut bar_for: std::collections::HashMap<String, (i32, i32, u32, u32)> = Default::default();
         loop {
             // Only what this loop needs, five times a second (never the views).
             let users: Vec<Follower> = store()
@@ -2158,6 +2365,18 @@ fn start_follow(app: &AppHandle) {
             *FULLSCREEN.lock() = fs;
             shown.retain(|id, _| users.iter().any(|u| &u.0 == id));
             for (id, hidden, show_over, rect) in users {
+                if let (Some(bar), Some(f)) = (bar_window(&app, &id), get(&id)) {
+                    let was = bar_for.insert(id.clone(), rect);
+                    if was.is_some_and(|w| w != rect) && BAR_DRAG.lock().is_none() {
+                        let scale = bar.scale_factor().unwrap_or(1.0);
+                        let (x, y, w, h) = bar_rect(&app, &f, scale, bar_places(|p| p.mini));
+                        bar_placed(&id, (x, y));
+                        let b2 = bar.clone();
+                        let _ = app.run_on_main_thread(move || place(&b2, x, y, w, h));
+                    }
+                } else {
+                    bar_for.remove(&id);
+                }
                 let want = !hidden && may_show_at(&show_over, rect, last_exe.as_deref(), fs);
                 if shown.get(&id) == Some(&want) {
                     continue;

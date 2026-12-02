@@ -1,0 +1,13 @@
+PackageIdentifier: 5arpy.Lastshot
+PackageVersion: 2.0.0
+InstallerType: nsis
+Scope: machine
+InstallerSwitches:
+  Silent: /S
+  SilentWithProgress: /S
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/5arpy/Lastshot/releases/download/v2.0.0/Lastshot_2.0.0_x64-setup.exe
+    InstallerSha256: REPLACE_WITH_SHA256_OF_THE_RELEASE_FILE
+ManifestType: installer
+ManifestVersion: 1.6.0

@@ -287,7 +287,12 @@ pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, state: ShortcutState) {
     // Read only the two hotkey strings — cloning the full Settings (which
     // includes Vec<CaptureProfile> and Vec<ProfileMapEntry>) on every global
     // shortcut event is wasteful and holds the read lock longer than needed.
-    let (save_key, toggle_key, snip_key, record_key, pause_key, mark_key, recmic_key) = {
+    let (last_open, last_delete, card_hide) = {
+        let s = app_state.settings.read();
+        (s.hotkey_last_open.clone(), s.hotkey_last_delete.clone(), s.hotkey_card_hide.clone())
+    };
+    let is = |k: &str| !k.is_empty() && parse(k).map(|s| &s == shortcut).unwrap_or(false);
+    let (save_key, toggle_key, snip_key, record_key, pause_key, mark_key, unmark_key, recmic_key) = {
         let s = app_state.settings.read();
         (
             s.hotkey_save.clone(),
@@ -296,6 +301,7 @@ pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, state: ShortcutState) {
             s.hotkey_record.clone(),
             s.hotkey_pause.clone(),
             s.hotkey_mark.clone(),
+            s.hotkey_unmark.clone(),
             s.hotkey_rec_mic.clone(),
         )
     };
@@ -328,8 +334,16 @@ pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, state: ShortcutState) {
         crate::recording::toggle_pause(app);
     } else if !mark_key.is_empty() && parse(&mark_key).map(|s| &s == shortcut).unwrap_or(false) {
         crate::recording::mark_now(app);
+    } else if !unmark_key.is_empty() && parse(&unmark_key).map(|s| &s == shortcut).unwrap_or(false) {
+        crate::marks::undo(app, true);
     } else if !recmic_key.is_empty() && parse(&recmic_key).map(|s| &s == shortcut).unwrap_or(false) {
         crate::recording::toggle_rec_mic(app);
+    } else if is(&last_open) {
+        crate::last_saved::open(app);
+    } else if is(&last_delete) {
+        crate::last_saved::delete_or_put_back(app);
+    } else if is(&card_hide) {
+        crate::save_card::hide(app);
     } else if crate::audio_guard::is_mic_hotkey(app, shortcut) {
         crate::audio_guard::toggle_mic(app);
     } else if crate::audio_guard::keys::handle(app, shortcut) {
@@ -373,7 +387,7 @@ pub fn clip_from_write(
         favorite: false,
         tags: Vec::new(),
         folder: None,
-        markers: Vec::new(),
+        markers: write.marks.clone(),
         writing: false,
         sound_badge: write.sound_badge.clone(),
         sound_note: write.sound_badge.as_ref().and(write.warning.clone()),
@@ -428,8 +442,32 @@ pub fn publish_saved_clip_len(
             }
         }
     }
+    // Moments marked in the live replay go on the clip (a recording's were
+    // stored when it stopped); the card says how many it has.
+    let mut mark_count = 0;
+    if let Some(state) = app.try_state::<crate::commands::AppState>() {
+        let mut meta = state.clip_meta.lock();
+        if !write.marks.is_empty() {
+            if let Err(e) = meta.set_markers(&write.path, write.marks.clone()) {
+                log::warn!("[lastshot] the marks of {} were not kept: {e}", write.file_name);
+            }
+        }
+        // The parts from before a restart each keep their own marks.
+        for e in &write.earlier {
+            if !e.marks.is_empty() {
+                let _ = meta.set_markers(&e.path, e.marks.clone());
+            }
+        }
+        mark_count = meta.get(&write.path).markers.len();
+    }
     // Every window's live library shows it at once (no wait for the watch).
     crate::library_feed::saved(&clip);
+    // The session page of the game gets the clip (off: Settings > Notes).
+    {
+        let c = clip.clone();
+        let by = triggered_by.to_string();
+        std::thread::spawn(move || crate::notes::on_clip_saved(&c, &by));
+    }
     // A Save across a restart of the video stream (another encoder, codec,
     // size, or a settings restart) is one clip per stream (B-04): the parts
     // from before are listed too, and the user is told why there are two.
@@ -457,6 +495,36 @@ pub fn publish_saved_clip_len(
             "info",
         );
     }
+    // Every save is confirmed where the user is looking: the chime (by the
+    // engine, never by a WebView whose sound may be locked) and the save
+    // card over the screen they are on, games included. Saves made with
+    // Lastshot's own Save button are said by its toast; an export says
+    // itself in its window, and with a card when the user went elsewhere.
+    let card_for = triggered_by != "ui";
+    let (kind, mut title, mut detail) = crate::save_card::saved_words(
+        triggered_by,
+        length.as_deref(),
+        write.duration_seconds,
+        clip.game.as_deref(),
+        &write.file_name,
+        warning.as_deref(),
+    );
+    if mark_count > 0 {
+        detail = format!("{detail} \u{b7} {mark_count} {}", if mark_count == 1 { "mark" } else { "marks" });
+    }
+    let event = match triggered_by {
+        "recording" => crate::save_card::Event::Recording,
+        "autosave" => crate::save_card::Event::Autosave,
+        "editor" => crate::save_card::Event::Export,
+        _ => crate::save_card::Event::Clip,
+    };
+    if event == crate::save_card::Event::Export && kind == crate::save_card::Kind::Ok {
+        title = format!("Exported \u{b7} {}", crate::save_card::length_words(write.duration_seconds));
+        detail = write.file_name.clone();
+    }
+    // The card, the hold for "Saved while you played", or (card off) the
+    // Windows notification: one rule for every save, in save_card.
+    let told = crate::save_card::saved(app, event, kind, &title, &detail, Some(write.path.as_str()), clip.game.as_deref(), card_for);
     let _ = app.emit(
         crate::commands::EVT_CLIP_SAVED,
         crate::commands::ClipSavedPayload {
@@ -466,6 +534,7 @@ pub fn publish_saved_clip_len(
             length,
             open_trimmer,
             warning: warning.clone(),
+            chimed: told.chimed,
         },
     );
     // A clip that came out black or silent is said at once, also mid-game
@@ -489,12 +558,21 @@ pub fn publish_saved_clip_len(
             crate::toast::show(app, title, w);
         }
     }
-    // In the tray without a window, the save chime comes from here.
-    crate::startup::play_save_sound_if_no_window(app);
     if raise_deck {
         crate::startup::show_main(app);
     }
+    // The size limit and the free space, checked off this thread.
+    let mut keep = vec![write.path.clone()];
+    keep.extend(write.earlier.iter().map(|e| e.path.clone()));
+    crate::storage_watch::after_save(app, std::path::Path::new(&write.path), write.size_bytes, keep);
     clip
+}
+
+/// A save from a key, the tray or the hub did not go through: said where
+/// the user is looking (sound, card, notification) and in the window.
+pub fn save_failed(app: &AppHandle, why: &str) {
+    crate::save_card::failed(app, "Not saved", why);
+    let _ = app.emit(EVT_ERROR, why.to_string());
 }
 
 /// The deck itself or the desktop has focus (lower-case exe name).
@@ -540,7 +618,7 @@ fn trigger_save_len(app: AppHandle, max_seconds: Option<f32>, after: u32, words:
             } else {
                 format!("Turn on Instant replay first (Home, the tray or {toggle}).")
             };
-            let _ = app.emit(EVT_ERROR, format!("Instant replay is off, so there is nothing to save. {how}"));
+            save_failed(&app, &format!("Instant replay is off, so there is nothing to save. {how}"));
             return;
         }
 
@@ -550,11 +628,13 @@ fn trigger_save_len(app: AppHandle, max_seconds: Option<f32>, after: u32, words:
         if after > 0 {
             if WAITING.fetch_or(slot, Ordering::AcqRel) & slot != 0 {
                 crate::recording::notice(&app, "Already waiting to save that clip.", "info");
+                crate::save_card::info(&app, "Already waiting", "That clip is saved when its wait ends.");
                 return;
             }
             let started = std::time::Instant::now();
             PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(Pending { slot, seconds: max_seconds.map(|m| m - after as f32), started, words: words.clone() });
             crate::recording::notice(&app, format!("Saving {} in {after} s.", words.as_deref().unwrap_or("the clip")), "info");
+            crate::save_card::info(&app, &format!("Saving in {after} s"), words.as_deref().unwrap_or("the clip"));
             let end = started + std::time::Duration::from_secs(after as u64);
             let mut cut_short = false;
             while std::time::Instant::now() < end {
@@ -630,17 +710,8 @@ fn trigger_save_len(app: AppHandle, max_seconds: Option<f32>, after: u32, words:
                 let safe_to_raise = is_own_or_desktop(&focused_exe);
                 let raise_deck = open_trimmer && safe_to_raise;
 
-                if open_trimmer && !safe_to_raise {
-                    crate::toast::show_info(
-                        &app,
-                        "Clip saved",
-                        &match words.as_deref() {
-                            Some(w) => format!("Saved {w}: {}", write.file_name),
-                            None => write.file_name.clone(),
-                        },
-                    );
-                }
-
+                // The save card says it (and stays out of the next clip); with
+                // the card off the Windows notification does (save_card::notify).
                 publish_saved_clip_len(
                     &app,
                     &write,
@@ -654,12 +725,13 @@ fn trigger_save_len(app: AppHandle, max_seconds: Option<f32>, after: u32, words:
             // A second press while the first Save ran: that save has it.
             Ok(Err((e @ crate::media::recorder::RecorderError::SameMoment(_), _))) => {
                 crate::recording::notice(&app, e.to_string(), "info");
+                crate::save_card::info(&app, "Already saved", &e.to_string());
             }
             Ok(Err((e, _))) => {
-                let _ = app.emit(EVT_ERROR, e.to_string());
+                save_failed(&app, &e.to_string());
             }
             Err(e) => {
-                let _ = app.emit(EVT_ERROR, format!("flush task failed: {e}"));
+                save_failed(&app, &format!("The save stopped unexpectedly ({e}). Press the key again: the replay still holds it."));
             }
         }
     });
@@ -915,7 +987,7 @@ pub fn save_pending_now(app: &AppHandle) {
                 publish_saved_clip_len(app, &w, game, "hotkey", false, false, Some(format!("{words}, cut short after {waited:.0} s")));
                 crate::toast::show_info(app, "Clip saved early", &format!("{words}: the replay was turning off, so the wait ended after {waited:.0} s."));
             }
-            Err(e) => crate::toast::show(app, "Clip not saved", &format!("{words}: {e}")),
+            Err(e) => crate::save_card::failed(app, "Clip not saved", &format!("{words}: {e}")),
         }
     }
 }

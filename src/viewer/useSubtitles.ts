@@ -10,15 +10,20 @@ import { fs as files } from "../lib/files";
 import { lastshot } from "../lib/bridge";
 import { pickMedia, readText } from "./io";
 import { baseName, dirOf, stemOf } from "./playlist";
-import { activeCues, chooseTrack, embeddedLabel, parseSubs, SOURCE_TEXT, stepSize, SUB_FOLDER, subtitlesInFolder, subtitlesNextTo, type Cue, type SubFile, type SubSource } from "./subs";
+import { activeCues, chooseTrack, embeddedLabel, parseSubsFull, SOURCE_TEXT, stepSize, SUB_FOLDER, subtitlesInFolder, subtitlesNextTo, type Cue, type SubFile, type SubSource } from "./subs";
 import { isViewable, kindOf } from "./playlist";
 import { errText } from "../lib/errors";
+import { onSubStyleChange, readSubPrefs, writeSubPrefs } from "./subStyle";
+import { dropAttachedFonts, loadAttachedFonts } from "./attachedFonts";
+import { resetCells } from "./assRender";
 
 export interface SubTrack {
   id: string;
   label: string;
   path: string;
   cues: Cue[];
+  /** ASS script header (styles, resolution) of a styled track. */
+  header?: string;
   source: SubSource;
   /** The video's own name (movie.srt): chosen before the tracks in the file. */
   exact?: boolean;
@@ -31,15 +36,10 @@ export interface SubTrack {
 /** Videos whose subtitles were turned off (V): off is per video, for this session. */
 const offFor = new Set<string>();
 
-const KEY = "lastshot.viewer.subs";
-function readPrefs(): { size: number; on: boolean } {
-  try {
-    const o = JSON.parse(localStorage.getItem(KEY) ?? "null");
-    if (o) return { size: typeof o.size === "number" ? o.size : 100, on: o.show !== false };
-  } catch {
-    /* none */
-  }
-  return { size: 100, on: true };
+/** The n alignment a raw ASS line asks for, for the plain renderers. */
+function anOf(raw: string): number | undefined {
+  const m = /\{[^}]*\an([1-9])/.exec(raw);
+  return m ? Number(m[1]) : undefined;
 }
 
 export function useSubtitles(o: { path: string; enabled: boolean; time: number; say: (m: string) => void; onToast: (tone: "ok" | "info" | "warn" | "err", title: string, body?: string) => void }) {
@@ -47,20 +47,30 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
   const [tracks, setTracks] = useState<SubTrack[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [delay, setDelayState] = useState(0);
-  const [prefs, setPrefs] = useState(readPrefs);
+  const [prefs, setPrefs] = useState(readSubPrefs);
   const token = useRef(0);
+  /** Counts font loads: the styled layer measures again when attached fonts arrive. */
+  const [fontsTick, setFontsTick] = useState(0);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
 
   const savePrefs = (p: { size: number; on: boolean }) => {
     prefsRef.current = p;
     setPrefs(p);
-    try {
-      localStorage.setItem(KEY, JSON.stringify({ size: p.size, show: p.on }));
-    } catch {
-      /* none */
-    }
+    writeSubPrefs(p);
   };
+  // The settings page changes the same prefs.
+  useEffect(
+    () =>
+      onSubStyleChange(() => {
+        const n = readSubPrefs();
+        if (n.size !== prefsRef.current.size || n.on !== prefsRef.current.on) {
+          prefsRef.current = n;
+          setPrefs(n);
+        }
+      }),
+    [],
+  );
 
   // A new file: forget the old tracks and look for the ones next to it.
   useEffect(() => {
@@ -68,6 +78,7 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
     setTracks([]);
     setActiveId(null);
     setDelayState(0);
+    dropAttachedFonts();
     if (!enabled || !path) return;
     void (async () => {
       const dir = dirOf(path);
@@ -77,8 +88,8 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
       const addFile = async (f: SubFile) => {
         try {
           await lastshot.allowMedia([f.path]).catch(() => undefined);
-          const cues = parseSubs(await readText(f.path));
-          if (cues.length) loaded.push({ id: f.path, label: f.label, path: f.path, cues, source: "next", exact: f.exact });
+          const { cues, header } = parseSubsFull(await readText(f.path));
+          if (cues.length) loaded.push({ id: f.path, label: f.label, path: f.path, cues, header, source: "next", exact: f.exact });
         } catch {
           /* a subtitle that cannot be read is skipped */
         }
@@ -96,10 +107,19 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
       for (const t of inFile) {
         const label = embeddedLabel(t);
         if (t.image) loaded.push({ id: `file:${t.index}`, label, path, cues: [], source: "file", image: true, default: t.default, forced: t.forced });
-        else if (t.cues.length) loaded.push({ id: `file:${t.index}`, label, path, cues: t.cues, source: "file", default: t.default, forced: t.forced });
+        else if (t.cues.length) loaded.push({ id: `file:${t.index}`, label, path, cues: t.header ? t.cues.map((c) => (c.raw ? { start: c.start, end: c.end, text: c.text, italic: c.italic, ass: c.raw, ...(anOf(c.raw) ? { an: anOf(c.raw) } : {}) } : c)) : t.cues, header: t.header || undefined, source: "file", default: t.default, forced: t.forced });
       }
       if (mine !== token.current || !loaded.length) return;
       setTracks(loaded);
+      // Fonts attached to an MKV, for its styled tracks (that video only).
+      if (/\.(mkv|mka|webm)$/i.test(path) && loaded.some((t) => t.header)) {
+        void loadAttachedFonts(path).then((any) => {
+          if (any && mine === token.current) {
+            resetCells();
+            setFontsTick((n) => n + 1);
+          }
+        });
+      } else dropAttachedFonts();
       const first = chooseTrack(loaded);
       if (first && prefsRef.current.on && !offFor.has(path)) setActiveId(first);
     })();
@@ -108,10 +128,10 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
   const loadFile = useCallback(
     async (file: string, activate = true) => {
       try {
-        const cues = parseSubs(await readText(file));
+        const { cues, header } = parseSubsFull(await readText(file));
         if (!cues.length) return onToast("warn", "No subtitles in that file", `${baseName(file)} has no lines Lastshot can read (it reads .srt, .vtt, .ass and .ssa).`);
         const label = stemOf(file) === stemOf(path) ? "Subtitles" : stemOf(file).replace(stemOf(path), "").replace(/^[. _-]+/, "") || baseName(file);
-        setTracks((t) => [...t.filter((x) => x.id !== file), { id: file, label, path: file, cues, source: "added" }]);
+        setTracks((t) => [...t.filter((x) => x.id !== file), { id: file, label, path: file, cues, header, source: "added" }]);
         if (activate) {
           setActiveId(file);
           offFor.delete(path);
@@ -150,6 +170,8 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
     setDelayState(0);
     say("Subtitle delay reset");
   };
+  const setDelay = (n: number) => setDelayState(Math.round(n * 10) / 10);
+  const setSize = (n: number) => savePrefs({ ...prefsRef.current, size: Math.max(30, Math.min(400, Math.round(n))) });
   const bumpSize = (dir: 1 | -1) => {
     const s = stepSize(prefsRef.current.size, dir);
     savePrefs({ ...prefsRef.current, size: s });
@@ -166,5 +188,5 @@ export function useSubtitles(o: { path: string; enabled: boolean; time: number; 
   /** The setting behind it all: show subtitles at once when a video has them (on by default). V and the menu still turn them off per video. */
   const setShowByDefault = (on: boolean) => savePrefs({ ...prefsRef.current, on });
 
-  return { tracks, active, lines, delay, size: prefs.size, showByDefault: prefs.on, setShowByDefault, sourceText: SOURCE_TEXT, setActive, loadFile, loadMany, pick, bumpDelay, resetDelay, bumpSize, toggle };
+  return { fontsTick, tracks, active, lines, delay, size: prefs.size, showByDefault: prefs.on, setShowByDefault, sourceText: SOURCE_TEXT, setActive, loadFile, loadMany, pick, bumpDelay, resetDelay, setDelay, setSize, bumpSize, toggle };
 }

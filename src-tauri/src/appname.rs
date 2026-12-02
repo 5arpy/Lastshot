@@ -58,6 +58,16 @@ const KNOWN: &[(&str, &str)] = &[
     ("obs64", "OBS"),
 ];
 
+/// The display name of a well-known *game* by exe stem (no ".exe"). The
+/// browsers, Discord, OBS and Roblox Studio are in the name map for file names
+/// but are not games.
+pub fn known_game(stem: &str) -> Option<&'static str> {
+    if matches!(stem, "chrome" | "msedge" | "firefox" | "discord" | "obs64" | "robloxstudiobeta") {
+        return None;
+    }
+    KNOWN.iter().find(|(k, _)| *k == stem).map(|(_, n)| *n)
+}
+
 /// Process names that are never "the app" (our own, the shell, lock screen).
 pub fn is_not_an_app(exe: &str) -> bool {
     let e = exe.to_ascii_lowercase();
@@ -282,14 +292,22 @@ pub fn start_tracker() {
     });
 }
 
-/// Name for an app by pid + exe (file description when readable). Cached per
-/// process so the version info is read once.
+/// Name for an app by pid + exe: the built-in list first (existing per-game
+/// folders keep their names), then the launcher's own name for the game
+/// (Steam, Epic, GOG, Xbox, a games folder: `game_names`), then the file
+/// description when readable, then a name made from the exe. Cached per
+/// process so the files are read once.
 pub fn app_name_for(pid: u32, exe: &str) -> String {
     if let Some((_, _, n)) = NAMES.lock().iter().find(|(p, e, _)| *p == pid && e == exe) {
         return n.clone();
     }
-    let desc = description_for_pid(pid);
-    let name = display_name(exe, desc.as_deref());
+    let stem = exe.to_ascii_lowercase();
+    let known = KNOWN.iter().any(|(k, _)| *k == stem.trim_end_matches(".exe"));
+    let launcher = if known { None } else { exe_path_for_pid(pid).and_then(|p| crate::game_names::name_for(&p)) };
+    let name = match launcher {
+        Some(n) => n,
+        None => display_name(exe, description_for_pid(pid).as_deref()),
+    };
     let mut names = NAMES.lock();
     if names.len() >= 64 {
         names.remove(0);
@@ -382,13 +400,38 @@ pub fn snapshot_exe(pid: u32) -> Option<String> {
     }
 }
 
-/// FileDescription from the exe's version info, when its path can be read
-/// with a limited query (fails quietly for protected processes).
+/// Browsers, media players and our own app: never a game, even when they
+/// fill the screen (a full-screen video, F11), so closing one saves no clip.
+pub fn never_a_game(exe: &str) -> bool {
+    let e = exe.to_ascii_lowercase();
+    let stem = e.trim_end_matches(".exe");
+    stem.starts_with("lastshot")
+        || matches!(
+            stem,
+            "chrome" | "msedge" | "firefox" | "opera" | "opera_gx" | "brave" | "vivaldi" | "iexplore" | "arc" | "chromium" | "waterfox" | "librewolf" | "tor"
+                | "vlc" | "mpc-hc" | "mpc-hc64" | "mpc-be" | "mpc-be64" | "potplayermini" | "potplayermini64" | "potplayer" | "mpv" | "wmplayer" | "kodi"
+                | "photos" | "microsoft.photos" | "video.ui" | "mediaplayer" | "microsoft.media.player" | "applicationframehost" | "netflix" | "spotify" | "discord"
+                | "obs64" | "obs32" | "teams" | "ms-teams" | "zoom" | "slack"
+        )
+}
+
+/// Whether the app with this pid and exe is a game: a well-known game, or an
+/// exe a game launcher installed (Steam, Epic, GOG, Xbox, a games folder).
+/// Read while it runs (the path is gone with the process).
+pub fn is_game(pid: u32, exe: &str) -> bool {
+    if never_a_game(exe) {
+        return false;
+    }
+    let stem = exe.to_ascii_lowercase();
+    known_game(stem.trim_end_matches(".exe")).is_some() || exe_path_for_pid(pid).is_some_and(|p| crate::game_names::name_for(&p).is_some())
+}
+
+/// The exe's full path, with a limited query (fails quietly for protected
+/// processes; nothing of the process is opened beyond that).
 #[cfg(windows)]
-fn description_for_pid(pid: u32) -> Option<String> {
-    use windows::core::{HSTRING, PWSTR};
+pub fn exe_path_for_pid(pid: u32) -> Option<std::path::PathBuf> {
+    use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -396,10 +439,23 @@ fn description_for_pid(pid: u32) -> Option<String> {
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(h);
-        if !ok {
-            return None;
-        }
-        let path = HSTRING::from_wide(&buf[..len as usize]).ok()?;
+        ok.then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn exe_path_for_pid(_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// FileDescription from the exe's version info, when its path can be read
+/// with a limited query (fails quietly for protected processes).
+#[cfg(windows)]
+fn description_for_pid(pid: u32) -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    unsafe {
+        let path = HSTRING::from(exe_path_for_pid(pid)?.as_os_str());
         let size = GetFileVersionInfoSizeW(&path, None);
         if size == 0 || size > 4 * 1024 * 1024 {
             return None;
@@ -497,5 +553,20 @@ mod tests {
         let p = parse_file_name("Lastshot_2026-01-02_03-04-05_2.mp4");
         assert_eq!(p.stamp.as_deref(), Some("2026-01-02 03-04-05"));
         assert_eq!(parse_file_name("holiday.mp4"), ParsedName { app: None, kind: None, stamp: None });
+    }
+}
+
+#[cfg(test)]
+mod never_a_game_tests {
+    use super::never_a_game;
+
+    #[test]
+    fn browsers_players_and_our_own_app_are_never_games() {
+        for e in ["chrome.exe", "MSEDGE.EXE", "firefox.exe", "brave.exe", "opera.exe", "vlc.exe", "mpc-hc64.exe", "PotPlayerMini64.exe", "mpv.exe", "Lastshot.exe", "lastshot-pro.exe", "Microsoft.Media.Player.exe"] {
+            assert!(never_a_game(e), "{e}");
+        }
+        for e in ["eldenring.exe", "VALORANT-Win64-Shipping.exe", "hades.exe"] {
+            assert!(!never_a_game(e), "{e}");
+        }
     }
 }

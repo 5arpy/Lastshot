@@ -3,6 +3,7 @@ import { guard, type Endpoint, type GuardView } from "../lib/devices";
 import { cycleList, nextInList, setKeys } from "../lib/soundKeys";
 import { cn } from "../utils/cn";
 import { errText } from "../lib/errors";
+import { Slider } from "./ValueControl";
 
 type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string) => void;
 
@@ -196,22 +197,21 @@ function Master({ flow, deviceId }: { flow: 0 | 1; deviceId: string }) {
         {state[1] ? "Muted" : `${Math.round(state[0] * 100)}%`}
       </button>
       )}
-      <input
-        type="range"
+      <Slider
         min={0}
         max={100}
+        unit="%"
+        readout="none"
         value={Math.round(state[0] * 100)}
+        defaultValue={100}
         aria-label={label}
-        title={`${label} (Windows' own). Double-click for 100%.`}
-        onChange={(e) => {
-          const v = Number(e.target.value) / 100;
+        loudness="percent"
+        title={`${label} (Windows' own). Drag, Shift: fine, double-click: 100%, right-click: type a value.`}
+        onChange={(n) => {
+          const v = n / 100;
           setState([v, state[1]]);
           window.clearTimeout(timer.current);
           timer.current = window.setTimeout(() => void guard.master(render, v).then(setState).catch(() => undefined), 50);
-        }}
-        onDoubleClick={() => {
-          window.clearTimeout(timer.current);
-          void guard.master(render, 1).then(setState).catch(() => undefined);
         }}
         className="min-w-0 flex-1"
       />

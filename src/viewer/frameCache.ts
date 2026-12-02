@@ -1,5 +1,5 @@
 /**
- * Prepared frames: smooth frame-by-frame stepping and scrubbing.
+ * Pre-render: smooth frame-by-frame stepping and scrubbing.
  *
  * Every player stutters on , and . because each step is a seek: the decoder
  * goes back to the last key frame and decodes forward to the frame asked for
@@ -29,7 +29,7 @@ export interface FrameRange {
 }
 
 export interface CacheStatus {
-  state: "idle" | "preparing" | "ready" | "error";
+  state: "idle" | "preparing" | "paused" | "ready" | "error";
   /** The part asked for (seconds). */
   range: FrameRange | null;
   /** Frames held, and how many the part has. */
@@ -161,27 +161,66 @@ export interface VideoIndex {
   height: number;
   /** Per sample in decode order: [presentation time in s, size, key 0/1, file offset]. */
   samples: [number, number, number, number][];
+  /** Only the part asked for (a fragmented file is read around the place, never as a whole). */
+  partial?: boolean;
 }
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 const invoke: Invoke | null =
   typeof window !== "undefined" && window.__TAURI__ ? (cmd, args) => window.__TAURI__!.core.invoke(cmd, args) : null;
 
-/** The sample table, read once per file (the window around a paused playhead asks again on every pause). */
+/**
+ * The sample table, read once per file (every step window asks again). A fragmented MP4 without an
+ * index (a streaming download, a recording cut off by a crash) is never read whole: the engine reads
+ * only the fragments of the part asked for (`partial`), and those are not kept.
+ */
 const indexes = new Map<string, Promise<VideoIndex>>();
-function videoIndex(path: string): Promise<VideoIndex> {
-  let p = indexes.get(path);
-  if (!p) {
-    p = invoke!<VideoIndex>("viewer_video_index", { path });
-    p.catch(() => indexes.delete(path));
-    indexes.set(path, p);
-    while (indexes.size > 3) indexes.delete(indexes.keys().next().value!);
-  }
-  return p;
+const fragmented = new Set<string>();
+function videoIndex(path: string, part?: FrameRange): Promise<VideoIndex> {
+  const hit = indexes.get(path);
+  // A first ask still on its way: a part of another place is asked again.
+  if (hit) return hit.then((ix) => (ix.partial ? videoIndex(path, part) : ix));
+  const args = part ? { path, from: part.from, to: part.to } : { path };
+  const p = invoke!<VideoIndex>("viewer_video_index", args);
+  if (fragmented.has(path)) return p;
+  // Not known yet: a whole table is kept; a part says the file is fragmented.
+  const whole = p.then((ix) => {
+    if (ix.partial) {
+      fragmented.add(path);
+      indexes.delete(path);
+    }
+    return ix;
+  });
+  whole.catch(() => indexes.delete(path));
+  indexes.set(path, whole);
+  while (indexes.size > 3) indexes.delete(indexes.keys().next().value!);
+  return whole;
+}
+/**
+ * The real frame times of a file (VFR, 29.97, 23.976 are exact), read once from the sample table (no decoding) and
+ * kept for the file opened. `framePts` answers at once from what is loaded; the first ask starts the read.
+ * Null: not known (yet), or a fragmented file (never read whole): steps then go by the clip's fps.
+ */
+const ptsOf = new Map<string, number[] | null>();
+export function framePts(path: string): number[] | null {
+  if (ptsOf.has(path)) return ptsOf.get(path) ?? null;
+  if (!invoke || fragmented.has(path)) return null;
+  ptsOf.set(path, null);
+  videoIndex(path)
+    .then((ix) => {
+      if (ix.partial) return;
+      const a = ix.samples.map((s) => s[0]).sort((x, y) => x - y);
+      ptsOf.set(path, a);
+      while (ptsOf.size > 2) ptsOf.delete(ptsOf.keys().next().value!);
+    })
+    .catch(() => undefined);
+  return null;
 }
 /** Forget a file's sample table (it was changed, replaced or deleted). */
 export function forgetIndex(path: string): void {
+  ptsOf.delete(path);
   indexes.delete(path);
+  fragmented.delete(path);
 }
 
 const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -203,6 +242,8 @@ export interface PrepareOpts {
   explicit: boolean;
   /** The budget was cut down by the memory free right now (the note says so). */
   lowMemory?: boolean;
+  /** Carry on a paused part: the frames held stay, only the rest is made (the same part, size and memory plan). */
+  keep?: boolean;
 }
 
 export class FrameCache {
@@ -375,14 +416,23 @@ export class FrameCache {
     this.job = null;
   }
 
-  /** Stops a part being made and keeps what is made (as when the memory is full). */
-  stopHere(): void {
-    if (!this.job) return;
-    this.full = true;
-    this.stopNote = "Stopped when the tab was left";
-    this.job.abort();
+  /**
+   * Pauses a part being made: every frame made so far stays (and works for stepping), the part asked
+   * for stays the part (`range`), and `prepare({ keep: true })` carries on from where it got to.
+   */
+  pause(note: string | null = null): void {
+    if (!this.job || this.status.state !== "preparing") return;
+    const job = this.job;
+    this.job = null;
+    job.abort();
+    this.set({ state: "paused", note, total: this.status.total });
   }
-  private stopNote: string | null = null;
+
+  /** A part the user asked for while the video plays: it starts at the next pause (said on the bar). */
+  waiting(range: FrameRange): void {
+    this.clear();
+    this.set({ state: "paused", range, explicit: true, note: "Starts when you pause (never while playing)", total: 0, done: 0 });
+  }
 
   /** Frees every frame (and stops a job). */
   clear(): void {
@@ -450,7 +500,10 @@ export class FrameCache {
   private full = false;
 
   async prepare(o: PrepareOpts): Promise<void> {
-    this.clear();
+    // Carrying on keeps what is held (the same plan); anything else starts clean.
+    const keep = !!o.keep && this.held.length > 0 && !!this.status.size;
+    if (keep) this.cancel();
+    else this.clear();
     const gen = this.gen;
     this.fpsNow = o.fps > 0 ? o.fps : 30;
     const fps = this.fpsNow;
@@ -462,10 +515,15 @@ export class FrameCache {
     const seenSize = planSize(o.natural, o.seen, 1, Infinity);
     let size = seenSize;
     let note: string | null = null;
-    this.compact = frames * seenSize.w * seenSize.h * 4 > o.budget;
-    this.hotN = FrameCache.HOT;
-    this.poolMax = 8;
-    if (this.compact) {
+    if (!keep) {
+      this.compact = frames * seenSize.w * seenSize.h * 4 > o.budget;
+      this.hotN = FrameCache.HOT;
+      this.poolMax = 8;
+    }
+    if (keep) {
+      size = { ...this.status.size!, fits: true };
+      note = this.status.note;
+    } else if (this.compact) {
       const raw = seenSize.w * seenSize.h * 4;
       const per = seenSize.w * seenSize.h * JPEG_BYTES_PER_PX;
       // The pictures near the playhead and the encoder's canvases come out of the budget first.
@@ -476,45 +534,68 @@ export class FrameCache {
       if (frames > max) {
         range = trimAround(range, o.at, max, fps);
         frames = Math.max(1, Math.ceil((range.to - range.from) * fps));
-        note = `About ${fmtSec(range.to - range.from)} fit the memory for prepared frames (${fmtMB(o.budget)}${o.lowMemory ? ", limited by the PC's free memory right now" : ""})`;
+        note = `About ${fmtSec(range.to - range.from)} fit the pre-render memory (${fmtMB(o.budget)}${o.lowMemory ? ", limited by the PC's free memory right now" : ""})`;
       }
     } else {
       size = { ...seenSize };
     }
     this.budget = o.budget;
     this.full = false;
-    this.stopNote = null;
     this.focusAt = o.at;
     const job = new AbortController();
     this.job = job;
-    this.set({ state: "preparing", range, done: 0, total: frames, bytes: 0, size: { w: size.w, h: size.h }, via: null, explicit: o.explicit, note, error: null, compact: this.compact });
+    // Carrying on: decoding restarts at the last frame held (the ones it meets again are skipped).
+    const todo = keep && this.pts.length ? { from: Math.max(range.from, this.pts[this.pts.length - 1]), to: range.to } : range;
+    this.set({
+      state: "preparing",
+      range,
+      done: keep ? this.held.length : 0,
+      total: frames,
+      bytes: keep ? this.status.bytes : 0,
+      size: { w: size.w, h: size.h },
+      via: keep ? this.status.via : null,
+      explicit: o.explicit,
+      note,
+      error: null,
+      compact: this.compact,
+    });
     const put = (pts: number, bmp: ImageBitmap) => {
-      if (job.signal.aborted || pts < range.from - 1 / fps || pts > range.to + 1e-3) {
+      if (job.signal.aborted || pts < todo.from - 1 / fps || pts > range.to + 1e-3) {
         bmp.close();
         return;
       }
       return this.put(pts, bmp);
     };
     const finish = (via: CacheStatus["via"]) => {
-      if (gen !== this.gen) return;
+      if (gen !== this.gen || this.job !== job) return;
       this.job = null;
       let r = range;
       if (this.full && this.pts.length) {
         // Stopped by the memory: the part is what was made.
         r = { from: Math.min(range.from, this.pts[0]), to: this.pts[this.pts.length - 1] + 1 / fps };
-        note = this.stopNote ?? `The memory for prepared frames (${fmtMB(this.budget)}) was full at ${clockOf(r.to)}`;
+        note = `The pre-render memory (${fmtMB(this.budget)}) was full at ${clockOf(r.to)}`;
       }
       this.set({ state: "ready", via, note, range: r, total: Math.max(this.held.length, 1) });
       this.pump();
     };
     try {
       let via: CacheStatus["via"] = "gpu";
-      const gpu = await decodeWithWebCodecs(o.path, range, size, put, job.signal).catch(() => false);
+      const gpu = noGpu.has(o.path) ? false : await decodeWithWebCodecs(o.path, todo, size, put, job.signal).catch(() => false);
+      if (!gpu && !job.signal.aborted && !o.explicit) {
+        // By itself, only the GPU decoder (cheap, off the page's thread). The slower way (a hidden
+        // player plus seeks) runs only when asked for (U, the button).
+        noGpu.add(o.path);
+        if (gen !== this.gen || this.job !== job) return;
+        this.job = null;
+        const kept = this.held.length;
+        this.set(kept ? { state: "ready", via: "gpu", range: { from: range.from, to: this.pts[kept - 1] + 1 / fps }, total: kept } : { ...IDLE, note: "This file is pre-rendered only when asked (U): it needs the slower way" });
+        return;
+      }
       if (!gpu && !job.signal.aborted) {
         // Some frames may have come from the GPU decoder before it stopped.
         via = this.held.length ? "mixed" : "player";
         this.set({ via });
-        const capped = await decodeWithPlayer(o.url, range, size, fps, put, job.signal, () => this.pts);
+        const capped = await decodeWithPlayer(o.url, todo, size, fps, put, job.signal, () => this.pts);
         if (capped) note = "Some frames could not be made in this part; the video draws those";
       }
       if (job.signal.aborted && !this.full) return;
@@ -526,6 +607,9 @@ export class FrameCache {
     }
   }
 }
+
+/** Files the GPU decoder could not read: pre-render by itself skips them (asked for, they take the slower way). */
+const noGpu = new Set<string>();
 
 /** JPEG quality of compact frames, and the bytes per pixel it takes on game footage (for planning; the budget is held at run time). */
 const JPEG_Q = 0.9;
@@ -553,7 +637,7 @@ type VideoFrameLike = { timestamp: number; close: () => void };
 async function decodeWithWebCodecs(path: string, range: FrameRange, size: { w: number; h: number }, put: (pts: number, b: ImageBitmap) => Promise<void> | void, signal: AbortSignal): Promise<boolean> {
   const W = window as unknown as { VideoDecoder?: VDCtor; EncodedVideoChunk?: new (i: unknown) => unknown };
   if (!invoke || !W.VideoDecoder || !W.EncodedVideoChunk) return false;
-  const idx = await videoIndex(path);
+  const idx = await videoIndex(path, range);
   const cfg = b64(idx.config);
   const codec = codecString(idx.codec, cfg);
   if (!codec || !idx.samples.length) return false;
@@ -710,7 +794,7 @@ async function decodeWithPlayer(url: string, range: FrameRange, size: { w: numbe
         void v.play().catch(end);
       });
     }
-    // The frames it skipped: one seek each (at most 600, the rest stay for the next prepare).
+    // The frames it skipped: one seek each (at most 240, the rest stay for the next pre-render).
     const step = 1 / Math.max(1, fps);
     let fills = 0;
     for (let t = range.from + step / 2; t <= range.to; t += step) {
@@ -718,7 +802,7 @@ async function decodeWithPlayer(url: string, range: FrameRange, size: { w: numbe
       const p = have();
       const i = frameIndexAt(p, t);
       if (i >= 0 && t - p[i] < step) continue;
-      if (fills >= 600) {
+      if (fills >= 240) {
         capped = true;
         break;
       }

@@ -15,11 +15,15 @@ export const OS_HOTKEYS = [
   { field: "hotkeySnip", action: "snip", label: ACTIONS.hub.label },
   { field: "hotkeyToggle", action: "toggle", label: ACTIONS.toggle.label },
   { field: "hotkeyMark", action: "mark", label: ACTIONS.mark.label },
+  { field: "hotkeyUnmark", action: "unmark", label: ACTIONS.unmark.label },
   { field: "hotkeyRecMic", action: "recmic", label: ACTIONS.recmic.label },
+  { field: "hotkeyLastOpen", action: "lastopen", label: ACTIONS.lastopen.label },
+  { field: "hotkeyLastDelete", action: "lastdelete", label: ACTIONS.lastdelete.label },
+  { field: "hotkeyCardHide", action: "cardhide", label: ACTIONS.cardhide.label },
 ] as const;
 
 /** Hotkeys that may have no key: Backspace clears them in Settings (Mark and the mic mute start without one). */
-export const OPTIONAL_OS_HOTKEYS: readonly OsHotkeyAction[] = ["pause", "mark", "recmic"];
+export const OPTIONAL_OS_HOTKEYS: readonly OsHotkeyAction[] = ["pause", "mark", "unmark", "recmic", "lastopen", "lastdelete", "cardhide"];
 
 export type OsHotkey = (typeof OS_HOTKEYS)[number];
 export type OsHotkeyField = OsHotkey["field"];

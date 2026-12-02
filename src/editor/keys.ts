@@ -348,6 +348,10 @@ export const SNIP_TOOL_KEYS: { keys: string; tool: string; label: string }[] = [
   { keys: "Shift+B", tool: "pixelate", label: "Pixelate" },
   { keys: "K", tool: "redact", label: "Black box" },
   { keys: "L", tool: "spotlight", label: "Spotlight" },
+  { keys: "D", tool: "diamond", label: "Diamond" },
+  { keys: "G", tool: "magnifier", label: "Magnifier" },
+  { keys: "X", tool: "eraser", label: "Eraser" },
+  { keys: "Shift+I", tool: "eyedropper", label: "Colour picker" },
 ];
 
 /** The snip's mouse gestures (cheat sheet only). One meaning for Alt: it turns a drag into the other kind of drag (see snipMods.ts). */
@@ -372,6 +376,8 @@ export interface SnipActions {
   save: () => void;
   /** The Windows save dialog (PNG or JPG, the last folder). */
   saveAs: () => void;
+  /** The system print dialog for the finished picture (the snip stays open). */
+  print: () => void;
   /** Copies and leaves the snip open. */
   copyKeep: () => void;
   /** Pick tool: draw round what you want (freeform). */
@@ -382,6 +388,13 @@ export interface SnipActions {
   duplicate: () => void;
   lock: () => void;
   order: (dir: number) => void;
+  group: () => void;
+  ungroup: () => void;
+  /** Equal gaps between 3+ selected objects. */
+  distribute: (axis: "x" | "y") => void;
+  /** The selected objects to the clipboard (Ctrl+V pastes them here, in another snip or the picture editor). */
+  copyObjects: () => void;
+  cutObjects: () => void;
   rotate: (deg: number) => void;
   flip: (axis: "x" | "y") => void;
   /** Edits the selected text, else copies and closes. */
@@ -419,9 +432,18 @@ export interface SnipActions {
   /** Covers e-mails, phone and card numbers in the area. */
   hidePrivate: () => void;
   crosshair: () => void;
+  /** Draw the pointer (where it was at the press) into the screenshot, or not; remembered. */
+  pointer: () => void;
   /** A screenshot after this many seconds. */
   delay: (seconds: number) => void;
   lastArea: () => void;
+  /** Pick: screenshot mode, or record mode (the hub's S and R). */
+  shotMode: () => void;
+  recMode: () => void;
+  /** Pick: Pin live (the hub's V): the area picked next is mirrored live in a frame. */
+  liveMode: () => void;
+  /** Markup: mirror the picked area live in a frame. */
+  pinLive: () => void;
   magnifier: () => void;
   hints: () => void;
   cancel: () => void;
@@ -444,28 +466,35 @@ export function snipKeymap(a: SnipActions): Shortcut[] {
     ["ArrowDown", 0, 1, "down", "taller"],
   ] as const;
   return withIds("snip", [
+    // Pick keys mean what the hub's keys mean (S screenshot, R record, T text, C colour, L freeform, V Pin live, D draw).
+    { keys: "S", label: "Screenshot: pick an area", group: "Pick", context: "pick", run: a.shotMode },
+    { keys: "R", label: "Record: pick an area to record", group: "Pick", context: "pick", run: a.recMode },
     { keys: "F", label: "This whole screen", group: "Pick", context: "pick", run: a.screen },
     { keys: "Shift+F", label: "Every screen at once", group: "Pick", context: "pick", run: a.allScreens },
     { keys: "Enter", label: "The window under the mouse", group: "Pick", context: "pick", run: a.hovered },
-    { keys: "L", label: "The last area again", group: "Pick", context: "pick", run: a.lastArea },
+    { keys: "A", label: "The last area again", group: "Pick", context: "pick", run: a.lastArea },
     { keys: "T", label: "Copy text: drag a box over it", group: "Pick", context: "pick", run: a.textMode },
     { keys: "C", label: "Pick a colour", group: "Pick", context: "pick", run: a.colourMode },
-    { keys: "G", label: "Ruler: measure between edges", group: "Pick", context: "pick", run: a.rulerMode },
-    { keys: "S", label: "Scrolling screenshot: pick the part that scrolls", group: "Pick", context: "pick", run: a.scrollMode },
-    { keys: "P", label: "Freeform: draw round what you want", group: "Pick", context: "pick", run: a.freeMode },
-    { keys: "D", label: "Draw on the screen", group: "Pick", context: "pick", run: a.draw },
+    { keys: "Shift+M", label: "Ruler: measure between edges", group: "Pick", context: "pick", run: a.rulerMode },
+    { keys: "Shift+S", label: "Scrolling screenshot: pick the part that scrolls", group: "Pick", context: "pick", run: a.scrollMode },
+    { keys: "L", label: "Freeform: draw round what you want", group: "Pick", context: "pick", run: a.freeMode },
+    { keys: "V", label: "Pin live: pick an area to mirror", group: "Pick", context: "pick", run: a.liveMode },
+    { keys: "D", label: "Draw on the screen", group: "Pick", context: "pick" as const, run: a.draw },
     { keys: "M", label: "Magnifier on / off", group: "Pick", context: "pick", run: a.magnifier },
+    { keys: "X", label: "Crosshair lines on / off", group: "Pick", context: "pick", run: a.crosshair },
+    { keys: "I", label: "Include the pointer on / off", group: "Pick", context: "pick", run: a.pointer },
     { keys: "H", label: "Key hints on / off", group: "Pick", context: "pick", run: a.hints },
     { keys: "Escape", label: "Cancel the screenshot", group: "Pick", context: "pick", run: a.cancel },
-    { keys: "", label: "Crosshair lines on / off", group: "Pick", context: "pick", run: a.crosshair },
-    ...[3, 5, 10].map((n) => ({ keys: "", label: `Screenshot in ${n} seconds`, group: "Pick", context: "pick", run: () => a.delay(n) })),
+    // Digits: a delay with a countdown (0 = 10 s). Nothing else uses digits before an area is picked.
+    ...([[3, "3"], [5, "5"], [10, "0"]] as const).map(([n, k]) => ({ keys: k, label: `Screenshot in ${n} seconds`, group: "Pick", context: "pick", run: () => a.delay(n) })),
     { keys: "Enter", label: "Start recording", group: "Record", context: "rec", run: a.record },
     { keys: "Escape", label: "Cancel the recording", group: "Record", context: "rec", run: a.cancel },
     { keys: "Escape", label: "Drop the selection, or cancel", group: "Edit", run: a.escape },
     { keys: "Ctrl+Shift+C", label: "Copy the text in it", group: "File", run: a.copyText },
-    { keys: "", label: "Copy the text as a table", group: "File", run: a.copyTable },
-    { keys: "", label: "Hide e-mails, phone and card numbers", group: "File", run: a.hidePrivate },
-    { keys: "S", label: "Scrolling screenshot of this area", group: "File", context: "area", run: a.scroll, when: none },
+    { keys: "Shift+T", label: "Copy the text as a table", group: "File", run: a.copyTable },
+    { keys: "Shift+K", label: "Hide e-mails, phone and card numbers", group: "File", run: a.hidePrivate },
+    { keys: "I", label: "Include the pointer on / off", group: "File", run: a.pointer },
+    { keys: "Shift+S", label: "Scrolling screenshot of this area", group: "File", context: "area", run: a.scroll, when: none },
     { keys: "", label: "Scrolling screenshot: I scroll it myself", group: "File", context: "area", run: a.scrollManual, when: none },
     ...arrows.flatMap(([k, dx, dy, dir, size]) => [
       { keys: k, label: `Move the area ${dir} 1 px`, group: "Area", context: "area", run: () => a.area(dx, dy, false), when: none },
@@ -479,15 +508,23 @@ export function snipKeymap(a: SnipActions): Shortcut[] {
     { keys: "Ctrl+C", label: "Copy and close", group: "File", run: a.copy },
     { keys: "Ctrl+S", label: "Save, copy and close", group: "File", run: a.save },
     { keys: "Ctrl+Shift+S", label: "Save as", group: "File", run: a.saveAs },
+    { keys: "Ctrl+Alt+P", label: "Print", group: "File", run: a.print },
     { keys: "Ctrl+Enter", label: "Copy and keep open", group: "File", run: a.copyKeep },
     { keys: "Ctrl+E", label: "Open in the editor", group: "File", run: a.toEditor },
     { keys: "Ctrl+P", label: "Pin to screen", group: "File", run: a.popOut },
+    { keys: "Shift+P", label: "Pin live: mirror this area", group: "File", run: a.pinLive },
     { keys: "Enter", label: "Edit the selected text, or copy and close", group: "File", run: a.enter },
     { keys: "Ctrl+A", label: "Select all objects", group: "Edit", run: a.selectAll },
     { keys: "Ctrl+D", label: "Duplicate", group: "Edit", run: a.duplicate, when: one },
     { keys: "Delete", label: "Delete", group: "Edit", run: a.del, when: one },
     { keys: "Backspace", label: "Delete", group: "Edit", run: a.del, when: one },
     { keys: "Ctrl+Shift+L", label: "Lock / unlock", group: "Arrange", run: a.lock, when: one },
+    { keys: "Ctrl+G", label: "Group", group: "Arrange", run: a.group, when: one },
+    { keys: "Ctrl+Alt+G", label: "Ungroup", group: "Arrange", run: a.ungroup, when: one },
+    { keys: "Alt+Shift+H", label: "Distribute horizontally", group: "Arrange", run: () => a.distribute("x"), when: one },
+    { keys: "Alt+Shift+V", label: "Distribute vertically", group: "Arrange", run: () => a.distribute("y"), when: one },
+    { keys: "Ctrl+Alt+C", label: "Copy the selected objects", group: "Edit", run: a.copyObjects, when: one },
+    { keys: "Ctrl+X", label: "Cut the selected objects", group: "Edit", run: a.cutObjects, when: one },
     { keys: "Ctrl+]", label: "Bring forward", group: "Arrange", run: () => a.order(1), when: one },
     { keys: "Ctrl+[", label: "Send backward", group: "Arrange", run: () => a.order(-1), when: one },
     { keys: "Ctrl+Shift+]", label: "Bring to front", group: "Arrange", run: () => a.order(Infinity), when: one },
@@ -523,7 +560,7 @@ export function snipKeymap(a: SnipActions): Shortcut[] {
     { keys: "Tab", label: "The capture hub, and back", group: "Hub", run: () => undefined, mouse: true },
     { keys: "Q", label: "Collapse the bar to a tiny button, and back", group: "Hub", run: () => undefined, mouse: true },
     { keys: "Shift+Q", label: "Lock the bar where it is, or unlock it", group: "Hub", run: () => undefined, mouse: true },
-    { keys: "Alt+Esc | Shift+Esc", label: "Straight back to the hub from any depth (Esc alone steps back one layer)", group: "Hub", run: () => undefined, mouse: true },
+    { keys: "Shift+Esc", label: "Straight back to the hub from any depth (Esc alone steps back one layer)", group: "Hub", run: () => undefined, mouse: true },
   ]);
 }
 
@@ -532,6 +569,7 @@ export function snipKeymap(a: SnipActions): Shortcut[] {
 /** The hub's action names, once: the keymap, the tiles, the tooltips and the keys sheet all take them from here. */
 export const HUB_LABEL = {
   snip: "Screenshot",
+  last: "The last area again",
   recArea: "Record an area",
   recScreen: "Record this screen",
   replay: "Save replay",
@@ -551,6 +589,7 @@ export const HUB_LABEL = {
 
 export interface HubActions {
   snip: () => void;
+  last: () => void;
   recArea: () => void;
   recScreen: () => void;
   replay: () => void;
@@ -570,6 +609,7 @@ export interface HubActions {
 export function hubKeymap(a: HubActions): Shortcut[] {
   return withIds("hub", [
     { keys: "S", label: HUB_LABEL.snip, group: "Capture", run: a.snip },
+    { keys: "A", label: HUB_LABEL.last, group: "Capture", run: a.last },
     { keys: "R", label: HUB_LABEL.recArea, group: "Capture", run: a.recArea },
     { keys: "F", label: HUB_LABEL.recScreen, group: "Capture", run: a.recScreen },
     { keys: "G", label: HUB_LABEL.replay, group: "Capture", run: a.replay },
@@ -594,7 +634,7 @@ export function hubKeymap(a: HubActions): Shortcut[] {
 // ------------------------------------------------------------------ draw on screen
 
 /** Tools of Draw on screen (the snip's keys; no blur / pixelate / black box: there is no picture under them). */
-export const DRAW_TOOL_KEYS = [...SNIP_TOOL_KEYS.filter((t) => !["blur", "pixelate", "redact", "callout", "emoji"].includes(t.tool)), { keys: "X", tool: "eraser", label: "Eraser" }];
+export const DRAW_TOOL_KEYS = [...SNIP_TOOL_KEYS.filter((t) => !["blur", "pixelate", "redact", "callout", "emoji", "magnifier", "eyedropper", "eraser"].includes(t.tool)), { keys: "X", tool: "eraser", label: "Eraser" }];
 
 export interface DrawActions {
   undo: () => void;
@@ -611,6 +651,8 @@ export interface DrawActions {
   /** Click-through: the drawing stays, the mouse works the apps under it. */
   mouse: () => void;
   board: (b: "white" | "black") => void;
+  /** ZoomIt: a still of the screen, magnified; the pointer pans it, the wheel zooms, a click holds it still for drawing. */
+  zoom: () => void;
   /** Pen width a step thinner (-1) or thicker (1). */
   width: (dir: number) => void;
   /** The n-th palette colour (0-based). */
@@ -640,6 +682,7 @@ export function drawKeymap(a: DrawActions): Shortcut[] {
     { keys: "M", label: "Use the mouse (click-through)", group: "View", run: a.mouse },
     { keys: "W", label: "Whiteboard", group: "View", run: () => a.board("white") },
     { keys: "K", label: "Blackboard", group: "View", run: () => a.board("black") },
+    { keys: "Z", label: "Zoom the screen (wheel zooms, a click holds it, Esc leaves)", group: "View", run: a.zoom },
     { keys: "Ctrl+S", label: "Take a screenshot with the drawing", group: "File", run: a.snip },
     { keys: "Escape", label: "Cancel what you just drew (the mouse is back)", group: "File", run: a.escape },
     { keys: "Enter", label: "Keep the drawing, the mouse is back", group: "File", run: a.keep },

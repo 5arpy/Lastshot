@@ -4,7 +4,9 @@
  * Every edit can be undone (Clear, Remove, Sort...), the last list is kept
  * for the next start, and in shuffle "previous" goes back through what played.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { getScope, releaseScope } from "../lib/history/scope";
+import { useScopeVersion } from "../lib/history/panel";
 import { fs as files } from "../lib/files";
 import { lastshot } from "../lib/bridge";
 import { movedPath } from "./identity";
@@ -18,7 +20,7 @@ const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base"
 const LAST_KEY = "lastshot.viewer.lastList";
 /** Folders are read this deep, and this many files at most, so dropping a drive cannot hang the viewer. */
 const MAX_DEPTH = 8;
-const MAX_FILES = 20000;
+const MAX_FILES = 200000;
 
 /** An array that keeps its identity while its contents stay the same. */
 function useStable(v: string[]): string[] {
@@ -54,8 +56,13 @@ export async function expandThings(things: { path: string; dir?: boolean }[], on
     for (const d of l.filter((e) => e.dir).sort((a, b) => byName(a.name, b.name))) await walkDir(d.path, depth + 1);
   };
   for (const t of things) {
-    if (t.dir) await walkDir(t.path, 0);
-    else if (PLAYLIST_FILE.test(t.path)) {
+    // A path with a known file ending is a file, whatever the caller guessed (a playlist or subtitle added from the side list).
+    const knownFile = PLAYLIST_FILE.test(t.path) || SUBTITLE_FILE.test(t.path) || isViewable(t.path);
+    if (t.dir && !knownFile) {
+      const before = media.length + subs.length + skipped;
+      await walkDir(t.path, 0);
+      if (media.length + subs.length + skipped === before) skipped++; // not a readable folder (a pasted odd file name)
+    } else if (PLAYLIST_FILE.test(t.path)) {
       try {
         for (const e of parseM3u(await readText(t.path), dirOf(t.path))) {
           if (!isViewable(e.path)) continue;
@@ -96,7 +103,12 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
   const [repeatAll, setRepeatAll] = useState(false);
   const [stopAfter, setStopAfter] = useState(false);
   const [missing, setMissingSet] = useState<ReadonlySet<string>>(new Set());
-  const [history, setHistory] = useState<(string[] | null)[]>([]);
+  // The list's history is a tree like every other (it was a 20-step stack whose Undo ran inside a state updater).
+  const sid = useId();
+  const scopeId = `playlist:${sid}`;
+  const hist = getScope<string[] | null>(scopeId, { title: "Playlist", kind: "state", group: "Viewer", rootState: null });
+  useScopeVersion(hist);
+  useEffect(() => () => releaseScope(scopeId), [scopeId]);
   const raw = queue ?? base;
   const items = useStable(raw.length ? raw : path ? [path] : []);
   const itemsRef = useRef(items);
@@ -107,9 +119,9 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
   queueRef.current = queue;
 
   /** Every change of the list goes through here: no repeats, undoable, remembered. */
-  const setQueue = useCallback((next: string[] | null) => {
-    setHistory((h) => [...h.slice(-19), queueRef.current]);
+  const setQueue = useCallback((next: string[] | null, label = "Change the list") => {
     const clean = next === null ? null : uniq(next);
+    hist.record(queueRef.current, clean, label, { noGroup: true });
     queueRef.current = clean;
     setQueueRaw(clean);
     if (clean && clean.length > 1) {
@@ -119,7 +131,15 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
         /* a convenience */
       }
     }
-  }, []);
+  }, [hist]);
+  useEffect(
+    () =>
+      hist.attach((st) => {
+        queueRef.current = st;
+        setQueueRaw(st);
+      }),
+    [hist],
+  );
 
   // Where the playing item sat, so removing it still leaves a "next".
   const lastIdx = useRef(0);
@@ -295,6 +315,8 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
       setQueue(shuffled(itemsRef.current, pathRef.current));
       say("The list is mixed");
     },
+    /** Puts the same items in a new order (the playing one keeps playing). */
+    reorder: (list: string[], label?: string) => setQueue(list, label),
     sort: (by: SortBy) => {
       setQueue(sortItems(itemsRef.current, by));
       say(by === "reverse" ? "The list is reversed" : `Sorted by ${by === "name" ? "name" : by === "folder" ? "folder" : "type"}`);
@@ -311,16 +333,11 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
     /** The folder as it is now becomes the user's own list (reorder, add, save as M3U). */
     freeze: () => setQueue([...itemsRef.current]),
     reset: () => setQueue(null),
-    canUndo: history.length > 0,
-    undo: () => {
-      setHistory((h) => {
-        if (!h.length) return h;
-        const prev = h[h.length - 1];
-        queueRef.current = prev;
-        setQueueRaw(prev);
-        return h.slice(0, -1);
-      });
-    },
+    canUndo: hist.canUndo,
+    canRedo: hist.canRedo,
+    scopeId,
+    undo: () => void hist.undo(),
+    redo: () => void hist.redo(),
     /** The list from the last session, when there is one. */
     restoreLast: () => {
       const l = readLastList();

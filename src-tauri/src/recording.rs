@@ -229,6 +229,8 @@ pub struct BarState {
     pub saved: Option<Saved>,
     /// How many moments were marked so far.
     pub markers: usize,
+    /// Marks of the live replay still inside its buffer.
+    pub replay_marks: usize,
     /// Size of the recording file so far, bytes.
     pub bytes: u64,
     /// 0-1 while a stopped recording is being finished (saved / cut to the area).
@@ -260,6 +262,7 @@ fn bar_state(state: &AppState) -> BarState {
         at_area: BAR_AT.lock().is_some(),
         saved: if recording.is_none() { SAVED.lock().clone() } else { None },
         markers: if recording.is_some() { MARKERS.lock().len() } else { 0 },
+        replay_marks: crate::marks::live_count(state.settings.read().buffer_seconds as f32, state.engine.mark_clock_hns()),
         bytes,
         finishing: *FINISHING.lock(),
         finishing_label: FINISH_LABEL.lock().map(str::to_string),
@@ -551,6 +554,8 @@ pub async fn stop(app: &AppHandle) -> Result<ClipMetadata, String> {
     let stopping = Stopping::begin()?;
     let r = stop_inner(app).await;
     drop(stopping);
+    // "Finishing recording..." goes when no saved or failed card replaced it.
+    crate::save_card::end_busy(app);
     *FINISHING.lock() = None;
     *FINISH_LABEL.lock() = None;
     // Notifications held back while the screen was being filmed.
@@ -595,6 +600,19 @@ async fn stop_inner(app: &AppHandle) -> Result<ClipMetadata, String> {
     *FINISHING.lock() = Some(0.0);
     *FINISH_LABEL.lock() = Some("Saving the recording");
     emit_state(app);
+    // A long recording takes a moment to finish: after 1 s the save card says
+    // so where the saved card will show (it replaces it). Honest: no fake
+    // progress, just that it is being finished.
+    FINISH_TOLD.store(false, Ordering::Release);
+    {
+        let h = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            if stopping() && !FINISH_TOLD.load(Ordering::Acquire) {
+                crate::save_card::busy(&h, "Finishing recording\u{2026}", "It is saved in a moment; the card changes when it is.");
+            }
+        });
+    }
     let rec_path = engine.recording_status().map(|r| PathBuf::from(r.path));
     let paths_before = engine.recording_paths();
     let late_app = app.clone();
@@ -668,8 +686,14 @@ async fn stop_inner(app: &AppHandle) -> Result<ClipMetadata, String> {
             }
         }
     }
+    // From here the saved card says it: "Finishing..." must not come after it.
+    FINISH_TOLD.store(true, Ordering::Release);
     Ok(publish_recording(app, &write))
 }
+
+/// The saved card of the recording being stopped has been told (or is about
+/// to be): the "Finishing recording..." card is not shown any more.
+static FINISH_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// " and the later parts" when the recording wrote more than one file.
 fn engine_parts_note(paths: &[PathBuf]) -> &'static str {
@@ -1088,17 +1112,40 @@ pub async fn discard_recording(app: AppHandle) -> Result<(), String> {
 /// Marks this moment of the running recording; the editor shows the marks.
 #[tauri::command]
 pub fn add_marker(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
-    let status = state.engine.recording_status().ok_or("Not recording")?;
+    let _ = &state;
+    // The button says it itself: the count of the recording, else of the replay.
+    crate::marks::press(&app, false).ok_or_else(|| "Nothing to mark: turn on Instant replay or start a recording first.".to_string())
+}
+
+/// Adds a mark `pre` seconds before now to the running recording; its count
+/// (None when not recording).
+pub fn mark_recording(app: &AppHandle, pre: f32) -> Option<usize> {
+    let state = app.try_state::<AppState>()?;
+    let at = (state.engine.recording_status()?.seconds - pre).max(0.0);
     let n = {
         let mut m = MARKERS.lock();
-        if m.last().is_some_and(|l| (status.seconds - l).abs() < 0.5) {
-            return Ok(m.len());
+        if !m.last().is_some_and(|l| (at - l).abs() < 0.5) {
+            m.push(at);
         }
-        m.push(status.seconds);
         m.len()
     };
-    emit_state(&app);
-    Ok(n)
+    emit_state(app);
+    Some(n)
+}
+
+/// Takes the last mark off the running recording.
+pub fn unmark_recording(app: &AppHandle) -> bool {
+    let gone = MARKERS.lock().pop().is_some();
+    if gone {
+        emit_state(app);
+    }
+    gone
+}
+
+/// Takes back the last mark (replay and recording).
+#[tauri::command]
+pub fn undo_mark(app: AppHandle) -> Option<String> {
+    crate::marks::undo(&app, false)
 }
 
 /// The frame was dragged: the recorded area follows (live, same size).
@@ -1163,6 +1210,15 @@ pub fn hide_bar(app: AppHandle) {
     }
     BAR_OPEN.store(false, Ordering::Relaxed);
     emit_state(&app);
+}
+
+/// The tray's "Show the control bar": shown, and whole when it was the tiny
+/// button, so its lock (a locked frame's only unlock, CAP-075) is in reach.
+pub fn bring_bar(app: &AppHandle) {
+    show_bar(app.clone());
+    if BAR_MODE.load(Ordering::Relaxed) == BAR_MINI {
+        let _ = set_bar_mode(app.clone(), BAR_BEFORE_MINI.load(Ordering::Relaxed));
+    }
 }
 
 /// Brings the bar back (after it was hidden, or when the setting is off).
@@ -1261,6 +1317,19 @@ pub fn toggle_bar_collapsed(app: &AppHandle) {
     toggle_bar_collapsed_cmd(app.clone());
 }
 
+/// Whether the recording bar is on screen now, and if so whether it is collapsed.
+pub fn bar_mini_state(app: &AppHandle) -> Option<bool> {
+    let w = app.get_webview_window(BAR_LABEL)?;
+    w.is_visible().unwrap_or(false).then(|| BAR_MODE.load(Ordering::Relaxed) == BAR_MINI)
+}
+
+/// The collapse key (global) sets the recording bar to collapsed (`mini`) or back.
+pub fn set_bar_mini(app: &AppHandle, mini: bool) {
+    if bar_mini_state(app).is_some_and(|now| now != mini) {
+        toggle_bar_collapsed_cmd(app.clone());
+    }
+}
+
 /// The tiny button's click: back to the bar as it was.
 #[tauri::command]
 pub fn toggle_bar_collapsed_cmd(app: AppHandle) {
@@ -1324,33 +1393,40 @@ pub fn corner_place(area: Option<(i32, i32, i32, i32)>, work: (i32, i32, i32, i3
     corners.iter().copied().find(|c| clear(*c)).unwrap_or(corners[0])
 }
 
+/// Where the bar goes by default while the whole screen is recorded: the
+/// bottom middle of the work area (CAP-067). The top right holds a maximised
+/// app's caption buttons, the top its tabs; the bottom middle covers least.
+pub fn screen_place(work: (i32, i32, i32, i32), bar: (i32, i32), gap: i32) -> (i32, i32) {
+    let (wx, wy, ww, wh) = work;
+    (wx + ((ww - bar.0) / 2).max(0), (wy + wh - bar.1 - gap).max(wy))
+}
+
 /// Where the user put the bar, per monitor (desktop pixels, top left), and
 /// whether it is collapsed or locked: kept across recordings and restarts.
-static BAR_PLACES: parking_lot::Mutex<Option<crate::floating::Places>> = parking_lot::Mutex::new(None);
+/// In the one store (`floating::with_kind("record")`); whether its mode and lock were read yet.
+static BAR_PLACES_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The last place Lastshot itself put the bar, and when (a move to it is
 /// not the user's).
 static BAR_SET: parking_lot::Mutex<Option<((i32, i32), std::time::Instant)>> = parking_lot::Mutex::new(None);
 
-fn bar_pos_file() -> PathBuf {
-    crate::paths::app_file("bar_position.json")
+/// Reads (once) and changes what is remembered about the bar: the one
+/// store every floating bar uses (`floating.json`, kind "record"; the older
+/// `bar_position.json` moves in once).
+fn with_places<R>(f: impl FnOnce(&mut crate::floating::Places) -> R) -> R {
+    crate::floating::with_kind("record", |p| {
+        if !BAR_PLACES_READ.swap(true, Ordering::AcqRel) {
+            BAR_MODE.store(if p.mini { BAR_MINI } else { BAR_FULL }, Ordering::Relaxed);
+            BAR_LOCKED.store(p.locked, Ordering::Relaxed);
+        }
+        f(p)
+    })
 }
 
-/// Reads (once) and changes what is remembered about the bar, and saves it.
-fn with_places<R>(f: impl FnOnce(&mut crate::floating::Places) -> R) -> R {
-    let mut g = BAR_PLACES.lock();
-    let first = g.is_none();
-    let p = g.get_or_insert_with(|| crate::paths::load_state(&bar_pos_file(), |raw| crate::floating::Places::parse(raw)).unwrap_or_default());
-    if first {
-        BAR_MODE.store(if p.mini { BAR_MINI } else { BAR_FULL }, Ordering::Relaxed);
-        BAR_LOCKED.store(p.locked, Ordering::Relaxed);
-    }
-    let r = f(p);
-    if !crate::startup::test_offscreen() {
-        if let Ok(json) = serde_json::to_string(&*p) {
-            let _ = crate::paths::save_state(&bar_pos_file(), json.as_bytes());
-        }
-    }
-    r
+/// Settings › Reset every bar's place: the recording bar reads its (now empty) places again.
+pub fn places_reset() {
+    BAR_PLACES_READ.store(false, Ordering::Release);
+    BAR_MODE.store(BAR_FULL, Ordering::Relaxed);
+    BAR_LOCKED.store(false, Ordering::Relaxed);
 }
 
 /// The monitor (x, y, w, h) a desktop point is on.
@@ -1457,9 +1533,13 @@ fn place_bar(app: &AppHandle, win: &tauri::WebviewWindow, fresh: bool) {
         None => {
             let (lw, lh) = bar_dims(mode, false);
             let _ = win.set_size(tauri::LogicalSize::new(lw, lh));
+            // The screen Lastshot records (CAP-068), not simply the primary one.
+            let recorded = recorded_monitor(&app.state::<AppState>())
+                .and_then(|(x, y, w, h, _)| app.monitor_from_point((x + w as i32 / 2) as f64, (y + h as i32 / 2) as f64).ok().flatten());
+            let m = recorded.or_else(|| win.primary_monitor().ok().flatten());
             if offscreen {
                 set_bar_at(win, -30000, 500);
-            } else if let Ok(Some(m)) = win.primary_monitor() {
+            } else if let Some(m) = m {
                 let scale = m.scale_factor();
                 let (bw, bh) = ((lw * scale).round() as i32, (lh * scale).round() as i32);
                 let mr = (m.position().x, m.position().y, m.size().width as i32, m.size().height as i32);
@@ -1467,7 +1547,7 @@ fn place_bar(app: &AppHandle, win: &tauri::WebviewWindow, fresh: bool) {
                 let user = with_places(|p| p.place_on((mr.0, mr.1, mr.2 as u32, mr.3 as u32)));
                 let (x, y) = match user {
                     Some(u) => crate::floating::clamp_into(u, (bw, bh), work),
-                    None => corner_place(None, work, (bw, bh), (12.0 * scale).round() as i32),
+                    None => screen_place(work, (bw, bh), (12.0 * scale).round() as i32),
                 };
                 set_bar_at(win, x, y);
             }
@@ -1548,11 +1628,9 @@ fn close_drawing(app: &AppHandle) {
     }
 }
 
-/// Marks this moment from the hotkey (no-op when not recording).
+/// Marks this moment from the hotkey (the replay and the recording).
 pub fn mark_now(app: &AppHandle) {
-    if let Some(state) = app.try_state::<AppState>() {
-        let _ = add_marker(app.clone(), state);
-    }
+    crate::marks::press(app, true);
 }
 
 /// Mutes or unmutes the microphone in the recording (the hotkey).
@@ -1720,6 +1798,11 @@ pub fn toggle(app: AppHandle) {
         match r {
             Err(e) if e == COUNTDOWN_CANCELLED || e == STOP_IN_PROGRESS || e.starts_with("A recording is already starting") => {}
             Err(e) => {
+                // A recording that could not be finished is never silent, also
+                // over a game (the error sound, the red card or a notification).
+                if recording {
+                    crate::save_card::failed(&app, "Recording not finished", &e);
+                }
                 let _ = app.emit(EVT_ERROR, e);
             }
             Ok(()) => {}
@@ -1781,7 +1864,7 @@ pub fn show_main_window(app: AppHandle) {
 /// recording state.
 pub fn sync_bar(app: &AppHandle) {
     // Studio layers follow recording too.
-    crate::studio::sync(app);
+    crate::ext::studio_sync(app);
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
@@ -1946,13 +2029,30 @@ pub async fn set_capture_source(app: AppHandle, source: crate::media::CaptureSou
 struct Notice {
     message: String,
     level: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<NoticeAction>,
+}
+
+/// A notice's one button: puts settings back (`patch`, the app's own
+/// camelCase names), through the same path as the Settings page.
+#[derive(Clone, Serialize)]
+struct NoticeAction {
+    label: String,
+    patch: serde_json::Value,
 }
 
 /// A toast in the main window ("info" or "warning").
 pub fn notice(app: &AppHandle, message: impl Into<String>, level: &'static str) {
     let message = message.into();
     log::info!("[lastshot] notice: {message}");
-    let _ = app.emit(EVT_NOTICE, Notice { message, level });
+    let _ = app.emit(EVT_NOTICE, Notice { message, level, action: None });
+}
+
+/// `notice` with a button that changes settings ("Keep top right").
+pub fn notice_with_setting(app: &AppHandle, message: impl Into<String>, level: &'static str, label: &str, patch: serde_json::Value) {
+    let message = message.into();
+    log::info!("[lastshot] notice: {message} [{label}]");
+    let _ = app.emit(EVT_NOTICE, Notice { message, level, action: Some(NoticeAction { label: label.to_string(), patch }) });
 }
 
 // ------------------------------------------------------------- countdown
@@ -2872,6 +2972,8 @@ mod name_tests {
         assert_eq!(bar_place((400, 200, 800, 400), work, (404, 46), 10), (598, 610));
         // The corner: top right, unless the area is there.
         assert_eq!(corner_place(None, work, (404, 46), 12), (1920 - 404 - 12, 12));
+        // The whole screen: bottom middle, above the taskbar.
+        assert_eq!(screen_place(work, (404, 46), 12), ((1920 - 404) / 2, work.1 + work.3 - 46 - 12));
         assert_eq!(corner_place(Some((400, 200, 800, 400)), work, (404, 46), 12), (1504, 12));
         assert_eq!(corner_place(Some((1200, 0, 720, 500)), work, (404, 46), 12), (12, 12));
         assert_eq!(corner_place(Some((0, 0, 1920, 600)), work, (404, 46), 12), (1504, work.3 - 46 - 12));

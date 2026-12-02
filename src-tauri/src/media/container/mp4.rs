@@ -1732,6 +1732,75 @@ pub(crate) fn read_with(path: &Path, with_freed_moofs: bool) -> io::Result<Mp4In
     Ok(info)
 }
 
+/// The tracks of a fragmented MP4 with only the samples of the `moofs`
+/// listed (positions from `fragindex`): the viewer's pre-render reads the part
+/// around the playhead without walking the whole file. Decode times come from
+/// each fragment's `tfdt` (the files that need this all have one).
+pub(crate) fn read_fragments(path: &Path, moofs: &[u64]) -> io::Result<Vec<TrackData>> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut pos = 0u64;
+    let mut head = [0u8; 16];
+    let mut moov: Option<Vec<u8>> = None;
+    while pos + 8 <= len {
+        f.seek(SeekFrom::Start(pos))?;
+        let n = (len - pos).min(16) as usize;
+        f.read_exact(&mut head[..n])?;
+        let mut size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+        let mut hdr = 8u64;
+        if size == 1 && n >= 16 {
+            size = u64::from_be_bytes(head[8..16].try_into().expect("8 bytes"));
+            hdr = 16;
+        } else if size == 0 {
+            size = len - pos;
+        }
+        if size < hdr || pos + size > len {
+            break;
+        }
+        if &head[4..8] == b"moov" {
+            if size - hdr > 64 << 20 {
+                return Err(bad("box too large"));
+            }
+            let mut v = vec![0u8; (size - hdr) as usize];
+            f.seek(SeekFrom::Start(pos + hdr))?;
+            f.read_exact(&mut v)?;
+            moov = Some(v);
+            break;
+        }
+        if &head[4..8] == b"moof" {
+            break;
+        }
+        pos += size;
+    }
+    let moov = moov.ok_or_else(|| bad("no moov"))?;
+    let movie_ts = parse_mvhd_timescale(&moov);
+    let mut traks: Vec<Trak> = children(&moov).filter(|(t, _)| t == b"trak").map(|(_, b)| parse_trak(b, movie_ts)).collect::<io::Result<_>>()?;
+    let mut st = FragState { trex: Vec::new(), next_dts: Vec::new() };
+    if let Some(mvex) = child(&moov, b"mvex") {
+        for (t, b) in children(mvex) {
+            if &t == b"trex" {
+                let mut r = Rd::new(b);
+                r.full()?;
+                let id = r.u32()?;
+                r.u32()?;
+                st.trex.push((id, Trex { dur: r.u32()?, size: r.u32()?, flags: r.u32()? }));
+            }
+        }
+    }
+    for &m in moofs {
+        f.seek(SeekFrom::Start(m))?;
+        f.read_exact(&mut head[..8])?;
+        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+        if &head[4..8] != b"moof" || size < 8 || size > 64 << 20 || m + size > len {
+            return Err(bad("not a moof"));
+        }
+        let mut body = vec![0u8; (size - 8) as usize];
+        f.read_exact(&mut body)?;
+        parse_moof(m, &body, &mut traks, &mut st, len)?;
+    }
+    Ok(traks.into_iter().filter_map(|t| t.config.map(|c| TrackData { config: c, samples: t.samples })).collect())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1981,5 +2050,80 @@ pub(crate) mod tests {
         if let Some(e) = testdata::decode_errors(&p) {
             assert!(e.trim().is_empty(), "{e}");
         }
+    }
+}
+
+/// Muxer / packetizer timings for the release opt-level check (ignored by default).
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::bench_util::{bench, Lcg};
+    use crate::media::container::testdata::{H264Stream, SILENT_AAC_STEREO};
+
+    /// An Annex B access unit of about `len` bytes (no zero bytes in the payload).
+    fn annexb_au(len: usize, key: bool, seed: u64) -> Vec<u8> {
+        let mut r = Lcg(seed);
+        let mut v = vec![0, 0, 0, 1, 0x09, 0xf0];
+        if key {
+            v.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80]);
+        }
+        v.extend_from_slice(&[0, 0, 1, if key { 0x65 } else { 0x41 }]);
+        v.extend((0..len).map(|_| (r.next() as u8) | 1));
+        v
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mux_and_packetize() {
+        let s = H264Stream::new(64, 48);
+        let cfg = || codec::video_config(CodecId::H264, &s.header(), &[]).unwrap();
+        let key = annexb_au(180_000, true, 1);
+        let delta = annexb_au(40_000, false, 2);
+        // Per-frame packetizing (the ring holds Annex B, the file wants length-prefixed).
+        let mut out: Vec<u8> = Vec::with_capacity(256 << 10);
+        bench("append_sample_annexb_40KB_frame", 20, 1000, || {
+            out.clear();
+            codec::append_sample(CodecId::H264, &delta, &mut out);
+            std::hint::black_box(&out);
+        });
+        bench("append_sample_annexb_180KB_keyframe", 10, 500, || {
+            out.clear();
+            codec::append_sample(CodecId::H264, &key, &mut out);
+            std::hint::black_box(&out);
+        });
+        let dir = std::env::temp_dir().join(format!("lastshot-optz-bench-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bench.mp4");
+        // 5 s at 60 fps with a key frame a second and AAC audio: sample writes only.
+        let samples = |w: &mut Mp4Writer| {
+            let mut a = 0i64;
+            for i in 0..300u32 {
+                let k = i % 60 == 0;
+                let au = if k { &key } else { &delta };
+                w.write_sample(0, i as i64 * 500, 0, k, 500, |b| {
+                    codec::append_sample(CodecId::H264, au, b);
+                })
+                .unwrap();
+                while a * 1024 * 60 < (i as i64 + 1) * 48_000 {
+                    w.write_sample(1, a * 1024, 0, true, 1024, |b| b.extend_from_slice(&SILENT_AAC_STEREO)).unwrap();
+                    a += 1;
+                }
+            }
+        };
+        let mk = |mode| {
+            let tracks = vec![TrackConfig::video(CodecId::H264, 30_000, 64, 48, cfg()), TrackConfig::aac(48_000, 2, 192_000)];
+            Mp4Writer::create_with(&path, mode, tracks, Some(64 << 10)).unwrap()
+        };
+        bench("mp4_write_samples_5s_60fps_plain (per 5 s)", 1, 40, || {
+            let mut w = mk(Mode::Plain);
+            samples(&mut w);
+            std::hint::black_box(&w);
+        });
+        bench("mp4_write_samples_and_finish_5s_60fps_plain (per 5 s, disk)", 1, 25, || {
+            let mut w = mk(Mode::Plain);
+            samples(&mut w);
+            w.finish().unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

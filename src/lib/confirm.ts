@@ -10,6 +10,9 @@ export interface ConfirmOpts {
   /** Names the act: "Pop out 12 pictures". */
   confirmLabel: string;
   danger?: boolean;
+  /** A "don't ask again" checkbox with this label; when ticked and the answer is Yes, `onDontAsk` runs. */
+  dontAsk?: string;
+  onDontAsk?: () => void;
 }
 interface Pending extends ConfirmOpts {
   resolve: (yes: boolean) => void;
@@ -24,10 +27,11 @@ export const confirmStore = {
     subs.add(f);
     return () => void subs.delete(f);
   },
-  answer: (yes: boolean) => {
+  answer: (yes: boolean, dontAsk = false) => {
     const a = current;
     current = null;
     emit();
+    if (yes && dontAsk) a?.onDontAsk?.();
     a?.resolve(yes);
   },
 };

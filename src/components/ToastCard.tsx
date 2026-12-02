@@ -9,6 +9,7 @@
  * gave no button, the fix that needs nothing from it is offered (Free up
  * space, Open settings).
  */
+import { VIEWABLE } from "../viewer/viewable";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "../utils/cn";
 import { CloseX } from "./Popup";
@@ -100,6 +101,7 @@ export default function ToastCard({ toast, onClose }: { toast: Toast; onClose: (
             <button
               key={a.label}
               type="button"
+              data-open={t.file && /^open$/i.test(a.label) && VIEWABLE.test(t.file) ? t.file : undefined}
               onClick={() => {
                 a.run();
                 onClose(t.id);

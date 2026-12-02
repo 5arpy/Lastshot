@@ -595,6 +595,7 @@ fn run(app: AppHandle) {
     let mut toasted = false;
     let mut protect = Protect::default();
     let mut explained = false;
+    let mut card_news = false;
     loop {
         std::thread::sleep(Duration::from_secs(3));
         tick += 1;
@@ -613,6 +614,10 @@ fn run(app: AppHandle) {
         // HR-50: once after the update that added the steps, say what they do.
         if !explained && tick >= 5 {
             explained = explain_steps_once(&app);
+        }
+        // Once after the update that moved the save card, say what changed.
+        if !card_news && tick >= 6 {
+            card_news = crate::save_card::announce_once(&app);
         }
         if !on {
             if STATUS.lock().on {

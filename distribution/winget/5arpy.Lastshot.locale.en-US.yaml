@@ -1,0 +1,21 @@
+PackageIdentifier: 5arpy.Lastshot
+PackageVersion: 2.0.0
+PackageLocale: en-US
+Publisher: 5arpy
+PublisherUrl: https://github.com/5arpy
+PackageName: Lastshot
+PackageUrl: https://github.com/5arpy/Lastshot
+License: MIT
+LicenseUrl: https://github.com/5arpy/Lastshot/blob/main/LICENSE
+ShortDescription: Free instant replay, screen recording and snipping for Windows. Press a key and the last minute is saved.
+Description: Lastshot keeps the last seconds of your screen in a GPU-encoded memory buffer and saves them as an MP4 when you press a key. It also records, takes screenshots with quick markup, and shrinks clips to fit Discord. No account, no ads, no watermark, no telemetry.
+Tags:
+  - instant-replay
+  - screen-recorder
+  - screenshot
+  - snipping-tool
+  - clip
+  - game-clips
+ReleaseNotesUrl: https://github.com/5arpy/Lastshot/releases
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

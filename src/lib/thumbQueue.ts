@@ -8,6 +8,7 @@
  */
 import { lastshot } from "./bridge";
 import { cacheThumbnail, getCachedThumbnail } from "./thumbCache";
+import { coverOf } from "./covers";
 
 export const MAX_PARALLEL = 2;
 
@@ -42,7 +43,8 @@ export function thumbFor(path: string, opts: { at?: number; signal?: AbortSignal
     const promise = new Promise<string | null>((r) => (resolve = r));
     const j: Job = {
       path,
-      at: opts.at ?? 1,
+      // The user's cover frame when there is one, else the caller's pick, else the first second.
+      at: coverOf(path) ?? opts.at ?? 1,
       subs: 0,
       started: false,
       promise,

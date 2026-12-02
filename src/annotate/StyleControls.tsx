@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { cn } from "../utils/cn";
-import { EMOJIS, FONTS, PALETTE, type Shape, type Style, type StepFmt, type Tool, stepLabel } from "./shapes";
+import { EMOJIS, FONTS, IS_LINE, PALETTE, type Shape, type Style, type StepFmt, type Tool, stepLabel } from "./shapes";
+import { Slider } from "../components/ValueControl";
 
 /**
  * Style and arrange controls for annotation objects: colour, fill, width,
@@ -15,6 +16,7 @@ export const TOOLS: { id: Tool; label: string; icon: string }[] = [
   { id: "text", label: "Text", icon: "M3 3h10M8 3v10M6 13h4" },
   { id: "rect", label: "Rectangle", icon: "M2.5 4h11v8h-11z" },
   { id: "ellipse", label: "Ellipse", icon: "M8 3.5c3.3 0 6 2 6 4.5s-2.7 4.5-6 4.5S2 10.5 2 8s2.7-4.5 6-4.5z" },
+  { id: "diamond", label: "Diamond", icon: "M8 2l6 6-6 6-6-6z" },
   { id: "arrow", label: "Arrow", icon: "M3 13L13 3M7 3h6v6" },
   { id: "line", label: "Line", icon: "M3 13L13 3" },
   { id: "pen", label: "Pen", icon: "M3 13c2-1 3-5 5-6s3 2 5 0" },
@@ -26,7 +28,13 @@ export const TOOLS: { id: Tool; label: string; icon: string }[] = [
   { id: "blur", label: "Blur", icon: "M8 2c2.5 3 4 5 4 7a4 4 0 0 1-8 0c0-2 1.5-4 4-7z" },
   { id: "redact", label: "Black box (redact)", icon: "M2.5 5h11v6h-11z" },
   { id: "spotlight", label: "Spotlight (dim the rest)", icon: "M1.5 2.5h13v11h-13zM5 6h6v4H5z" },
+  { id: "magnifier", label: "Magnifier (enlarge a part)", icon: "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM10.3 10.3L14 14M5.5 7h3M7 5.5v3" },
+  { id: "eraser", label: "Eraser: drag over objects", icon: "M6 13.5h8M2.5 9.5l6-6 5 5-4 4H6.5z" },
+  { id: "eyedropper", label: "Colour picker: click the picture", icon: "M10 2.5l3.5 3.5M11.5 4.5L5 11l-2.5.5.5-2.5L9.5 2.5" },
 ];
+
+/** Tools that draw nothing themselves (they act on what is there). */
+export const ACTION_TOOLS: ReadonlySet<Tool> = new Set(["select", "eraser", "eyedropper"]);
 
 const WIDTHS = [2, 4, 6, 10, 16];
 const SIZES = [24, 36, 48, 64, 96, 140];
@@ -39,6 +47,10 @@ export interface ArrangeActions {
   order: (dir: number) => void;
   lock: () => void;
   align?: (how: "left" | "centre" | "right" | "top" | "middle" | "bottom") => void;
+  /** Equal gaps between 3+ objects. */
+  distribute?: (axis: "x" | "y") => void;
+  group?: () => void;
+  ungroup?: () => void;
 }
 
 function Chip({ on, onClick, title, children }: { on?: boolean; onClick: () => void; title: string; children: React.ReactNode }) {
@@ -94,8 +106,19 @@ export default function StyleControls({
   const hasEmoji = first ? selected.some((s) => s.kind === "text" && s.font === "emoji") : tool === "emoji";
   const hasStep = first ? selected.some((s) => s.kind === "step") : tool === "step";
   const hasArrow = first ? selected.some((s) => s.kind === "arrow") : tool === "arrow";
-  const hasStroke = first ? selected.some((s) => !["text", "image", "blur", "pixelate", "redact", "step"].includes(s.kind)) : !["text", "select", "blur", "pixelate", "redact", "step", "emoji"].includes(tool);
-  const hasFill = first ? selected.some((s) => s.kind === "rect" || s.kind === "ellipse" || s.kind === "text" || s.kind === "callout") : ["rect", "ellipse", "text", "callout"].includes(tool);
+  const hasStroke = first ? selected.some((s) => !["text", "image", "blur", "pixelate", "redact", "step"].includes(s.kind)) : !["text", "select", "blur", "pixelate", "redact", "step", "emoji", "eraser", "eyedropper"].includes(tool);
+  const hasFill = first ? selected.some((s) => s.kind === "rect" || s.kind === "ellipse" || s.kind === "diamond" || s.kind === "text" || s.kind === "callout") : ["rect", "ellipse", "diamond", "text", "callout"].includes(tool);
+  /** Kinds that can be drawn by hand (sketchy). */
+  const SKETCHY = ["rect", "ellipse", "diamond", "line", "arrow"];
+  const hasSketch = first ? selected.some((s) => SKETCHY.includes(s.kind)) : SKETCHY.includes(tool);
+  const hasLine = first ? selected.some((s) => IS_LINE(s.kind)) : tool === "line" || tool === "arrow";
+  const hasCorner = first ? selected.some((s) => s.kind === "rect" || s.kind === "spotlight") : tool === "rect" || tool === "spotlight";
+  const lens = first?.kind === "magnifier" ? first : null;
+  const sketch = !!(first ? first.sketch : style.sketch);
+  const dot = !!(first ? first.dot : style.dot);
+  const dash = !dot && !!(first ? first.dash : style.dash);
+  const lineKind = first && IS_LINE(first.kind) ? (first.elbow ? "elbow" : first.curve ? "curved" : "straight") : style.line;
+  const radius = first ? first.radius ?? 0 : style.radius;
   const censor = first ? selected.some((s) => s.kind === "blur" || s.kind === "pixelate") : tool === "blur" || tool === "pixelate";
   const color = first?.color ?? style.color;
   const fill = first ? first.fill ?? null : style.fill;
@@ -106,7 +129,7 @@ export default function StyleControls({
 
   /** Sets a value on the selection, and as the default for new objects. */
   const set = (p: Partial<Style> & Partial<Shape>, label: string, commit = true) => {
-    const styleKeys = ["color", "fill", "width", "opacity", "size", "bold", "italic", "align", "outline", "shadow", "dash", "font", "stepFmt", "head", "double", "emoji"] as const;
+    const styleKeys = ["color", "fill", "width", "opacity", "size", "bold", "italic", "align", "outline", "shadow", "dash", "font", "stepFmt", "head", "double", "emoji", "dot", "sketch", "hatch", "radius"] as const;
     const sp: Partial<Style> = {};
     for (const k of styleKeys) if (k in p) (sp as Record<string, unknown>)[k] = (p as Record<string, unknown>)[k];
     if (Object.keys(sp).length) onStyle(sp);
@@ -174,9 +197,92 @@ export default function StyleControls({
               <span className="rounded-full bg-current" style={{ width: Math.min(14, w + 2), height: Math.min(14, w + 2) }} />
             </Chip>
           ))}
-          <Chip on={!!(first ? first.dash : style.dash)} onClick={() => set({ dash: !(first ? first.dash : style.dash) }, "Dashes")} title="Dashed line">
-            - -
+        </div>
+      )}
+      {hasStroke && (
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="w-14">Line</span>
+          <Chip on={!dash && !dot} onClick={() => set({ dash: false, dot: false }, "Line style")} title="Solid line">
+            {svg("M2 8h12")}
           </Chip>
+          <Chip on={dash} onClick={() => set({ dash: true, dot: false }, "Line style")} title="Dashed line">
+            {svg("M2 8h3M7 8h3M12 8h2")}
+          </Chip>
+          <Chip on={dot} onClick={() => set({ dot: true, dash: false }, "Line style")} title="Dotted line">
+            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-current">
+              <circle cx="3" cy="8" r="1.2" />
+              <circle cx="8" cy="8" r="1.2" />
+              <circle cx="13" cy="8" r="1.2" />
+            </svg>
+          </Chip>
+          {hasSketch && (
+            <>
+              <Chip on={!sketch} onClick={() => set({ sketch: false }, "Clean look")} title="Clean lines">
+                {svg("M2.5 4h11v8h-11z")}
+              </Chip>
+              <Chip on={sketch} onClick={() => set({ sketch: true }, "Hand-drawn look")} title="Hand-drawn look (like Excalidraw)">
+                {svg("M2.5 4.3c3.5-.5 7.5.3 11-.2M13.4 4c.2 2.7-.1 5.3.2 8M13.5 11.8c-3.6.4-7.4-.3-11 .2M2.6 12c-.3-2.6.2-5.3-.1-7.9")}
+              </Chip>
+              {sketch && hasFill && (
+                <Chip on={(first ? first.hatch : style.hatch) !== false} onClick={() => set({ hatch: !((first ? first.hatch : style.hatch) !== false) }, "Hatched fill")} title="Hatched fill (else solid)">
+                  {svg("M3 13L13 3M3 8l5-5M8 13l5-5")}
+                </Chip>
+              )}
+            </>
+          )}
+        </div>
+      )}
+      {hasCorner && (
+        <div className="flex items-center gap-1.5">
+          <span className="w-14">Corners</span>
+          {[0, 8, 24].map((r) => (
+            <Chip key={r} on={Math.round(radius) === r} onClick={() => set({ radius: r }, "Corners")} title={r ? `Rounded ${r} px` : "Square corners"}>
+              {svg(r === 0 ? "M3 13V3h10" : r === 8 ? "M3 13V7a4 4 0 0 1 4-4h6" : "M3 13a10 10 0 0 1 10-10")}
+            </Chip>
+          ))}
+        </div>
+      )}
+      {hasLine && (
+        <div className="flex items-center gap-1.5">
+          <span className="w-14">Path</span>
+          {(
+            [
+              ["straight", "Straight", "M3 13L13 3"],
+              ["curved", "Curved (drag the middle dot to bend)", "M3 13C4 6 9 3 13 3"],
+              ["elbow", "Elbow (right angles)", "M3 13V8h10V3"],
+            ] as const
+          ).map(([k, t, d]) => (
+            <Chip
+              key={k}
+              on={lineKind === k}
+              onClick={() => {
+                onStyle({ line: k });
+                if (selected.length)
+                  onPatch(
+                    (x) => {
+                      if (!IS_LINE(x.kind) || !x.pts) return {};
+                      const len = Math.hypot(x.pts[1][0] - x.pts[0][0], x.pts[1][1] - x.pts[0][1]);
+                      return k === "elbow" ? { elbow: true, curve: undefined } : k === "curved" ? { elbow: undefined, curve: x.curve || Math.round(len * 0.25) || 20 } : { elbow: undefined, curve: undefined };
+                    },
+                    true,
+                    "Line path",
+                  );
+              }}
+              title={t}
+            >
+              {svg(d)}
+            </Chip>
+          ))}
+        </div>
+      )}
+      {lens && (
+        <div className="flex items-center gap-1.5">
+          <span className="w-14">Zoom</span>
+          {[1.5, 2, 3, 4].map((z) => (
+            <Chip key={z} on={(lens.zoom ?? 2) === z} onClick={() => onPatch((x) => (x.kind === "magnifier" ? { zoom: z } : {}), true, "Zoom")} title={`${z}×`}>
+              {z}×
+            </Chip>
+          ))}
         </div>
       )}
       {hasArrow && (
@@ -321,7 +427,7 @@ export default function StyleControls({
           <span className="flex justify-between">
             Strength <span className="font-mono">{Math.round(first.strength ?? 16)}</span>
           </span>
-          <input type="range" min={4} max={60} value={first.strength ?? 16} onChange={(e) => onPatch(() => ({ strength: Number(e.target.value) }), false, "Strength")} onPointerUp={(e) => onPatch(() => ({ strength: Number((e.target as HTMLInputElement).value) }), true, "Strength")} className="w-full accent-[var(--color-accent)]" />
+          <Slider min={4} max={60} readout="none" value={first.strength ?? 16} defaultValue={16} aria-label="Strength" onChange={(v) => onPatch(() => ({ strength: v }), false, "Strength")} onCommit={(v) => onPatch(() => ({ strength: v }), true, "Strength")} className="w-full" />
         </label>
       )}
       {!censor && (
@@ -329,14 +435,17 @@ export default function StyleControls({
           <span className="flex justify-between">
             Opacity <span className="font-mono">{Math.round(opacity * 100)} %</span>
           </span>
-          <input
-            type="range"
+          <Slider
             min={5}
             max={100}
+            unit=" %"
+            readout="none"
             value={Math.round(opacity * 100)}
-            onChange={(e) => set({ opacity: Number(e.target.value) / 100 }, "Opacity", false)}
-            onPointerUp={(e) => set({ opacity: Number((e.target as HTMLInputElement).value) / 100 }, "Opacity")}
-            className="w-full accent-[var(--color-accent)]"
+            defaultValue={100}
+            aria-label="Opacity"
+            onChange={(v) => set({ opacity: v / 100 }, "Opacity", false)}
+            onCommit={(v) => set({ opacity: v / 100 }, "Opacity")}
+            className="w-full"
           />
         </label>
       )}
@@ -375,6 +484,26 @@ export default function StyleControls({
           <Chip onClick={arrange.remove} title={t("Delete")}>
             {svg("M3 4h10M6 4V2.5h4V4M4.5 4l.7 9.5h5.6l.7-9.5")}
           </Chip>
+          {arrange.group && selected.length > 1 && !selected.every((s) => s.group && s.group === first.group) && (
+            <Chip onClick={arrange.group} title={t("Group")}>
+              {svg("M2 2h5v5H2zM9 9h5v5H9zM1 1h14v14H1z")}
+            </Chip>
+          )}
+          {arrange.ungroup && selected.some((s) => s.group) && (
+            <Chip onClick={arrange.ungroup} title={t("Ungroup")}>
+              {svg("M2 2h5v5H2zM9 9h5v5H9z")}
+            </Chip>
+          )}
+          {arrange.distribute && selected.length > 2 && (
+            <>
+              <Chip onClick={() => arrange.distribute!("x")} title={t("Distribute horizontally", "Equal gaps across")}>
+                {svg("M2 2v12M14 2v12M6 5h4v6H6z")}
+              </Chip>
+              <Chip onClick={() => arrange.distribute!("y")} title={t("Distribute vertically", "Equal gaps down")}>
+                {svg("M2 2h12M2 14h12M5 6h6v4H5z")}
+              </Chip>
+            </>
+          )}
           {arrange.align && selected.length > 0 && (
             <>
               {(

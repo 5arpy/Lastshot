@@ -692,3 +692,68 @@ mod tests {
         assert_eq!(o2, v[..o2.len()]);
     }
 }
+
+/// Hot-path timings for the release opt-level check (ignored by default).
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::bench_util::{bench, Lcg};
+
+    const BLOCK: usize = 480; // 10 ms at 48 kHz
+
+    fn block(amp: f32, seed: u64) -> Vec<f32> {
+        let mut r = Lcg(seed);
+        (0..BLOCK * 2).map(|i| (i as f32 * 0.05).sin() * amp + r.f() * amp * 0.1).collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_voice_chain_10ms() {
+        let src = block(0.3, 1);
+        let mut c = VoiceChain::new();
+        let mut buf = src.clone();
+        bench("voice_chain_process_10ms", 20, 2000, || {
+            buf.copy_from_slice(&src);
+            c.process(&mut buf);
+            std::hint::black_box(&buf);
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_limiter_10ms() {
+        // Quiet: under the ceiling (the usual case); loud: mix that clips.
+        for (name, amp) in [("limiter_push_all_10ms_quiet", 0.3f32), ("limiter_push_all_10ms_clipping", 1.6)] {
+            let src = block(amp, 2);
+            let mut lim = Limiter::new();
+            let mut out = Vec::with_capacity(BLOCK * 2 + 4);
+            bench(name, 20, 2000, || {
+                out.clear();
+                lim.push_all(&src, &mut out);
+                std::hint::black_box(&out);
+            });
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mix_limiter_meters_10ms() {
+        let game = block(0.5, 3);
+        let mic = block(0.4, 4);
+        let mut lim = Limiter::new();
+        let mut out = Vec::with_capacity(BLOCK * 2 + 4);
+        bench("mix_into_limiter_meters_10ms", 20, 2000, || {
+            out.clear();
+            mix_into(&mut lim, &game, &mic, &mut out);
+            meter_game(&game);
+            meter_mic(&mic);
+            meter_clip(&out);
+            std::hint::black_box(&out);
+        });
+        let l = take_levels();
+        bench("take_levels_poll", 200, 500, || {
+            std::hint::black_box(take_levels());
+        });
+        let _ = l;
+    }
+}

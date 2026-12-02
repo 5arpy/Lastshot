@@ -9,12 +9,25 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { lastshot } from "../lib/bridge";
 import { Btn, Icon } from "../viewer/ui";
 import { FI, fmtTime } from "./FrameWindow";
-import { closeFrame, frames, saveBarDetached, type Frame, type VState } from "./frames";
+import { closeFrame, frames, saveBarDetached, type BarState, type Frame, type VState } from "./frames";
 
 export default function FrameBar({ id }: { id: string }) {
   const [frame, setFrame] = useState<Frame | null>(null);
   const [vs, setVs] = useState<VState | null>(null);
   const [note, setNote] = useState("");
+  // Collapsed to a tiny button / locked: one state for every frame's bar (the app keeps it, the global bars key flips it).
+  const [bs, setBs] = useState<BarState>({ mini: false, locked: false });
+  useEffect(() => {
+    let alive = true;
+    let off: (() => void) | undefined;
+    void frames.barState().then((s) => alive && setBs(s), () => undefined);
+    void frames.onBarState((s) => alive && setBs(s)).then((u) => (alive ? (off = u) : u()));
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, []);
+  const press = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -68,15 +81,44 @@ export default function FrameBar({ id }: { id: string }) {
   };
 
   if (!frame) return <div className="h-screen w-screen bg-[#14161c]" />;
+  // The tiny button: a click opens the bar again, a drag moves it (like every floating bar).
+  if (bs.mini) {
+    return (
+      <button
+        type="button"
+        className="grid h-screen w-screen cursor-grab select-none place-items-center overflow-hidden rounded-md bg-[#14161c] text-white/80 hover:bg-[#1d2029] hover:text-white"
+        title="Show the frame's controls (click). Drag to move it.."
+        aria-label="Show the frame's controls"
+        data-testid="frame-bar-tiny"
+        onPointerDown={(e) => {
+          if (e.button === 0) press.current = { x: e.clientX, y: e.clientY, dragging: false };
+        }}
+        onPointerMove={(e) => {
+          const p = press.current;
+          if (!p || p.dragging || bs.locked || Math.hypot(e.clientX - p.x, e.clientY - p.y) < 4) return;
+          p.dragging = true;
+          void lastshot.startDragging();
+        }}
+        onPointerUp={() => {
+          const p = press.current;
+          press.current = null;
+          if (p && !p.dragging) void frames.barSet(id, { mini: false });
+        }}
+      >
+        <Icon d="M2 5h12M2 8h12M2 11h12" />
+      </button>
+    );
+  }
   const video = frame.kind === "video";
   const btn = "grid h-6 w-6 shrink-0 place-items-center rounded text-white/80 hover:bg-white/12 hover:text-white";
   return (
     <div className="relative flex h-screen w-screen select-none items-center gap-0.5 overflow-hidden bg-[#14161c] pl-1 pr-1 text-white" data-testid="frame-bar">
       <div
         className="grid h-full w-5 shrink-0 cursor-grab place-items-center text-white/40 hover:text-white/80"
-        title="Drag to move this bar"
+        title={bs.locked ? "This bar is locked: unlock it to move it" : "Drag to move this bar (it is remembered). Double-click puts it back under the frame."}
+        onDoubleClick={() => void frames.barSet(id, { reset: true })}
         onPointerDown={(e) => {
-          if (e.button === 0) void lastshot.startDragging();
+          if (e.button === 0 && !bs.locked) void lastshot.startDragging();
         }}
         data-testid="frame-bar-grip"
       >
@@ -141,6 +183,12 @@ export default function FrameBar({ id }: { id: string }) {
       </Btn>
       <Btn title="Always on top" on={frame.onTop} onClick={() => patch({ onTop: !frame.onTop })}>
         <Icon d={FI.pin} />
+      </Btn>
+      <Btn title={bs.locked ? "Unlock the bar (it can be moved again)" : "Lock the bar where it is"} className={bs.locked ? "bg-amber-400/20 !text-amber-300 ring-1 ring-amber-400/60" : undefined} onClick={() => void frames.barSet(id, { locked: !bs.locked })}>
+        <Icon d={bs.locked ? "M4 7V5a4 4 0 0 1 8 0v2M3 7h10v7H3z" : "M4 7V5a4 4 0 0 1 7.5-1.9M3 7h10v7H3z"} />
+      </Btn>
+      <Btn title="Collapse the bar to a tiny button (the Collapse bars key does it too)" onClick={() => void frames.barSet(id, { mini: true })}>
+        <Icon d="M3 8h10" />
       </Btn>
       <Btn title="Put the controls back on the frame" onClick={attach}>
         <Icon d="M14 9v5H9M14 14 8 8M9 3H3v10h4" />

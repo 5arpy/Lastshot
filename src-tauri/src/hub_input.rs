@@ -201,6 +201,106 @@ pub(crate) fn decide(msg: u32, xbutton: u16, over: bool, held: u32) -> Decision 
     }
 }
 
+/// The game holds the system cursor (pure): it hid it, or clipped it to a
+/// rectangle that leaves out part of the hub's screen (`clip` and `rect`:
+/// left, top, right, bottom). Then the cursor can never reach the hub, and
+/// the hub draws a pointer of its own (`hub_cursor`).
+pub(crate) fn cursor_locked(showing: bool, clip: (i32, i32, i32, i32), rect: (i32, i32, i32, i32)) -> bool {
+    let covers = clip.0 <= rect.0 && clip.1 <= rect.1 && clip.2 >= rect.2 && clip.3 >= rect.3;
+    !showing || !covers
+}
+
+/// The hub's own pointer after one mouse move (pure). The low-level hook
+/// sees the move before Windows applies it: `pt` is where the cursor would
+/// go (the system's pointer speed and acceleration already in it, the clip
+/// not yet), `real` is where it is. The pointer moves by the same amount,
+/// kept on the hub's screen (`rect`: left, top, right, bottom; right and
+/// bottom out).
+pub(crate) fn pointer_step(v: (i32, i32), pt: (i32, i32), real: (i32, i32), rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    let x = v.0.saturating_add(pt.0.saturating_sub(real.0));
+    let y = v.1.saturating_add(pt.1.saturating_sub(real.1));
+    (x.clamp(rect.0, (rect.2 - 1).max(rect.0)), y.clamp(rect.1, (rect.3 - 1).max(rect.1)))
+}
+
+/// Where the hub's pointer starts (pure): where it was left over this game
+/// the last time (`last`: the game's process and the point), else where
+/// the (hidden) cursor is if it is on the hub's screen (a shooter keeps it
+/// at the crosshair), else the screen's centre.
+pub(crate) fn pointer_start(last: Option<(u32, i32, i32)>, game: u32, real: (i32, i32), rect: (i32, i32, i32, i32)) -> (i32, i32) {
+    let inside = |x: i32, y: i32| x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3;
+    if let Some((pid, x, y)) = last {
+        if pid == game && game != 0 && inside(x, y) {
+            return (x, y);
+        }
+    }
+    if inside(real.0, real.1) {
+        return real;
+    }
+    ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2)
+}
+
+/// What the hook does with one event while the hub has its own pointer
+/// (pure: unit tested). The mouse is the hub's alone: no move, press or
+/// wheel reaches the game.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PointerDecision {
+    /// The game never gets it.
+    pub swallow: bool,
+    /// Told to the hub: (kind, button).
+    pub post: Option<(u8, u8)>,
+    /// The buttons held on the hub after it.
+    pub held: u32,
+    /// The buttons pressed off the hub after it (their release is a click
+    /// on the empty screen).
+    pub outside: u32,
+    /// A click on the empty screen ended: like Esc (an open menu closes,
+    /// else the hub).
+    pub outside_click: bool,
+}
+
+/// One event (`msg`: WM_*) with the hub's pointer over its areas or not.
+/// Moves, presses (left, right, middle) and the wheel are the hub's; a
+/// press and release off the hub's areas is a click on the empty screen.
+/// The side buttons pass (push to talk often sits there), and so does a
+/// release whose press came before the hub (the game saw the press, it
+/// must see the release, or its button sticks).
+pub(crate) fn decide_pointer(msg: u32, over: bool, held: u32, outside: u32) -> PointerDecision {
+    let (down, up, b) = match msg {
+        0x0201 => (true, false, 0u8),
+        0x0202 => (false, true, 0),
+        0x0204 => (true, false, 2),
+        0x0205 => (false, true, 2),
+        0x0207 => (true, false, 1),
+        0x0208 => (false, true, 1),
+        _ => (false, false, 0),
+    };
+    let bit = 1u32 << b;
+    let pass = PointerDecision { swallow: false, post: None, held, outside, outside_click: false };
+    match msg {
+        0x0200 => return PointerDecision { swallow: true, post: Some((K_MOVE, 0)), ..pass },
+        0x020A => return PointerDecision { swallow: true, post: over.then_some((K_WHEEL, 0)), ..pass },
+        0x020E => return PointerDecision { swallow: true, post: over.then_some((K_HWHEEL, 0)), ..pass },
+        _ => {}
+    }
+    if down {
+        return if over || held != 0 {
+            PointerDecision { swallow: true, post: Some((K_DOWN, b)), held: held | bit, ..pass }
+        } else {
+            PointerDecision { swallow: true, outside: outside | bit, ..pass }
+        };
+    }
+    if up {
+        if held & bit != 0 {
+            return PointerDecision { swallow: true, post: Some((K_UP, b)), held: held & !bit, ..pass };
+        }
+        if outside & bit != 0 {
+            let left = outside & !bit;
+            return PointerDecision { swallow: true, outside: left, outside_click: b == 0 && held == 0, ..pass };
+        }
+    }
+    pass
+}
+
 /// The hook decides for the hub only while the game (any window of its
 /// process) is in front, or while a press that started on the hub is held;
 /// otherwise it passes everything through (Alt+Tab's switcher, Start).
@@ -331,6 +431,8 @@ mod imp {
         CallNextHookEx, GetSystemMetrics, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
         WH_MOUSE_LL,
     };
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const WM_DISPLAYCHANGE_: u32 = 0x007E;
@@ -344,6 +446,16 @@ mod imp {
     const WM_HOOKED: u32 = WM_APP + 2;
     /// The hub's areas changed: the window's region follows them.
     const WM_RGN: u32 = WM_APP + 3;
+    /// More keys for the window (`ADD_KEYS`): the layer grew over a game.
+    const WM_ADD_KEYS: u32 = WM_APP + 4;
+    /// The hub's own pointer moved (`PTR_XY`): its window follows.
+    const WM_PTR_MOVE: u32 = WM_APP + 5;
+    /// The cursor kind under the pointer changed: drawn again.
+    const WM_PTR_SHAPE: u32 = WM_APP + 6;
+    /// A click on the empty screen with the hub's pointer: like Esc.
+    const WM_PTR_OUTSIDE: u32 = WM_APP + 7;
+    /// Keys waiting to be set on the input thread's window.
+    static ADD_KEYS: Mutex<Vec<HubKey>> = Mutex::new(Vec::new());
     const TIMER_WATCH: usize = 1;
     const TIMER_MOVE: usize = 2;
     const CLASS: PCWSTR = w!("LastshotHubInput");
@@ -354,6 +466,9 @@ mod imp {
         keys: Vec<(i32, HubKey)>,
         rect: (i32, i32, i32, i32),
     }
+
+    /// The latest hub's rect (x, y, w, h), for threads other than its own.
+    static HUB_RECT: parking_lot::Mutex<(i32, i32, i32, i32)> = parking_lot::const_mutex((0, 0, 0, 0));
 
     std::thread_local! {
         /// This input thread's own hook (0: none). The hook procedure runs on
@@ -367,6 +482,14 @@ mod imp {
         /// This thread's window rectangle (an old window that ends late never
         /// reads a quick reopen's).
         static MY_RECT: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
+        /// Which start this thread is (`gen`): a "show" meant for another
+        /// start is ignored.
+        static MY_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// This thread's pointer window (0: none), its hot spot and the
+        /// cursor kind drawn in it.
+        static MY_PTR: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        static PTR_HOT: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+        static PTR_KIND: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
     }
 
     /// Tells the caller, never waiting: the input thread runs the mouse hook,
@@ -484,6 +607,195 @@ mod imp {
     /// When the heartbeat last asked `unstick` (ms since START).
     static LAST_JUDGED: AtomicU64 = AtomicU64::new(0);
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    /// The hub has its own pointer (the game holds the system cursor): every
+    /// move, press and wheel is the hub's, at `PTR_XY` (screen px, packed).
+    static POINTER: AtomicBool = AtomicBool::new(false);
+    static PTR_XY: AtomicU64 = AtomicU64::new(0);
+    /// A pointer move waits in the input thread's queue (one at a time).
+    static PTR_QUEUED: AtomicBool = AtomicBool::new(false);
+    /// Buttons pressed off the hub with its pointer (their release is a
+    /// click on the empty screen).
+    static OUTSIDE: AtomicU32 = AtomicU32::new(0);
+    /// The current pointer window (a stuck thread's watchdog hides it from
+    /// outside).
+    static PTR_HWND: AtomicIsize = AtomicIsize::new(0);
+    /// Where the pointer was left: the game's process and the point.
+    static LAST_SPOT: Mutex<Option<(u32, i32, i32)>> = Mutex::new(None);
+    /// Test copies: the pointer runs on made-up moves (`test_pointer`) and
+    /// the real hook never takes the user's mouse.
+    static POINTER_TEST: AtomicBool = AtomicBool::new(false);
+
+    fn pack(x: i32, y: i32) -> u64 {
+        (x as u32 as u64) | ((y as u32 as u64) << 32)
+    }
+
+    fn unpack(p: u64) -> (i32, i32) {
+        (p as u32 as i32, (p >> 32) as u32 as i32)
+    }
+
+    /// The hub's rect as left, top, right, bottom (this thread's).
+    fn my_bounds() -> (i32, i32, i32, i32) {
+        // The input thread's own rect; any other thread (the test copies'
+        // made-up moves come from a command) reads the latest hub's.
+        let mine = MY_RECT.with(|r| r.get());
+        let (x, y, w, h) = if mine.2 > 0 { mine } else { *HUB_RECT.lock() };
+        (x, y, x + w.max(1), y + h.max(1))
+    }
+
+    /// The game holds the system cursor now (hidden, or clipped away from
+    /// the hub's screen).
+    unsafe fn locked_now(bounds: (i32, i32, i32, i32)) -> bool {
+        let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        // Hidden either way: ShowCursor(FALSE) (not showing) or SetCursor(NULL) (no shape).
+        let showing = GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+        let mut c = RECT::default();
+        let clip = if GetClipCursor(&mut c).is_ok() { (c.left, c.top, c.right, c.bottom) } else { (i32::MIN, i32::MIN, i32::MAX, i32::MAX) };
+        super::cursor_locked(showing, clip, bounds)
+    }
+
+    /// The hub takes the mouse with a pointer of its own, starting at `at`
+    /// (on the input thread). The system cursor is left exactly as it is.
+    unsafe fn pointer_on(at: (i32, i32), why: &str) {
+        PTR_XY.store(pack(at.0, at.1), Ordering::Release);
+        OUTSIDE.store(0, Ordering::Release);
+        POINTER.store(true, Ordering::Release);
+        if MY_PTR.with(|p| p.get()) == 0 {
+            if let Some(p) = crate::hub_cursor::imp::make() {
+                MY_PTR.with(|c| c.set(p.0 as isize));
+                PTR_HWND.store(p.0 as isize, Ordering::Release);
+            }
+        }
+        PTR_KIND.with(|k| k.set(u32::MAX));
+        pointer_shape();
+        log::info!("[snip] the game holds the cursor ({why}): the hub has its own pointer at {},{}; the mouse is the hub's until it closes, the game's cursor is left as it is", at.0, at.1);
+        // The page sees the pointer where it is (hover, cursor kind).
+        let (ox, oy, _, _) = MY_RECT.with(|r| r.get());
+        send("move", at.0 - ox, at.1 - oy, 0, 0, 0);
+    }
+
+    /// Draws the pointer again when the kind under it changed.
+    unsafe fn pointer_shape() {
+        let p = MY_PTR.with(|c| c.get());
+        if p == 0 {
+            return;
+        }
+        let kind = CURSOR.load(Ordering::Relaxed);
+        if PTR_KIND.with(|k| k.get()) == kind {
+            return;
+        }
+        let at = unpack(PTR_XY.load(Ordering::Acquire));
+        match crate::hub_cursor::imp::paint(HWND(p as _), kind, at) {
+            Some(hot) => {
+                PTR_HOT.with(|h| h.set(hot));
+                PTR_KIND.with(|k| k.set(kind));
+            }
+            None => log::warn!("[snip] the hub's pointer could not be drawn (kind {kind})"),
+        }
+    }
+
+    /// The pointer goes (this thread's), and where it was is kept for the
+    /// next hub over the same game.
+    unsafe fn pointer_off(current: bool) {
+        let p = MY_PTR.with(|c| c.replace(0));
+        if p != 0 {
+            crate::hub_cursor::imp::destroy(HWND(p as _));
+            let _ = PTR_HWND.compare_exchange(p, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        PTR_KIND.with(|k| k.set(u32::MAX));
+        if current && POINTER.swap(false, Ordering::AcqRel) {
+            let (x, y) = unpack(PTR_XY.load(Ordering::Acquire));
+            *LAST_SPOT.lock() = Some((HOOK_GAME.load(Ordering::Acquire), x, y));
+            OUTSIDE.store(0, Ordering::Release);
+            log::info!("[snip] the hub's pointer went at {x},{y}: the mouse is the game's again, its cursor untouched");
+        }
+    }
+
+    /// One mouse event with the hub's own pointer (from the hook, or a
+    /// made-up one in a test copy): `pt` where Windows would put the
+    /// cursor, `real` where it is. True: the game must not get it.
+    fn pointer_event(msg: u32, pt: (i32, i32), real: (i32, i32), wheel: i16) -> bool {
+        let h = HWND_IN.load(Ordering::Acquire);
+        let bounds = my_bounds();
+        if msg == 0x0200 {
+            let v = unpack(PTR_XY.load(Ordering::Acquire));
+            let n = super::pointer_step(v, pt, real, bounds);
+            if n == v {
+                return true;
+            }
+            PTR_XY.store(pack(n.0, n.1), Ordering::Release);
+            if h != 0 && !PTR_QUEUED.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as _), WM_PTR_MOVE, WPARAM(0), LPARAM(0));
+                }
+            }
+            // The page: only over the hub's widgets or while a press drags
+            // (and "leave" once), as without the pointer.
+            let wanted = HELD.load(Ordering::Acquire) != 0 || over_hub(n.0, n.1);
+            let tell = wanted || MOVE_TOLD_OVER.swap(false, Ordering::AcqRel);
+            if wanted {
+                MOVE_TOLD_OVER.store(true, Ordering::Release);
+            }
+            MOVE_XY.store(pack(n.0, n.1), Ordering::Release);
+            if h != 0 && tell && !MOVE_QUEUED.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as _), WM_HOOKED, WPARAM(super::K_MOVE as usize), LPARAM(0));
+                }
+            }
+            return true;
+        }
+        let v = unpack(PTR_XY.load(Ordering::Acquire));
+        let held = HELD.load(Ordering::Acquire);
+        let outside = OUTSIDE.load(Ordering::Acquire);
+        let d = super::decide_pointer(msg, over_hub(v.0, v.1), held, outside);
+        if d.held != held {
+            HELD.store(d.held, Ordering::Release);
+        }
+        if d.outside != outside {
+            OUTSIDE.store(d.outside, Ordering::Release);
+        }
+        if h != 0 {
+            if let Some((kind, b)) = d.post {
+                let wp = kind as usize | (b as usize) << 8 | ((wheel as u16 as usize) << 16);
+                let lp = (v.0 as i16 as u16 as isize) | ((v.1 as i16 as u16 as isize) << 16);
+                unsafe {
+                    let _ = PostMessageW(HWND(h as _), WM_HOOKED, WPARAM(wp), LPARAM(lp));
+                }
+            }
+            if d.outside_click {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as _), WM_PTR_OUTSIDE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        d.swallow
+    }
+
+    /// Test copies only: one made-up mouse event for the hub's pointer
+    /// ("move" by dx, dy; "down"/"up" of button b; "wheel" by d), through
+    /// the same path the hook takes. Nothing reaches any real window.
+    pub fn test_pointer(t: &str, dx: i32, dy: i32, b: u8) -> bool {
+        if !POINTER.load(Ordering::Acquire) || !POINTER_TEST.load(Ordering::Acquire) {
+            return false;
+        }
+        let msg = match (t, b) {
+            ("move", _) => 0x0200,
+            ("down", 0) => 0x0201,
+            ("up", 0) => 0x0202,
+            ("down", 2) => 0x0204,
+            ("up", 2) => 0x0205,
+            ("down", _) => 0x0207,
+            ("up", _) => 0x0208,
+            ("wheel", _) => 0x020A,
+            _ => return false,
+        };
+        pointer_event(msg, (dx, dy), (0, 0), if t == "wheel" { dy as i16 } else { 0 });
+        true
+    }
+
+    /// Where the hub's pointer is (screen px), while it has one.
+    pub fn pointer_at() -> Option<(i32, i32)> {
+        POINTER.load(Ordering::Acquire).then(|| unpack(PTR_XY.load(Ordering::Acquire)))
+    }
 
     fn now_ms() -> u64 {
         START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
@@ -516,6 +828,8 @@ mod imp {
         // A quick reopen's new window owns the shared state already: an old
         // window that ends late leaves it alone.
         let current = HWND_IN.load(Ordering::Acquire) == hwnd.0 as isize;
+        // The hub's pointer goes with the hook (the cursor was never touched).
+        pointer_off(current);
         if current {
             MOVE_OVER.store(false, Ordering::Release);
             PASSING.store(false, Ordering::Release);
@@ -560,6 +874,18 @@ mod imp {
         // game's own process is the game.
         let decides = code >= 0 && lparam.0 != 0 && super::hook_decides(fg_pid(), HOOK_GAME.load(Ordering::Relaxed), HELD.load(Ordering::Acquire));
         PASSING.store(!decides, Ordering::Relaxed);
+        if decides && POINTER.load(Ordering::Acquire) && !POINTER_TEST.load(Ordering::Relaxed) {
+            // The hub's own pointer: the mouse is the hub's alone. Windows
+            // has not moved the cursor yet: where it is now is the start.
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let mut real = POINT::default();
+            let _ = GetCursorPos(&mut real);
+            let wheel = ((info.mouseData >> 16) & 0xFFFF) as i16;
+            if pointer_event(wparam.0 as u32, (info.pt.x, info.pt.y), (real.x, real.y), wheel) {
+                return LRESULT(1);
+            }
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
         if decides {
             let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let (x, y) = (info.pt.x, info.pt.y);
@@ -645,6 +971,9 @@ mod imp {
                     return LRESULT(0);
                 }
                 log::warn!("[snip] the hub takes the mouse from its window again");
+                if POINTER.load(Ordering::Acquire) {
+                    pointer_off(true);
+                }
             } else {
                 return LRESULT(0);
             }
@@ -725,6 +1054,38 @@ mod imp {
             }
             // The point of this window: a click never activates it.
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_SETCURSOR if POINTER.load(Ordering::Acquire) => {
+                // The game hid its cursor: it never shows over our window
+                // (the hub's pointer is the one to see).
+                SetCursor(None);
+                LRESULT(1)
+            }
+            WM_PTR_MOVE => {
+                PTR_QUEUED.store(false, Ordering::Release);
+                let p = MY_PTR.with(|c| c.get());
+                if p != 0 {
+                    crate::hub_cursor::imp::place(HWND(p as _), unpack(PTR_XY.load(Ordering::Acquire)), PTR_HOT.with(|h| h.get()));
+                }
+                LRESULT(0)
+            }
+            WM_PTR_SHAPE => {
+                pointer_shape();
+                LRESULT(0)
+            }
+            WM_PTR_OUTSIDE => {
+                // A click on the empty screen: what Esc does (an open menu
+                // closes first, else the hub), with Esc's 700 ms answer.
+                log::info!("[snip] a click on the empty screen with the hub's pointer: like Esc");
+                if super::esc_twice(ESC_AT.load(Ordering::Acquire), now_ms()) {
+                    ESC_AT.store(0, Ordering::Release);
+                    ask_close(super::GONE_NO_ANSWER);
+                    teardown(hwnd, "a second click on the empty screen, the page did not answer the first");
+                } else {
+                    ESC_AT.store(now_ms(), Ordering::Release);
+                    tell(Out::Esc);
+                }
+                LRESULT(0)
+            }
             WM_SETCURSOR => {
                 let id = match CURSOR.load(Ordering::Relaxed) {
                     1 => IDC_HAND,
@@ -824,6 +1185,28 @@ mod imp {
             WM_TIMER if wparam.0 == TIMER_WATCH => {
                 let now = now_ms();
                 TICK.store(now, Ordering::Release);
+                let mine = MY_HOOK.with(|h| h.get());
+                let hooked = mine != 0 && HOOK.load(Ordering::Acquire) == mine;
+                let game = HOOK_GAME.load(Ordering::Acquire);
+                if POINTER.load(Ordering::Acquire) && game != 0 && fg_pid() != game && !POINTER_TEST.load(Ordering::Relaxed) && !locked_now(my_bounds()) {
+                    // Something else is in front now (the layer took the
+                    // focus to type) and the game let the cursor go: the
+                    // real cursor is the one to use, ours goes.
+                    pointer_off(true);
+                } else if POINTER.load(Ordering::Acquire) {
+                    // The hub's layer may have been raised over it (a tool grew it).
+                    let p = MY_PTR.with(|c| c.get());
+                    if p != 0 {
+                        crate::hub_cursor::imp::raise(HWND(p as _));
+                    }
+                } else if hooked && (game == 0 || fg_pid() == game) && !crate::startup::test_offscreen() && locked_now(my_bounds()) {
+                    // The game took the cursor after the hub came up.
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    let start = super::pointer_start(*LAST_SPOT.lock(), game, (p.x, p.y), my_bounds());
+                    POINTER_TEST.store(false, Ordering::Release);
+                    pointer_on(start, "the game took it while the hub was up");
+                }
                 let esc = ESC_AT.load(Ordering::Acquire);
                 if esc != 0 && now.saturating_sub(esc) > 700 {
                     ESC_AT.store(0, Ordering::Release);
@@ -845,10 +1228,18 @@ mod imp {
                 LRESULT(0)
             }
             WM_SHOW => {
+                // Meant for another start (an open that closed while its
+                // screen check ran, and a new one came up): not this one.
+                let meant = (wparam.0 >> 1) as u64;
+                let mine = MY_GEN.with(|g| g.get());
+                if meant != 0 && meant != mine {
+                    log::info!("[snip] hub input: a show meant for input #{meant} reached input #{mine}; ignored");
+                    return LRESULT(0);
+                }
                 let rect = Some(MY_RECT.with(|r| r.get()));
                 if let Some((x, y, w, h)) = rect {
                     let mine = MY_HOOK.with(|h| h.get());
-                    if wparam.0 == 1 && mine == 0 {
+                    if wparam.0 & 1 == 1 && mine == 0 {
                         // The game the hub opened over (its process), not
                         // whatever is in front at this moment (Alt+Tab's
                         // switcher while the page painted).
@@ -869,7 +1260,19 @@ mod imp {
                     // page shows the hover and the cursor at once. The mouse is
                     // never moved.
                     let mut p = POINT::default();
-                    if GetCursorPos(&mut p).is_ok() && p.x >= x && p.x < x + w && p.y >= y && p.y < y + h {
+                    let _ = GetCursorPos(&mut p);
+                    let bounds = (x, y, x + w.max(1), y + h.max(1));
+                    // Over a game that holds the cursor (hidden or locked), the
+                    // hub has its own pointer. Test copies only on request
+                    // (LASTSHOT_TEST_POINTER=1), on made-up moves: their hub is
+                    // off screen and the user's own cursor is never taken.
+                    let test = crate::startup::test_offscreen();
+                    let want = if test { std::env::var("LASTSHOT_TEST_POINTER").as_deref() == Ok("1") } else { locked_now(bounds) };
+                    if MY_HOOK.with(|h| h.get()) != 0 && want && !POINTER.load(Ordering::Acquire) {
+                        POINTER_TEST.store(test, Ordering::Release);
+                        let start = super::pointer_start(*LAST_SPOT.lock(), HOOK_GAME.load(Ordering::Acquire), (p.x, p.y), bounds);
+                        pointer_on(start, if test { "a test copy" } else { "hidden or clipped" });
+                    } else if p.x >= x && p.x < x + w && p.y >= y && p.y < y + h {
                         send("move", p.x - x, p.y - y, 0, 0, 0);
                     }
                 }
@@ -881,6 +1284,33 @@ mod imp {
                 if !SCREEN_TOLD.swap(true, Ordering::AcqRel) {
                     log::info!("[snip] the screens changed while the hub was up ({})", if msg == WM_DISPLAYCHANGE_ { "display" } else { "scaling" });
                     tell(Out::Screen);
+                }
+                LRESULT(0)
+            }
+            WM_ADD_KEYS => {
+                let add = std::mem::take(&mut *ADD_KEYS.lock());
+                let mut set = Vec::new();
+                let mut st = STATE.lock();
+                if let Some(s) = st.as_mut().filter(|s| s.hwnd == hwnd.0 as isize) {
+                    let extra = wparam.0 as u32;
+                    for k in add {
+                        // Ids after the ones set at the start (never two the same).
+                        let id = 0x4C00 + 0x80 + s.keys.len() as i32;
+                        if s.keys.iter().any(|(_, o)| o.mods == k.mods && o.vk == k.vk) {
+                            continue;
+                        }
+                        match RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(k.mods | extra) | MOD_NOREPEAT, k.vk) {
+                            Ok(()) => {
+                                set.push(k.name.clone());
+                                s.keys.push((id, k));
+                            }
+                            Err(e) => log::info!("[snip] layer key {} not set: {e}", k.name),
+                        }
+                    }
+                }
+                drop(st);
+                if !set.is_empty() {
+                    log::info!("[snip] layer keys set: {}", set.join(", "));
                 }
                 LRESULT(0)
             }
@@ -925,6 +1355,9 @@ mod imp {
         MOVE_QUEUED.store(false, Ordering::Release);
         MOVE_TOLD_OVER.store(false, Ordering::Release);
         SCREEN_TOLD.store(false, Ordering::Release);
+        POINTER.store(false, Ordering::Release);
+        OUTSIDE.store(0, Ordering::Release);
+        PTR_QUEUED.store(false, Ordering::Release);
         TICK.store(now_ms(), Ordering::Release);
         LAST_JUDGED.store(0, Ordering::Release);
         let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -948,6 +1381,8 @@ mod imp {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             TX.with(|t| *t.borrow_mut() = out);
             MY_RECT.with(|r| r.set(rect));
+            *HUB_RECT.lock() = rect;
+            MY_GEN.with(|g| g.set(gen));
             // However the thread ends (its loop, an early return, a panic
             // unwinding), its own hook goes with it and its sender closes.
             struct Bye;
@@ -1040,6 +1475,19 @@ mod imp {
     /// `game`: the window the hub opened over (its process is the game the
     /// hook decides for; 0: whatever is in front then).
     pub fn show(hook: bool, game: isize) {
+        show_for(0, hook, game);
+    }
+
+    /// Which start the input is now (read right after `start`): `show_for`
+    /// with it reaches that start's window only.
+    pub fn start_gen() -> u64 {
+        GEN.load(Ordering::SeqCst)
+    }
+
+    /// `show`, for the input of start `gen` only (0: whichever is up): a
+    /// late show never raises the input (and the mouse hook) of an open that
+    /// came up after the one it was meant for.
+    pub fn show_for(gen: u64, hook: bool, game: isize) {
         let h = HWND_IN.load(Ordering::Acquire);
         if h != 0 {
             let mut pid = 0u32;
@@ -1047,7 +1495,7 @@ mod imp {
                 unsafe { GetWindowThreadProcessId(HWND(game as _), Some(&mut pid)) };
             }
             unsafe {
-                let _ = PostMessageW(HWND(h as _), WM_SHOW, WPARAM(hook as usize), LPARAM(pid as isize));
+                let _ = PostMessageW(HWND(h as _), WM_SHOW, WPARAM((gen as usize) << 1 | hook as usize), LPARAM(pid as isize));
             }
         }
     }
@@ -1085,6 +1533,13 @@ mod imp {
             }
             log::warn!("[snip] the hub's input thread stopped answering for 2 s: its mouse hook was removed from outside");
         }
+        // Its pointer can only be destroyed by its thread: hidden from here.
+        if POINTER.swap(false, Ordering::AcqRel) {
+            let p = PTR_HWND.swap(0, Ordering::AcqRel);
+            if p != 0 {
+                unsafe { crate::hub_cursor::imp::hide_async(HWND(p as _)) };
+            }
+        }
         close();
         true
     }
@@ -1100,6 +1555,21 @@ mod imp {
             unsafe {
                 let _ = PostMessageW(HWND(h as _), WM_RGN, WPARAM(0), LPARAM(0));
             }
+        }
+    }
+
+    /// Adds keys to the window that is up (the capture layer over a game takes
+    /// Enter, Ctrl+C and a few more while it is up). Any thread; set on the
+    /// input thread. Nothing happens when no input window is up.
+    pub fn add_keys(keys: Vec<HubKey>) {
+        let h = HWND_IN.load(Ordering::Acquire);
+        if h == 0 || keys.is_empty() {
+            return;
+        }
+        ADD_KEYS.lock().extend(keys);
+        let test = crate::startup::is_test_instance() && std::env::var_os("LASTSHOT_TEST_REAL_KEYS").is_none();
+        unsafe {
+            let _ = PostMessageW(HWND(h as _), WM_ADD_KEYS, WPARAM(if test { 0x7 } else { 0 }), LPARAM(0));
         }
     }
 
@@ -1206,7 +1676,14 @@ mod imp {
             "crosshair" | "cell" => 9,
             _ => 0,
         };
-        CURSOR.store(v, Ordering::Relaxed);
+        if CURSOR.swap(v, Ordering::Relaxed) != v && POINTER.load(Ordering::Acquire) {
+            let h = HWND_IN.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as _), WM_PTR_SHAPE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
     }
 
     /// Windows sends the wheel to the window under the mouse only with
@@ -1226,7 +1703,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{close, esc_kept, hooked, is_up, ping, screen_seen, set_areas, set_cursor, show, start, unstick, wheel_reaches_hub, window_press_recent};
+pub use imp::{add_keys, close, esc_kept, hooked, is_up, ping, pointer_at, screen_seen, set_areas, set_cursor, show, show_for, start, start_gen, test_pointer, unstick, wheel_reaches_hub, window_press_recent};
 
 #[cfg(not(windows))]
 pub fn start(_sink: Sink, _keys: Vec<HubKey>, _rect: (i32, i32, i32, i32)) -> Vec<String> {
@@ -1234,6 +1711,12 @@ pub fn start(_sink: Sink, _keys: Vec<HubKey>, _rect: (i32, i32, i32, i32)) -> Ve
 }
 #[cfg(not(windows))]
 pub fn show(_hook: bool, _game: isize) {}
+#[cfg(not(windows))]
+pub fn start_gen() -> u64 {
+    0
+}
+#[cfg(not(windows))]
+pub fn show_for(_gen: u64, _hook: bool, _game: isize) {}
 #[cfg(not(windows))]
 pub fn screen_seen() {}
 #[cfg(not(windows))]
@@ -1253,6 +1736,8 @@ pub fn window_press_recent() -> bool {
 #[cfg(not(windows))]
 pub fn close() {}
 #[cfg(not(windows))]
+pub fn add_keys(_keys: Vec<HubKey>) {}
+#[cfg(not(windows))]
 pub fn ping() {}
 #[cfg(not(windows))]
 pub fn esc_kept() {}
@@ -1262,6 +1747,14 @@ pub fn is_up() -> bool {
 }
 #[cfg(not(windows))]
 pub fn set_cursor(_kind: &str) {}
+#[cfg(not(windows))]
+pub fn test_pointer(_t: &str, _dx: i32, _dy: i32, _b: u8) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn pointer_at() -> Option<(i32, i32)> {
+    None
+}
 #[cfg(not(windows))]
 pub fn wheel_reaches_hub() -> bool {
     true
@@ -1324,6 +1817,79 @@ mod real_path {
 #[cfg(test)]
 mod hook_rules {
     use super::*;
+
+    #[test]
+    fn the_pointer_is_the_hubs_only_while_the_game_holds_the_cursor() {
+        let screen = (0, 0, 1920, 1080);
+        let free = (-1920, 0, 1920, 1080);
+        // A desktop-like game: cursor shown, free (or clipped to its own screen).
+        assert!(!cursor_locked(true, free, screen));
+        assert!(!cursor_locked(true, screen, screen));
+        // A shooter: hidden, or held at one point, or clipped to another part.
+        assert!(cursor_locked(false, free, screen));
+        assert!(cursor_locked(true, (960, 540, 961, 541), screen));
+        assert!(cursor_locked(true, (0, 0, 1920, 1000), screen));
+        // On a second screen: clipped to the first one leaves the hub out.
+        assert!(cursor_locked(true, (0, 0, 1920, 1080), (1920, 0, 3840, 1080)));
+    }
+
+    #[test]
+    fn the_pointer_moves_by_what_windows_would_move_the_cursor_and_stays_on_screen() {
+        let screen = (0, 0, 1920, 1080);
+        // The game holds the cursor at the centre: the hook sees centre + the move.
+        assert_eq!(pointer_step((100, 100), (970, 535), (960, 540), screen), (110, 95));
+        // No move at all (Windows sends the same point again).
+        assert_eq!(pointer_step((100, 100), (960, 540), (960, 540), screen), (100, 100));
+        // Kept on the hub's screen, right and bottom edges excluded.
+        assert_eq!(pointer_step((5, 5), (900, 500), (960, 540), screen), (0, 0));
+        assert_eq!(pointer_step((1915, 1075), (1000, 600), (960, 540), screen), (1919, 1079));
+        // A second screen on the left (negative coordinates).
+        assert_eq!(pointer_step((-1000, 300), (950, 540), (960, 540), (-1920, 0, 0, 1080)), (-1010, 300));
+        // Huge jumps never overflow.
+        assert_eq!(pointer_step((0, 0), (i32::MAX, i32::MIN), (i32::MIN, i32::MAX), screen), (1919, 0));
+    }
+
+    #[test]
+    fn the_pointer_starts_where_it_was_left_over_this_game_else_at_the_cursor() {
+        let screen = (0, 0, 1920, 1080);
+        assert_eq!(pointer_start(Some((7, 300, 200)), 7, (960, 540), screen), (300, 200), "same game: where it was left");
+        assert_eq!(pointer_start(Some((8, 300, 200)), 7, (960, 540), screen), (960, 540), "another game: at the crosshair");
+        assert_eq!(pointer_start(Some((7, 3000, 200)), 7, (960, 540), screen), (960, 540), "left on another screen");
+        assert_eq!(pointer_start(None, 7, (-500, 540), screen), (960, 540), "the cursor elsewhere: the centre");
+        assert_eq!(pointer_start(Some((0, 10, 10)), 0, (5, 5), screen), (5, 5), "no game known: never a stale spot");
+    }
+
+    #[test]
+    fn with_the_pointer_the_game_gets_nothing_but_side_buttons_and_old_releases() {
+        // Moves and the wheel never reach the game; the wheel scrolls the hub only over it.
+        assert_eq!(decide_pointer(0x0200, false, 0, 0).swallow, true);
+        assert_eq!(decide_pointer(0x0200, false, 0, 0).post, Some((K_MOVE, 0)));
+        assert_eq!(decide_pointer(0x020A, false, 0, 0), PointerDecision { swallow: true, post: None, held: 0, outside: 0, outside_click: false });
+        assert_eq!(decide_pointer(0x020A, true, 0, 0).post, Some((K_WHEEL, 0)));
+        assert_eq!(decide_pointer(0x020E, true, 0, 0).post, Some((K_HWHEEL, 0)));
+        // A click on a widget: the hub's, held until its release (even off the widget).
+        let d = decide_pointer(0x0201, true, 0, 0);
+        assert_eq!(d, PointerDecision { swallow: true, post: Some((K_DOWN, 0)), held: 1, outside: 0, outside_click: false });
+        let d = decide_pointer(0x0202, false, d.held, d.outside);
+        assert_eq!(d, PointerDecision { swallow: true, post: Some((K_UP, 0)), held: 0, outside: 0, outside_click: false });
+        // A left click on the empty screen: the game never sees it; its release is "outside" (like Esc).
+        let d = decide_pointer(0x0201, false, 0, 0);
+        assert_eq!(d, PointerDecision { swallow: true, post: None, held: 0, outside: 1, outside_click: false });
+        let d = decide_pointer(0x0202, true, d.held, d.outside);
+        assert_eq!(d, PointerDecision { swallow: true, post: None, held: 0, outside: 0, outside_click: true });
+        // A right click on the empty screen: swallowed, closes nothing.
+        let d = decide_pointer(0x0204, false, 0, 0);
+        let d = decide_pointer(0x0205, false, d.held, d.outside);
+        assert!(d.swallow && !d.outside_click);
+        // A release whose press came before the hub: the game gets it (no stuck button).
+        assert_eq!(decide_pointer(0x0202, true, 0, 0).swallow, false);
+        // Side buttons pass (push to talk).
+        assert_eq!(decide_pointer(0x020B, true, 0, 0).swallow, false);
+        assert_eq!(decide_pointer(0x020C, false, 0, 0).swallow, false);
+        // A press on the empty screen while a hub drag holds: part of the drag.
+        let d = decide_pointer(0x0204, false, 1, 0);
+        assert_eq!(d.post, Some((K_DOWN, 2)));
+    }
 
     #[test]
     fn presses_on_the_hub_never_reach_the_game_and_the_rest_always_does() {
@@ -1427,5 +1993,58 @@ mod tests {
         assert_eq!(mods_of("Ctrl+Shift"), 6);
         assert_eq!(mods_of("Win+Alt"), 9);
         assert_eq!(mods_of(""), 0);
+    }
+}
+
+/// Hot-path timings for the release opt-level check (ignored by default).
+/// The hook callback itself is a few atomics, `GetForegroundWindow` /
+/// `PostMessageW` (system calls, the same at any opt-level) and these pure
+/// decisions; the pure part is what the compiler setting can change.
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::bench_util::{bench, Lcg};
+    use std::hint::black_box;
+
+    #[test]
+    #[ignore]
+    fn bench_hook_logic_per_event() {
+        let areas: Vec<(i32, i32, i32, i32)> = (0..12).map(|i| (i * 100, 40 + i * 20, i * 100 + 90, 120 + i * 20)).collect();
+        let snap = AreaSnap::new();
+        snap.set(&areas);
+        // 10k mixed events: mostly moves (a 1000 Hz mouse), some presses and wheel turns.
+        let mut r = Lcg(7);
+        let ev: Vec<(u32, i32, i32)> = (0..10_000)
+            .map(|_| {
+                let k = r.next() % 100;
+                let msg = if k < 90 { 0x0200 } else if k < 93 { 0x0201 } else if k < 96 { 0x0202 } else { 0x020A };
+                (msg, (r.next() % 2560) as i32, (r.next() % 1440) as i32)
+            })
+            .collect();
+        let mut held = 0u32;
+        // The whole decision of one event (what `mouse_hook` runs between the
+        // system calls): hook_decides, over_hub, decide.
+        bench("hook_decide_per_10k_events", 1, 300, || {
+            let mut sw = 0u32;
+            for &(msg, x, y) in &ev {
+                if hook_decides(black_box(1234), 1234, held) {
+                    let over = snap.inside(x, y);
+                    let d = decide(msg, 0, over, held);
+                    held = d.held;
+                    sw += d.swallow as u32 + d.post.is_some() as u32;
+                }
+            }
+            black_box(sw);
+        });
+        let (mut ptr, bounds) = ((1280, 720), (0, 0, 2560, 1440));
+        bench("pointer_decide_per_10k_events", 1, 300, || {
+            let mut sw = 0u32;
+            for &(msg, x, y) in &ev {
+                ptr = pointer_step(ptr, (x, y), (x - 3, y + 2), bounds);
+                let d = decide_pointer(msg, snap.inside(ptr.0, ptr.1), 0, 0);
+                sw += d.swallow as u32;
+            }
+            black_box(sw);
+        });
     }
 }

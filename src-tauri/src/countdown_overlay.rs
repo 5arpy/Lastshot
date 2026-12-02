@@ -38,11 +38,21 @@ pub fn covers(win: (i32, i32, i32, i32), screen: (i32, i32, i32, i32)) -> bool {
     win.0 <= screen.0 && win.1 <= screen.1 && win.2 >= screen.2 && win.3 >= screen.3
 }
 
+/// Windows' "a full-screen app is running" state (QUNS) names no screen: it
+/// is about the app in front, so it counts for the screen that app is on
+/// (`front`), never for every screen (a full-screen game on screen 1 made
+/// screen 2 look covered too, so the save card never went there). When the
+/// front's screen is not known it counts everywhere (the safe side). Pure.
+pub fn state_counts_for(front: Option<(i32, i32, i32, i32)>, screen: (i32, i32, i32, i32)) -> bool {
+    front.map_or(true, |f| f == screen)
+}
+
 /// Whether anything covers `screen` the way a full-screen game does: any
 /// visible window of another program (the one in front or not, so a game on
 /// this screen counts while Discord has the focus on another), or Windows'
-/// own "full-screen Direct3D / presentation" state. A topmost overlay there
-/// would take the game out of independent flip.
+/// own "full-screen Direct3D / presentation" state for the screen of the app
+/// in front. A topmost overlay there could take the game out of independent
+/// flip.
 pub fn game_covers(screen: (i32, i32, i32, i32)) -> bool {
     #[cfg(windows)]
     {
@@ -152,7 +162,7 @@ mod imp {
         use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
         unsafe {
             if let Ok(st) = SHQueryUserNotificationState() {
-                if st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE || st == QUNS_BUSY {
+                if (st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE || st == QUNS_BUSY) && state_counts_for(front_monitor(), screen) {
                     return true;
                 }
             }
@@ -190,6 +200,24 @@ mod imp {
             let mut ctx = Ctx { screen, found: false };
             let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
             ctx.found
+        }
+    }
+
+    /// The screen (left, top, right, bottom) of the window in front.
+    fn front_monitor() -> Option<(i32, i32, i32, i32)> {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return None;
+            }
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+            if mon.0.is_null() {
+                return None;
+            }
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(mon, &mut mi).as_bool().then(|| (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom))
         }
     }
 
@@ -264,6 +292,15 @@ mod tests {
     fn it_is_centred_on_the_recorded_screen_even_left_of_the_main_one() {
         assert_eq!(place((0, 0, 1920, 1080), 170), (875, 455));
         assert_eq!(place((-1280, 0, 0, 1024), 170), (-725, 427));
+    }
+
+    #[test]
+    fn windows_full_screen_state_counts_only_for_the_screen_in_front() {
+        let game = (0, 0, 1920, 1080);
+        let side = (1920, 0, 3840, 1080);
+        assert!(state_counts_for(Some(game), game), "the game's own screen is covered");
+        assert!(!state_counts_for(Some(game), side), "the other screen stays free for the save card");
+        assert!(state_counts_for(None, side), "front unknown: the safe side");
     }
 
     #[test]

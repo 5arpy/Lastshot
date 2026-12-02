@@ -143,12 +143,12 @@ export function pan(view: View, dx: number, dy: number): View {
  * Keeps at least `keep` CSS px of the picture inside the stage, so it can
  * never be panned out of sight.
  */
-export function clampPan(view: View, content: Size, stage: Size, keep = 48): View {
+export function clampPan(view: View, content: Size, stage: Size, keep: number | { x: number; y: number } = 48): View {
   const b = rotatedBox(content, view.rot);
   const hw = (b.w * view.scale) / 2;
   const hh = (b.h * view.scale) / 2;
-  const kx = Math.min(keep, hw * 2);
-  const ky = Math.min(keep, hh * 2);
+  const kx = Math.min(typeof keep === "number" ? keep : keep.x, hw * 2);
+  const ky = Math.min(typeof keep === "number" ? keep : keep.y, hh * 2);
   const x = Math.min(stage.w - kx + hw, Math.max(kx - hw, view.x));
   const y = Math.min(stage.h - ky + hh, Math.max(ky - hh, view.y));
   return x === view.x && y === view.y ? view : { ...view, x, y };
@@ -377,7 +377,7 @@ export function measure(a: Pt, b: Pt): Measure {
 // Video
 // ---------------------------------------------------------------------------
 
-export const SPEEDS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8];
+export const SPEEDS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16];
 
 export function nextSpeed(cur: number, dir: 1 | -1): number {
   if (dir > 0) return SPEEDS.find((s) => s > cur + 1e-6) ?? SPEEDS[SPEEDS.length - 1];
@@ -430,6 +430,10 @@ export interface Adjust {
   saturation: number;
   /** degrees */
   hue: number;
+  /** Mid-tone brightness: 1 = unchanged, above 1 lifts the shadows (0.3 to 3). */
+  gamma: number;
+  /** Unsharp strength 0 (off) to 1. */
+  sharpness: number;
   /** 0–1 */
   grayscale: number;
   invert: boolean;
@@ -443,14 +447,34 @@ export const NO_ADJUST: Adjust = {
   contrast: 1,
   saturation: 1,
   hue: 0,
+  gamma: 1,
+  sharpness: 0,
   grayscale: 0,
   invert: false,
   tint: "#ff8800",
   tintAmount: 0,
 };
 
+/** Gamma and sharpness as one SVG filter (CSS has neither): a data URL the `filter` property takes. */
+function svgFilter(gamma: number, sharpness: number): string {
+  let body = "";
+  if (gamma !== 1 && gamma > 0) {
+    const e = round(1 / gamma);
+    body += `<feComponentTransfer><feFuncR type="gamma" amplitude="1" exponent="${e}" offset="0"/><feFuncG type="gamma" amplitude="1" exponent="${e}" offset="0"/><feFuncB type="gamma" amplitude="1" exponent="${e}" offset="0"/></feComponentTransfer>`;
+  }
+  if (sharpness > 0) {
+    const k = round(Math.min(1, sharpness));
+    body += `<feConvolveMatrix order="3" kernelMatrix="0 -${k} 0 -${k} ${round(1 + 4 * k)} -${k} 0 -${k} 0" divisor="1" edgeMode="duplicate" preserveAlpha="true"/>`;
+  }
+  if (!body) return "";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg"><filter id="f" color-interpolation-filters="sRGB">${body}</filter></svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}#f")`;
+}
+
 export function filterString(a: Adjust): string {
   const parts: string[] = [];
+  const svg = svgFilter(a.gamma ?? 1, a.sharpness ?? 0);
+  if (svg) parts.push(svg);
   if (a.brightness !== 1) parts.push(`brightness(${round(a.brightness)})`);
   if (a.contrast !== 1) parts.push(`contrast(${round(a.contrast)})`);
   if (a.saturation !== 1) parts.push(`saturate(${round(a.saturation)})`);

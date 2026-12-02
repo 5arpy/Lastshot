@@ -19,7 +19,7 @@ type Row = RankRow;
 
 function rows(): Row[] {
   const out: Row[] = [];
-  for (const f of ["SettingsPanel.tsx", "RecordingSettings.tsx"]) {
+  for (const f of ["SettingsPanel.tsx", "RecordingSettings.tsx", "UpdatesSection.tsx"]) {
     const src = readFileSync(new URL(`../components/${f}`, import.meta.url), "utf8");
     const re = /<Section\s+id="([^"]+)"(?:\s+resetKeys=\{[^}]*\})?(?:\s+category="([^"]+)")?\s+title="([^"]+)"(?:\s+description="([^"]*)")?|<Row(?:\s+\{\.\.\.d\("[^"]*"\)\})?\s+label="([^"]+)"(?:\s+hint={?(?:"([^"]*)"|`([^`]*)`))?/g;
     let section = "";
@@ -67,15 +67,15 @@ const CASES: [string, string][] = [
   ["ding", "Sound when a clip is saved"],
   ["beep", "Sound when a clip is saved"],
   ["chime", "Sound when a clip is saved"],
-  ["notification sound", "Windows notifications make a sound"],
-  ["notif", "Windows notifications make a sound"],
-  ["toast sound", "Windows notifications make a sound"],
-  ["popup ding", "Windows notifications make a sound"],
+  ["notification sound", "Notifications make a sound"],
+  ["notif", "Notifications make a sound"],
+  ["toast sound", "Notifications make a sound"],
+  ["popup ding", "Notifications make a sound"],
   ["silent clips", "Warn about black or silent clips"],
   ["black clip warning", "Warn about black or silent clips"],
   ["start with windows", "Start with Windows"],
   ["launch on boot", "Start with Windows"],
-  ["startup", "Start with Windows|Check for updates at startup"],
+  ["startup", "Start with Windows|Check for updates by itself"],
   ["change hotkey", "Save replay|Capture hub shortcut|Start / stop recording|More shortcuts|Monitor|Light recording for games"],
   ["shortcut for saving", "Save replay"],
   ["keybind record", "Start / stop recording|Mute mic in clips|Mark a moment while recording|Pause / resume recording|Start / stop recording"],
@@ -99,9 +99,9 @@ const CASES: [string, string][] = [
   ["noise", "Clean up my voice"],
   ["background noise", "Clean up my voice"],
   ["on top", "Keep the window on top"],
-  ["tray", "Hide to tray when closing the window|Keep the window ready in the tray"],
-  ["update", "Check for updates at startup"],
-  ["auto update", "Check for updates at startup"],
+  ["tray", "Hide to the tray when closing|Keep the window ready in the tray"],
+  ["update", "Check for updates by itself"],
+  ["auto update", "Check for updates by itself"],
   ["logs", "Log"],
   ["mouse cursor", "Mouse pointer"],
   ["bitrate", "Bitrate mode"],
@@ -111,12 +111,36 @@ const CASES: [string, string][] = [
   ["privacy", "Pause outside games"],
   ["recycle bin", "Delete old clips above|Delete old clips"],
   ["clipboard", "Copy to the clipboard"],
+  ["card", "Card on screen"],
+  ["save card", "Card on screen"],
+  ["opacity", "Opacity"],
+  ["transparent", "Opacity"],
+  ["corner", "Where"],
+  ["bottom right", "Where"],
+  ["notification in game", "Card on screen"],
+  ["clip notif fullscreen", "Card on screen"],
+  ["delete last clip", "Delete the last clip"],
+  ["undo last clip", "Delete the last clip"],
 ];
 
 /** Rows that must show up in the strong results, though not first. */
 const ALSO: [string, string][] = [
-  ["ding", "Windows notifications make a sound"],
-  ["clip sound", "Windows notifications make a sound"],
+  ["ding", "Notifications make a sound"],
+  ["clip sound", "Notifications make a sound"],
+  // The save card is found by every word people use for it (spec capture-saved-notice A26).
+  ["notification", "Card on screen"],
+  ["notif", "Card on screen"],
+  ["popup", "Card on screen"],
+  ["toast", "Card on screen"],
+  ["overlay", "Card on screen"],
+  ["fullscreen", "Card on screen"],
+];
+
+/** Rows that must be found at all (a word many rows share). */
+const FOUND: [string, string][] = [
+  ["in game", "Card on screen"],
+  ["saved", "Card on screen"],
+  ["clip popup", "Card on screen"],
 ];
 
 describe("settings search ranks what people type", () => {
@@ -133,6 +157,11 @@ describe("settings search ranks what people type", () => {
   for (const [q, want] of ALSO) {
     it(`"${q}" also finds "${want}" among the strong results`, () => {
       expect(strong(q)).toContain(want);
+    });
+  }
+  for (const [q, want] of FOUND) {
+    it(`"${q}" finds "${want}"`, () => {
+      expect(find(q)).toContain(want);
     });
   }
   for (const q of ["clip sound", "sound when clipping", "alt c sound", "ding"]) {

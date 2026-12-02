@@ -74,7 +74,7 @@ function fileMap(): Record<string, string> {
     return {};
   }
 }
-function setFile(id: string, path: string | null) {
+export function setFile(id: string, path: string | null) {
   const m = fileMap();
   if (path) m[id] = path;
   else delete m[id];

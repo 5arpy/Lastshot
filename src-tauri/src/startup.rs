@@ -85,6 +85,14 @@ pub fn ensure_main(app: &AppHandle, visible: bool) -> Option<tauri::WebviewWindo
         conf.height = p.height.max(conf.min_height.unwrap_or(0.0));
         conf.maximized = p.maximized;
     }
+    if !test {
+        // Never taller or wider than the screen's work area (a laptop at 150%).
+        let (size, min) = crate::shell::fit_to_work_area(app, (conf.width, conf.height), (conf.min_width.unwrap_or(0.0), conf.min_height.unwrap_or(0.0)));
+        conf.width = size.0;
+        conf.height = size.1;
+        conf.min_width = Some(min.0);
+        conf.min_height = Some(min.1);
+    }
     let w = tauri::WebviewWindowBuilder::from_config(app, &conf).ok()?.build().ok()?;
     if test {
         // Off screen, so never a taskbar button or an Alt+Tab stop.
@@ -94,7 +102,7 @@ pub fn ensure_main(app: &AppHandle, visible: bool) -> Option<tauri::WebviewWindo
             let _ = w.show();
         }
     }
-    crate::studio::allow_camera(&w);
+    crate::ext::allow_camera(&w);
     // File paths for drops on the page (the Editor's media bin and timeline).
     crate::editor_media::install_drop_bridge(&w);
     if let Some(state) = app.try_state::<crate::commands::AppState>() {
@@ -112,7 +120,7 @@ pub fn ensure_main(app: &AppHandle, visible: bool) -> Option<tauri::WebviewWindo
 /// `show_main` would not open the window now: a full-screen app (a game)
 /// is in front and the live hub did not ask for it. What kind it is.
 pub fn main_blocked() -> Option<crate::frames::FullKind> {
-    crate::frames::front().and_then(|f| f.kind).filter(|_| !crate::snip::live_hub_recent())
+    crate::frames::front().and_then(|f| f.kind).filter(|_| !crate::snip::front_asked())
 }
 
 /// Shows (and makes, the first time) the main window.
@@ -231,7 +239,12 @@ fn tray_hint_once(app: &tauri::AppHandle) {
     }
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(&mark, b"1");
-    crate::toast::show_info(app, "Lastshot is still running", "It is in the tray, saving your replay. Click the tray icon to open it; Quit is in its menu.");
+    let key = app.try_state::<crate::commands::AppState>().map(|s| s.settings.read().hotkey_save.clone()).filter(|k| !k.is_empty());
+    let body = match key {
+        Some(k) => format!("It is in the tray, saving your replay: press {k} to keep the last minute. Click the tray icon to open it; Quit is in its menu."),
+        None => "It is in the tray, saving your replay. Click the tray icon to open it; Quit is in its menu.".to_string(),
+    };
+    crate::toast::show_info(app, "Lastshot is still running", &body);
 }
 
 /// The main window was asked to close. Returns true when the close must be
@@ -575,6 +588,8 @@ pub fn task_exe() -> Option<String> {
 fn start_kind() -> &'static str {
     if crashes_arg() > 0 {
         "after a crash"
+    } else if args().iter().any(|a| a == crate::updater::ARG_UPDATED) {
+        "after an update"
     } else if args().iter().any(|a| a == ARG_RESTARTED) {
         "restarted by Windows"
     } else if is_autostart() {
@@ -686,6 +701,17 @@ pub fn chime_wav() -> Vec<u8> {
 /// open.
 pub fn play_save_sound_if_no_window(app: &AppHandle) {
     if app.get_webview_window("main").is_some() {
+        return;
+    }
+    play_save_sound(app);
+}
+
+/// Plays the save chime (if "Sound when a clip is saved" is on), window or
+/// not: for a save nothing else confirms (a screenshot from the hub's keys
+/// over a game in exclusive full screen, where nothing can be drawn).
+pub fn play_save_sound(app: &AppHandle) {
+    // Test copies are silent (no sound on the user's PC from a test).
+    if std::env::var("LASTSHOT_TEST_INSTANCE").as_deref() == Ok("1") {
         return;
     }
     let on = app.try_state::<crate::commands::AppState>().map(|s| s.settings.read().play_save_sound).unwrap_or(false);

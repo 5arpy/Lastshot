@@ -39,6 +39,53 @@ pub async fn embedded_subtitles(path: String) -> Result<Vec<crate::media::contai
         .map_err(|e| e.to_string())?
 }
 
+/// Fonts attached to an MKV (byte ranges inside the file), for styled subtitles of that video only.
+#[tauri::command]
+pub async fn embedded_fonts(path: String) -> Result<Vec<crate::media::container::subtitles::AttachedFont>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::media::container::subtitles::fonts(std::path::Path::new(&path)).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Tracks and chapters of a video file (MKV, WebM, MP4), for the Viewer's info panel, chapter list and audio menu.
+#[tauri::command]
+pub async fn viewer_media_info(path: String) -> Result<crate::media::container::probe::MediaInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::media::container::probe::read(std::path::Path::new(&path)).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// A copy of the video with only the `pick`-th sound track (stream copy, no re-encode) in the
+/// temp folder, for the Viewer's audio-track switch. Made once per file and track; reused after.
+#[tauri::command]
+pub async fn audio_variant(app: AppHandle, path: String, pick: usize) -> Result<String, String> {
+    use std::hash::{Hash, Hasher};
+    let src = std::path::PathBuf::from(&path);
+    let meta = std::fs::metadata(&src).map_err(|e| e.to_string())?;
+    let dir = std::env::temp_dir().join("lastshot-viewer-audio");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&path, meta.len(), meta.modified().ok(), pick).hash(&mut h);
+    let dst = dir.join(format!("{:016x}.mp4", h.finish()));
+    // Old copies (a week) are swept now and then.
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > std::time::Duration::from_secs(7 * 86400));
+            if old && e.path() != dst {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    if !dst.is_file() {
+        let (s, d) = (src.clone(), dst.clone());
+        tauri::async_runtime::spawn_blocking(move || crate::media::container::remux::remux_pick(&s, &d, Some(pick), &mut |_| {}).map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    let _ = app.asset_protocol_scope().allow_file(&dst);
+    Ok(dst.to_string_lossy().to_string())
+}
+
 /// What `render_project` gives back: the new clip (save) or the shared file
 /// (share, same shape as `shrink_clip`).
 #[derive(Debug, Clone, Serialize)]

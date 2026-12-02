@@ -21,6 +21,37 @@ const bottom = (l: OcrLine) => Math.max(...l.words.map((w) => w.y + w.h));
 const left = (l: OcrLine) => Math.min(...l.words.map((w) => w.x));
 
 /**
+ * The word under a point (picture pixels): the one whose box holds it, grown
+ * by `pad` so a click just beside a letter still finds it; the nearest when
+ * boxes overlap. Null when the point is on no word.
+ */
+export function wordAt(r: OcrResult, x: number, y: number, pad = 3): OcrWord | null {
+  let best: OcrWord | null = null;
+  let bestD = Infinity;
+  for (const l of r.lines) {
+    for (const w of l.words) {
+      if (!w.text.trim()) continue;
+      const dx = Math.max(w.x - x, 0, x - (w.x + w.w));
+      const dy = Math.max(w.y - y, 0, y - (w.y + w.h));
+      if (dx > pad || dy > pad) continue;
+      const d = dx * dx + dy * dy;
+      if (d < bestD) {
+        best = w;
+        bestD = d;
+      }
+    }
+  }
+  return best;
+}
+
+/** The strip of the picture around a click that is read for a single word (picture px, kept inside the picture). */
+export function wordBand(x: number, y: number, scale: number, pic: { w: number; h: number }): { x: number; y: number; w: number; h: number } {
+  const w = Math.min(pic.w, Math.round(560 * scale));
+  const h = Math.min(pic.h, Math.round(90 * scale));
+  return { x: Math.round(Math.max(0, Math.min(pic.w - w, x - w / 2))), y: Math.round(Math.max(0, Math.min(pic.h - h, y - h / 2))), w, h };
+}
+
+/**
  * Plain text: lines in reading order (top to bottom; lines side by side
  * left to right), an empty line where a paragraph gap is.
  */
@@ -267,4 +298,40 @@ export function parseColour(text: string): string | null {
   const h = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/.exec(t)?.[1];
   if (!h) return null;
   return "#" + (h.length === 3 ? [...h].map((c) => c + c).join("") : h);
+}
+
+// ------------------------------------------------------------------ colour history
+
+/** The picks list with `hex` first (a colour already there moves up), at most `max` long. */
+export function pushColour(list: string[], hex: string, max = 12): string[] {
+  const h = hex.toUpperCase();
+  return [h, ...list.filter((c) => c.toUpperCase() !== h)].slice(0, max);
+}
+
+/** "#RRGGBB" as [r, g, b]; null when it is not one. */
+export function rgbOfHex(hex: string): [number, number, number] | null {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+const COLOUR_HISTORY_KEY = "lastshot.snip.colourHistory";
+
+/** The colours picked before, newest first (kept between uses). */
+export function readColourHistory(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(COLOUR_HISTORY_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((c): c is string => typeof c === "string" && rgbOfHex(c) !== null).slice(0, 12) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeColourHistory(list: string[]): void {
+  try {
+    localStorage.setItem(COLOUR_HISTORY_KEY, JSON.stringify(list.slice(0, 12)));
+  } catch {
+    /* no storage: it is only a convenience */
+  }
 }

@@ -1,35 +1,28 @@
-import { useCallback, useEffect, useState } from "react";
-import { Banner } from "./Popup";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { Suspense, useCallback, useEffect, useState } from "react";
+import pro from "lastshot-pro";
 import {
   DEFAULT_ROWS,
   EVT_GUARD,
-  KIND_LABELS,
   currentDefault,
-  filterLog,
   guard,
   move,
   pickConnected,
   policyLabel,
   preferredOrder,
   timeLabel,
-  whoLabel,
   withOrder,
   type AppView,
   type Change,
   type GuardSettings,
   type GuardView,
-  type LogEntry,
-  type LogFilter,
   type Policy,
-  type SnapshotMeta,
   type AutoChange,
 } from "../lib/devices";
 import { cn } from "../utils/cn";
-import PresetOrCustom from "./PresetOrCustom";
 import LoadState from "./LoadState";
 import QuickSound from "./QuickSound";
 import AppsList from "./AppsList";
+import GuardQuestion from "./GuardQuestion";
 import SoundKeysTab from "./SoundKeysTab";
 import { errSentence, errText } from "../lib/errors";
 
@@ -45,8 +38,10 @@ type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string
 export default function DevicesSection({ live, onToast }: { live: boolean; onToast: Toast }) {
   const [view, setView] = useState<GuardView | null>(null);
   const [apps, setApps] = useState<AppView[]>([]);
+  // "Always do this" per open question.
   const [levels, setLevels] = useState({ output: 0, mic: 0 });
-  const [tab, setTab] = useState<"apps" | "devices" | "keys" | "snapshots" | "history">("apps");
+  // The Pro build adds tabs (History, Snapshots) through `pro.guardTabs`.
+  const [tab, setTab] = useState<string>("apps");
 
   // Consecutive failed reads of the guard: the last good reading stays on screen,
   // but from the second failure on the page says so (and with no reading yet,
@@ -132,43 +127,8 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
 
       {view.pending.length > 0 && (
         <div className="mb-3 space-y-2" data-testid="guard-pending">
-          {view.pending.map((p) => (
-            <Banner key={p.id} resetOn={p.id}><div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 py-2 pl-3 pr-9 text-[12px]">
-              <span className="text-ink-2">
-                {p.text}
-                {/* Questions wait for an answer: nothing is decided for you, however long it takes. */}
-                <span className="ml-2 text-[11px] text-ink-4">
-                  {p.asked ? `Asked ${timeLabel(p.asked)} · ` : ""}nothing changes until you answer
-                </span>
-              </span>
-              <span className="flex gap-1.5">
-                {(
-                  [
-                    ["restore", p.restore ?? "Use mine"],
-                    ["keep", p.keep ?? "Keep new"],
-                    ["alwaysRestore", p.alwaysRestore ?? "Always use mine"],
-                    ["alwaysKeep", p.alwaysKeep ?? "Always keep new"],
-                  ] as const
-                ).map(([c, label]) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() =>
-                      guard
-                        .answer(p.id, c)
-                        .then(setView)
-                        .catch((e) => onToast("err", "Could not do that", errText(e)))
-                    }
-                    className={cn(
-                      "rounded px-2 py-0.5 font-semibold",
-                      c === "restore" ? "bg-accent text-white" : "border border-line bg-surface-2 text-ink-3 hover:text-ink",
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </span>
-            </div></Banner>
+          {[...view.pending].sort((a, b) => a.id - b.id).map((p) => (
+            <GuardQuestion key={p.id} q={p} onAnswered={() => void refresh()} onError={(t, b) => onToast("err", t, b)} />
           ))}
         </div>
       )}
@@ -181,10 +141,10 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
             ["apps", "Apps and volume"],
             ["devices", "Default devices"],
             ["keys", "Keys"],
-            ["snapshots", "Snapshots"],
-            ["history", "History"],
-          ] as const
-        ).map(([k, label]) => (
+            ...pro.guardTabs.map((t) => [t.id, t.label] as const),
+          ] as readonly (readonly [string, string])[]
+        )
+          .map(([k, label]) => (
           <button
             key={k}
             type="button"
@@ -207,8 +167,7 @@ export default function DevicesSection({ live, onToast }: { live: boolean; onToa
       )}
       {tab === "keys" && <SoundKeysTab view={view} onSave={saveSettings} apps={apps} />}
       {tab === "apps" && <AppsList view={view} apps={apps} onView={setView} onToast={onToast} live={live} onSave={saveSettings} />}
-      {tab === "snapshots" && <SnapshotsTab live={live} onToast={onToast} onChanged={refresh} />}
-      {tab === "history" && <HistoryTab live={live} onToast={onToast} />}
+      {pro.guardTabs.map((t) => (tab === t.id ? <Suspense key={t.id} fallback={null}><t.Panel live={live} onToast={onToast} onChanged={refresh} /></Suspense> : null))}
 
       {view.routing && !view.routing.available && (
         <p role="status" className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-ink-2" data-testid="routing-off">
@@ -352,311 +311,15 @@ function DefaultsTab({
         );
       })}
 
-      <DuckBox s={s} onSave={onSave} />
-    </div>
-  );
-}
-
-function DuckBox({ s, onSave }: { s: GuardSettings; onSave: (s: Partial<GuardSettings>, ok?: string) => Promise<void> }) {
-  const d = s.duck;
-  const set = (p: Partial<typeof d>) => void onSave({ duck: { ...d, ...p } });
-  return (
-    <div className="rounded-lg border border-line bg-surface-3 p-3 text-[12px] text-ink-3">
-      <Check label="Auto-duck: lower other apps while your microphone is in use" on={d.enabled} onChange={(v) => set({ enabled: v })} />
-      {d.enabled && (
-        <div className="mt-2 flex flex-wrap items-center gap-4 pl-5">
-          <label className="flex items-center gap-2" title="How loud your mic must be to count as talking">
-            Starts at
-            <input type="range" min={-70} max={-10} step={1} value={d.thresholdDb} onChange={(e) => set({ thresholdDb: Number(e.target.value) })} className="w-[100px]" />
-            <span className="w-[52px] font-mono text-[11px]">{d.thresholdDb} dB</span>
-          </label>
-          <label className="flex items-center gap-2">
-            Lower by
-            <input type="range" min={3} max={30} step={1} value={d.amountDb} onChange={(e) => set({ amountDb: Number(e.target.value) })} className="w-[100px]" />
-            <span className="w-[44px] font-mono text-[11px]">{d.amountDb} dB</span>
-          </label>
-          <label className="flex items-center gap-2" title="How long after you stop talking the apps come back">
-            Back after
-            <PresetOrCustom
-              value={d.releaseMs}
-              presets={[300, 500, 800, 1200, 2000, 3000].map((ms) => ({ value: ms, label: `${ms / 1000} s` }))}
-              min={0.1}
-              max={5}
-              step={0.1}
-              scale={1000}
-              digits={1}
-              unit="s"
-              onChange={(ms) => set({ releaseMs: ms })}
-              aria-label="Back after"
-              className="rounded border border-line bg-surface-2 px-1.5 py-0.5 text-ink"
-              fieldClassName="w-12 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-ink"
-            />
-          </label>
-          <span className="text-[11px] text-ink-4">Apps set to “Never lower” (Apps tab) are left alone. Lastshot reads the mic level, it doesn't record it.</span>
-        </div>
+      {pro.autoDuck && (
+        <Suspense fallback={null}>
+          <pro.autoDuck s={s} onSave={onSave} />
+        </Suspense>
       )}
     </div>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Snapshots
-// ---------------------------------------------------------------------------
-
-function SnapshotsTab({ live, onToast, onChanged }: { live: boolean; onToast: Toast; onChanged: () => void }) {
-  const [list, setList] = useState<SnapshotMeta[]>([]);
-  const [name, setName] = useState("");
-  const [preview, setPreview] = useState<{ id: string; changes: Change[] } | null>(null);
-  const [showAuto, setShowAuto] = useState(false);
-
-  const load = useCallback(async () => {
-    try {
-      setList(await guard.snapshots());
-    } catch {
-      /* stays */
-    }
-  }, []);
-  useEffect(() => {
-    if (live) void load();
-  }, [live, load]);
-
-  const scenes = list.filter((x) => x.name);
-  const autos = list.filter((x) => !x.name);
-  const err = (t: string) => (e: unknown) => onToast("err", t, errText(e));
-
-  const row = (m: SnapshotMeta) => (
-    <div key={m.id} className="py-1.5">
-      <div className="flex flex-wrap items-center gap-2 text-[12px]">
-        <span className="min-w-0 flex-1 truncate">
-          <span className="text-ink-2">{m.name ?? m.reason}</span>
-          <span className="ml-2 text-[11px] text-ink-4">{timeLabel(m.time)}</span>
-        </span>
-        <button
-          type="button"
-          onClick={() =>
-            preview?.id === m.id
-              ? setPreview(null)
-              : guard
-                  .preview(m.id)
-                  .then((changes) => setPreview({ id: m.id, changes }))
-                  .catch(err("Could not read it"))
-          }
-          className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
-        >
-          {preview?.id === m.id ? "Close" : m.name ? "Switch to…" : "Restore…"}
-        </button>
-        {m.name && (
-          <button
-            type="button"
-            onClick={async () => {
-              const p = await save({ defaultPath: `${m.name}.json`, filters: [{ name: "Lastshot audio snapshot", extensions: ["json"] }] });
-              if (p) guard.exportSnapshot(m.id, p).then(() => onToast("ok", "Exported")).catch(err("Not exported"));
-            }}
-            className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
-          >
-            Export
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() =>
-            guard
-              .remove(m.id)
-              .then(() => {
-                void load();
-                // In the bin for 30 days: Undo brings it back.
-                onToast("ok", "Snapshot deleted", m.name ?? m.reason, {
-                  label: "Undo",
-                  run: () => void guard.undelete(m.id).then(load).catch(err("Could not bring it back")),
-                });
-              })
-              .catch(err("Not deleted"))
-          }
-          className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-4 hover:text-ink"
-        >
-          Delete
-        </button>
-      </div>
-      {preview?.id === m.id && (
-        <div className="mt-1.5 rounded border border-line bg-surface-2 p-2 text-[11px]">
-          {preview.changes.length === 0 ? (
-            <p className="text-ink-4">Nothing would change: this is how things are now.</p>
-          ) : (
-            <ul className="space-y-0.5">
-              {preview.changes.map((c, i) => (
-                <li key={i} className="text-ink-3">
-                  <span className="text-ink-2">{c.what}:</span> {c.from} → <span className="text-ink-2">{c.to}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="mt-2 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                guard
-                  .restore(m.id)
-                  .then((ch) => {
-                    onToast("ok", `Restored ${m.name ?? "the snapshot"}`, `${ch.length} change(s). The setup before it was saved, so you can undo this.`);
-                    setPreview(null);
-                    void load();
-                    onChanged();
-                  })
-                  .catch((e) => {
-                    onToast("warn", "Restored in part", errText(e));
-                    void load();
-                    onChanged();
-                  })
-              }
-              className="rounded bg-accent px-2.5 py-0.5 font-semibold text-white"
-            >
-              Restore this
-            </button>
-            <span className="text-ink-4">Your current setup is saved first.</span>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-
-  return (
-    <div className="space-y-3 text-[12px]">
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          value={name}
-          maxLength={40}
-          placeholder="Name this setup, e.g. Gaming"
-          onChange={(e) => setName(e.target.value)}
-          className="w-[220px] rounded border border-line bg-surface-2 px-2 py-1 text-[12px] text-ink"
-        />
-        <button
-          type="button"
-          disabled={!name.trim()}
-          onClick={() =>
-            guard
-              .take(name.trim())
-              .then(() => {
-                setName("");
-                onToast("ok", `Saved “${name.trim()}”`);
-                void load();
-              })
-              .catch(err("Not saved"))
-          }
-          className="rounded-md bg-accent px-3 py-1 text-[12px] font-semibold text-white disabled:opacity-50"
-        >
-          Save current setup
-        </button>
-        <button
-          type="button"
-          onClick={async () => {
-            const p = await open({ multiple: false, filters: [{ name: "Lastshot audio snapshot", extensions: ["json"] }] });
-            if (typeof p === "string") guard.importSnapshot(p).then(() => { onToast("ok", "Imported"); void load(); }).catch(err("Not imported"));
-          }}
-          className="rounded-md border border-line bg-surface-2 px-3 py-1 text-[12px] text-ink-3 hover:text-ink"
-        >
-          Import…
-        </button>
-      </div>
-      <div>
-        <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-ink-4">Your setups</div>
-        {scenes.length === 0 ? <p className="text-ink-4">None yet. Save one per use, like “Gaming” and “Streaming”, to switch with one click.</p> : <div className="divide-y divide-line">{scenes.map(row)}</div>}
-      </div>
-      <div>
-        <button type="button" onClick={() => setShowAuto(!showAuto)} className="text-[11px] font-semibold uppercase tracking-wide text-ink-4 hover:text-ink-2">
-          {showAuto ? "▾" : "▸"} Automatic backups ({autos.length}) — taken before every change, last 100 or 30 days
-        </button>
-        {showAuto && <div className="divide-y divide-line">{autos.map(row)}</div>}
-      </div>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// History
-// ---------------------------------------------------------------------------
-
-function HistoryTab({ live, onToast }: { live: boolean; onToast: Toast }) {
-  const [log, setLog] = useState<LogEntry[]>([]);
-  const [f, setF] = useState<LogFilter>({ kind: "", who: "", text: "" });
-  const load = useCallback(async () => {
-    try {
-      setLog(await guard.log(500));
-    } catch {
-      /* stays */
-    }
-  }, []);
-  useEffect(() => {
-    if (!live) return;
-    void load();
-    let un: (() => void) | undefined;
-    window.__TAURI__?.event
-      ?.listen(EVT_GUARD, () => void load())
-      .then((u: () => void) => (un = u))
-      .catch(() => undefined);
-    return () => un?.();
-  }, [live, load]);
-  const shown = filterLog(log, f);
-  return (
-    <div className="text-[12px]">
-      <div className="mb-2 flex flex-wrap items-center gap-2">
-        <select value={f.kind} onChange={(e) => setF({ ...f, kind: e.target.value })} className="rounded border border-line bg-surface-2 px-1.5 py-0.5 text-ink">
-          <option value="">Everything</option>
-          {Object.entries(KIND_LABELS).map(([k, l]) => (
-            <option key={k} value={k}>
-              {l}
-            </option>
-          ))}
-        </select>
-        <select value={f.who} onChange={(e) => setF({ ...f, who: e.target.value as LogFilter["who"] })} className="rounded border border-line bg-surface-2 px-1.5 py-0.5 text-ink">
-          <option value="">Anyone</option>
-          {(["windows", "user", "lastshot", "guard", "restore"] as const).map((w) => (
-            <option key={w} value={w}>
-              {whoLabel(w)}
-            </option>
-          ))}
-        </select>
-        <input value={f.text} placeholder="Search" onChange={(e) => setF({ ...f, text: e.target.value })} className="w-[160px] rounded border border-line bg-surface-2 px-1.5 py-0.5 text-ink" />
-        <button
-          type="button"
-          onClick={async () => {
-            const p = await save({ defaultPath: "lastshot-audio-log.jsonl", filters: [{ name: "Log", extensions: ["jsonl", "txt"] }] });
-            if (p) guard.exportLog(p).then((n) => onToast("ok", `Exported ${n} entries`)).catch((e) => onToast("err", "Could not export the log", errText(e)));
-          }}
-          className="ml-auto rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
-        >
-          Export log
-        </button>
-      </div>
-      {shown.length === 0 ? (
-        <p className="py-2 text-ink-4">Nothing here yet.</p>
-      ) : (
-        <div className="max-h-[320px] divide-y divide-line overflow-y-auto">
-          {shown.map((e, i) => (
-            <div key={i} className="flex flex-wrap gap-x-3 py-1">
-              <span className="w-[120px] shrink-0 font-mono text-[11px] text-ink-4">{timeLabel(e.time)}</span>
-              <span className="min-w-0 flex-1 text-ink-2">
-                {e.what}
-                {(e.from || e.to) && (
-                  <span className="text-ink-3">
-                    : {e.from || "—"} → {e.to || "—"}
-                  </span>
-                )}
-              </span>
-              <span className="text-[11px] text-ink-4">{whoLabel(e.who)}</span>
-              <span className="text-[11px] text-ink-3">{e.action}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/**
- * Everything the guard or a remembered rule changed by itself in this run,
- * newest first, each with Undo; and "Back to how it was" (the newest
- * automatic snapshot, previewed before it is restored).
- */
 function AutoChanges({
   view,
   onView,
@@ -672,7 +335,7 @@ function AutoChanges({
   const [back, setBack] = useState<Change[] | null>(null);
   const list: AutoChange[] = view.changes ?? [];
   const snap = view.latestAuto ?? null;
-  if (list.length === 0 && !snap) return null;
+  if (list.length === 0 && !(snap && pro.guardApi)) return null;
   const shown = all ? list : list.slice(0, 3);
   const undo = (c: AutoChange) =>
     guard
@@ -689,7 +352,7 @@ function AutoChanges({
           {list.length > 0 ? "Changed by Lastshot" : "No automatic changes yet"}
           <span className="ml-2 text-[11px] font-normal text-ink-4">every automatic change, with Undo</span>
         </span>
-        {snap && (
+        {snap && pro.guardApi && (
           <button
             type="button"
             data-testid="back-to-before"
@@ -697,8 +360,8 @@ function AutoChanges({
             onClick={() =>
               back
                 ? setBack(null)
-                : guard
-                    .preview(snap.id)
+                : pro.guardApi
+                    ?.preview(snap.id)
                     .then(setBack)
                     .catch((e) => onToast("err", "Could not read it", errSentence(e)))
             }
@@ -708,7 +371,7 @@ function AutoChanges({
           </button>
         )}
       </div>
-      {back && snap && (
+      {back && snap && pro.guardApi && (
         <div className="mt-1.5 rounded border border-line bg-surface-3 p-2 text-[11px]">
           <p className="text-ink-3">
             The setup from {timeLabel(snap.time)} ({snap.reason}).
@@ -728,8 +391,8 @@ function AutoChanges({
                 type="button"
                 className="mt-2 rounded bg-accent px-2.5 py-0.5 font-semibold text-white"
                 onClick={() =>
-                  guard
-                    .restore(snap.id)
+                  pro.guardApi
+                    ?.restore(snap.id)
                     .then((ch) => {
                       onToast("ok", "Back to how it was", `${ch.length} change(s). Today's setup was saved first, so this can be undone in Snapshots.`);
                       setBack(null);
@@ -839,9 +502,9 @@ function GuardBar({ view, saveSettings, refresh, onToast }: { view: GuardView; s
           </div>
         </div>
         <div className="mb-3 flex flex-wrap gap-4 text-[12px] text-ink-3">
-          <Check label="Small notification when Lastshot puts something back" on={s.notifyRestores} onChange={(v) => void saveSettings({ notifyRestores: v })} />
+          <Check label="Notify when Lastshot puts something back" on={s.notifyRestores} onChange={(v) => void saveSettings({ notifyRestores: v })} />
           <Check
-            label="Strict: mute an app while it plays or records on the wrong device"
+            label="Strict: mute an app on the wrong device"
             on={s.strict}
             onChange={(v) => void saveSettings({ strict: v })}
           />

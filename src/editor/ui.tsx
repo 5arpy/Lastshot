@@ -3,6 +3,8 @@ import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } f
 import { attachDismiss, openerNow } from "../lib/popupDismiss";
 import { createPortal } from "react-dom";
 import { cn } from "../utils/cn";
+import { Slider } from "../components/ValueControl";
+import NumberField from "../components/NumberField";
 import { usePopupLayer } from "../components/Popup";
 import { useMenuKeys } from "../lib/menuKeys";
 
@@ -19,6 +21,7 @@ export const I = {
   pause: "M5 3v10M11 3v10",
   undo: "M5 4L2 7l3 3M2 7h7a4 4 0 0 1 0 8H7",
   redo: "M11 4l3 3-3 3M14 7H7a4 4 0 0 0 0 8h2",
+  tree: "M4 2.5a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 0 0 0-2.6M4 10.9a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 0 0 0-2.6M12 6.7a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 0 0 0-2.6M4 5.1v5.8M4 8h6.7",
   split: "M8 1v14M4 4l-2 4 2 4M12 4l2 4-2 4",
   blade: "M3 13L13 3M9 3h4v4",
   slip: "M2 4h12v8H2zM5 8h6M5 8l1.5-1.5M5 8l1.5 1.5M11 8l-1.5-1.5M11 8l-1.5 1.5",
@@ -281,6 +284,7 @@ export function Slide({
   digits,
   title,
   reset,
+  loudness,
 }: {
   label: string;
   value: number;
@@ -288,6 +292,8 @@ export function Slide({
   max: number;
   step: number;
   unit?: string;
+  /** A loudness value in percent (100 = unity): dB can be typed, and shows in the tooltip. */
+  loudness?: "percent";
   onChange: (v: number) => void;
   onCommit: (v: number) => void;
   digits?: number;
@@ -295,7 +301,6 @@ export function Slide({
   reset?: number;
 }) {
   const d = digits ?? (step < 1 ? (step < 0.1 ? 2 : 1) : 0);
-  const [draft, setDraft] = useState<string | null>(null);
   const id = useId();
   const dirty = useRef(false);
   return (
@@ -306,64 +311,42 @@ export function Slide({
           {label}
         </label>
         <span className="flex items-center gap-0.5">
-          <input
+          <NumberField
             aria-label={`${label} value`}
-            value={draft ?? value.toFixed(d)}
-            onChange={(e) => setDraft(e.target.value)}
-            onFocus={(e) => e.target.select()}
-            onBlur={() => {
-              if (draft !== null) {
-                const n = Number(draft.replace(",", "."));
-                if (Number.isFinite(n)) onCommit(Math.max(min, Math.min(max * 4, n)));
-              }
-              setDraft(null);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-              if (e.key === "Escape") {
-                setDraft(null);
-                (e.target as HTMLInputElement).blur();
-              }
-            }}
+            value={value}
+            min={min}
+            max={max}
+            step={step}
+            digits={d}
+            unit={unit ? ` ${unit}` : undefined}
+            defaultValue={reset}
+            loudness={loudness}
+            onChange={onCommit}
             className="w-12 rounded border border-transparent bg-transparent px-1 text-right font-mono text-[11px] text-ink-2 hover:border-line focus:border-accent focus:outline-none focus-visible:ring-1 focus-visible:ring-accent"
           />
           {unit && <span className="font-mono text-[10px] text-ink-4">{unit}</span>}
         </span>
       </span>
-      <input
-        id={id}
-        type="range"
+      <Slider
         min={min}
         max={max}
         step={step}
+        unit={unit ? ` ${unit}` : undefined}
+        readout="none"
+        digits={d}
         value={Math.min(max, Math.max(min, value))}
-        onChange={(e) => {
+        defaultValue={reset}
+        loudness={loudness}
+        aria-label={label}
+        onChange={(v) => {
           dirty.current = true;
-          onChange(Number(e.target.value));
+          onChange(v);
         }}
-        onPointerUp={(e) => {
+        onCommit={(v) => {
           dirty.current = false;
-          onCommit(Number((e.target as HTMLInputElement).value));
+          onCommit(v);
         }}
-        onKeyUp={(e) => {
-          if (e.key === "Tab" || e.key === "Shift") return;
-          dirty.current = false;
-          onCommit(Number((e.target as HTMLInputElement).value));
-        }}
-        // A change that no pointer or key release committed (a touch, a scripted move) lands when focus leaves.
-        onBlur={(e) => {
-          if (!dirty.current) return;
-          dirty.current = false;
-          onCommit(Number(e.target.value));
-        }}
-        onKeyDown={(e) => {
-          if (reset !== undefined && e.ctrlKey && e.key === "0") {
-            e.preventDefault();
-            dirty.current = false;
-            onCommit(reset);
-          }
-        }}
-        className="w-full accent-[var(--color-accent)]"
+        className="w-full"
       />
     </div>
   );

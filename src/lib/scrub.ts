@@ -8,8 +8,32 @@
  * jumps to it. Frames therefore keep appearing while the pointer moves, at
  * whatever pace the decoder manages, forwards or backwards.
  */
-type State = { want: number | null; busy: boolean };
+type State = { want: number | null; busy: boolean; idle?: Set<() => void>; landed?: Set<() => void> };
 const states = new WeakMap<HTMLMediaElement, State>();
+
+/** True when no scrub seek is running or waiting for `v`. */
+export function scrubIdle(v: HTMLMediaElement): boolean {
+  const s = states.get(v);
+  return !s || (!s.busy && s.want === null);
+}
+
+/** Calls `fn` each time the last scrub seek of `v` has landed and its frame is on screen. Returns the unsubscribe. */
+export function onScrubIdle(v: HTMLMediaElement, fn: () => void): () => void {
+  let s = states.get(v);
+  if (!s) states.set(v, (s = { want: null, busy: false }));
+  const set = (s.idle ??= new Set());
+  set.add(fn);
+  return () => set.delete(fn);
+}
+
+/** Calls `fn` at every landing of a scrub seek (its frame is on screen), before the next waiting seek starts. */
+export function onScrubLanded(v: HTMLMediaElement, fn: () => void): () => void {
+  let s = states.get(v);
+  if (!s) states.set(v, (s = { want: null, busy: false }));
+  const set = (s.landed ??= new Set());
+  set.add(fn);
+  return () => set.delete(fn);
+}
 
 /** Seeks `v` to `t`, never while another scrub seek is still pending. */
 export function scrubSeek(v: HTMLMediaElement, t: number): void {
@@ -23,7 +47,10 @@ function go(v: HTMLMediaElement, s: State): void {
   const t = s.want;
   s.want = null;
   if (t === null) return;
-  if (Math.abs(v.currentTime - t) < 1e-3) return;
+  if (Math.abs(v.currentTime - t) < 1e-3) {
+    s.idle?.forEach((f) => f());
+    return;
+  }
   s.busy = true;
   let done = false;
   const finish = () => {
@@ -32,7 +59,9 @@ function go(v: HTMLMediaElement, s: State): void {
     window.clearTimeout(guard);
     v.removeEventListener("seeked", onSeeked);
     s.busy = false;
+    s.landed?.forEach((f) => f());
     if (s.want !== null) go(v, s);
+    else s.idle?.forEach((f) => f());
   };
   const onSeeked = () => {
     const rvfc = (v as HTMLMediaElement & { requestVideoFrameCallback?: (cb: () => void) => number }).requestVideoFrameCallback;

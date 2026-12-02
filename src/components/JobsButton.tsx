@@ -22,7 +22,8 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
   const [now, setNow] = useState(() => Date.now());
   const ref = useRef<HTMLDivElement | null>(null);
   const running = jobs.filter((j) => j.state === "run");
-  const fresh = jobs.filter((j) => j.state !== "run" && j.finished && now - j.finished < 8000);
+  const queued = jobs.filter((j) => j.state === "queued");
+  const fresh = jobs.filter((j) => j.state !== "run" && j.state !== "queued" && j.finished && now - j.finished < 8000);
 
   useEffect(() => {
     if (!running.length && !open && !fresh.length) return;
@@ -68,7 +69,7 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
           "flex h-7 items-center gap-1.5 rounded-md px-1.5 text-[11px] font-medium transition-colors hover:bg-surface-2",
           running.length ? "text-ink-2" : failed ? "text-danger" : "text-ink-4",
         )}
-        title={running.length ? `${running.length} job${running.length > 1 ? "s" : ""} running: ${running.map((j) => j.label).join(", ")}` : "Jobs: recent work"}
+        title={running.length ? `${running.length} job${running.length > 1 ? "s" : ""} running: ${running.map((j) => j.label).join(", ")}${queued.length ? ` · ${queued.length} waiting` : ""}` : queued.length ? `${queued.length} waiting` : "Jobs: recent work"}
         aria-label="Jobs"
         aria-expanded={open}
         data-testid="jobs-button"
@@ -87,14 +88,14 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
             <path d="M5.8 9.2l2.2 2.2 4.2-4.6" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
           )}
         </svg>
-        {running.length > 0 && <span className="font-mono tabular-nums">{p === null ? running.length : `${Math.round(p * 100)}%`}</span>}
+        {running.length > 0 && <span className="font-mono tabular-nums">{p === null ? running.length : `${Math.round(p * 100)}%`}{queued.length > 0 && <span className="text-ink-4"> +{queued.length}</span>}</span>}
       </button>
       {open && (
         <div ref={panel} tabIndex={-1} className="absolute right-0 top-9 z-[75] w-[340px] overflow-hidden rounded-xl border border-line-3 bg-surface-2 shadow-2xl outline-none" role="dialog" aria-label="Jobs">
           <div className="flex items-center justify-between border-b border-line px-3 py-2">
             <span className="text-[12px] font-semibold text-ink">Jobs</span>
             <span className="flex items-center gap-1.5">
-              {jobs.some((j) => j.state !== "run") && (
+              {jobs.some((j) => j.state !== "run" && j.state !== "queued") && (
                 <button type="button" className="text-[11px] text-ink-4 hover:text-ink" onClick={() => clearFinished()}>
                   Clear finished
                 </button>
@@ -110,11 +111,11 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
                   <span
                     className={cn(
                       "h-1.5 w-1.5 shrink-0 rounded-full",
-                      j.state === "run" ? "bg-accent" : j.state === "done" ? "bg-emerald-400" : j.state === "fail" ? "bg-red-400" : "bg-ink-5",
+                      j.state === "run" ? "bg-accent" : j.state === "queued" ? "bg-amber-400" : j.state === "done" ? "bg-emerald-400" : j.state === "fail" ? "bg-red-400" : "bg-ink-5",
                     )}
                   />
                   <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">{j.label}</span>
-                  {j.state === "run" && j.cancellable && (
+                  {(j.state === "run" || j.state === "queued") && j.cancellable && (
                     <button type="button" className="rounded px-1.5 py-0.5 text-[11px] text-ink-3 hover:bg-surface-4 hover:text-ink" onClick={() => cancelJob(j.id)}>
                       Cancel
                     </button>
@@ -151,6 +152,8 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
                       {left(j, now) ? ` · ${left(j, now)}` : ""}
                     </span>
                   </div>
+                ) : j.state === "queued" ? (
+                  <div className="mt-0.5 pl-3.5 text-[11px] text-ink-4" data-testid="job-queued">Queued: starts when the one before it is done</div>
                 ) : (
                   <div className={cn("mt-0.5 pl-3.5 text-[11px]", j.state === "fail" ? "text-red-400" : "text-ink-4")}>
                     {j.state === "done" ? (j.result ?? "Done") : j.state === "cancelled" ? "Cancelled" : (j.result ?? "Failed")}

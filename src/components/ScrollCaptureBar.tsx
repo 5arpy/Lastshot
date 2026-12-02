@@ -46,7 +46,7 @@ export default function ScrollCaptureBar({ seq, manual: startManual }: { seq: nu
       <div className="min-w-0 flex-1 leading-tight">
         <div className="truncate text-[12px] font-semibold">
           {ending === "stop" ? "Finishing the picture…" : ending === "cancel" ? "Cancelling…" : p.manual ? "Scroll the window yourself" : "Scrolling…"}
-          {p.height > 0 && <span className="ml-2 font-mono text-[11px] font-normal text-white/60">{p.height.toLocaleString()} px</span>}
+          {p.height > 0 && <span className="ml-2 font-mono text-[11px] font-normal text-white/60">{p.height.toLocaleString()} px{p.pictures > 1 ? ` · ${p.pictures} parts` : ""}</span>}
         </div>
         <div className="truncate text-[11px] text-white/55" title={p.note}>
           {p.note || (p.manual ? "Each new part is added as you scroll down. Esc or Stop when done." : "Stops by itself at the end. Esc or Stop to end it here.")}

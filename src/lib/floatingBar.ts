@@ -6,6 +6,12 @@
  * native bars (recording bar, frame bars) follow the same rules in
  * `src-tauri/src/floating.rs`.
  *
+ * One store for all of them (CAP-071): the app's `floating.json` (Rust,
+ * `floating.rs`), the same file the recording bar and the Draw bar use. The
+ * page keeps a copy read once (`primeFloat`), so a bar is placed in its first
+ * frame; every change goes back to the file. In a plain browser (previews,
+ * tests) it is the page's own storage instead.
+ *
  * Pure rules first (they have tests), then the React hook that uses them.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -23,8 +29,52 @@ export interface FloatState {
 export const FLOAT_DEFAULT: FloatState = { at: null, collapsed: false, locked: false };
 const KEY = "lastshot.float.";
 
+/** The app's store, as read once: kind -> places per monitor, collapsed, locked (the Rust `Places`). */
+type Stored = { at: Record<string, [number, number]>; mini: boolean; locked: boolean };
+let store: Record<string, Stored> | null = null;
+type TauriGlobal = { core: { invoke: <T>(c: string, a?: Record<string, unknown>) => Promise<T> }; event?: { listen: (e: string, h: () => void) => Promise<unknown> } };
+const tauriGlobal = () => (typeof window !== "undefined" ? (window as unknown as { __TAURI__?: TauriGlobal }).__TAURI__ : undefined);
+const tauriCore = () => tauriGlobal()?.core;
+
+/** Reads the app's store once (call early: the snip window does on load). */
+export function primeFloat(): Promise<void> {
+  const core = tauriCore();
+  if (!core) return Promise.resolve();
+  return core
+    .invoke<Record<string, Stored>>("float_places")
+    .then((m) => {
+      store = m ?? {};
+      // Places kept in this page's storage before the one store: moved in once (the old entries stay).
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          const hit = k?.startsWith(KEY) ? /^(.+)@(.+)$/.exec(k.slice(KEY.length)) : null;
+          if (!hit || store[hit[1]]?.at?.[hit[2]]) continue;
+          const v = JSON.parse(localStorage.getItem(k!) ?? "null") as Partial<FloatState> | null;
+          if (v && (v.at || v.collapsed || v.locked)) saveFloat(hit[1], hit[2], { at: v.at ?? null, collapsed: !!v.collapsed, locked: !!v.locked });
+        }
+      } catch {
+        /* storage blocked */
+      }
+    })
+    .catch(() => undefined);
+}
+if (tauriCore()) {
+  void primeFloat();
+  // Settings › Put every bar back: this page's copy goes too.
+  void tauriGlobal()?.event?.listen("lastshot://float-reset", () => {
+    store = {};
+  });
+}
+
 /** Reads what is remembered for a bar on a monitor (never throws). */
 export function loadFloat(kind: string, mon: string): FloatState {
+  if (store) {
+    const s = store[kind];
+    if (!s) return FLOAT_DEFAULT;
+    const xy = s.at?.[mon];
+    return { at: xy ? { x: xy[0], y: xy[1] } : null, collapsed: !!s.mini, locked: !!s.locked };
+  }
   try {
     const raw = localStorage.getItem(`${KEY}${kind}@${mon}`);
     if (!raw) return FLOAT_DEFAULT;
@@ -37,6 +87,17 @@ export function loadFloat(kind: string, mon: string): FloatState {
 }
 
 export function saveFloat(kind: string, mon: string, s: FloatState) {
+  const core = tauriCore();
+  if (core) {
+    // Collapsed and locked belong to the bar (every screen), its place to the screen.
+    const cur: Stored = store?.[kind] ?? { at: {}, mini: false, locked: false };
+    const at = { ...cur.at };
+    if (s.at) at[mon] = [Math.round(s.at.x), Math.round(s.at.y)];
+    else delete at[mon];
+    store = { ...(store ?? {}), [kind]: { at, mini: s.collapsed, locked: s.locked } };
+    void core.invoke("float_set", { kind, monitor: mon, at: s.at ? [Math.round(s.at.x), Math.round(s.at.y)] : null, mini: s.collapsed, locked: s.locked }).catch(() => undefined);
+    return;
+  }
   try {
     if (!s.at && !s.collapsed && !s.locked) localStorage.removeItem(`${KEY}${kind}@${mon}`);
     else localStorage.setItem(`${KEY}${kind}@${mon}`, JSON.stringify(s));
@@ -45,12 +106,15 @@ export function saveFloat(kind: string, mon: string, s: FloatState) {
   }
 }
 
-/** Where a bar of `size` goes in `work` (work-relative px): where the user put it, else centred `top` px from the top; always whole on the screen. */
-export function floatPlace(st: FloatState, size: { w: number; h: number }, work: { w: number; h: number }, top = 16): { x: number; y: number } {
-  const raw = st.at ?? { x: (work.w - size.w) / 2, y: top };
+/** Every bar keeps this many px from the screen's edges (its rounded corners and shadow stay whole). */
+export const EDGE = 8;
+
+/** Where a bar of `size` goes in `work` (work-relative px): where the user put it, else `home` (the bar's own default, e.g. under the area), else centred `top` px from the top; always whole on the screen. */
+export function floatPlace(st: FloatState, size: { w: number; h: number }, work: { w: number; h: number }, top = 16, home?: { x: number; y: number } | null): { x: number; y: number } {
+  const raw = st.at ?? home ?? { x: (work.w - size.w) / 2, y: top };
   return {
-    x: Math.round(Math.max(0, Math.min(raw.x, Math.max(0, work.w - size.w)))),
-    y: Math.round(Math.max(0, Math.min(raw.y, Math.max(0, work.h - size.h)))),
+    x: Math.round(Math.max(Math.max(0, Math.min(EDGE, (work.w - size.w) / 2)), Math.min(raw.x, Math.max(0, work.w - size.w - EDGE)))),
+    y: Math.round(Math.max(Math.max(0, Math.min(EDGE, (work.h - size.h) / 2)), Math.min(raw.y, Math.max(0, work.h - size.h - EDGE)))),
   };
 }
 
@@ -74,7 +138,7 @@ export function overlaps(a: Rect, b: Rect): boolean {
  * are relative to it. Spread `grip` on the handle (or on the collapsed
  * button: a press that moves is a drag, a press that does not is a click).
  */
-export function useFloatingBar(kind: string, work: Rect, top = 16) {
+export function useFloatingBar(kind: string, work: Rect, top = 16, home?: { x: number; y: number } | null) {
   const mon = monitorKey(work);
   const [st, setSt] = useState<FloatState>(() => loadFloat(kind, mon));
   useEffect(() => setSt(loadFloat(kind, mon)), [kind, mon]);
@@ -101,7 +165,7 @@ export function useFloatingBar(kind: string, work: Rect, top = 16) {
     [kind, mon],
   );
   const [live, setLive] = useState<{ x: number; y: number } | null>(null);
-  const place = live ?? floatPlace(st, size, work, top);
+  const place = live ?? floatPlace(st, size, work, top, home);
   const drag = useRef<{ id: number; px: number; py: number; start: { x: number; y: number }; moved: boolean } | null>(null);
   const grip = {
     onPointerDown: (e: React.PointerEvent) => {
@@ -145,6 +209,8 @@ export function useFloatingBar(kind: string, work: Rect, top = 16) {
     /** left / top in the page's px. */
     style: { left: work.x + place.x, top: work.y + place.y } as const,
     box: { x: work.x + place.x, y: work.y + place.y, w: size.w, h: size.h } as Rect,
+    /** The bar's measured size (px). */
+    size,
     collapsed: st.collapsed,
     locked: st.locked,
     moved: st.at !== null,

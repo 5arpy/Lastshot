@@ -43,6 +43,8 @@ export interface SidePanelProps {
   onMakeList?: () => void;
   /** Floats over the picture (a narrow window). */
   overlay: boolean;
+  /** A narrow window: the panel still takes its room from the picture, but leaves it 240 px instead of 420. */
+  narrow?: boolean;
   onClose: () => void;
   /** Keys that reach the panel unhandled (Space plays and pauses). */
   onKey?: (e: React.KeyboardEvent) => void;
@@ -144,7 +146,9 @@ export default function SidePanel(p: SidePanelProps) {
         width: p.overlay
           ? Math.min(width, Math.max(SIDE_MIN, window.innerWidth - 48))
           : width,
-        maxWidth: p.overlay ? "92%" : "70%",
+        // Never wider than leaves the picture (and its bottom bar) 420 px.
+        maxWidth: p.overlay ? "92%" : p.narrow ? "min(60%, calc(100% - 240px))" : "min(60%, calc(100% - 420px))",
+        animation: "dock-in 140ms ease-out",
       }}
       onKeyDown={p.onKey}
       data-fv-side=""

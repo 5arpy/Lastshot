@@ -28,11 +28,12 @@ import type { SnipCapture, SnipWindowRect } from "../lib/types";
 import { cn } from "../utils/cn";
 import { AREA_SIZES, HANDLES, dragRatio, lastAreaIn, monitorAt, monitorsOf, moveBox, pickBox, resizeBox, resizeBoxMods, sizeBox, type Handle } from "./snipGeo";
 import SnipRuler from "./SnipRuler";
-import { comboRest, modGestures } from "./snipMods";
+import { comboRest, modGestures, openIntent } from "./snipMods";
+import HubSelectList from "./HubSelectList";
 import { effectiveKeys, splitKeys } from "../lib/shortcuts";
 import { RULER_TOLERANCES, lineText, snapLine } from "./snipMeasure";
 import { qrInfo } from "./snipQr";
-import { COLOUR_FORMATS, colourText, hexOf, parseColour, linesLabel, OCR_DEFAULT, ocrLanguageMenu, ocrTable, ocrText, privateBoxes, WINDOWS_OCR_LANGUAGES, type ColourFormat } from "./snipText";
+import { COLOUR_FORMATS, colourText, hexOf, parseColour, linesLabel, pushColour, readColourHistory, rgbOfHex, writeColourHistory, OCR_DEFAULT, ocrLanguageMenu, ocrTable, ocrText, privateBoxes, wordAt, wordBand, WINDOWS_OCR_LANGUAGES, type ColourFormat } from "./snipText";
 import Viewer, { type ViewerApi } from "../viewer/Viewer";
 import { popOutCanvas } from "../popout/frames";
 import { popOutLive, regionOf } from "../popout/live";
@@ -40,9 +41,11 @@ import { normAngle, viewForRect, type View } from "../viewer/math";
 import AnnotationLayer, { type LayerView } from "../annotate/AnnotationLayer";
 import { drawShape } from "../annotate/draw";
 import StyleControls, { TOOLS } from "../annotate/StyleControls";
-import { type Shape, type Style, type Tool, DEFAULT_STYLE, PALETTE, align, flip, moveBy, reorder, rotateBy, shapeId } from "../annotate/shapes";
+import { type Shape, type Style, type Tool, DEFAULT_STYLE, PALETTE, align, cloneShapes, distribute, flip, followBinds, groupShapes, moveBy, reorder, rotateBy, shapeId, ungroupShapes, withGroups } from "../annotate/shapes";
+import { copyShapes, placePaste, storedFor } from "../annotate/clipboard";
 import { cleanToolStyles } from "../annotate/toolStyle";
-import { History } from "../timeline/history";
+import { type Scope, getScope, releaseScope, setFocusScope } from "../lib/history/scope";
+import { describeStep, historyNotice, panel as historyPanel, useScopeVersion } from "../lib/history/panel";
 import { postToEditor } from "../editor/inbox";
 import { SNIP_TOOL_KEYS, snipKeymap, type SnipActions } from "../editor/keys";
 import { SNIP_KEYS, keyOfLabel, matchKey, toRegistry } from "../editor/keyTables";
@@ -50,11 +53,13 @@ import { setShortcutOverrides, type Shortcut as Reg } from "../lib/shortcuts";
 import { useShortcuts } from "../lib/useShortcuts";
 import { APP_SCOPE, ak } from "../lib/appKeys";
 import ShortcutsOverlay from "./ShortcutsOverlay";
+import { printPicture } from "../lib/printPicture";
 import { openPage } from "../lib/shell";
 import { LIVE_CSS, startHubMouse } from "../lib/hubMouse";
 import { addPoint, clampPts, cutOut, outlineBox, sameBox, usableOutline, type Box, type Pt } from "./snipFree";
 import { onWhite, saveCanvasAs } from "../lib/snipSave";
 import { overlaps, useFloatingBar } from "../lib/floatingBar";
+import { afterChoice, afterKeyOf, resizeTarget, scaledCanvas, withDropShadow, type AfterAct } from "../lib/snipAfter";
 
 /**
  * Full-screen snipping overlay. It runs in its own borderless window that
@@ -86,6 +91,8 @@ import { overlaps, useFloatingBar } from "../lib/floatingBar";
  */
 
 type Mode = "shot" | "rec";
+type SnipState = { shapes: Shape[]; area: Rect | null };
+
 /** What a drag or click does before an area is picked: snip, copy text, pick a colour, measure, or a scrolling capture. */
 type PickTool = "area" | "text" | "colour" | "ruler" | "scroll" | "free" | "live";
 type Rect = { x: number; y: number; w: number; h: number };
@@ -102,7 +109,7 @@ function loadStyle(): Style {
 }
 /** What each drawing tool last used (ShareX, Greenshot): red arrows and a yellow highlighter stay that way. */
 const TOOL_STYLE_KEY = "lastshot.snip.toolStyle";
-const PER_TOOL: (keyof Style)[] = ["color", "fill", "width", "opacity", "size", "dash", "font", "stepFmt", "head", "double"];
+const PER_TOOL: (keyof Style)[] = ["color", "fill", "width", "opacity", "size", "dash", "dot", "sketch", "hatch", "radius", "line", "font", "stepFmt", "head", "double"];
 /** The Dim chip nearest a stored value (a hand-set 0.4 still shows one). */
 const nearestDim = (d: number) => ([0.25, 0.55, 0.8] as const).reduce((a, b) => (Math.abs(b - d) < Math.abs(a - d) ? b : a));
 function readToolStyles(): Record<string, Partial<Style>> {
@@ -186,6 +193,8 @@ function demoCapture(): SnipCapture {
 /** Pictures pasted into the snip (Ctrl+V), loaded before their object is made. */
 const pastedPictures = new Map<string, HTMLImageElement>();
 const PASTED_ENV = { image: (src: string) => pastedPictures.get(src) ?? null };
+/** The pointer at the press, when "Include the pointer" is on: drawn over the picture in every output. */
+let pointerPatch: { img: HTMLImageElement; x: number; y: number } | null = null;
 
 /** The selected part of the screen plus all objects, at full resolution. */
 function render(g: CanvasRenderingContext2D, img: HTMLImageElement, sel: Rect, shapes: Shape[], skip: string | null) {
@@ -193,7 +202,27 @@ function render(g: CanvasRenderingContext2D, img: HTMLImageElement, sel: Rect, s
   g.imageSmoothingEnabled = true;
   g.clearRect(0, 0, sel.w, sel.h);
   g.drawImage(img, sel.x, sel.y, sel.w, sel.h, 0, 0, sel.w, sel.h);
+  if (pointerPatch) g.drawImage(pointerPatch.img, pointerPatch.x - sel.x, pointerPatch.y - sel.y);
   for (const s of shapes) if (s.id !== skip && !s.hidden) drawShape(g, s, PASTED_ENV);
+}
+
+/** Kinds that hide or read the picture under them: they cannot travel as a separate layer (a blurred password must stay burnt in). */
+const READS_PICTURE = new Set(["blur", "pixelate", "redact", "spotlight", "magnifier"]);
+
+/** The clean picture and a transparent layer of the marks; null when there are none, or one hides something. */
+function marksSplit(img: HTMLImageElement, sel: Rect, shapes: Shape[]): { base: HTMLCanvasElement; layer: HTMLCanvasElement } | null {
+  const live = shapes.filter((s) => !s.hidden);
+  if (!live.length || live.some((s) => READS_PICTURE.has(s.kind))) return null;
+  const base = document.createElement("canvas");
+  base.width = sel.w;
+  base.height = sel.h;
+  render(base.getContext("2d")!, img, sel, [], null);
+  const layer = document.createElement("canvas");
+  layer.width = sel.w;
+  layer.height = sel.h;
+  const g = layer.getContext("2d")!;
+  for (const s of live) drawShape(g, s, PASTED_ENV);
+  return { base, layer };
 }
 
 /** One pixel of the frozen picture. */
@@ -300,7 +329,24 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       .catch(() => undefined);
   }, []);
   const [capture, setCapture] = useState<SnipCapture | null>(null);
+  // A dropdown clicked over a game: its choices in a list of the page's own (the native one needs the focus).
+  const [hubList, setHubList] = useState<HTMLSelectElement | null>(null);
   const [img, setImg] = useState<HTMLImageElement | null>(null);
+  // Include the pointer (a setting, so it is remembered): the patch taken at the press, shown and drawn in.
+  const pointerImg = useRef<{ img: HTMLImageElement; x: number; y: number } | null>(null);
+  const withPointer = !!appSettings?.snipPointer;
+  pointerPatch = withPointer ? pointerImg.current : null;
+  const togglePointer = () => {
+    const on = !withPointer;
+    setAppSettings((s) => (s ? { ...s, snipPointer: on } : s));
+    void lastshot
+      .updateSettings({ snipPointer: on })
+      .then((s) => {
+        settingsCache = s;
+        setAppSettings(s);
+      })
+      .catch(() => undefined);
+  };
   // A failure: what failed, the error, and how to try it again. Over a taken
   // picture it is a card on top (the area and the markup stay); with no
   // picture it is the whole layer.
@@ -369,7 +415,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null);
   const ctxRef = useRef(ctx);
   ctxRef.current = ctx;
-  const [pop, setPop] = useState<null | "style" | "colour" | "tools" | "more" | "size">(() => (readPref("styleOpen", "0") === "1" ? "style" : null));
+  const [pop, setPop] = useState<null | "style" | "colour" | "tools" | "more" | "size" | "pickmore">(() => (readPref("styleOpen", "0") === "1" ? "style" : null));
   // Menus close on an outside press and stay inside the screen (popupDismiss: the second click on the opener only closes).
   // "pointerdown": the layer cancels its own pointerdowns, which suppresses the mousedown after them.
   useEffect(() => {
@@ -387,7 +433,19 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   /** Z is held: a drag zooms the view (the drawing tools let it through). */
   const [holdZ, setHoldZ] = useState(false);
   const [vv, setVv] = useState<View | null>(null);
-  const hist = useRef(new History<Shape[]>());
+  /**
+   * This screenshot's history: marks AND the area together, so undo walks both
+   * in order. A new area, Esc and "back to the hub" are steps too: nothing wipes
+   * the marks you made (Ctrl+Z brings them back); a new open of the layer is a new history.
+   */
+  const snipId = `snip:${capture?.seq ?? 0}`;
+  const hist = useRef<Scope<SnipState>>(null as unknown as Scope<SnipState>);
+  if (!hist.current || hist.current.id !== snipId) hist.current = getScope<SnipState>(snipId, { title: "Screenshot", kind: "state", group: "Screenshot", rootState: { shapes: [], area: null } });
+  useScopeVersion(hist.current);
+  useEffect(() => {
+    setFocusScope(snipId);
+    return () => releaseScope(snipId);
+  }, [snipId]);
   const gesture = useRef<Shape[] | null>(null);
   const [, setHv] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
@@ -418,6 +476,17 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   const viewer = useRef<ViewerApi | null>(null);
   /** Opened by the "last area" / "window in front" hotkey: snip at once. */
   const autoFinish = useRef(false);
+  /** What a capture key does once its area is picked (Settings > Screenshots > After each key); null = wait for the user. */
+  const afterAct = useRef<AfterAct | null>(null);
+  /** The window a window capture was made of: kept as the picked area, it gets its drop shadow when saved or copied (Settings). */
+  const winPick = useRef<Rect | null>(null);
+  const [settingsWaited, setSettingsWaited] = useState(false);
+  const shadowed = (c: HTMLCanvasElement, s: AppSettings | null, rounded: boolean, ratio = 1): HTMLCanvasElement => {
+    const w = winPick.current;
+    if (!s?.snipWindowShadow || !w || !sel || !sameBox(w, sel)) return c;
+    const mon = mons.find((m) => w.x <= m.x + 1 && w.y <= m.y + 1 && w.x + w.w >= m.x + m.w - 1 && w.y + w.h >= m.y + m.h - 1);
+    return withDropShadow(c, scale * ratio, rounded, !!mon);
+  };
   const instantDone = useRef(false);
 
   // The marked-up selection at full resolution. The viewer shows it (zoom,
@@ -467,6 +536,16 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     writePref("viewTools", on ? "1" : "0");
   };
   const say = useCallback((m: string) => setNotice(m), []);
+  // The typed delay in the More menu: any 1-60 s, remembered as the delay key's seconds too.
+  const [delayDraft, setDelayDraft] = useState<number | null>(null);
+  const goDelay = () => {
+    const s = Math.max(1, Math.min(60, delayDraft || appSettings?.snipDelaySecs || 5));
+    void lastshot
+      .updateSettings({ snipDelaySecs: s })
+      .then((n) => (settingsCache = n))
+      .catch(() => undefined);
+    void lastshot.snipDelay(s, mode).catch((e) => say(errSentence(e)));
+  };
   useEffect(() => {
     if (!notice) return;
     const t = window.setTimeout(() => setNotice(null), 5000);
@@ -514,68 +593,104 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     } else if (phase === "end") {
       const before = gesture.current ?? cur;
       gesture.current = null;
-      if (before !== next) hist.current.push(before, label);
+      if (before !== next) hist.current.record({ shapes: before, area: selRef.current }, { shapes: next, area: selRef.current }, label);
     } else {
-      hist.current.push(cur, label);
+      hist.current.record({ shapes: cur, area: selRef.current }, { shapes: next, area: selRef.current }, label);
     }
     shapesRef.current = next;
     setShapesState(next);
     setHv((x) => x + 1);
   }, []);
-  /** Moves and resizes of the area, in step with the marks' history: Ctrl+Z undoes the last one when no mark was added after it. */
-  const areaOps = useRef<{ n: number; before: Rect; after: Rect }[]>([]);
-  const areaRedo = useRef<{ n: number; before: Rect; after: Rect }[]>([]);
-  const areaApply = useRef<(r: Rect) => void>(() => undefined);
+  /** The area moved or changed size (call after `changeArea`, which has shifted the marks): one step, with the marks as they were. */
   const recordArea = useCallback((before: Rect, after: Rect) => {
     if (before.x === after.x && before.y === after.y && before.w === after.w && before.h === after.h) return;
-    areaOps.current.push({ n: hist.current.past.length, before, after });
-    areaRedo.current = [];
+    const ox = after.x - before.x;
+    const oy = after.y - before.y;
+    const now = shapesRef.current;
+    const was = ox || oy ? now.map((x) => moveBy(x, ox, oy)) : now;
+    hist.current.record({ shapes: was, area: before }, { shapes: now, area: after }, before.w !== after.w || before.h !== after.h ? "Resize the area" : "Move the area", { group: "area" });
   }, []);
-  const undo = useCallback(() => {
-    const top = areaOps.current[areaOps.current.length - 1];
-    if (top && top.n === hist.current.past.length) {
-      areaOps.current.pop();
-      areaRedo.current.push(top);
-      areaApply.current(top.before);
-      return;
-    }
-    const prev = hist.current.undo(shapesRef.current);
-    if (!prev) return;
-    shapesRef.current = prev;
-    setShapesState(prev);
-    setEditing(null);
-    setHv((x) => x + 1);
+  /** A step in the history is put on screen (Ctrl+Z, a jump in the panel). */
+  useEffect(
+    () =>
+      hist.current.attach((st) => {
+        gesture.current = null;
+        shapesRef.current = st.shapes;
+        setShapesState(st.shapes);
+        if (st.area && !zoomedRef.current) refit.current = true;
+        setSel(st.area);
+        setPicked([]);
+        setEditing(null);
+        setDrag(null);
+        setQr([]);
+        setHv((x) => x + 1);
+      }),
+    [snipId],
+  );
+  const stepSnip = useCallback((verb: "Undo" | "Redo") => {
+    const h = hist.current;
+    const label = verb === "Undo" ? h.tree.undoLabel : h.tree.redoLabel;
+    void (verb === "Undo" ? h.undo() : h.redo()).then((r) => {
+      const d = describeStep(verb, r, verb === "Undo" ? "Nothing to undo" : "Nothing to redo");
+      if (r.moved > 0) setNotice(`${verb}: ${label ?? ""}`);
+      else if (d.text) historyNotice(d.text, d.tone);
+    });
   }, []);
-  const redo = useCallback(() => {
-    const t = areaRedo.current[areaRedo.current.length - 1];
-    if (t && t.n === hist.current.past.length) {
-      areaRedo.current.pop();
-      areaOps.current.push(t);
-      areaApply.current(t.after);
-      return;
-    }
-    const next = hist.current.redo(shapesRef.current);
-    if (!next) return;
-    shapesRef.current = next;
-    setShapesState(next);
-    setHv((x) => x + 1);
-  }, []);
+  const undo = useCallback(() => stepSnip("Undo"), [stepSnip]);
+  const redo = useCallback(() => stepSnip("Redo"), [stepSnip]);
   const editPicked = useCallback(
     (fn: (s: Shape) => Shape, label: string) => {
       if (!picked.length) return false;
       const ids = new Set(picked);
-      commitShapes(shapesRef.current.map((s) => (ids.has(s.id) && !s.locked ? fn(s) : s)), "once", label);
+      const all = shapesRef.current;
+      const changed = all.filter((s) => ids.has(s.id) && !s.locked).map(fn);
+      // Lines tied to what moved follow it.
+      const by = new Map([...changed, ...followBinds(all, changed)].map((s) => [s.id, s]));
+      commitShapes(all.map((s) => by.get(s.id) ?? s), "once", label);
       return true;
     },
     [picked, commitShapes],
   );
   const duplicatePicked = useCallback(() => {
     const ids = new Set(picked);
-    const copies = shapesRef.current.filter((x) => ids.has(x.id)).map((x) => ({ ...moveBy(x, 16 * scale, 16 * scale), id: shapeId(), locked: false }));
+    // Copies keep their ties and groups among themselves.
+    const copies = cloneShapes(shapesRef.current.filter((x) => ids.has(x.id)), 16 * scale, 16 * scale);
     if (!copies.length) return;
     commitShapes([...shapesRef.current, ...copies], "once", "Duplicate");
     setPicked(copies.map((c) => c.id));
   }, [picked, scale, commitShapes]);
+
+  const groupPicked = useCallback(
+    (on: boolean) => {
+      const next = on ? groupShapes(shapesRef.current, picked) : ungroupShapes(shapesRef.current, picked);
+      if (next !== shapesRef.current) commitShapes(next, "once", on ? "Group" : "Ungroup");
+    },
+    [picked, commitShapes],
+  );
+  const distributePicked = useCallback(
+    (axis: "x" | "y") => {
+      const ids = new Set(picked);
+      const list = shapesRef.current.filter((x) => ids.has(x.id) && !x.locked);
+      if (list.length < 3) return;
+      const moved = distribute(list, axis);
+      const by = new Map([...moved, ...followBinds(shapesRef.current, moved)].map((x) => [x.id, x]));
+      commitShapes(shapesRef.current.map((x) => by.get(x.id) ?? x), "once", "Distribute");
+    },
+    [picked, commitShapes],
+  );
+  /** Copies the selected objects (Ctrl+V pastes them here, in another snip or in the picture editor); `cut` also removes them. */
+  const copyPicked = useCallback(
+    async (cut: boolean) => {
+      const ids = new Set(picked);
+      const list = shapesRef.current.filter((x) => ids.has(x.id));
+      if (!list.length || !(await copyShapes(list))) return;
+      if (cut) {
+        commitShapes(shapesRef.current.filter((x) => !ids.has(x.id) || x.locked), "once", "Cut");
+        setPicked([]);
+      }
+    },
+    [picked, commitShapes],
+  );
 
   // ------------------------------------------------------------ load
   useEffect(() => {
@@ -611,6 +726,17 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
         }
         // Pictures pasted into an earlier screenshot go with it.
         pastedPictures.clear();
+        pointerImg.current = null;
+        if (c.pointer) {
+          const pi = new Image();
+          pi.src = c.pointer.image;
+          try {
+            await pi.decode();
+            pointerImg.current = { img: pi, x: c.pointer.x, y: c.pointer.y };
+          } catch {
+            /* no pointer: the picture is still good */
+          }
+        }
         setCapture(c);
         setMode(c.start_mode === "rec" || c.start_mode === "resnip" ? "rec" : "shot");
         if (c.start_mode === "hub") {
@@ -638,6 +764,15 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   // is the layer's while it is up), Esc from the hub's own key, played on
   // the page as the real ones would be. Typing needs the focus: fields say so.
   const noFocus = !!capture?.nofocus;
+  /** Over a game: something needs typing; the card offers to bring Lastshot to the front (the user's click). */
+  const [typingAsk, setTypingAsk] = useState<string | null>(null);
+  const takeFocus = useCallback(() => {
+    setTypingAsk(null);
+    void lastshot
+      .snipTakeFocus()
+      .then(() => setCapture((c) => (c ? { ...c, nofocus: false } : c)))
+      .catch((e) => setNotice(String(e instanceof Error ? e.message : e)));
+  }, []);
   useEffect(() => {
     if (!noFocus || !isTauri()) return;
     let alive = true;
@@ -647,7 +782,8 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     document.body.classList.add("live-hub");
     const mouse = startHubMouse({
       onTip: () => undefined,
-      onNeedsTyping: () => alive && setNotice("Typing needs Lastshot in front, and the game could minimise. Copy or save the screenshot, then type in Lastshot's window."),
+      onNeedsTyping: () => alive && setTypingAsk("Typing"),
+      onSelect: (el) => alive && setHubList(el),
     });
     const r = window.devicePixelRatio || 1;
     void lastshot.snipLiveAreas([[0, 0, Math.round(window.innerWidth * r), Math.round(window.innerHeight * r)]]).catch(() => undefined);
@@ -657,10 +793,21 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
       void lastshot.snipLive("kept").catch(() => undefined);
     });
+    // The layer's own keys over the game (Enter, Delete, Ctrl+C, Ctrl+S, Ctrl+Z...): played as the real ones.
+    const offKey = lastshot.onLayerKey((name) => {
+      if (!alive) return;
+      const parts = name.split("+");
+      const last = parts[parts.length - 1];
+      const shift = parts.includes("Shift");
+      const key = last.length === 1 ? (shift ? last.toUpperCase() : last.toLowerCase()) : last;
+      const code = last.length === 1 ? `Key${last.toUpperCase()}` : last;
+      window.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey: parts.includes("Ctrl"), shiftKey: shift, altKey: parts.includes("Alt"), bubbles: true, cancelable: true }));
+    });
     return () => {
       alive = false;
       mouse.stop();
       void offEsc.then((f) => f());
+      void offKey.then((f) => f());
       style.remove();
       document.body.classList.remove("live-hub");
     };
@@ -708,9 +855,10 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   }, []);
   /** Draw on the live screens instead (this overlay closes). */
   const drawOnScreen = useCallback(() => {
+    if (noFocus || layered.current) return say("Draw on the screen needs the game out of full screen (it would take the focus, and the game would minimise).");
     if (isTauri()) void lastshot.snipDraw().catch((e) => setError({ title: "Could not start drawing on the screen", err: e }));
     else location.search = "?present";
-  }, []);
+  }, [noFocus, say]);
 
   // ------------------------------------------------------------ editing canvas
   useLayoutEffect(() => {
@@ -740,12 +888,11 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
 
   const select = useCallback((r: Rect) => {
     setLasso(null);
-    setSel({ x: r.x, y: r.y, w: Math.max(1, r.w), h: Math.max(1, r.h) });
+    const area = { x: r.x, y: r.y, w: Math.max(1, r.w), h: Math.max(1, r.h) };
+    hist.current.record({ shapes: shapesRef.current, area: selRef.current }, { shapes: [], area }, "Pick an area", { noGroup: true });
+    setSel(area);
     shapesRef.current = [];
     setShapesState([]);
-    hist.current.clear();
-    areaOps.current = [];
-    areaRedo.current = [];
     setPicked([]);
     setEditing(null);
     setDrag(null);
@@ -754,13 +901,36 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     setPop((p) => (p === "style" ? p : null));
   }, []);
 
+  // A recording covers one screen (CAP-094): a box across two is cut to the screen holding most of it, at once,
+  // with a note, never refused only after Start.
+  useEffect(() => {
+    if (mode !== "rec" || !sel || drag || mons.length < 2) return;
+    let best: Rect | null = null;
+    let bestA = 0;
+    for (const m of mons) {
+      const x0 = Math.max(sel.x, m.x);
+      const y0 = Math.max(sel.y, m.y);
+      const x1 = Math.min(sel.x + sel.w, m.x + m.w);
+      const y1 = Math.min(sel.y + sel.h, m.y + m.h);
+      const a = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
+      if (a > bestA) {
+        bestA = a;
+        best = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+      }
+    }
+    if (!best || bestA >= sel.w * sel.h || best.w < 8 || best.h < 8) return;
+    setSel(best);
+    say("A recording covers one screen: the box was cut to the screen that holds most of it.");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, sel, drag, mons]);
+
   /** After an action in the capture layer: a clean snip under the hub, which says what happened. */
   function backToHub(note: string | null) {
+    hist.current.record({ shapes: shapesRef.current, area: selRef.current }, { shapes: [], area: null }, "Back to the hub", { noGroup: true });
     setSel(null);
     setLasso(null);
     shapesRef.current = [];
     setShapesState([]);
-    hist.current.clear();
     setPicked([]);
     setEditing(null);
     setQr([]);
@@ -778,11 +948,11 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     if (dragRef.current) return setDrag(null);
     if (ctxRef.current) return setCtx(null);
     if (selRef.current) {
+      hist.current.record({ shapes: shapesRef.current, area: selRef.current }, { shapes: [], area: null }, "Drop the area", { noGroup: true });
       setSel(null);
       setLasso(null);
       shapesRef.current = [];
       setShapesState([]);
-      hist.current.clear();
       setPicked([]);
       setQr([]);
       setPop(null);
@@ -810,12 +980,11 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       const moved = shift(shapesRef.current);
       shapesRef.current = moved;
       setShapesState(moved);
-      for (const st of [...hist.current.past, ...hist.current.future]) st.state = shift(st.state);
       if (gesture.current) gesture.current = shift(gesture.current);
     }
     setSel({ ...next, w: Math.max(1, next.w), h: Math.max(1, next.h) });
   }, []);
-  areaApply.current = changeArea;
+
 
   useEffect(() => {
     if (!refit.current) return;
@@ -866,22 +1035,74 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     say("Move or resize the area, then Enter to record again (Esc: pick a new one).");
   }, [img, capture, select, say]);
 
+  // The live hub's "Last area": the layer opens with it picked, to adjust.
+  useEffect(() => {
+    if (!img || !capture || !openIntent.last) return;
+    openIntent.last = false;
+    selectLast();
+  }, [img, capture, selectLast]);
+
   // The "last area" / "window in front" hotkeys: snip at once.
   useEffect(() => {
     if (!img || !capture || instantDone.current || !instant) return;
+    // The key's "after" is read from the settings when they are already here; a short wait at most (the key must never hang or lag), else today's defaults.
+    const have = appSettings ?? settingsCache;
+    if (isTauri() && !have && !settingsWaited) return;
     instantDone.current = true;
-    const r = capture.start_mode === "last" ? lastAreaIn(readLast(), capture.origin ?? [0, 0], capture) : (capture.active ?? null);
+    const key = afterKeyOf(capture.start_mode);
+    const act = key ? afterChoice(have, key) : "copy";
+    let r = capture.start_mode === "last" ? lastAreaIn(readLast(), capture.origin ?? [0, 0], capture) : (capture.active ?? null);
+    if (r && capture.start_mode === "window") winPick.current = r;
     if (r) {
+      if (act === "ask" || act === "markup") {
+        // The layer opens with the area picked, to mark up or adjust.
+        select(r);
+        if (act === "markup") setTool("arrow");
+        reveal();
+        return;
+      }
+      afterAct.current = act;
       autoFinish.current = true;
       select(r);
     } else {
       say(capture.start_mode === "last" ? "No last area on these screens yet: drag one." : "No window in front: click one.");
       reveal();
     }
-  }, [img, capture, instant, select, say, reveal]);
+  }, [img, capture, instant, select, say, reveal, appSettings, settingsWaited]);
+  useEffect(() => {
+    if (!instant || settingsWaited) return;
+    const t = window.setTimeout(() => setSettingsWaited(true), 120);
+    return () => window.clearTimeout(t);
+  }, [instant, settingsWaited]);
 
   // ------------------------------------------------------------ finish
   /** Pins the snip (with its markup) where it was taken, as a pop-out frame. */
+  // "Add to a note": the snip lands in today's page (or a recent note) and the screenshot closes.
+  const [recentNotes, setRecentNotes] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    if (pop !== "more" || !isTauri() || recentNotes.length) return;
+    void import("../notes/api").then((m) => m.notesApi.list()).then((l) => setRecentNotes([...l.notes].sort((a, b) => b.modifiedMs - a.modifiedMs).slice(0, 4).map((n) => ({ id: n.id, name: n.name })))).catch(() => {});
+  }, [pop, recentNotes.length]);
+  const toNote = useCallback(
+    async (target?: string) => {
+      const c = canvasRef.current;
+      if (!c || !sel || busy || !isTauri()) return;
+      setBusy("Adding to the note…");
+      try {
+        rememberArea(sel);
+        const m = await import("../notes/clipNote");
+        const name = await m.pictureToNote(c.toDataURL("image/png"), target);
+        setBusy(null);
+        say(`Added to the note "${name}"`);
+        window.setTimeout(() => void lastshot.snipCancel(), 900);
+      } catch (e) {
+        setError({ title: "Could not add it to the note", err: e, retry: () => void toNote(target) });
+        setBusy(null);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sel, busy, rememberArea],
+  );
   const popOut = useCallback(async () => {
     const c = canvasRef.current;
     if (!c || !sel || busy || !isTauri()) return;
@@ -939,11 +1160,21 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       rememberArea(sel);
       const stay = (layered.current && !toEditor) || keep;
       try {
-        const png = c.toDataURL("image/png");
+        const s0 = isTauri() ? await lastshot.getSettings().catch(() => null) : null;
+        // "Open in the editor" with marks: the clean picture, and the marks as their own layer (nothing hidden by a blur or a black box: those stay burnt in).
+        const split = toEditor && isTauri() && img && !(lasso && sameBox(lasso.box, sel)) ? marksSplit(img, sel, shapesRef.current) : null;
+        // Resize on save (Settings > Screenshots): a smaller copy goes out, the layer keeps the full picture.
+        const rounded = s0?.snipWindowShadow && winPick.current ? await lastshot.roundedWindows() : false;
+        // The file you get is what is resized, shadow included: "800 wide" is the width of the saved picture.
+        const full = split ? split.base : shadowed(c, s0, rounded);
+        const to = split ? null : resizeTarget(s0?.snipResize, full.width, full.height);
+        const out = to ? scaledCanvas(full, to) : full;
+        const hasShadow = full !== c && !split;
+        const png = out.toDataURL("image/png");
         if (isTauri()) {
-          const s = await lastshot.getSettings().catch(() => null);
+          const s = s0;
           const jpg =
-            s?.screenshotFormat === "jpg" ? (lasso && sameBox(lasso.box, sel) ? onWhite(c) : c).toDataURL("image/jpeg", (s.screenshotQuality ?? 90) / 100) : undefined;
+            s?.screenshotFormat === "jpg" && !hasShadow ? (lasso && sameBox(lasso.box, sel) ? onWhite(out) : out).toDataURL("image/jpeg", (s.screenshotQuality ?? 90) / 100) : undefined;
           const done = await lastshot.snipFinish(png, true, save || toEditor, jpg, stay);
           if (stay && keep) {
             // Copy without closing: the snip stays as it is, for the next copy or a save.
@@ -956,8 +1187,14 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
             return;
           }
           if (toEditor && done.path) {
+            let marks: string | undefined;
+            if (split) {
+              const dir = done.path.replace(/[\\/][^\\/]*$/, "");
+              const stem = (done.path.split(/[\\/]/).pop() ?? "Screenshot").replace(/\.[^.]+$/, "");
+              marks = await lastshot.markupSave({ png: split.layer.toDataURL("image/png"), stem: `${stem} (marks)`, dir }).catch(() => undefined);
+            }
             // The editor queue waits for the main window if it is not up yet.
-            postToEditor([done.path], { mode: "open" });
+            postToEditor([done.path], { mode: "open", marks });
             await openPage("lastshot://editor");
           }
         } else {
@@ -982,11 +1219,15 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     const c = canvasRef.current;
     if (!c || !sel || busy) return;
     if (!isTauri()) return void finishRef.current(true);
-    if (noFocus) return say("Save as needs a window to ask in: over a full-screen game use Save (it goes to the Screenshots folder).");
+    // Over a game the Windows save dialog needs Lastshot in front: asked first (Save goes to the Screenshots folder without it).
+    if (noFocus) return setTypingAsk("Save as");
     setBusy("Choose where to save…");
     try {
       const s = await lastshot.getSettings().catch(() => null);
-      const path = await saveCanvasAs(c, { stem: "Screenshot", autoName: true, copy: s?.screenshotCopy !== false, announce: true, quality: s?.screenshotQuality ?? 90, title: "Save screenshot as" });
+      const rounded = s?.snipWindowShadow && winPick.current ? await lastshot.roundedWindows() : false;
+      const full = shadowed(c, s, rounded);
+      const to = resizeTarget(s?.snipResize, full.width, full.height);
+      const path = await saveCanvasAs(to ? scaledCanvas(full, to) : full, { stem: "Screenshot", autoName: true, copy: s?.screenshotCopy !== false, announce: true, quality: s?.screenshotQuality ?? 90, title: "Save screenshot as" });
       if (!path) {
         setBusy(null);
         return;
@@ -1002,11 +1243,35 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   }, [sel, busy, rememberArea, noFocus, say]);
   const saveAsRef = useRef(saveAs);
   saveAsRef.current = saveAs;
+  /** Print: the finished picture (marks, shadow) alone on the page through the system print dialog. The snip stays open. */
+  const printSnip = useCallback(async () => {
+    const c = canvasRef.current;
+    if (!c || !sel || busy) return;
+    // The print dialog needs Lastshot in front: over a game it asks first, like Save as.
+    if (noFocus) return setTypingAsk("Print");
+    try {
+      const s = isTauri() ? await lastshot.getSettings().catch(() => null) : null;
+      const rounded = s?.snipWindowShadow && winPick.current ? await lastshot.roundedWindows() : false;
+      const out = shadowed(c, s, rounded);
+      // A freeform cut-out has transparent corners: paper is white.
+      printPicture((lasso && sameBox(lasso.box, sel) ? onWhite(out) : out).toDataURL("image/png"));
+      say("Print dialog opened. Esc closes the screenshot when you are done.");
+    } catch (e) {
+      say(errSentence(e));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sel, busy, noFocus, lasso, say]);
+  const printRef = useRef(printSnip);
+  printRef.current = printSnip;
   // The hotkey's area is drawn: copy it (and save, as set) and close.
   useEffect(() => {
     if (autoFinish.current && sel && canvasVersion > 0) {
       autoFinish.current = false;
-      void finish(false);
+      const act = afterAct.current ?? "copy";
+      afterAct.current = null;
+      if (act === "save") void finish(true);
+      else if (act === "pin") void popOutRef.current();
+      else void finish(false);
     }
   }, [canvasVersion, sel, finish]);
 
@@ -1051,6 +1316,32 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [busy, lang, say, rememberArea],
   );
+  /**
+   * Text mode, a click: the one word under the mouse is copied (a few hundred
+   * px around it are read, not the window). On no word, or with Shift, the
+   * whole window or screen under the click is read like before.
+   */
+  const copyWordAt = useCallback(
+    async (x: number, y: number, whole: Rect) => {
+      if (busy) return;
+      if (!isTauri()) return say("Text recognition works in the installed app.");
+      setBusy("Reading text…");
+      try {
+        const res = await lastshot.snipOcr(wordBand(x, y, scale, picBounds), lang || undefined);
+        const w = wordAt(res, x, y, 4 * scale);
+        setBusy(null);
+        if (!w) return void copyText(whole);
+        const stay = layered.current;
+        await lastshot.snipCopyText(w.text, "Word copied", `${w.text.length > 40 ? `${w.text.slice(0, 40)}…` : w.text}: paste with Ctrl+V.`, stay);
+        if (stay) backToHub(`Word copied: paste it with Ctrl+V`);
+      } catch (e) {
+        setBusy(null);
+        say(errSentence(e));
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [busy, lang, scale, picBounds, say, copyText],
+  );
   /** Black boxes over e-mails, phone and card numbers, IBANs and IPs in the area (one undo step). */
   const hidePrivate = useCallback(async () => {
     if (!sel || busy) return;
@@ -1082,11 +1373,15 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     }
   }, [sel, busy, lang, scale, say, commitShapes]);
   /** Copies the colour of a picture pixel in the chosen format. */
-  const copyColour = useCallback(
-    async (x: number, y: number) => {
-      if (!img) return;
-      const rgb = pixelAt(img, x, y);
+  const [colourHist, setColourHist] = useState<string[]>(readColourHistory);
+  const copyRgb = useCallback(
+    async (rgb: [number, number, number]) => {
       const text = colourText(...rgb, fmt);
+      setColourHist((l) => {
+        const n = pushColour(l, hexOf(...rgb));
+        writeColourHistory(n);
+        return n;
+      });
       if (!isTauri()) return say(`${text} (copy works in the installed app)`);
       setBusy("Copying…");
       const stay = layered.current;
@@ -1099,7 +1394,13 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [img, fmt, say],
+    [fmt, say],
+  );
+  const copyColour = useCallback(
+    async (x: number, y: number) => {
+      if (img) await copyRgb(pixelAt(img, x, y));
+    },
+    [img, copyRgb],
   );
 
   /** The ruler's click: copies what it shows; the snip stays open for the next measure. */
@@ -1119,7 +1420,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
    */
   const startScroll = async (area: Rect, manual: boolean) => {
     if (!isTauri()) return say("Scrolling screenshots work in the installed app.");
-    if (layered.current || noFocus) return say("A scrolling screenshot can't be taken over a full-screen game.");
+    if (layered.current || noFocus) return say("A scrolling screenshot can't be taken over a full-screen game: it has to scroll the window, and that would take the game's focus. Use a plain area screenshot here, or leave full screen first.");
     if (shapesRef.current.length && Date.now() - scrollArmed.current > 4000) {
       scrollArmed.current = Date.now();
       return say("A scrolling screenshot takes a new picture of the window, so these drawings are not kept. Choose it again to start.");
@@ -1163,6 +1464,16 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     if (!sel || mode !== "shot" || editing) return;
     const onPaste = (e: ClipboardEvent) => {
       if ((e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+      // Objects copied here, in another snip or in the picture editor.
+      const objs = storedFor(e.clipboardData?.getData("text"));
+      if (objs && selRef.current) {
+        e.preventDefault();
+        const copies = placePaste(objs, { w: selRef.current.w, h: selRef.current.h }, shapesRef.current);
+        commitShapes([...shapesRef.current, ...copies], "once", "Paste");
+        setTool("select");
+        setPicked(copies.map((c) => c.id));
+        return;
+      }
       const file = [...(e.clipboardData?.items ?? [])].find((i) => i.kind === "file" && i.type.startsWith("image/"))?.getAsFile();
       if (!file) return;
       e.preventDefault();
@@ -1204,13 +1515,19 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     copy: () => void finish(false),
     save: () => void finish(true),
     saveAs: () => void saveAs(),
+    print: () => void printSnip(),
     copyKeep: () => void finish(false, false, true),
     toEditor: () => void finish(true, true),
     popOut: () => void popOut(),
     selectAll: () => setPicked(shapesRef.current.map((s) => s.id)),
     duplicate: duplicatePicked,
     lock: () => void editPicked((s) => ({ ...s, locked: !s.locked }), "Lock"),
-    order: (dir) => commitShapes(reorder(shapesRef.current, new Set(picked), dir), "once", "Order"),
+    order: (dir) => commitShapes(reorder(shapesRef.current, new Set(withGroups(shapesRef.current, picked)), dir), "once", "Order"),
+    group: () => groupPicked(true),
+    ungroup: () => groupPicked(false),
+    distribute: (axis) => distributePicked(axis),
+    copyObjects: () => void copyPicked(false),
+    cutObjects: () => void copyPicked(true),
     rotate: (deg) => void editPicked((s) => rotateBy(s, deg), "Turn"),
     flip: (axis) => void editPicked((s) => flip(s, axis), "Flip"),
     enter: () => {
@@ -1244,8 +1561,8 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       const px = Math.round(dx * scale) || dx;
       const py = Math.round(dy * scale) || dy;
       const next = resize ? resizeBox(sel, "se", px, py, picBounds, 1) : moveBox(sel, px, py, picBounds);
-      recordArea(sel, next);
       changeArea(next);
+      recordArea(sel, next);
     },
     screen: () => selectScreen(),
     allScreens: selectAll,
@@ -1255,13 +1572,27 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     colourMode: () => setPick((p) => (p === "colour" ? "area" : "colour")),
     rulerMode: () => setPick((p) => (p === "ruler" ? "area" : "ruler")),
     freeMode: () => setPick((p) => (p === "free" ? "area" : "free")),
-    scrollMode: () => (layered.current || noFocus ? say("A scrolling screenshot can't be taken over a full-screen game.") : setPick((p) => (p === "scroll" ? "area" : "scroll"))),
+    scrollMode: () => (layered.current || noFocus ? say("A scrolling screenshot can't be taken over a full-screen game: scrolling the window would take the game's focus. Take a plain area screenshot, or leave full screen first.") : setPick((p) => (p === "scroll" ? "area" : "scroll"))),
     scroll: () => mode === "shot" && sel && void startScroll(sel, false),
     lastArea: () => void selectLast(),
+    shotMode: () => {
+      setMode("shot");
+      setPick("area");
+    },
+    recMode: () => {
+      setMode("rec");
+      setPick("area");
+    },
+    liveMode: () => {
+      setMode("shot");
+      setPick((p) => (p === "live" ? "area" : "live"));
+    },
+    pinLive: () => isTauri() && sel && void popOutLiveArea(),
     scrollManual: () => mode === "shot" && sel && isTauri() && !noFocus && !layered.current && void startScroll(sel, true),
     copyTable: () => sel && void copyText(sel, true),
     hidePrivate: () => void hidePrivate(),
     crosshair: () => setCross(!cross),
+    pointer: togglePointer,
     delay: (s) => isTauri() && void lastshot.snipDelay(s, mode).catch((e) => say(errSentence(e))),
     magnifier: () => setMag(!mag),
     hints: () => setHints(!hints),
@@ -1333,13 +1664,21 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
         }
         return;
       }
-      // Alt+Esc (or Shift+Esc): straight back to the hub from any depth.
-      if (e.key === "Escape" && (e.altKey || e.shiftKey) && !busy) {
+      // Shift+Esc: straight back to the hub from any depth (Alt stays a drag modifier only).
+      if (e.key === "Escape" && e.shiftKey && !e.altKey && !busy) {
         e.preventDefault();
         e.stopPropagation();
         setPop(null);
         hubOver.current = false;
         setHub(true);
+        return;
+      }
+      // Alt+Esc is Esc (Windows would send the layer behind the other windows; Alt is only a drag modifier here).
+      if (e.key === "Escape" && e.altKey && !e.ctrlKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (phase === "mark") actions.escape();
+        else actions.cancel();
         return;
       }
       if (busy && e.key !== "Escape") return;
@@ -1349,8 +1688,15 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       if (e.code === "KeyQ" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat) {
         e.preventDefault();
         e.stopPropagation();
-        if (e.shiftKey) fbRef.current.toggleLocked();
-        else fbRef.current.toggleCollapsed();
+        // Both bars together: the pick bar and, with an area, the bar under it.
+        const bars = sel ? [fbRef.current, mbRef.current] : [fbRef.current];
+        if (e.shiftKey) {
+          const lock = bars.some((b) => !b.locked);
+          for (const b of bars) if (b.locked !== lock) b.toggleLocked();
+        } else {
+          const fold = bars.some((b) => !b.collapsed);
+          for (const b of bars) if (b.collapsed !== fold) b.toggleCollapsed();
+        }
         return;
       }
       // Space held: a drag moves the box being drawn, or the picked area. Never a pan key, never a zoom key.
@@ -1469,12 +1815,28 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       return;
     }
     // A click: the window under the cursor, or that screen.
-    const area = click ? (windowAt(x, y) ?? mons[monitorAt(mons, x, y)] ?? null) : r;
+    const win = click ? windowAt(x, y) : null;
+    winPick.current = win ? { x: win.x, y: win.y, w: win.w, h: win.h } : null;
+    const area = click ? (win ?? mons[monitorAt(mons, x, y)] ?? null) : r;
     if (!area) return;
-    if (pick === "text") void copyText(area);
-    else if (pick === "scroll") void startScroll(area, false);
+    if (pick === "text") {
+      // A click copies the word under it, Shift+click the text of the whole window; a drag, the box.
+      if (click && !e.shiftKey) void copyWordAt(x, y, area);
+      else void copyText(area);
+    } else if (pick === "scroll") void startScroll(area, false);
     else if (pick === "live") void popOutLiveRef.current(area);
-    else select(area);
+    else {
+      // The screenshot key's "after": copy, save or pin the moment the area is picked (Ask me / Mark up wait for you).
+      // A click (under a few px of drag) only picks the window or screen under it: a slip never captures at once.
+      const act = capture?.start_mode === "shot" && mode === "shot" && !click ? afterChoice(appSettings, "area") : "ask";
+      if (act === "ask") return select(area);
+      if (act === "markup") setTool("arrow");
+      else {
+        afterAct.current = act;
+        autoFinish.current = true;
+      }
+      select(area);
+    }
   };
 
   // ------------------------------------------------------------ handles
@@ -1594,7 +1956,28 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     return { x: m.x / scale, y: m.y / scale, w: m.w / scale, h: m.h / scale };
   }, [mons, sel, home, scale, view]);
   // The pick bar: moves, collapses to a tiny button (Q), locks (Shift+Q), remembered per monitor.
-  const fb = useFloatingBar("snip-bar", work);
+  // Not where you left it: at its default place it steps off the picked area (to the bottom, above the viewer's bar) instead of covering it.
+  const fbSize = useRef({ w: 360, h: 48 });
+  const fbHome = (() => {
+    if (!sel) return null;
+    const z = fbSize.current;
+    const area = cssRect(sel);
+    const gap = 8;
+    const at = (y: number) => ({ x: work.x + (work.w - z.w) / 2, y: work.y + y });
+    const hits = (y: number) => overlaps({ x: at(y).x - gap, y: work.y + y - gap, w: z.w + 2 * gap, h: z.h + 2 * gap }, area);
+    if (!hits(16)) return null;
+    const bottom = Math.max(16, work.h - z.h - 64);
+    return hits(bottom) ? null : { x: (work.w - z.w) / 2, y: bottom };
+  })();
+  const fb = useFloatingBar("snip-bar", work, 16, fbHome);
+  fbSize.current = fb.size;
+  // The key hints sit at the bottom; when the bar was moved there they step to the other side of it instead of printing through it.
+  const hintsTop = (() => {
+    const base = work.y + work.h - 40;
+    const hb = { x: work.x + work.w / 2 - 300, y: base, w: 600, h: 24 };
+    if (!overlaps(hb, { x: fb.box.x, y: fb.box.y - 6, w: fb.box.w, h: fb.box.h + 12 })) return base;
+    return fb.box.y - 34;
+  })();
   const fbRef = useRef(fb);
   fbRef.current = fb;
   // The live hub over the desktop closes itself when idle (Settings: Close an idle hub after): never mid-use.
@@ -1624,28 +2007,81 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       ev.forEach((e) => window.removeEventListener(e, arm, true));
     };
   }, [idleOk, idleMin, cancel]);
-  // The mark bar's real height (it wraps on a narrow screen), so the placement never lets it cover the area's size label or the edge.
+  // The mark bar's real size (it wraps on a narrow screen), so the placement never lets it cover the area's size label or the edge (CAP-138).
   const markBar = useRef<HTMLDivElement | null>(null);
   const [barH, setBarH] = useState(44);
+  const [barW, setBarW] = useState(660);
   useLayoutEffect(() => {
-    const h = markBar.current?.offsetHeight;
-    if (h && Math.abs(h - barH) > 1) setBarH(h);
+    const el = markBar.current;
+    if (!el) return;
+    if (Math.abs(el.offsetHeight - barH) > 1) setBarH(el.offsetHeight);
+    if (Math.abs(el.offsetWidth - barW) > 1) setBarW(el.offsetWidth);
   });
-  const toolbarStyle = useMemo(() => {
-    if (!sel) return undefined;
+  // Its own place (work-relative): below the box, else above it; never under
+  // the picking bar at the top (16 + 48 px) or the viewer's bar at the bottom
+  // (~56 px). A box that fills the screen gets the tools inside it.
+  const markHome = useMemo(() => {
+    if (!sel) return null;
     const r = css(sel);
     const B = work;
     const below = r.top + r.height + 10;
-    // Below the box, else above it; never under the picking bar at the top
-    // (16 + 48 px) or the viewer's bar at the bottom (~56 px). A box that
-    // fills the screen gets the tools inside it, under the picking bar.
     const bottomGap = viewTools ? 56 : 12;
     const top =
       below + barH < B.y + B.h - bottomGap ? below : r.top - barH - 34 > B.y + 72 ? r.top - barH - 34 : Math.max(r.top + 10, B.y + 72);
-    const left = Math.max(B.x + 8, Math.min(r.left, B.x + B.w - 660));
-    return { top, left, maxWidth: B.w - 16 };
+    const left = Math.max(B.x + 8, Math.min(r.left, B.x + B.w - barW - 8));
+    return { x: left - B.x, y: top - B.y };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sel, scale, work, viewTools, barH]);
+  }, [sel, scale, work, viewTools, barH, barW]);
+  // The floating contract for it too (CAP-137): drag its grip anywhere (kept per screen; double-click: back under
+  // the area), collapse it to the tiny button (Q collapses both bars), lock it (Shift+Q).
+  const mb = useFloatingBar("mark-bar", work, 16, markHome);
+  const mbRef = useRef(mb);
+  mbRef.current = mb;
+  const markRef = useCallback((el: HTMLDivElement | null) => {
+    markBar.current = el;
+    mbRef.current.ref.current = el;
+  }, []);
+  const toolbarStyle = sel ? { ...mb.style, maxWidth: work.w - 16 } : undefined;
+  const markGrip = (
+    <>
+      <div
+        {...mb.grip}
+        className={cn("grid h-7 w-4 shrink-0 touch-none place-items-center text-white/35", mb.locked ? "cursor-not-allowed" : "cursor-grab hover:text-white/80")}
+        title={mb.locked ? tipOf("The bar is locked (Shift+Q unlocks it)", "Lock the bar where it is, or unlock it") : `Drag to move the bar (kept on this screen) · double-click: back under the area · Shift+Q locks it`}
+        data-testid="snip-markup-grip"
+      >
+        <svg viewBox="0 0 6 14" className="h-3.5 w-1.5 fill-current">
+          <circle cx="1.5" cy="2" r="1" /><circle cx="4.5" cy="2" r="1" /><circle cx="1.5" cy="7" r="1" /><circle cx="4.5" cy="7" r="1" /><circle cx="1.5" cy="12" r="1" /><circle cx="4.5" cy="12" r="1" />
+        </svg>
+      </div>
+      <button
+        type="button"
+        title={tipOf(mb.locked ? "Unlock the bar so it can be moved" : "Lock the bar where it is", "Lock the bar where it is, or unlock it")}
+        aria-label={mb.locked ? "Unlock the tools bar" : "Lock the tools bar"}
+        aria-pressed={mb.locked}
+        onClick={mb.toggleLocked}
+        className={cn("grid h-7 w-5 shrink-0 place-items-center rounded-lg hover:bg-white/10 hover:text-white", mb.locked ? "bg-white/15 text-white" : "text-white/55")}
+        data-testid="snip-markup-lock"
+      >
+        <svg viewBox="0 0 16 16" className="h-3 w-3 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round">
+          <rect x="3.5" y="7" width="9" height="6.5" rx="1.3" />
+          <path d={mb.locked ? "M5.5 7V5a2.5 2.5 0 0 1 5 0v2" : "M5.5 7V5a2.5 2.5 0 0 1 4.9-.7"} />
+        </svg>
+      </button>
+      <button
+        type="button"
+        title={tipOf("Collapse the bars to tiny buttons: they cover nothing, one click or the key brings them back", "Collapse the bar to a tiny button, and back")}
+        aria-label="Collapse the tools"
+        onClick={mb.toggleCollapsed}
+        className="grid h-7 w-5 shrink-0 place-items-center rounded-lg text-white/55 hover:bg-white/10 hover:text-white"
+        data-testid="snip-markup-collapse"
+      >
+        <svg viewBox="0 0 16 16" className="h-3 w-3 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round">
+          <path d="M3.5 8h9" />
+        </svg>
+      </button>
+    </>
+  );
 
   // The monitor under the mouse, for the magnifier's side.
   const magAt = useMemo(() => {
@@ -1741,7 +2177,10 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       ["Ruler: measure between edges", "ruler"],
       ["Freeform: draw round what you want", "freeform"],
       ["Scrolling screenshot: pick the part that scrolls", "scrolling"],
+      ["Pin live: pick an area to mirror", "Pin live"],
       ["Draw on the screen", "draw"],
+      [mode === "rec" ? "Screenshot: pick an area" : "Record: pick an area to record", mode === "rec" ? "screenshot" : "record"],
+      ["Screenshot in 3 seconds", "in 3 s"],
       ["Magnifier on / off", "magnifier"],
     ] as [string, string][]
   )
@@ -1781,6 +2220,17 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       }}
     >
       <img src={capture.image} alt="" draggable={false} className="pointer-events-none absolute inset-0 h-full w-full" />
+      {hubList && <HubSelectList el={hubList} onClose={() => setHubList(null)} />}
+      {withPointer && capture.pointer && (
+        <img
+          src={capture.pointer.image}
+          alt=""
+          draggable={false}
+          className="pointer-events-none absolute"
+          style={{ left: capture.pointer.x / scale, top: capture.pointer.y / scale, width: capture.pointer.w / scale, height: capture.pointer.h / scale }}
+          data-testid="snip-pointer-patch"
+        />
+      )}
 
       {/* Dim everything except the live rectangle. */}
       {zoomed && sel ? null : liveCss ? (
@@ -1851,7 +2301,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
           {hints && !hub && pick === "area" && !drag && (
             <div
               className="absolute z-10 flex -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-full bg-black/45 py-0.5 pl-3 pr-1 text-[11px] text-white/60"
-              style={{ left: work.x + work.w / 2, top: work.y + work.h - 40, maxWidth: work.w - 24 }}
+              style={{ left: work.x + work.w / 2, top: hintsTop, maxWidth: work.w - 24 }}
               data-testid="snip-hints"
             >
               <span className="min-w-0 overflow-hidden text-ellipsis">
@@ -1891,14 +2341,14 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
           type="button"
           {...fb.grip}
           onKeyDown={(e) => e.key === "Enter" && fb.toggleCollapsed()}
-          className="absolute z-20 grid h-8 w-8 touch-none place-items-center rounded-lg border border-white/15 bg-[#1c1e25]/95 text-white/80 shadow-2xl hover:text-white"
+          className="absolute z-20 grid h-[34px] w-10 touch-none place-items-center rounded-lg border border-white/15 bg-[#1c1e25]/95 text-white/80 shadow-2xl hover:text-white"
           style={fb.style}
           title={tipOf("Show the capture bar (click). Drag to move it, double-click: back to the top", "Collapse the bar to a tiny button, and back")}
           aria-label="Show the capture bar"
           data-testid="snip-bar-mini"
         >
           <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round">
-            <path d="M2.5 4h11M2.5 8h11M2.5 12h7" />
+            <path d="M2 5h12M2 8h12M2 11h12" />
           </svg>
         </button>
       )}
@@ -1954,7 +2404,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                 type="button"
                 disabled={!!busy}
                 aria-pressed={mode === id}
-                title={id === "rec" ? "Record: drag an area to record" : "Screenshot: take a picture"}
+                title={id === "rec" ? tipOf("Record: drag an area to record", "Record: pick an area to record") : tipOf("Screenshot: take a picture", "Screenshot: pick an area")}
                 onClick={() => {
                   setMode(id);
                   if (id === "rec") setPick("area");
@@ -1979,7 +2429,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
             <>
               <button
                 type="button"
-                title={tipOf("Copy text: drag a box over it, or click a window", "Copy text: drag a box over it")}
+                title={tipOf("Copy text: drag a box over it, click one word, or Shift+click a window", "Copy text: drag a box over it")}
                 disabled={!!busy}
                 onClick={actions.textMode}
                 className={cn(barBtn, pick === "text" && "bg-white/15 text-white")}
@@ -2003,54 +2453,56 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                 </svg>
                 Colour
               </button>
-              <button
-                type="button"
-                title={tipOf("Ruler: point between edges to measure, drag a line; a click copies it", "Ruler: measure between edges")}
-                disabled={!!busy}
-                onClick={actions.rulerMode}
-                className={cn(barBtn, pick === "ruler" && "bg-white/15 text-white")}
-                data-testid="snip-ruler-mode"
-              >
-                <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M2 10.5L10.5 2 14 5.5 5.5 14zM5 7.5l1.5 1.5M7 5.5l1 1M9 3.5l1.5 1.5" />
-                </svg>
-                Ruler
-              </button>
-              <button
-                type="button"
-                title={tipOf("Freeform: draw round what you want; the rest turns see-through", "Freeform: draw round what you want")}
-                disabled={!!busy}
-                onClick={actions.freeMode}
-                className={cn(barBtn, pick === "free" && "bg-white/15 text-white")}
-                data-testid="snip-free-mode"
-              >
-                <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M3 9c-1-3 1-6 4-6s3 2 6 2 1 4-1 6-4 2-6 2-2-3-3-4z" strokeDasharray="2 2" />
-                </svg>
-                Free
-              </button>
-              {!noFocus && !layered.current && (
-                <button
-                  type="button"
-                  title={tipOf("Scrolling screenshot: pick the part of a window that scrolls; Lastshot scrolls it and makes one tall screenshot", "Scrolling screenshot: pick the part that scrolls")}
-                  disabled={!!busy}
-                  onClick={actions.scrollMode}
-                  className={cn(barBtn, pick === "scroll" && "bg-white/15 text-white")}
-                  data-testid="snip-scroll-mode"
-                >
-                  <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M4 2h8v12H4zM8 5v6M6 9l2 2 2-2" />
-                  </svg>
-                  Scroll
-                </button>
-              )}
+              {(() => {
+                // The less-used pick modes live behind one button (the most used stay on the bar); the one in use shows by name.
+                const entries: { id: PickTool; label: string; key: string; tip: string; act: () => void; off?: boolean; path: string }[] = [
+                  { id: "ruler", label: "Ruler: measure between edges", key: "Ruler: measure between edges", tip: tipOf("Ruler: point between edges to measure, drag a line; a click copies it", "Ruler: measure between edges"), act: actions.rulerMode, path: "M2 10.5L10.5 2 14 5.5 5.5 14zM5 7.5l1.5 1.5M7 5.5l1 1M9 3.5l1.5 1.5" },
+                  { id: "free", label: "Freeform: draw round what you want", key: "Freeform: draw round what you want", tip: tipOf("Freeform: draw round what you want; the rest turns see-through", "Freeform: draw round what you want"), act: actions.freeMode, path: "M3 9c-1-3 1-6 4-6s3 2 6 2 1 4-1 6-4 2-6 2-2-3-3-4z" },
+                  ...(isTauri() ? [{ id: "live" as PickTool, label: "Pin live: mirror an area in a frame", key: "Pin live: pick an area to mirror", tip: tipOf("Pin live: pick an area; it is mirrored live in a frame that stays on top", "Pin live: pick an area to mirror"), act: actions.liveMode, path: "M2.5 3.5h11v8h-11zM6 14h4" }] : []),
+                  { id: "scroll" as PickTool, label: "Scrolling screenshot", key: "Scrolling screenshot: pick the part that scrolls", tip: tipOf("Scrolling screenshot: pick the part of a window that scrolls", "Scrolling screenshot: pick the part that scrolls"), act: actions.scrollMode, off: noFocus || layered.current, path: "M4 2h8v12H4zM8 5v6M6 9l2 2 2-2" },
+                ];
+                const cur = entries.find((e) => e.id === pick);
+                const below = fb.box.y < work.y + work.h / 2;
+                return (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      title="More ways to pick: ruler, freeform, Pin live, scrolling screenshot"
+                      disabled={!!busy}
+                      onClick={() => setPop(pop === "pickmore" ? null : "pickmore")}
+                      className={cn(barBtn, cur && "bg-white/15 text-white", pop === "pickmore" && "bg-white/15")}
+                      data-testid="snip-pick-more"
+                    >
+                      {cur ? cur.label.split(":")[0] : "More"}
+                      <span className="text-[9px]">▾</span>
+                    </button>
+                    {pop === "pickmore" && (
+                      <div data-pop="" className={cn("absolute left-0 z-30 w-[300px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl", below ? "top-full mt-1" : "bottom-full mb-1")} data-testid="snip-pick-more-menu">
+                        {entries.map((e) => (
+                          <button key={e.id} type="button" disabled={e.off} title={e.tip} className={cn(menuItem, pick === e.id && "bg-white/10")} onClick={() => (setPop(null), e.act())} data-testid={e.id === "ruler" ? "snip-ruler-mode" : e.id === "free" ? "snip-free-mode" : e.id === "live" ? "snip-live-mode" : "snip-scroll-mode"}>
+                            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 shrink-0 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                              <path d={e.path} />
+                            </svg>
+                            {e.label}
+                            {menuKey(keyText(e.key))}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </>
           )}
           {!sel && (
             <button
               type="button"
-              title={tipOf("Draw on the live screen: pen, arrows, boxes, text, spotlight", "Draw on the screen")}
-              disabled={!!busy}
+              title={
+                noFocus || layered.current
+                  ? "Draw on the screen: not over a full-screen game (it would need the focus, and the game would minimise). Leave full screen first."
+                  : tipOf("Draw on the live screen: pen, arrows, boxes, text, spotlight", "Draw on the screen")
+              }
+              disabled={!!busy || noFocus || layered.current}
               onClick={drawOnScreen}
               className={barBtn}
               data-testid="snip-draw"
@@ -2072,6 +2524,24 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                 >
                   {f.toUpperCase()}
                 </button>
+              ))}
+            </div>
+          )}
+          {!sel && pick === "colour" && colourHist.length > 0 && (
+            <div className="flex items-center gap-1 rounded-lg bg-black/30 px-1.5 py-1" title="Colours you picked before: click one to copy it again" role="group" aria-label="Recent colours" data-testid="snip-colour-history">
+              {colourHist.slice(0, 8).map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  title={`${c}: copy again`}
+                  aria-label={`Copy ${c}`}
+                  onClick={() => {
+                    const rgb = rgbOfHex(c);
+                    if (rgb) void copyRgb(rgb);
+                  }}
+                  className="h-4 w-4 rounded-sm border border-white/30 hover:scale-125"
+                  style={{ background: c }}
+                />
               ))}
             </div>
           )}
@@ -2163,7 +2633,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
           <div className="mx-1 h-6 w-px bg-white/15" />
           {/* On a small screen the hint goes; the buttons (and ✕) always fit. */}
           <span className={cn("max-w-[420px] truncate whitespace-nowrap px-1 text-white/75", work.w < 820 && "hidden", notice && "text-[#ffd479]")} data-testid="snip-hint">
-            {busy ?? notice ?? (sel ? (mode === "rec" ? "Drag to move or size · click outside to start over" : "Drag to move or size · pick a tool to mark up · double-click copies and closes · click outside to start over") : pickHint)}
+            {busy ?? notice ?? (sel ? (mode === "rec" ? "Drag to move or size · click outside to start over" : "Drag to move or size · pick a tool · double-click copies") : pickHint)}
           </span>
           {!sel && (
             <>
@@ -2199,12 +2669,34 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                       {check(false)}{mode === "rec" ? `Record in ${s} seconds` : delayLabel}{menuKey(delayKey)}
                     </button>
                   ))}
+                  <div className="flex items-center gap-1 px-2 py-1.5 text-[12px] text-white/70" title="Any number of seconds, 1 to 60. Remembered: Settings › Screenshots › Delayed screenshot uses it for its key too.">
+                    <span className="w-3" />
+                    <span className="mr-auto">{mode === "rec" ? "Record in" : "Screenshot in"}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={delayDraft ?? appSettings?.snipDelaySecs ?? 5}
+                      onChange={(e) => setDelayDraft(e.target.value === "" ? 0 : Math.max(0, Math.min(60, Math.round(Number(e.target.value)) || 0)))}
+                      onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), goDelay())}
+                      className="w-12 rounded border border-white/15 bg-black/30 px-1 py-0.5 text-center text-[12px] text-white outline-none focus:border-white/40"
+                      aria-label="Seconds before the screenshot (1 to 60)"
+                      data-testid="snip-delay-custom"
+                    />
+                    <span className="text-white/50">s</span>
+                    <button type="button" className="rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25" disabled={!isTauri()} onClick={goDelay} data-testid="snip-delay-go">
+                      Go
+                    </button>
+                  </div>
                   <div className="my-1 h-px bg-white/10" />
                   <button type="button" className={menuItem} onClick={() => setMag(!mag)}>
                     {check(mag)}Magnifier{menuKey(keyText("Magnifier on / off"))}
                   </button>
                   <button type="button" className={menuItem} onClick={() => setCross(!cross)}>
                     {check(cross)}Crosshair lines{menuKey(keyText("Crosshair lines on / off"))}
+                  </button>
+                  <button type="button" className={menuItem} title="Draw the mouse pointer, where it was when you pressed the key, into the screenshot. Remembered." onClick={togglePointer} data-testid="snip-pointer-toggle">
+                    {check(withPointer)}Include the pointer{menuKey(keyText("Include the pointer on / off"))}
                   </button>
                   <div className="flex items-center gap-1 px-2 py-1.5 text-[12px] text-white/70" title="How dark everything outside the box is">
                     <span className="w-3" />
@@ -2403,6 +2895,12 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   startAreaDrag("move", e);
                   return true;
                 }}
+                pickColour={(pt) => (img ? hexOf(...pixelAt(img, sel.x + pt[0], sel.y + pt[1])) : null)}
+                onPickColour={(hex) => {
+                  setStyle({ color: hex });
+                  if (picked.length) void editPicked((x) => ({ ...x, color: hex }), "Colour");
+                  say("Colour " + hex + " picked");
+                }}
                 onRevert={() => {
                   if (!gesture.current) return;
                   shapesRef.current = gesture.current;
@@ -2483,13 +2981,13 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                     origin={origin}
                     onPos={(x, y) => {
                       const next = moveBox(sel, x - origin[0] - sel.x, y - origin[1] - sel.y, picBounds);
-                      recordArea(sel, next);
                       changeArea(next);
+                      recordArea(sel, next);
                     }}
                     onSize={(w, h) => {
                       const next = sizeBox(sel, w, h, picBounds);
-                      recordArea(sel, next);
                       changeArea(next);
+                      recordArea(sel, next);
                     }}
                     onClose={() => setPop(null)}
                   />
@@ -2511,12 +3009,30 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
             </button>
           )}
 
-          {mode === "rec" ? (
+          {mb.collapsed ? (
+            <button
+              ref={markRef as unknown as React.Ref<HTMLButtonElement>}
+              type="button"
+              {...mb.grip}
+              onKeyDown={(e) => e.key === "Enter" && mb.toggleCollapsed()}
+              className="absolute z-10 grid h-[34px] w-10 touch-none place-items-center rounded-lg border border-white/15 bg-[#1c1e25]/95 text-white/80 shadow-2xl hover:text-white"
+              style={mb.style}
+              title={tipOf(mode === "rec" ? "Show the recording bar (click). Drag to move it" : "Show the tools (click). Drag to move it", "Collapse the bar to a tiny button, and back")}
+              aria-label="Show the tools"
+              data-testid="snip-markup-mini"
+            >
+              <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round">
+                <path d="M2 5h12M2 8h12M2 11h12" />
+              </svg>
+            </button>
+          ) : mode === "rec" ? (
             <div
-              className="absolute z-10 flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#1c1e25]/95 p-1.5 text-white shadow-2xl"
+              ref={markRef}
+              className={cn("absolute z-10 flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#1c1e25]/95 p-1.5 text-white shadow-2xl", mb.moved && overlaps(mb.box, cssRect(sel)) && "opacity-40 hover:opacity-100")}
               style={toolbarStyle}
               onPointerDown={(e) => e.stopPropagation()}
             >
+              {markGrip}
               <span className="whitespace-nowrap px-2 text-[12px] text-white/80">
                 Record this area · <span className="font-mono">{sel.w} × {sel.h}</span>
               </span>
@@ -2560,12 +3076,13 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
             </div>
           ) : (
             <div
-              ref={markBar}
-              className="absolute z-10 flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-[#1c1e25]/95 p-1.5 text-white shadow-2xl"
+              ref={markRef}
+              className={cn("absolute z-10 flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-[#1c1e25]/95 p-1.5 text-white shadow-2xl", mb.moved && overlaps(mb.box, cssRect(sel)) && "opacity-40 hover:opacity-100")}
               style={toolbarStyle}
               onPointerDown={(e) => e.stopPropagation()}
               data-testid="snip-markup-bar"
             >
+              {markGrip}
               {MAIN_TOOLS.map((id) => {
                 const t = TOOLS.find((x) => x.id === id)!;
                 return (
@@ -2585,46 +3102,17 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   </button>
                 );
               })}
-              <div className="relative">
-                {(() => {
-                  const cur = MORE_TOOLS.includes(tool) ? TOOLS.find((x) => x.id === tool) : null;
-                  return (
-                    <button
-                      type="button"
-                      title={cur ? `${cur.label} (more tools: ellipse, line, pixelate, spotlight)` : "More tools: ellipse, line, pixelate, spotlight"}
-                      aria-label={cur ? `${cur.label}, more tools` : "More tools"}
-                      onClick={() => setPop(pop === "tools" ? null : "tools")}
-                      className={cn("flex h-8 items-center gap-0.5 rounded-lg px-1.5 transition-colors", cur ? "bg-[#5d72db] text-white" : "text-white/75 hover:bg-white/10")}
-                      data-testid="snip-more-tools"
-                    >
-                      {cur ? (
-                        <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                          <path d={cur.icon} />
-                        </svg>
-                      ) : (
-                        <span className="text-[12px]">More</span>
-                      )}
-                      <span className="text-[9px]">▾</span>
-                    </button>
-                  );
-                })()}
-                {pop === "tools" && (
-                  <div data-pop="" className="absolute left-0 top-full z-30 mt-1 w-[210px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl">
-                    {MORE_TOOLS.map((id) => {
-                      const t = TOOLS.find((x) => x.id === id)!;
-                      return (
-                        <button key={id} type="button" className={cn(menuItem, tool === id && "bg-white/10")} onClick={() => (setTool(id), setPop(null))}>
-                          <svg viewBox="0 0 16 16" className="h-4 w-4 shrink-0 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                            <path d={t.icon} />
-                          </svg>
-                          {t.label}
-                          {menuKey(keyOf(id) ?? "")}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              {(() => {
+                // One overflow only (the ⋯ menu holds the rarer tools); a rarer tool in use still shows here, lit.
+                const cur = MORE_TOOLS.includes(tool) ? TOOLS.find((x) => x.id === tool) : null;
+                return cur ? (
+                  <button type="button" title={`${cur.label} (the rarer tools are in the ⋯ menu)`} aria-label={cur.label} onClick={() => setPop(pop === "more" ? null : "more")} className="grid h-8 w-8 place-items-center rounded-lg bg-[#5d72db] text-white" data-testid="snip-more-tools">
+                    <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                      <path d={cur.icon} />
+                    </svg>
+                  </button>
+                ) : null;
+              })()}
               <div className="mx-1 h-6 w-px bg-white/15" />
               <div className="relative">
                 <button
@@ -2689,8 +3177,8 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
               <div className="mx-1 h-6 w-px bg-white/15" />
               <button
                 type="button"
-                title={tipOf(hist.current.undoLabel ? `Undo ${hist.current.undoLabel.toLowerCase()}` : "Undo", "Undo")}
-                disabled={!hist.current.undoLabel}
+                title={tipOf(hist.current.tree.undoLabel ? `Undo ${hist.current.tree.undoLabel.toLowerCase()}` : "Undo", "Undo")}
+                disabled={!hist.current.tree.undoLabel}
                 aria-label="Undo"
                 onClick={undo}
                 className="grid h-8 w-8 place-items-center rounded-lg text-white/80 hover:bg-white/10 disabled:opacity-30"
@@ -2700,10 +3188,23 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   <path d="M5 3L2 6l3 3M2 6h7.5a4 4 0 0 1 0 8H7" />
                 </svg>
               </button>
+              <button
+                type="button"
+                title={tipOf(hist.current.tree.redoLabel ? `Redo ${hist.current.tree.redoLabel.toLowerCase()}` : "Redo", "Redo")}
+                disabled={!hist.current.tree.redoLabel}
+                aria-label="Redo"
+                onClick={redo}
+                className="grid h-8 w-8 place-items-center rounded-lg text-white/80 hover:bg-white/10 disabled:opacity-30"
+                data-testid="snip-redo"
+              >
+                <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M11 3l3 3-3 3M14 6H6.5a4 4 0 0 0 0 8H9" />
+                </svg>
+              </button>
               <div className="relative">
                 <button
                   type="button"
-                  title="More: copy text, redo, pin to screen, editor, view tools"
+                  title="More: copy text, Pin live, scrolling, view tools, all keys"
                   onClick={() => setPop(pop === "more" ? null : "more")}
                   className={cn("grid h-8 w-8 place-items-center rounded-lg text-white/80 hover:bg-white/10", pop === "more" && "bg-white/15")}
                   data-testid="snip-more"
@@ -2712,8 +3213,24 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                 </button>
                 {pop === "more" && (
                   <div data-pop="" className="absolute right-0 top-full z-30 mt-1 w-[270px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl" data-testid="snip-more-menu">
-                    <button type="button" className={menuItem} disabled={!hist.current.redoLabel} onClick={() => (setPop(null), redo())}>
+                    {MORE_TOOLS.map((id) => {
+                      const t = TOOLS.find((x) => x.id === id)!;
+                      return (
+                        <button key={id} type="button" className={cn(menuItem, tool === id && "bg-white/10")} onClick={() => (setTool(id), setPop(null))} data-testid={`snip-more-tool-${id}`}>
+                          <svg viewBox="0 0 16 16" className="h-4 w-4 shrink-0 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                            <path d={t.icon} />
+                          </svg>
+                          {t.label}
+                          {menuKey(keyOf(id) ?? "")}
+                        </button>
+                      );
+                    })}
+                    <div className="my-1 h-px bg-white/10" />
+                    <button type="button" className={menuItem} disabled={!hist.current.tree.redoLabel} onClick={() => (setPop(null), redo())}>
                       {check(false)}Redo{menuKey(keyText("Redo"))}
+                    </button>
+                    <button type="button" className={menuItem} onClick={() => (setPop(null), historyPanel.open("tab", hist.current.id))} data-testid="snip-history">
+                      {check(false)}History tree: every step and branch
                     </button>
                     <button type="button" className={menuItem} disabled={!shapes.length} onClick={() => (setPop(null), actions.selectAll())}>
                       {check(false)}Select all objects{menuKey(keyText("Select all objects"))}
@@ -2723,6 +3240,9 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                     </button>
                     <button type="button" className={menuItem} onClick={() => (setPop(null), actions.saveAs())} data-testid="snip-save-as-item">
                       {check(false)}Save as… (pick the folder and format){menuKey(keyText("Save as"))}
+                    </button>
+                    <button type="button" className={menuItem} onClick={() => (setPop(null), actions.print())} data-testid="snip-print-item">
+                      {check(false)}Print…{menuKey(keyText("Print"))}
                     </button>
                     <div className="my-1 h-px bg-white/10" />
                     <button type="button" className={menuItem} onClick={() => (setPop(null), void copyText(sel))} data-testid="snip-copy-text">
@@ -2753,12 +3273,24 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                     )}
                     {isTauri() && (
                       <button type="button" className={menuItem} onClick={() => (setPop(null), void popOutLiveArea())} data-testid="snip-pop-live">
-                        {check(false)}Pin live: mirror this area in a frame
+                        {check(false)}Pin live: mirror this area in a frame{menuKey(keyText("Pin live: mirror this area"))}
                       </button>
                     )}
                     <button type="button" className={menuItem} onClick={() => (setPop(null), void finish(true, true))}>
                       {check(false)}Open in the editor{menuKey(keyText("Open in the editor"))}
                     </button>
+                    {isTauri() && (
+                      <>
+                        <button type="button" className={menuItem} onClick={() => (setPop(null), void toNote())} data-testid="snip-to-note">
+                          {check(false)}Add to today's note
+                        </button>
+                        {recentNotes.map((n) => (
+                          <button key={n.id} type="button" className={menuItem} onClick={() => (setPop(null), void toNote(n.id))}>
+                            {check(false)}Add to the note "{n.name}"
+                          </button>
+                        ))}
+                      </>
+                    )}
                     <div className="my-1 h-px bg-white/10" />
                     <button type="button" className={menuItem} onClick={() => setViewTools(!viewTools)} data-testid="snip-view-tools">
                       {check(viewTools)}Zoom and view tools (turn, mirror, picker, measure)
@@ -2772,6 +3304,34 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   </div>
                 )}
               </div>
+              {isTauri() && (
+                <button
+                  type="button"
+                  title={tipOf("Pin to screen: the screenshot stays on top of other apps", "Pin to screen")}
+                  aria-label="Pin to screen"
+                  disabled={!!busy}
+                  onClick={() => void popOut()}
+                  className="grid h-8 w-8 place-items-center rounded-lg text-white/80 hover:bg-white/10 disabled:opacity-30"
+                  data-testid="snip-pin"
+                >
+                  <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M9.5 2.5l4 4-2 .6-2.2 2.2.3 3-1.3 1.3L6 11 3 14M6 11L2.4 7.4l1.3-1.3 3 .3 2.2-2.2z" />
+                  </svg>
+                </button>
+              )}
+              <button
+                type="button"
+                title={tipOf("Open in the editor: layers, crop, effects, more tools", "Open in the editor")}
+                aria-label="Open in the editor"
+                disabled={!!busy}
+                onClick={() => void finish(true, true)}
+                className="grid h-8 w-8 place-items-center rounded-lg text-white/80 hover:bg-white/10 disabled:opacity-30"
+                data-testid="snip-to-editor"
+              >
+                <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M2.5 3.5h11v9h-11zM5 12.5l3-4 2 2.5 1.5-1.5 2 3" />
+                </svg>
+              </button>
               <button
                 type="button"
                 title={`Copy and keep the screenshot open${keyText("Copy and keep open") ? ` (${keyText("Copy and keep open")})` : ""}: paste it, then go on marking up`}
@@ -2793,6 +3353,19 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                 className="rounded-lg border border-white/15 px-2.5 py-1.5 text-[12px] font-medium hover:bg-white/10 disabled:opacity-50"
               >
                 Save
+              </button>
+              <button
+                type="button"
+                title={tipOf("Save as: pick the folder, name and PNG or JPG", "Save as")}
+                aria-label="Save as"
+                disabled={!!busy}
+                onClick={actions.saveAs}
+                className="-ml-1 grid h-8 w-6 place-items-center rounded-lg text-white/70 hover:bg-white/10 disabled:opacity-30"
+                data-testid="snip-save-as"
+              >
+                <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M2 4.5h4l1.5 1.5H14v6.5H2zM8 8.5v3M6.5 10l1.5 1.5L9.5 10" />
+                </svg>
               </button>
               <button
                 type="button"
@@ -2874,6 +3447,9 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   },
                   order: (dir) => commitShapes(reorder(shapesRef.current, new Set(picked), dir), "once", "Order"),
                   lock: () => void editPicked((x) => ({ ...x, locked: !x.locked }), "Lock"),
+                  group: () => groupPicked(true),
+                  ungroup: () => groupPicked(false),
+                  distribute: distributePicked,
                   align: (how) => {
                     const ids = new Set(picked);
                     const moved = align(shapesRef.current.filter((x) => ids.has(x.id)), how, { w: sel.w, h: sel.h });
@@ -2909,6 +3485,12 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
             setHubNote(null);
             setHub(false);
             if (a === "draw") return drawOnScreen();
+            if (a === "last") {
+              setMode("shot");
+              setPick("area");
+              selectLast();
+              return;
+            }
             if (a === "rec-screen") {
               // The screen the mouse is on, at once.
               const m = mons[home] ?? { x: 0, y: 0, w: capture.width, h: capture.height };
@@ -2960,6 +3542,19 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                 <button type="button" role="menuitem" className={menuItem} onClick={() => (setCtx(null), void saveAs())}>
                   {check(false)}Save as…{menuKey(keyText("Save as"))}
                 </button>
+                <button type="button" role="menuitem" className={menuItem} onClick={() => (setCtx(null), void printSnip())}>
+                  {check(false)}Print…{menuKey(keyText("Print"))}
+                </button>
+                {picked.length > 0 && (
+                  <>
+                    <button type="button" role="menuitem" className={menuItem} onClick={() => (setCtx(null), void copyPicked(false))}>
+                      {check(false)}Copy the selected objects{menuKey(keyText("Copy the selected objects"))}
+                    </button>
+                    <button type="button" role="menuitem" className={menuItem} onClick={() => (setCtx(null), void copyPicked(true))}>
+                      {check(false)}Cut the selected objects{menuKey(keyText("Cut the selected objects"))}
+                    </button>
+                  </>
+                )}
                 <button type="button" role="menuitem" className={menuItem} onClick={() => (setCtx(null), void copyText(sel))}>
                   {check(false)}Copy the text in it{menuKey(keyText("Copy the text in it"))}
                 </button>
@@ -2970,7 +3565,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                 )}
                 {isTauri() && (
                   <button type="button" role="menuitem" className={menuItem} onClick={() => (setCtx(null), void popOutLiveArea())}>
-                    {check(false)}Pin live: mirror this area
+                    {check(false)}Pin live: mirror this area{menuKey(keyText("Pin live: mirror this area"))}
                   </button>
                 )}
                 <button type="button" role="menuitem" className={menuItem} onClick={() => (setCtx(null), void finish(true, true))}>
@@ -3010,6 +3605,29 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       {errCard && (
         <div className="fixed inset-0 z-[200] grid place-items-center bg-black/55 p-4" role="alertdialog" aria-label={error?.title}>
           {errCard}
+        </div>
+      )}
+      {typingAsk && noFocus && (
+        <div
+          className="fixed bottom-6 left-1/2 z-[190] w-[min(440px,calc(100vw-32px))] -translate-x-1/2 rounded-xl border border-white/15 bg-[#1c1e25]/95 p-3 text-[12.5px] text-white shadow-2xl"
+          role="dialog"
+          aria-label={`${typingAsk} needs Lastshot in front`}
+          onPointerDown={(e) => e.stopPropagation()}
+          data-testid="snip-typing-ask"
+        >
+          <div className="font-semibold">{typingAsk} needs Lastshot in front</div>
+          <div className="mt-1 text-white/70">
+            The game keeps the focus while this screenshot is open. Bring Lastshot to the front for this; the game may minimise behind this picture and comes back when you close it.
+            {typingAsk === "Save as" ? " Or use Save: it goes to the Screenshots folder without it." : typingAsk === "Print" ? " Save puts the picture in the Screenshots folder without it; print it from there." : ""}
+          </div>
+          <div className="mt-2.5 flex justify-end gap-2">
+            <button type="button" className="rounded-lg px-2.5 py-1.5 text-white/75 hover:bg-white/10" onClick={() => setTypingAsk(null)} data-testid="snip-typing-no">
+              Not now
+            </button>
+            <button type="button" className="rounded-lg bg-[#5d72db] px-3 py-1.5 font-semibold hover:bg-[#6b80e4]" onClick={takeFocus} data-testid="snip-typing-yes">
+              Bring Lastshot to the front
+            </button>
+          </div>
         </div>
       )}
     </div>

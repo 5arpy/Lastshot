@@ -14,8 +14,10 @@
 
 pub mod codec;
 pub mod faststart;
+pub mod fragindex;
 pub mod mkv;
 pub mod mp4;
+pub mod probe;
 pub mod remux;
 pub mod stream;
 pub mod subtitles;

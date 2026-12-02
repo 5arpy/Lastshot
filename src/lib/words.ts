@@ -126,6 +126,13 @@ export const NEVER: Never[] = [
   { re: w("system audio"), say: "PC sound" },
   { re: w("recorders?"), say: "Lastshot, or the feature", only: "ts" },
   { re: w("speed or quality"), say: "Encoder preset" },
+  { re: w("ECO", ""), say: "Shorter replay (on low battery or low memory)" },
+  { re: w("oscilloscope"), say: "Waveform line" },
+  { re: w("prepared frames?|prepare frames?"), say: "Pre-render" },
+  { re: w("live hub|snip hub"), say: "Capture hub" },
+  { re: w("get ready in the background|get ready, per item"), say: "Load ahead while idle / What to load ahead" },
+  { re: w("index upkeep|index memory limit"), say: "Rebuild the search list / Search memory limit" },
+  { re: w("protect the pc"), say: "When the PC runs short" },
   { re: /—/, say: "a comma, colon or full stop (no em dash)" },
   { re: /\bSettings >/, say: "Settings ›" },
 ];

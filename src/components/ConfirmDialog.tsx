@@ -14,6 +14,7 @@ export default function ConfirmDialog({
   cancelLabel = "Cancel",
   danger = false,
   busy = false,
+  dontAsk,
   onConfirm,
   onCancel,
 }: {
@@ -26,12 +27,20 @@ export default function ConfirmDialog({
   danger?: boolean;
   /** The act is running: the primary is disabled. */
   busy?: boolean;
+  /** A "don't ask again" checkbox under the text. */
+  dontAsk?: { label: string; checked: boolean; onChange: (v: boolean) => void };
   onConfirm: () => void;
   onCancel: () => void;
 }) {
   return (
     <Dialog title={title} onClose={onCancel} testid="confirm-dialog" className="max-w-[420px]">
       {body != null && <div className="mt-3 text-[13px] text-ink-2">{body}</div>}
+      {dontAsk && (
+        <label className="mt-3 flex items-center gap-2 text-[12px] text-ink-3" data-testid="confirm-dont-ask">
+          <input type="checkbox" checked={dontAsk.checked} onChange={(e) => dontAsk.onChange(e.target.checked)} />
+          {dontAsk.label}
+        </label>
+      )}
       <div className="mt-4 flex justify-end gap-2">
         <button
           // Focused on open by Dialog: Enter right away cancels.

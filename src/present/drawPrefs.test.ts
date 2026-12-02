@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_DRAW_PREFS, DRAW_TOOLS, MAIN_TOOLS, MORE_TOOLS, along, boardCss, clampBar, clampFade, fadeAlpha, parseDrawPrefs, stepWidth, toggleBoard } from "./drawPrefs";
+import { DEFAULT_DRAW_PREFS, DRAW_TOOLS, MAIN_TOOLS, MORE_TOOLS, along, boardCss, clampBar, clampFade, fadeAlpha, parseDrawPrefs, stepWidth, stepZoom, toggleBoard, zoomTransform } from "./drawPrefs";
 
 describe("draw on screen", () => {
   it("splits the tools into the bar and More tools, every tool in exactly one", () => {
     expect(MAIN_TOOLS.length).toBeLessThanOrEqual(8);
     expect([...MAIN_TOOLS, ...MORE_TOOLS].sort()).toEqual([...DRAW_TOOLS].sort());
-    expect(MORE_TOOLS).toEqual(["select", "line", "ellipse", "step"]);
+    expect(MORE_TOOLS).toEqual(["select", "line", "ellipse", "diamond", "step"]);
   });
   it("reads remembered choices and drops bad ones", () => {
     expect(parseDrawPrefs(null)).toEqual(DEFAULT_DRAW_PREFS);
@@ -63,5 +63,23 @@ describe("draw on screen", () => {
   it("keeps the bar inside the window", () => {
     expect(clampBar(-50, 10, 400, 40, 1920, 1080)).toEqual({ x: 0, y: 10 });
     expect(clampBar(1800, 1070, 400, 40, 1920, 1080)).toEqual({ x: 1520, y: 1040 });
+  });
+});
+
+describe("the zoom", () => {
+  it("steps by a quarter and stays between the limits", () => {
+    expect(stepZoom(2, 1)).toBe(2.5);
+    expect(stepZoom(2.5, -1)).toBe(2);
+    expect(stepZoom(8, 1)).toBe(8);
+    expect(stepZoom(1.25, -1)).toBe(1.25);
+  });
+  it("keeps the point under the pointer where it was", () => {
+    // At 2x around the middle of 1000 x 500 the picture is shifted by half its size.
+    expect(zoomTransform(2, 0.5, 0.5, 1000, 500)).toBe("translate(-500px, -250px) scale(2)");
+    // At the left edge nothing is shifted: the edge shows; at the right edge the far end shows.
+    expect(zoomTransform(2, 0, 0, 1000, 500)).toBe("translate(0px, 0px) scale(2)");
+    expect(zoomTransform(2, 1, 1, 1000, 500)).toBe("translate(-1000px, -500px) scale(2)");
+    // A pointer outside the picture is held at its edge.
+    expect(zoomTransform(3, 1.5, -1, 100, 100)).toBe("translate(-200px, 0px) scale(3)");
   });
 });

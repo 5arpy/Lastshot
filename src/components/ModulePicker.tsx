@@ -12,8 +12,11 @@ import { ACTIONS } from "../lib/actions";
 import TabIcon from "./TabIcon";
 import { CloseX } from "./Popup";
 import { cn } from "../utils/cn";
+import { t } from "../lib/i18n";
+import { WELCOME_DEFAULTS, type WelcomeChoices } from "../lib/firstRun";
 
-export default function ModulePicker({ settings, onDone }: { settings: AppSettings; onDone: (picked: ModuleId[]) => void }) {
+export default function ModulePicker({ settings, onDone }: { settings: AppSettings; onDone: (picked: ModuleId[], choices: WelcomeChoices) => void }) {
+  const [choices, setChoices] = useState<WelcomeChoices>(WELCOME_DEFAULTS);
   const [picked, setPicked] = useState<Set<ModuleId>>(() => new Set((settings.modules as ModuleId[] | null | undefined) ?? SUGGESTED));
   const flip = (id: ModuleId) =>
     setPicked((p) => {
@@ -22,7 +25,7 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
       else n.add(id);
       return n;
     });
-  const done = () => onDone(MODULES.map((m) => m.id).filter((id) => picked.has(id)));
+  const done = () => onDone(MODULES.map((m) => m.id).filter((id) => picked.has(id)), choices);
   // Enter confirms and Esc keeps what is ticked wherever the focus is (also
   // after a click on the backdrop); Enter on a card toggles that card.
   const doneRef = useRef(done);
@@ -41,7 +44,7 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
     return () => window.removeEventListener("keydown", key, true);
   }, []);
   return (
-    <div className="fixed inset-0 z-[80] grid place-items-center bg-black/55 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="What do you want Lastshot for?" data-testid="module-picker" data-kind="dialog">
+    <div className="fixed inset-0 z-[80] grid place-items-center bg-black/55 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label={t("welcome.title")} data-testid="module-picker" data-kind="dialog">
       <div
         className="relative flex max-h-full w-full max-w-[720px] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl"
         onKeyDown={(e) => {
@@ -58,7 +61,7 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
       >
         <div className="border-b border-line px-6 pb-4 pt-5 pr-12">
           <CloseX corner onClick={done} />
-          <h2 className="text-[17px] font-semibold text-ink">What do you want Lastshot for?</h2>
+          <h2 className="text-[17px] font-semibold text-ink">{t("welcome.title")}: what do you want it for?</h2>
           <p className="mt-1 text-[12.5px] text-ink-3">Add what you will use. You can add or remove any of them later on Home. Everything stays on your PC.</p>
           <p className="mt-1 text-[11.5px] text-ink-4">Want Print Screen to take a screenshot? One click in Settings, Screenshots.</p>
         </div>
@@ -105,8 +108,32 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
             );
           })}
         </div>
+        <div className="grid gap-2 border-t border-line px-4 py-3 sm:grid-cols-2" data-testid="welcome-switches">
+          {(
+            [
+              ["startWithWindows", t("welcome.startup"), t("welcome.startup.hint")],
+              ["checkUpdates", t("welcome.updates"), t("welcome.updates.hint")],
+            ] as const
+          ).map(([k, name, hint]) => (
+            <button
+              key={k}
+              type="button"
+              role="switch"
+              aria-checked={choices[k]}
+              data-testid={`welcome-${k}`}
+              onClick={() => setChoices((c) => ({ ...c, [k]: !c[k] }))}
+              className={cn("flex items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left", choices[k] ? "border-accent bg-accent/10" : "border-line bg-surface-2 hover:border-line-3")}
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block text-[13px] font-semibold text-ink">{name}</span>
+                <span className="mt-0.5 block text-[11.5px] leading-snug text-ink-3">{hint}</span>
+              </span>
+              <span className={cn("mt-0.5 shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold", choices[k] ? "bg-accent text-white" : "border border-line-3 text-ink-3")}>{choices[k] ? "On" : "Off"}</span>
+            </button>
+          ))}
+        </div>
         <div className="flex items-center justify-between gap-3 border-t border-line px-6 py-3.5">
-          <span className="text-[12px] text-ink-4">{picked.size ? `${picked.size} added` : "Nothing added: Lastshot waits in the tray"}</span>
+          <span className="text-[12px] text-ink-4">{picked.size ? `${picked.size} added. ` : "Nothing added: Lastshot waits in the tray. "}{t("welcome.keys.more")} Esc keeps these.</span>
           <button
             type="button"
             autoFocus

@@ -18,7 +18,7 @@ import type { ShrinkProgress } from "./types";
 import { errSentence } from "./errors";
 import { workSentences } from "./quitWork";
 
-export type JobState = "run" | "done" | "fail" | "cancelled";
+export type JobState = "queued" | "run" | "done" | "fail" | "cancelled";
 
 export interface Job {
   id: string;
@@ -26,6 +26,8 @@ export interface Job {
   label: string;
   /** What it works on: a file name, a project. */
   detail?: string;
+  /** The library clip it is made from: its card shows this job's progress bar. */
+  source?: string;
   /** 0..1, or null while it can't tell. */
   progress: number | null;
   state: JobState;
@@ -89,11 +91,12 @@ function rebuild() {
   for (const [id, j] of local) if (j.state !== "run" && j.finished && now - j.finished > KEEP_MS) local.delete(id);
   const all = [...local.values(), ...[...remote.values()].flat()];
   const running = all.filter((j) => j.state === "run").sort((a, b) => a.started - b.started);
+  const queued = all.filter((j) => j.state === "queued").sort((a, b) => a.started - b.started);
   const done = all
-    .filter((j) => j.state !== "run" && (!j.finished || now - j.finished <= KEEP_MS))
+    .filter((j) => j.state !== "run" && j.state !== "queued" && (!j.finished || now - j.finished <= KEEP_MS))
     .sort((a, b) => (b.finished ?? 0) - (a.finished ?? 0))
     .slice(0, MAX_DONE);
-  snapshot = [...running, ...done];
+  snapshot = [...running, ...queued, ...done];
   subs.forEach((f) => f());
 }
 
@@ -166,7 +169,7 @@ export function dropWindowJobs(label: string) {
  * ends as Cancelled, whatever `work` returns or throws afterwards.
  */
 export async function runJob<T>(
-  opts: { label: string; detail?: string; tab?: string; cancel?: () => unknown },
+  opts: { label: string; detail?: string; tab?: string; source?: string; cancel?: () => unknown },
   work: (ctl: JobCtl) => Promise<T>,
 ): Promise<T> {
   wire();
@@ -175,6 +178,7 @@ export async function runJob<T>(
     id,
     label: opts.label,
     detail: opts.detail,
+    source: opts.source,
     progress: null,
     state: "run",
     started: Date.now(),
@@ -226,6 +230,27 @@ export async function runJob<T>(
   }
 }
 
+/**
+ * An export that is waiting its turn (the editor's queue): listed as Queued with a Cancel, until
+ * the work really starts (`remove()`, then `runJob` takes its place) or the user cancels it
+ * (`cancel` takes it out of the queue and removes this entry).
+ */
+export function queuedJob(opts: { label: string; detail?: string; tab?: string; source?: string; cancel: () => void }): { id: string; remove: () => void } {
+  wire();
+  const id = `${me()}:${Date.now().toString(36)}:${++seq}`;
+  local.set(id, { id, label: opts.label, detail: opts.detail, source: opts.source, progress: null, state: "queued", started: Date.now(), window: me(), tab: opts.tab, cancellable: true });
+  cancels.set(id, opts.cancel);
+  broadcast();
+  return {
+    id,
+    remove: () => {
+      local.delete(id);
+      cancels.delete(id);
+      broadcast();
+    },
+  };
+}
+
 /** Sets a finished job's one-line result ("Copied · 9.6 MB"). */
 export function setJobResult(id: string, result: string) {
   const j = local.get(id);
@@ -238,7 +263,9 @@ export function setJobResult(id: string, result: string) {
 /** Asks the job to stop (in whichever window runs it). */
 export function cancelJob(id: string) {
   if (local.has(id)) {
-    if (local.get(id)!.state !== "run") return;
+    const st = local.get(id)!.state;
+    if (st === "queued") return void cancels.get(id)?.();
+    if (st !== "run") return;
     cancelFlags.add(id);
     cancels.get(id)?.();
     return;
@@ -248,8 +275,8 @@ export function cancelJob(id: string) {
 
 /** Removes finished jobs from the list (all windows' lists in this window). */
 export function clearFinished() {
-  for (const [id, j] of local) if (j.state !== "run") local.delete(id);
-  for (const [w, list] of remote) remote.set(w, list.filter((j) => j.state === "run"));
+  for (const [id, j] of local) if (j.state !== "run" && j.state !== "queued") local.delete(id);
+  for (const [w, list] of remote) remote.set(w, list.filter((j) => j.state === "run" || j.state === "queued"));
   broadcast();
 }
 
@@ -260,7 +287,7 @@ export function jobsNow(): Job[] {
 /** Tabs of this window with running work. */
 export function busyTabs(): Set<string> {
   const s = new Set<string>();
-  for (const j of local.values()) if (j.state === "run" && j.tab) s.add(j.tab);
+  for (const j of local.values()) if ((j.state === "run" || j.state === "queued") && j.tab) s.add(j.tab);
   return s;
 }
 

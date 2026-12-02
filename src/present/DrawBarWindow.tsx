@@ -29,6 +29,25 @@ export default function DrawBarWindow() {
   const placed = useRef(false);
   const lowRef = useRef(false);
   lowRef.current = low;
+  // The floating-bar contract (same store as every bar): collapsed to a tiny button, locked. The global bars key flips the first.
+  const [flags, setFlags] = useState({ mini: false, locked: false });
+  const press = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
+  const setFlag = (p: Partial<{ mini: boolean; locked: boolean }>) => {
+    setFlags((f) => ({ ...f, ...p }));
+    void window.__TAURI__?.core.invoke("float_flags", { kind: "draw", mini: p.mini ?? null, locked: p.locked ?? null }).catch(() => undefined);
+  };
+  useEffect(() => {
+    const t = window.__TAURI__;
+    if (!t) return;
+    let alive = true;
+    let off: (() => void) | undefined;
+    void t.core.invoke<Record<string, { mini?: boolean; locked?: boolean }>>("float_places").then((m) => alive && setFlags({ mini: !!m?.draw?.mini, locked: !!m?.draw?.locked }), () => undefined);
+    void t.event.listen<{ mini: boolean; locked: boolean }>("lastshot://draw-bar-flags", (e) => setFlags(e.payload)).then((u) => (alive ? (off = u) : u()));
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.style.background = "transparent";
@@ -138,16 +157,61 @@ export default function DrawBarWindow() {
         className="relative flex w-max items-center gap-0.5 rounded-xl border border-white/10 bg-[#1c1e25]/95 p-1 text-[12px] text-white shadow-lg"
         data-testid="draw-bar"
       >
-        <DrawToolbar
-          s={s}
-          act={act}
-          low={low}
-          grip={
-            <div data-tauri-drag-region className="grid h-8 w-5 shrink-0 cursor-grab place-items-center text-white/40 active:cursor-grabbing" title="Drag to move the bar">
-              <span className="pointer-events-none">{svg(ICON.grip, "h-4 w-4 stroke-[2.5]")}</span>
-            </div>
-          }
-        />
+        {flags.mini ? (
+          <button
+            type="button"
+            className="grid h-8 w-8 cursor-grab place-items-center rounded-lg text-white/80 hover:bg-white/10 hover:text-white"
+            title="Show the drawing tools (click). Drag to move it. The Collapse bars key does it too."
+            aria-label="Show the drawing tools"
+            data-testid="draw-bar-tiny"
+            onPointerDown={(e) => {
+              if (e.button === 0) press.current = { x: e.clientX, y: e.clientY, dragging: false };
+            }}
+            onPointerMove={(e) => {
+              const p = press.current;
+              if (!p || p.dragging || flags.locked || Math.hypot(e.clientX - p.x, e.clientY - p.y) < 4) return;
+              p.dragging = true;
+              void lastshot.startDragging();
+            }}
+            onPointerUp={() => {
+              const p = press.current;
+              press.current = null;
+              if (p && !p.dragging) setFlag({ mini: false });
+            }}
+          >
+            <svg viewBox="0 0 16 16" className="h-4 w-4 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round">
+              <path d="M2 5h12M2 8h12M2 11h12" />
+            </svg>
+          </button>
+        ) : (
+          <DrawToolbar
+            s={s}
+            act={act}
+            low={low}
+            grip={
+              <div className="flex shrink-0 items-center">
+                <div
+                  {...(flags.locked ? {} : { "data-tauri-drag-region": true })}
+                  className={`grid h-8 w-5 shrink-0 place-items-center text-white/40 ${flags.locked ? "cursor-default" : "cursor-grab active:cursor-grabbing"}`}
+                  title={flags.locked ? "Locked: unlock it to move the bar" : "Drag to move the bar (remembered per screen)"}
+                >
+                  <span className="pointer-events-none">{svg(ICON.grip, "h-4 w-4 stroke-[2.5]")}</span>
+                </div>
+                <button type="button" className={`grid h-8 w-6 place-items-center ${flags.locked ? "text-[#8ea0ff]" : "text-white/40 hover:text-white"}`} title={flags.locked ? "Unlock the bar" : "Lock the bar where it is"} onClick={() => setFlag({ locked: !flags.locked })}>
+                  <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round">
+                    <rect x="3.5" y="7" width="9" height="6.5" rx="1.3" />
+                    <path d={flags.locked ? "M5.5 7V5a2.5 2.5 0 0 1 5 0v2" : "M5.5 7V5a2.5 2.5 0 0 1 4.9-.7"} />
+                  </svg>
+                </button>
+                <button type="button" className="grid h-8 w-6 place-items-center text-white/40 hover:text-white" title="Collapse to a tiny button (the Collapse bars key does it too)" onClick={() => setFlag({ mini: true })}>
+                  <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round">
+                    <path d="M4 8h8" />
+                  </svg>
+                </button>
+              </div>
+            }
+          />
+        )}
       </div>
     </div>
   );

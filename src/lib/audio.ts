@@ -1,53 +1,10 @@
 /**
- * Audio tab (Voicemeeter remote, per-app output) and pop-out windows.
- * In a plain browser the calls return "not installed" / empty lists.
+ * Audio tab (per-app output) and pop-out windows.
+ * In a plain browser the calls return empty lists.
  */
 
 import { isTauri } from "./bridge";
 import { simGuard } from "./simLazy";
-
-export interface VmRoute {
-  name: string;
-  on: boolean;
-}
-
-export interface VmStrip {
-  index: number;
-  label: string;
-  role: string;
-  virtual: boolean;
-  gain: number;
-  mute: boolean;
-  routes: VmRoute[];
-}
-
-export interface VmBus {
-  index: number;
-  name: string;
-  label: string;
-  role: string;
-  virtual: boolean;
-  gain: number;
-  mute: boolean;
-  device: string | null;
-}
-
-export interface VmStatus {
-  installed: boolean;
-  running: boolean;
-  kind: number;
-  edition: string;
-  error: string | null;
-  strips: VmStrip[];
-  buses: VmBus[];
-}
-
-export interface VmLevels {
-  running: boolean;
-  dirty: boolean;
-  strips: number[];
-  buses: number[];
-}
 
 export interface RenderDevice {
   id: string;
@@ -74,22 +31,7 @@ function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return t.core.invoke<T>(cmd, args);
 }
 
-const NOT_INSTALLED: VmStatus = {
-  installed: false,
-  running: false,
-  kind: 0,
-  edition: "",
-  error: "Voicemeeter works in the desktop app only",
-  strips: [],
-  buses: [],
-};
-
 export const audio = {
-  vmStatus: (): Promise<VmStatus> => (isTauri() ? invoke("vm_status") : Promise.resolve(NOT_INSTALLED)),
-  vmLevels: (): Promise<VmLevels> =>
-    isTauri() ? invoke("vm_levels") : Promise.resolve({ running: false, dirty: false, strips: [], buses: [] }),
-  vmSet: (param: string, value: number | boolean | string): Promise<void> => invoke("vm_set", { param, value }),
-  vmLaunch: (): Promise<void> => invoke("vm_launch"),
   listRenderDevices: (): Promise<RenderDevice[]> => (isTauri() ? invoke("list_render_devices") : simGuard.renderDevices()),
   listAudioApps: (): Promise<AudioApp[]> => (isTauri() ? invoke("list_audio_apps") : Promise.resolve([])),
   /** `deviceId` null = back to Windows' default. Returns how many processes changed. */

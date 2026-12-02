@@ -16,8 +16,11 @@ import { openApps } from "./showOver";
 import { confirmAsk } from "../lib/confirm";
 import { barDetached, hintAlways, saveHintAlways, DEFAULT_LOOK, frames, pickEcho, saveBarDetached, popOutMany, popOutPicturePath, viewFlags, type ClosedFrame, type Frame, type FrameCmd } from "./frames";
 import LookRows from "./LookRows";
+import { framesScope } from "../lib/history/ops";
+import { describeStep, useScopeVersion } from "../lib/history/panel";
 import { errText } from "../lib/errors";
 import EmptyState from "../components/EmptyState";
+import { Slider } from "../components/ValueControl";
 
 /** What the panel's view buttons can do for image and clip frames. */
 const MEDIA_CMDS: FrameCmd[] = ["zoomOut", "zoomIn", "fit", "actual", "flipH", "flipV", "gray", "grid"];
@@ -69,6 +72,16 @@ export default function FramesPanel({
   onToast: (tone: "ok" | "warn" | "info", title: string, body?: string) => void;
 }) {
   const [list, setList] = useState<Frame[]>([]);
+  const fh = framesScope();
+  useScopeVersion(fh);
+  const stepFrames = (verb: "Undo" | "Redo") => {
+    const label = verb === "Undo" ? fh.tree.undoLabel : fh.tree.redoLabel;
+    void (verb === "Undo" ? fh.undo() : fh.redo()).then((r) => {
+      const d = describeStep(verb, r, verb === "Undo" ? "Nothing to undo" : "Nothing to redo");
+      onToast(r.moved > 0 ? "ok" : "info", r.moved > 0 && !r.skipped?.length ? `${verb === "Undo" ? "Undone" : "Redone"}: ${label ?? "change"}` : d.text);
+      void frames.list().then(setList, () => undefined);
+    });
+  };
   const [closed, setClosed] = useState<ClosedFrame[]>([]);
   const [hotkey, setHotkey] = useState("");
   const [recording, setRecording] = useState(false);
@@ -119,6 +132,7 @@ export default function FramesPanel({
       void frames
         .setHotkey(a)
         .then((k) => {
+          framesScope().recordCmd("Change the click-through shortcut", { kind: "frame.hotkey", data: { before: hotkey, after: k } }, { noGroup: true });
           setHotkey(k);
           onToast("ok", "Shortcut changed", `${k} turns click-through on or off for every frame.`);
         })
@@ -131,7 +145,14 @@ export default function FramesPanel({
   const fail = useCallback((e: unknown) => onToast("warn", "Could not pin to screen", errText(e)), [onToast]);
   const upd = (f: Frame, p: Parameters<typeof frames.update>[1]) => {
     setList((l) => l.map((x) => (x.id === f.id ? { ...x, ...p } : x)));
-    void frames.update(f.id, p).catch(fail);
+    const before = Object.fromEntries(Object.keys(p).map((k) => [k, (f as unknown as Record<string, unknown>)[k]]));
+    void frames
+      .update(f.id, p)
+      .then(() => {
+        const what = Object.keys(p)[0];
+        framesScope().recordCmd(`Change ${f.title || "a pinned picture"}: ${what === "onTop" ? "always on top" : what === "clickThrough" ? "click-through" : what === "showOver" ? "shown over" : what}`, { kind: "frame.patch", data: { id: f.id, before, after: p } }, { group: `frame:${f.id}:${Object.keys(p).join()}`, merge: (prev: { kind: string; data: unknown }) => ({ kind: prev.kind, data: { ...(prev.data as object), after: p } }) });
+      })
+      .catch(fail);
   };
   const cmd = (f: Frame, c: FrameCmd) => void frames.command(f.id, c).catch(fail);
 
@@ -241,6 +262,12 @@ export default function FramesPanel({
           <button type="button" className={btn} disabled={!list.length} onClick={() => void frames.hideAll(!allHidden).catch(fail)}>
             {allHidden ? "Show all" : "Hide all"}
           </button>
+          <button type="button" className={btn} disabled={!fh.canUndo} onClick={() => stepFrames("Undo")} title={fh.tree.undoLabel ? `Undo: ${fh.tree.undoLabel}` : "Nothing to undo"} data-testid="frames-undo">
+            Undo
+          </button>
+          <button type="button" className={btn} disabled={!fh.canRedo} onClick={() => stepFrames("Redo")} title={fh.tree.redoLabel ? `Redo: ${fh.tree.redoLabel}` : "Nothing to redo"} data-testid="frames-redo">
+            Redo
+          </button>
           <button
             type="button"
             data-testid="frames-close-all"
@@ -272,7 +299,7 @@ export default function FramesPanel({
 
         <label
           className="flex items-center gap-2 border-b border-line px-4 py-2 text-[11px] text-ink-3"
-          title="Frames sit over other apps, so nothing is written on the picture by default. The reminder shows once, the first time click-through is turned on."
+          title="Pinned pictures sit over other apps, so nothing is written on the picture by default. The reminder shows once, the first time click-through is turned on."
         >
           <input
             type="checkbox"
@@ -439,13 +466,15 @@ function FrameRow({
 
       <label className="mt-2 flex items-center gap-2 text-[11px] text-ink-3">
         <span className="w-12">Opacity</span>
-        <input
-          type="range"
+        <Slider
           min={5}
           max={100}
+          unit="%"
+          readout="none"
           value={op}
-          onChange={(e) => setOpacity(Number(e.target.value), 40)}
-          className="h-1 flex-1 accent-[var(--color-accent,#5d72db)]"
+          defaultValue={100}
+          onChange={(v) => setOpacity(v, 40)}
+          className="flex-1"
           aria-label={`Opacity of ${f.title}`}
         />
         {/* Any value: type it (Enter or leaving the field sets it), or arrows / wheel. */}
@@ -533,8 +562,13 @@ function FrameRow({
           title="New pinned pictures start with this background, outline and shadow"
           onClick={() =>
             void frames
-              .setDefaultLook({ ...DEFAULT_LOOK, ...(f.look ?? {}) })
-              .then(() => onLook?.())
+              .defaultLook()
+              .then((lookNow) =>
+                frames.setDefaultLook({ ...DEFAULT_LOOK, ...(f.look ?? {}) }).then(() => {
+                  framesScope().recordCmd("Set the look new pinned pictures start with", { kind: "frame.look", data: { before: lookNow, after: { ...DEFAULT_LOOK, ...(f.look ?? {}) } } }, { noGroup: true });
+                  onLook?.();
+                }),
+              )
               .catch(fail)
           }
         >

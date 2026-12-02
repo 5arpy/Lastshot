@@ -16,7 +16,7 @@ export interface DrawPrefs {
   fade: number;
 }
 
-export const DRAW_TOOLS: DrawTool[] = ["select", "pen", "highlight", "eraser", "arrow", "line", "rect", "ellipse", "text", "step", "spotlight"];
+export const DRAW_TOOLS: DrawTool[] = ["select", "pen", "highlight", "eraser", "arrow", "line", "rect", "ellipse", "diamond", "text", "step", "spotlight"];
 /** On the bar (the main things); the rest are one click away under "More tools". Every tool keeps its key. */
 export const MAIN_TOOLS: DrawTool[] = ["pen", "highlight", "eraser", "arrow", "rect", "text", "spotlight"];
 export const MORE_TOOLS: DrawTool[] = DRAW_TOOLS.filter((t) => !MAIN_TOOLS.includes(t));
@@ -91,4 +91,27 @@ export function along(a: [number, number], b: [number, number], step: number): [
 /** Keeps the floating bar inside the window (CSS px). */
 export function clampBar(x: number, y: number, w: number, h: number, viewW: number, viewH: number): { x: number; y: number } {
   return { x: Math.max(0, Math.min(viewW - w, x)), y: Math.max(0, Math.min(viewH - h, y)) };
+}
+
+// ------------------------------------------------------------------ zoom (ZoomIt)
+
+export const ZOOM_MIN = 1.25;
+export const ZOOM_MAX = 8;
+export const ZOOM_START = 2;
+
+/** One wheel step in or out (a quarter more or less each time), kept between the limits. */
+export function stepZoom(level: number, dir: number): number {
+  const next = dir > 0 ? level * 1.25 : level / 1.25;
+  return Math.round(Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, next)) * 100) / 100;
+}
+
+/**
+ * The CSS transform (origin top left) that magnifies a w x h still by `level`
+ * around the point (fx, fy), given as fractions of the still: that point stays
+ * where it is, so moving the pointer to an edge shows that edge.
+ */
+export function zoomTransform(level: number, fx: number, fy: number, w: number, h: number): string {
+  const cx = Math.max(0, Math.min(1, fx));
+  const cy = Math.max(0, Math.min(1, fy));
+  return `translate(${-(level - 1) * cx * w}px, ${-(level - 1) * cy * h}px) scale(${level})`;
 }

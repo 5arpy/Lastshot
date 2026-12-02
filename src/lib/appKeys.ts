@@ -18,7 +18,7 @@ import { PAGES } from "./pages";
 
 export const APP_SCOPE = "global";
 
-export const APP_KEYS: { id: string; keys: string; label: string; group: string }[] = [
+export const APP_KEYS: { id: string; keys: string; label: string; group: string; mouse?: boolean }[] = [
   ...Array.from({ length: 9 }, (_, i) => ({
     id: `tab-${i + 1}`,
     keys: `Ctrl+${i + 1}`,
@@ -32,6 +32,16 @@ export const APP_KEYS: { id: string; keys: string; label: string; group: string 
   { id: "close-window", keys: "", label: "Close this window (its tabs go back to the main window)", group: "Tabs" },
   { id: "close-tab", keys: "Ctrl+W | Ctrl+F4", label: "Close this tab; the last one closes the window (Ctrl+Shift+T brings it back)", group: "Tabs" },
   { id: "reopen-tab", keys: "Ctrl+Shift+T", label: "Reopen the last closed tab", group: "Tabs" },
+  // Mouse gestures: listed in the cheat sheet, never bound (src/lib/openGesture.ts).
+  { id: "gesture-new-tab", keys: "Ctrl+click | Middle-click", label: "Open a tile, link or folder in a new tab behind this one", group: "Tabs", mouse: true },
+  { id: "gesture-new-tab-front", keys: "Ctrl+Shift+click | Shift+Middle-click", label: "Open it in a new tab and go to it", group: "Tabs", mouse: true },
+  { id: "gesture-new-window", keys: "Shift+click", label: "Open it in a new window", group: "Tabs", mouse: true },
+  { id: "gesture-new-tab-enter", keys: "Ctrl+Enter", label: "Open the focused tile or link in a new tab behind this one", group: "Tabs", mouse: true },
+  { id: "gesture-new-tab-front-enter", keys: "Ctrl+Shift+Enter", label: "Open the focused tile or link in a new tab and go to it", group: "Tabs", mouse: true },
+  { id: "gesture-new-window-enter", keys: "Shift+Enter", label: "Open the focused tile or link in a new window", group: "Tabs", mouse: true },
+  { id: "gesture-tab-close", keys: "Middle-click a tab", label: "Close that tab (Ctrl+Shift+T brings it back)", group: "Tabs", mouse: true },
+  { id: "gesture-strip-new", keys: "Middle-click the empty tab bar", label: "New tab", group: "Tabs", mouse: true },
+  { id: "gesture-drop-tab", keys: "Drag a file or folder onto the tab bar", label: "Open it in a tab where you drop it (Shift: a tab each)", group: "Tabs", mouse: true },
   { id: "new-tab", keys: "Ctrl+T", label: "New tab (open a module, a file or a project)", group: "Tabs" },
   { id: "open-file", keys: "Ctrl+O", label: "Open a video, song or picture in a viewer tab (or drop files on the tab bar)", group: "Tabs" },
   { id: "new-window", keys: "Ctrl+N", label: "New window", group: "Tabs" },
@@ -56,6 +66,11 @@ export const APP_KEYS: { id: string; keys: string; label: string; group: string 
   { id: "ui-smaller", keys: "Ctrl+_", label: "Decrease interface size", group: "View" },
   { id: "ui-reset", keys: "Ctrl+Shift+0", label: "Reset interface size (100%)", group: "View" },
   { id: "screenshot", keys: "", label: ACTIONS.area.label, group: "Capture" },
+  // The undo tree (src/lib/history): Ctrl+Z / Ctrl+Y stay each tab's own.
+  { id: "history-panel", keys: "Ctrl+Shift+H", label: "History: every step as a tree, go to any state", group: "Edit" },
+  { id: "history-branch-next", keys: "Ctrl+Shift+B", label: "History: switch to the next branch", group: "Edit" },
+  { id: "history-branch-prev", keys: "Ctrl+Shift+J", label: "History: switch to the previous branch", group: "Edit" },
+  { id: "history-name", keys: "Ctrl+Shift+G", label: "History: name this state", group: "Edit" },
   { id: "frames-panel", keys: "", label: "Pinned pictures panel", group: "View" },
 ];
 declareShortcuts(APP_SCOPE, APP_KEYS);

@@ -13,7 +13,7 @@ export const SAME: string[][] = [
   ["record", "recording", "capture", "recorder"],
   ["hotkey", "shortcut", "keybind", "keybinding", "key", "keys", "keyboard", "binding"],
   ["screenshot", "snip", "snipping", "screen shot", "capture"],
-  ["notification", "notifications", "toast", "popup", "alert", "notify", "warning", "warn"],
+  ["notification", "notifications", "toast", "popup", "alert", "notify", "warning", "warn", "card"],
   ["mic", "microphone", "voice"],
   ["quality", "bitrate", "resolution"],
   ["fps", "frame rate", "framerate", "frames per second"],
@@ -38,11 +38,24 @@ export const SAME: string[][] = [
   ["small", "balanced", "max", "maximum", "high quality", "low quality"],
   ["pointer", "cursor", "mouse"],
   ["codec", "video format"],
+  ["eco", "shorter replay", "low battery", "low memory", "save power"],
+  ["protect", "when the pc runs short", "lower the replay", "guard"],
+  ["preload", "load ahead", "get ready", "warm"],
+  ["index", "search list", "this pc search"],
+  ["oscilloscope", "waveform line"],
   ["colour", "color"],
   ["star", "starred", "favourite", "favorite", "favourites", "favorites"],
   ["pin to screen", "pinned picture", "pop out", "pop-out", "popout"],
   ["buffer", "replay memory", "replay length"],
+  ["lag", "latency", "stutter", "smooth", "slow", "performance", "game first"],
+  ["hz", "refresh", "fps", "frame rate"],
+  ["gain", "boost", "loudness", "volume"],
+  ["restart", "apply", "relaunch", "restart needed"],
+  ["reset", "default", "defaults", "restore", "factory"],
   ["privacy", "private", "privacy mode", "pause outside games"],
+  ["opacity", "transparent", "transparency", "see-through", "see through", "translucent", "solid"],
+  ["corner", "position", "placement", "bottom right", "top right"],
+  ["fullscreen", "full screen", "full-screen", "in game", "in-game", "overlay", "over games"],
 ];
 
 /** The Settings categories' own names, so a row is found by its page too. */
@@ -64,7 +77,8 @@ export function categoryText(id: string): string {
 /** The words of a search ("", spaces → none). */
 export function searchWords(q: string): string[] {
   // "alt c" / "alt+c" is the save-clip key: it means clip.
-  const all = q.toLowerCase().replace(/\balt\s*\+?\s*c\b/g, "clip").replace(/\bgame\s*mode\b/g, "light recording games").split(/\s+/).filter(Boolean);
+  // "Ctrl + Shift + S" is one key (as a row shows it: "Ctrl+Shift+S"), not three words.
+  const all = q.toLowerCase().replace(/\s*\+\s*/g, "+").replace(/\balt\+?\s*c\b/g, "clip").replace(/\bgame\s*mode\b/g, "light recording games").split(/\s+/).filter(Boolean);
   // Filler ("when", "the"), modifier keys and lone letters ("alt c sound")
   // only count when nothing else was typed.
   const rest = all.filter((w) => w.length > 1 && !FILLER.has(w));

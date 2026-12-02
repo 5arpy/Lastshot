@@ -6,6 +6,7 @@ import { cn } from "../utils/cn";
 import { CloseX, useEscClose } from "./Popup";
 import { confirmAsk } from "../lib/confirm";
 import { errSentence } from "../lib/errors";
+import { DEFAULT_MODULE_PREFS, modulePrefs } from "../fileview/prefs";
 
 /** Settings that belong to this PC (folders, devices): import and reset keep them. */
 export const MACHINE_FIELDS = ["outputDir", "recordingDir", "screenshotDir", "libraryFolders", "micDeviceId", "snipSaveToFolder"] as const;
@@ -31,6 +32,54 @@ export function changedFields(now: Partial<AppSettings>, next: Partial<AppSettin
   return Object.keys(next).filter((k) => JSON.stringify(a[k]) !== JSON.stringify((next as Record<string, unknown>)[k]));
 }
 
+/** Whether the viewer and Files preferences (kept by the page, not in the settings file) differ from how Lastshot comes. */
+export const modulePrefsChanged = (): boolean => JSON.stringify(modulePrefs.get()) !== JSON.stringify(DEFAULT_MODULE_PREFS);
+
+export type RestoreOutcome =
+  | { status: "none" }
+  | { status: "cancelled" }
+  | { status: "failed"; text: string }
+  | { status: "done"; n: number; prefs: boolean; undo: () => Promise<boolean> };
+
+/**
+ * Every setting back to how Lastshot comes: what the settings file holds and the viewer and Files
+ * preferences. Folders, devices and game profiles stay. Asks first (counting what changes) and hands
+ * back an Undo that puts the old values back (the settings step is also in the history, so Ctrl+Z works).
+ */
+export async function restoreDefaults(settings: AppSettings, onApply: (p: Partial<AppSettings>) => Promise<boolean>): Promise<RestoreOutcome> {
+  let next: Partial<AppSettings>;
+  try {
+    next = resetSettings(await lastshot.settingsDefaults());
+  } catch (e) {
+    return { status: "failed", text: errSentence(e) };
+  }
+  const keys = changedFields(settings, next);
+  const prefs = modulePrefsChanged();
+  if (!keys.length && !prefs) return { status: "none" };
+  const parts = [keys.length ? `${keys.length} setting${keys.length === 1 ? "" : "s"}` : "", prefs ? "the viewer and file-list preferences" : ""].filter(Boolean).join(" and ");
+  const yes = await confirmAsk({
+    title: "Restore every setting to its default?",
+    body: `${parts[0].toUpperCase()}${parts.slice(1)} go back to how Lastshot comes. Your folders, devices, game profiles and clips stay. Undo is offered right after, and Ctrl+Z works too.`,
+    confirmLabel: "Restore defaults",
+    danger: true,
+  });
+  if (!yes) return { status: "cancelled" };
+  const was = Object.fromEntries(keys.map((k) => [k, (settings as unknown as Record<string, unknown>)[k]])) as Partial<AppSettings>;
+  const prefsWas = modulePrefs.get();
+  if (keys.length && !(await onApply(next))) return { status: "failed", text: "Nothing was changed." };
+  if (prefs) modulePrefs.resetAll();
+  return {
+    status: "done",
+    n: keys.length + (prefs ? 1 : 0),
+    prefs,
+    undo: async () => {
+      if (keys.length && !(await onApply(was))) return false;
+      if (prefs) modulePrefs.replaceAll(prefsWas);
+      return true;
+    },
+  };
+}
+
 const btn = "rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-[12px] font-medium text-ink-2 transition-colors hover:border-line-3 hover:text-ink disabled:opacity-50";
 
 /** Export, import and reset of the settings (the clip folders stay). */
@@ -49,8 +98,8 @@ export function SettingsFileRow({
     const path = await save({ defaultPath: "Lastshot settings.json", filters: [{ name: "Lastshot settings", extensions: ["json"] }] });
     if (!path) return;
     try {
-      await lastshot.settingsExport(path);
-      say(true, `Saved to ${path}.`);
+      await lastshot.settingsExportWith(path, modulePrefs.get());
+      say(true, `Saved to ${path} (with the viewer and file-list preferences).`);
     } catch (e) {
       say(false, errSentence(e));
     }
@@ -63,20 +112,24 @@ export function SettingsFileRow({
       const next = portableSettings(await lastshot.settingsReadFile(path));
       const n = changedFields(settings, next).length;
       if (!(await onApply(next))) return say(false, "Not imported: nothing was changed.");
-      say(true, n ? `Imported: ${n} setting${n === 1 ? "" : "s"} changed. Your folders stay as they are.` : "Imported: it matched your settings already.");
+      // The viewer and Files preferences travel in the same file (older files have none).
+      const extra = await lastshot.settingsReadExtra(path).catch(() => null);
+      const prefs = !!extra && typeof extra === "object";
+      if (prefs) modulePrefs.replaceAll(extra);
+      say(true, n || prefs ? `Imported: ${n} setting${n === 1 ? "" : "s"} changed${prefs ? ", and the viewer and file-list preferences" : ""}. Your folders stay as they are.` : "Imported: it matched your settings already.");
     } catch (e) {
       say(false, errSentence(e));
     }
   };
+  const [undo, setUndo] = useState<(() => Promise<boolean>) | null>(null);
   const reset = async () => {
-    try {
-      const next = resetSettings(await lastshot.settingsDefaults());
-      const n = changedFields(settings, next).length;
-      if (!(await onApply(next))) return say(false, "Not reset: nothing was changed.");
-      say(true, n ? `Back to the built-in settings (${n} changed). Your folders and game profiles stay.` : "Already the built-in settings.");
-    } catch (e) {
-      say(false, errSentence(e));
-    }
+    const r = await restoreDefaults(settings, onApply);
+    setUndo(null);
+    if (r.status === "cancelled") return;
+    if (r.status === "none") return say(true, "Already the built-in settings.");
+    if (r.status === "failed") return say(false, `Not reset. ${r.text}`);
+    say(true, `Back to the built-in settings (${r.n} changed). Your folders and game profiles stay.`);
+    setUndo(() => r.undo);
   };
   return (
     <div className="space-y-1.5 py-1">
@@ -90,16 +143,7 @@ export function SettingsFileRow({
         <button
           type="button"
           className={btn}
-          onClick={() =>
-            void confirmAsk({
-              title: "Reset every setting?",
-              body: "Every setting goes back to how Lastshot comes. Your folders, game profiles and clips stay.",
-              confirmLabel: "Reset all settings",
-              danger: true,
-            }).then((yes) => {
-              if (yes) void reset();
-            })
-          }
+          onClick={() => void reset()}
           title="Every setting back to how Lastshot comes (your folders, game profiles and clips stay)"
           data-testid="settings-reset"
         >
@@ -109,6 +153,20 @@ export function SettingsFileRow({
       {note && (
         <p role="status" className={cn("text-right text-[11px]", note.ok ? "text-ink-3" : "text-danger")}>
           {note.text}
+          {undo && (
+            <button
+              type="button"
+              className="ml-2 font-medium text-accent-fg hover:underline"
+              onClick={() => {
+                void undo().then((ok) => {
+                  setUndo(null);
+                  say(ok, ok ? "Put back." : "Could not put the old settings back.");
+                });
+              }}
+            >
+              Undo
+            </button>
+          )}
         </p>
       )}
     </div>

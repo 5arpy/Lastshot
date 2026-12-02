@@ -24,6 +24,12 @@ pub struct ClipMetaEntry {
     /// Moments marked while recording, in seconds from the start.
     #[serde(default)]
     pub markers: Vec<f32>,
+    /// Sidecar v2: what a mark carries beyond its time (kind, name, colour).
+    /// A separate key on purpose: `markers` stays the plain list an older
+    /// build reads, which ignores this one. Only marks with something to say
+    /// are here; a plain mark is just its number above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mark_info: Vec<Mark>,
     /// Unix seconds of the first scan that found the clip's file gone while
     /// its folder was there. A clip is forgotten only when a later scan, at
     /// least `FORGET_AFTER_SECS` after that, still finds it gone.
@@ -33,6 +39,37 @@ pub struct ClipMetaEntry {
     /// ("No mic" + the sentence), so the card says it later too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<SoundNote>,
+}
+
+/// One marked moment with its extras (Plus: names and colours; Free only
+/// writes the time).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub t: f32,
+    /// "mark" (the default). Later kinds: "clip", "cut", "chapter", "note".
+    #[serde(default = "mark_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+fn mark_kind() -> String {
+    "mark".into()
+}
+
+impl Mark {
+    pub fn at(t: f32) -> Self {
+        Mark { t, kind: mark_kind(), name: None, color: None }
+    }
+}
+
+impl ClipMetaEntry {
+    /// The clip's marks, each with its extras when it has any.
+    pub fn marks(&self) -> Vec<Mark> {
+        self.markers.iter().map(|&t| self.mark_info.iter().find(|m| (m.t - t).abs() < 0.001).cloned().unwrap_or_else(|| Mark::at(t))).collect()
+    }
 }
 
 /// The clip's sound, as its check found it at save time.
@@ -349,7 +386,10 @@ impl ClipMetaStore {
         if markers.is_empty() && !self.entries.contains_key(path) {
             return Ok(());
         }
-        self.entries.entry(path.to_string()).or_default().markers = markers;
+        let e = self.entries.entry(path.to_string()).or_default();
+        // A mark that stays keeps its kind, name and colour; one that goes takes them along.
+        e.mark_info.retain(|m| markers.iter().any(|t| (m.t - t).abs() < 0.001));
+        e.markers = markers;
         self.settle_entry(path);
         self.save()
     }
@@ -710,6 +750,7 @@ fn open_folder_toast(app: &tauri::AppHandle, title: &str, body: &str, dir: Optio
         crate::toast::show(app, title, body);
         return;
     };
+    let h = app.clone();
     let r = Toast::new(&id)
         .title(title)
         .text1(body)
@@ -717,8 +758,7 @@ fn open_folder_toast(app: &tauri::AppHandle, title: &str, body: &str, dir: Optio
         .add_button("Open folder", "open")
         .on_activated(move |action| {
             if action.as_deref() == Some("open") {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("explorer.exe").arg(&open).creation_flags(0x0800_0000).spawn();
+                crate::open_safe::open(&h, crate::open_safe::Open::Folder(open.clone()));
             }
             Ok(())
         })
@@ -883,6 +923,25 @@ mod tests {
     #[test]
     fn tags_dedupe_ignoring_case() {
         assert_eq!(clean_tags(vec!["Ace".into(), "ace".into(), " ACE ".into(), "win".into()]), vec!["Ace", "win"]);
+    }
+
+    #[test]
+    fn v1_files_read_and_extras_live_in_their_own_key() {
+        // A v1 entry (floats only) reads; a v1 reader ignores mark_info (it has no such field).
+        let e: ClipMetaEntry = serde_json::from_str(r#"{"markers":[1.5,2.0]}"#).unwrap();
+        assert_eq!(e.marks(), vec![Mark::at(1.5), Mark::at(2.0)]);
+        let mut s = store("keepname");
+        s.set_markers("/a.mp4", vec![2.0, 3.0]).unwrap();
+        s.entries.get_mut("/a.mp4").unwrap().mark_info.push(Mark { name: Some("x".into()), ..Mark::at(2.0) });
+        s.set_markers("/a.mp4", vec![2.0, 4.0]).unwrap();
+        let got = s.get("/a.mp4");
+        assert_eq!(got.marks()[0].name.as_deref(), Some("x"));
+        let raw = serde_json::to_string(&got).unwrap();
+        assert!(raw.contains(r#""markers":[2.0,4.0]"#), "{raw}");
+        let old: Vec<f32> = serde_json::from_value(serde_json::from_str::<serde_json::Value>(&raw).unwrap()["markers"].clone()).unwrap();
+        assert_eq!(old, vec![2.0, 4.0]);
+        s.set_markers("/a.mp4", vec![4.0]).unwrap();
+        assert!(s.get("/a.mp4").mark_info.is_empty(), "a removed mark takes its extras along");
     }
 
     #[test]

@@ -1,10 +1,10 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { cn } from "../utils/cn";
 import { categoryText, categoryTitle, matchesAll } from "../lib/settingsSearch";
 
 /** Settings search: the words typed, and whether the section's own title or
  *  description matched (then all its rows show). */
-export const SettingsSearch = createContext<{ words: string[]; sectionHit: boolean; context?: string; where?: string; sec?: string; cat?: string }>({ words: [], sectionHit: false });
+export const SettingsSearch = createContext<{ words: string[]; sectionHit: boolean; context?: string; where?: string; sec?: string; cat?: string; catId?: string }>({ words: [], sectionHit: false });
 
 /** The Settings category on screen (one at a time); null shows every section. */
 export const SettingsPage = createContext<string | null>(null);
@@ -40,6 +40,95 @@ function takeUndo(id: string) {
 /** Defaults for the "changed" dot, the row reset and "Reset this section": the panel provides it. */
 export const SettingsDefaults = createContext<{ changed: (keys: string[]) => number; reset: (keys: string[]) => Record<string, unknown>; restore: (was: Record<string, unknown>) => void } | null>(null);
 
+/** The row's default, said in words: a Choice inside the row marks the option that is the default. */
+const RowDefault = createContext<string | undefined>(undefined);
+
+/** A row's hint: a long plain-text one shows two lines and "More" (the whole text stays in the page, so search still finds it). */
+function Hint({ children }: { children: ReactNode }) {
+  const [more, setMore] = useState(false);
+  // The text cut at a word (never mid-word or mid-number), with an ellipsis; null = it fits in two lines.
+  const [cutText, setCutText] = useState<string | null>(null);
+  const text = useRef<HTMLSpanElement | null>(null);
+  const meas = useRef<HTMLSpanElement | null>(null);
+  const long = typeof children === "string" && children.length > 100;
+  useLayoutEffect(() => {
+    const el = text.current;
+    const m = meas.current;
+    if (!long || more || !el || !m || typeof children !== "string") return;
+    const fit = () => {
+      if (el.clientWidth === 0) return;
+      m.style.width = `${el.clientWidth}px`;
+      const lh = parseFloat(getComputedStyle(el).lineHeight) || 17;
+      const max = lh * 2 + 1;
+      m.textContent = children;
+      if (m.scrollHeight <= max) return setCutText((c) => (c === null ? c : null));
+      const words = children.split(" ");
+      const head = (n: number) => `${words.slice(0, n).join(" ").replace(/[,;:\s]+$/, "")}…`;
+      let lo = 1;
+      let hi = words.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        m.textContent = head(mid);
+        if (m.scrollHeight <= max) lo = mid;
+        else hi = mid - 1;
+      }
+      const t = head(lo);
+      setCutText((c) => (c === t ? c : t));
+    };
+    fit();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(fit);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [long, more, children]);
+  const shown = !more && cutText !== null ? cutText : children;
+  return (
+    <div className="relative mt-0.5 text-[12px] leading-normal text-ink-3" data-row-hint>
+      <span ref={text} className="block">{shown}</span>
+      {long && <span ref={meas} aria-hidden="true" data-search-skip className="pointer-events-none invisible absolute left-0 top-0 block" />}
+      {long && (cutText !== null || more) && (
+        <button type="button" onClick={() => setMore((m) => !m)} aria-expanded={more} data-keep-flat data-search-skip data-hint-more className="mt-0.5 block text-[11px] text-accent hover:text-accent-fg">
+          {more ? "Less" : "More"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** The address of a setting: it opens Settings at the row (`lastshot://settings/<category>#<row>`). */
+export const settingAddress = (category: string, label: string): string => `lastshot://settings/${category}#${rowSlug(label)}`;
+
+/** The small link button of a row: copies its address. */
+function CopyLink({ category, label }: { category: string; label: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      type="button"
+      data-testid="row-link"
+      data-keep-flat
+      data-search-skip
+      aria-label={`Copy the link to ${label}`}
+      title={done ? "Link copied" : "Copy a link to this setting"}
+      onClick={() => {
+        void navigator.clipboard
+          ?.writeText(settingAddress(category, label))
+          .then(() => {
+            setDone(true);
+            window.setTimeout(() => setDone(false), 1500);
+          })
+          .catch(() => undefined);
+      }}
+      className={cn("ml-1.5 inline-flex h-4 w-4 items-center justify-center align-middle text-ink-4 transition-opacity hover:text-ink focus-visible:opacity-100 group-hover/row:opacity-100", done ? "opacity-100 text-accent" : "opacity-0")}
+    >
+      {done ? (
+        <svg viewBox="0 0 12 12" className="h-3 w-3 fill-none stroke-current" strokeWidth="1.6"><path d="M2.5 6.5l2.5 2.5 4.5-5.5" /></svg>
+      ) : (
+        <svg viewBox="0 0 12 12" className="h-3 w-3 fill-none stroke-current" strokeWidth="1.4" strokeLinecap="round"><path d="M5 7a2 2 0 0 0 2.8 0l1.7-1.7a2 2 0 0 0-2.8-2.8L6.3 2.9M7 5a2 2 0 0 0-2.8 0L2.5 6.7a2 2 0 0 0 2.8 2.8l.4-.4" /></svg>
+      )}
+    </button>
+  );
+}
+
 /** One labelled settings row: label + hint on the left, control on the right. */
 export function Row({
   label,
@@ -48,10 +137,13 @@ export function Row({
   below,
   changed,
   onReset,
+  defaultText,
 }: {
   /** The value differs from its default: a dot and a reset arrow show. */
   changed?: boolean;
   onReset?: () => void;
+  /** The default, said in words ("On", "12 Mbit/s"): shown on the reset arrow. */
+  defaultText?: string;
   label: string;
   hint?: ReactNode;
   children?: ReactNode;
@@ -60,12 +152,21 @@ export function Row({
 }) {
   // While searching, a row shows when all the words are in it (its label,
   // hint and control texts) or its section matched by name.
-  const { words, sectionHit, context, where, sec, cat } = useContext(SettingsSearch);
+  const { words, sectionHit, context, where, sec, cat, catId } = useContext(SettingsSearch);
   const ref = useRef<HTMLDivElement | null>(null);
   const [miss, setMiss] = useState(false);
   useLayoutEffect(() => {
     const el = ref.current;
     setMiss(!!el && words.length > 0 && !sectionHit && !matchesAll(`${label} ${rowText(el)}`, words, context));
+  });
+  // A control that has no name of its own is named by the row's label (screen readers read "Start with Windows, switch").
+  const labelId = useId();
+  useLayoutEffect(() => {
+    const box = ref.current?.querySelector<HTMLElement>("[data-row-control]");
+    if (!box) return;
+    const named = (el: Element) => el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby");
+    const first = box.querySelector<HTMLElement>('[role="switch"], [role="slider"], select, input:not([type="hidden"])');
+    if (first && !named(first)) first.setAttribute("aria-labelledby", labelId);
   });
   const searching = words.length > 0;
   const top = (
@@ -76,13 +177,14 @@ export function Row({
             {where}
           </div>
         )}
-        <div className="text-[13px] font-medium text-ink" data-row-label>
-          {label}
+        <div className="text-[13px] font-medium text-ink" data-row-label id={labelId}>
+          {/* The page already says "Viewer & files": its rows drop the "Viewer:" / "Files:" / "Lists:" prefix. */}
+          {catId === "viewer" ? label.replace(/^(Viewer|Files|Lists): (.)/, (_m, _p, c: string) => c.toUpperCase()) : label}
           {changed && onReset && (
             <button
               type="button"
               onClick={onReset}
-              title="Changed from the default. Click to put the default back."
+              title={defaultText ? `Changed. Click to put the default back (${defaultText}).` : "Changed from the default. Click to put the default back."}
               aria-label={`Reset ${label} to the default`}
               data-testid="row-reset"
               className="ml-1.5 inline-flex items-center gap-1 align-middle text-[11px] font-normal text-accent hover:text-accent-fg"
@@ -91,22 +193,19 @@ export function Row({
               <span aria-hidden="true">↺</span>
             </button>
           )}
+          {cat !== undefined && <CopyLink category={catId ?? ""} label={label} />}
         </div>
-        {hint && (
-          <div className="mt-0.5 text-[12px] leading-normal text-ink-3" data-row-hint>
-            {hint}
-          </div>
-        )}
+        {hint && <Hint>{hint}</Hint>}
       </div>
       <div className="shrink-0" data-row-control>
-        {children}
+        <RowDefault.Provider value={defaultText}>{children}</RowDefault.Provider>
       </div>
     </>
   );
   const ctxAttrs = { "data-sec": sec ?? "", "data-cat": cat ?? "" };
   if (below)
     return (
-      <div ref={ref} data-setting-row data-kind="setting" data-changed={changed ? "" : undefined} data-row={rowSlug(label)} {...ctxAttrs} className={cn("border-b border-line py-3.5 last:border-0", miss && "hidden")}>
+      <div ref={ref} data-setting-row data-kind="setting" data-changed={changed ? "" : undefined} data-row={rowSlug(label)} {...ctxAttrs} className={cn("group/row border-b border-line py-3.5 last:border-0", miss && "hidden")}>
         <div className="flex items-start justify-between gap-4">{top}</div>
         <div className="mt-2" data-row-below>
           {below}
@@ -114,7 +213,7 @@ export function Row({
       </div>
     );
   return (
-    <div ref={ref} data-setting-row data-kind="setting" data-changed={changed ? "" : undefined} data-row={rowSlug(label)} {...ctxAttrs} className={cn("flex items-start justify-between gap-4 border-b border-line py-3.5 last:border-0", miss && "hidden")}>
+    <div ref={ref} data-setting-row data-kind="setting" data-changed={changed ? "" : undefined} data-row={rowSlug(label)} {...ctxAttrs} className={cn("group/row flex items-start justify-between gap-4 border-b border-line py-3.5 last:border-0", miss && "hidden")}>
       {top}
     </div>
   );
@@ -169,8 +268,8 @@ export function rowText(el: Element): string {
   // "NVIDIA" → "AutoNVIDIA"), and a word must start a word to match.
   const parts: string[] = [];
   const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-  for (let n = walk.nextNode(); n; n = walk.nextNode()) parts.push(n.nodeValue ?? "");
-  const extra = [...el.querySelectorAll("[title],[aria-label],option")].map((n) => `${n.getAttribute("title") ?? ""} ${n.getAttribute("aria-label") ?? ""}`);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) if (!n.parentElement?.closest("[data-search-skip]")) parts.push(n.nodeValue ?? "");
+  const extra = [...el.querySelectorAll("[title]:not([data-search-skip]),[aria-label]:not([data-search-skip]),option")].map((n) => `${n.getAttribute("title") ?? ""} ${n.getAttribute("aria-label") ?? ""}`);
   return `${parts.join(" ")} ${extra.join(" ")}`;
 }
 
@@ -256,7 +355,7 @@ export function Section({
   }, [reveal]); // eslint-disable-line react-hooks/exhaustive-deps
   const showAdv = open || (searching && (hit.adv || sectionHit));
   return (
-    <SettingsSearch.Provider value={{ words, sectionHit, context, where: `${categoryTitle(category ?? id)}${categoryTitle(category ?? id) && categoryTitle(category ?? id) !== title ? " › " : ""}${categoryTitle(category ?? id) === title ? "" : title}`, sec: `${title} ${description ?? ""}`, cat: categoryText(category ?? id) }}>
+    <SettingsSearch.Provider value={{ words, sectionHit, context, where: `${categoryTitle(category ?? id)}${categoryTitle(category ?? id) && categoryTitle(category ?? id) !== title ? " › " : ""}${categoryTitle(category ?? id) === title ? "" : title}`, sec: `${title} ${description ?? ""}`, cat: categoryText(category ?? id), catId: category ?? id }}>
     <section id={`settings-${id}`} className={cn("panel scroll-mt-20 rounded-xl px-5 pt-4 pb-2", ((searching && !hit.any) || elsewhere) && "hidden")} data-settings-section={id} data-settings-category={category ?? id} data-section-title={title}>
       <div className="flex items-start justify-between gap-3 border-b border-line pb-3">
         <div className="min-w-0">
@@ -398,17 +497,33 @@ export function Choice<T extends string | number>({
   value: T;
   onPick: (v: T) => void;
 }) {
+  const def = useContext(RowDefault);
   return (
-    <div className="flex flex-wrap justify-end gap-1.5">
+    <div
+      role="group"
+      className="flex flex-wrap justify-end gap-1.5"
+      onKeyDown={(e) => {
+        // Arrows walk the options (focus only: picking is Enter or Space), Home and End jump.
+        const keys = ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"];
+        if (!keys.includes(e.key)) return;
+        const all = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("button")];
+        const i = all.indexOf(document.activeElement as HTMLButtonElement);
+        if (i < 0) return;
+        e.preventDefault();
+        const to = e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : (i + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1) + all.length) % all.length;
+        all[to].focus();
+      }}
+    >
       {options.map((o) => (
         <button
           key={String(o.value)}
           type="button"
           aria-pressed={value === o.value}
-          title={o.title}
+          title={def !== undefined && String(o.value) === def ? `${o.title ? `${o.title} ` : ""}(default)` : o.title}
+          data-default={def !== undefined && String(o.value) === def ? "" : undefined}
           onClick={() => onPick(o.value)}
           className={cn(
-            "rounded border px-2.5 py-1 font-mono text-[11px] transition-colors",
+            "relative rounded border px-2.5 py-1 font-mono text-[11px] transition-colors",
             value === o.value
               ? "border-accent bg-accent font-semibold text-white"
               : "border-line bg-surface-2 text-ink-3 hover:text-ink",
@@ -416,6 +531,7 @@ export function Choice<T extends string | number>({
           )}
         >
           {o.label}
+          {def !== undefined && String(o.value) === def && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-ink-4" />}
         </button>
       ))}
     </div>

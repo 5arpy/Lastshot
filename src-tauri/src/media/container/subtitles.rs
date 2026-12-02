@@ -22,6 +22,9 @@ pub struct SubCue {
     pub end: f64,
     pub text: String,
     pub italic: bool,
+    /// ASS tracks: `Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text` with the override tags, for the styled renderer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -37,6 +40,9 @@ pub struct EmbeddedTrack {
     pub image: bool,
     pub codec: String,
     pub cues: Vec<SubCue>,
+    /// ASS / SSA tracks: the script header (CodecPrivate: [Script Info], styles).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub header: String,
 }
 
 /// All subtitle tracks of a video file; an empty list for other formats.
@@ -53,6 +59,89 @@ pub fn read(path: &Path) -> io::Result<Vec<EmbeddedTrack>> {
         return read_mp4(f, len);
     }
     Ok(Vec::new())
+}
+
+/// A font stored as an MKV attachment: where its bytes are in the file (the Viewer reads them by range and loads them for that video only).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AttachedFont {
+    pub name: String,
+    pub offset: u64,
+    pub len: u64,
+}
+
+const ATTACHMENTS_ID: u32 = 0x1941_A469;
+const ATTACHED_FILE: u32 = 0x61A7;
+const FILE_NAME: u32 = 0x466E;
+const FILE_DATA: u32 = 0x465C;
+
+/// The fonts attached to an MKV (empty for other files). Clusters are seeked over.
+pub fn fonts(path: &Path) -> io::Result<Vec<AttachedFont>> {
+    let f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut s = Src { r: BufReader::with_capacity(32 << 10, f), pos: 0, len };
+    let mut head = [0u8; 4];
+    if s.read(&mut head).is_err() || !mkv::is_mkv(&head) {
+        return Ok(Vec::new());
+    }
+    let n = s.known_size()?;
+    s.skip(n)?;
+    let seg_end = loop {
+        let id = s.id()?;
+        let size = s.size()?;
+        if id == SEGMENT {
+            break size.map_or(u64::MAX, |n| s.pos.saturating_add(n));
+        }
+        s.skip(size.ok_or_else(|| bad("unknown size before the Segment"))?)?;
+    };
+    let mut out = Vec::new();
+    let _: io::Result<()> = (|| {
+        while s.pos < seg_end && s.pos < s.len {
+            let id = s.id()?;
+            let Some(size) = s.size()? else { return Ok(()) };
+            match id {
+                ATTACHMENTS_ID => {
+                    let end = s.pos.saturating_add(size).min(s.len);
+                    while s.pos < end {
+                        let cid = s.id()?;
+                        let cn = s.known_size()?;
+                        let ce = s.pos.saturating_add(cn).min(end);
+                        if cid == ATTACHED_FILE {
+                            let (mut name, mut off, mut flen) = (String::new(), 0u64, 0u64);
+                            while s.pos < ce {
+                                let id2 = s.id()?;
+                                let n2 = s.known_size()?;
+                                match id2 {
+                                    FILE_NAME => name = mkv::string(&s.bytes(n2, 4096)?),
+                                    FILE_DATA => {
+                                        off = s.pos;
+                                        flen = n2;
+                                        s.skip(n2)?;
+                                    }
+                                    _ => s.skip(n2)?,
+                                }
+                            }
+                            let l = name.to_ascii_lowercase();
+                            if flen > 0 && flen <= 48 << 20 && (l.ends_with(".ttf") || l.ends_with(".otf") || l.ends_with(".ttc")) && out.len() < 96 {
+                                out.push(AttachedFont { name, offset: off, len: flen });
+                            }
+                        } else {
+                            s.skip(cn)?;
+                        }
+                        if s.pos < ce {
+                            s.skip(ce - s.pos)?;
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Ok(());
+                    }
+                }
+                CLUSTER if !out.is_empty() => return Ok(()),
+                _ => s.skip(size)?,
+            }
+        }
+        Ok(())
+    })();
+    Ok(out)
 }
 
 // -------------------------------------------------------------- text cleaning
@@ -132,6 +221,7 @@ const CODEC_ID: u32 = 0x86;
 const LANGUAGE: u32 = 0x22_B59C;
 const LANGUAGE_BCP47: u32 = 0x22_B59D;
 const NAME: u32 = 0x536E;
+const CODEC_PRIVATE: u32 = 0x63A2;
 const FLAG_DEFAULT: u32 = 0x88;
 const FLAG_FORCED: u32 = 0x55AA;
 const CONTENT_ENCODINGS: u32 = 0x6D80;
@@ -163,6 +253,7 @@ fn mkv_tracks(data: &[u8]) -> Vec<MTrack> {
         }
         let (mut number, mut ttype, mut codec, mut lang, mut bcp, mut name) = (0, 0, String::new(), String::new(), String::new(), String::new());
         let (mut default, mut forced, mut encoded) = (true, false, false);
+        let mut private = String::new();
         for (id, x) in mkv::elems(e) {
             match id {
                 TRACK_NUMBER => number = mkv::uint(x).unwrap_or(0),
@@ -171,6 +262,7 @@ fn mkv_tracks(data: &[u8]) -> Vec<MTrack> {
                 LANGUAGE => lang = mkv::string(x),
                 LANGUAGE_BCP47 => bcp = mkv::string(x),
                 NAME => name = mkv::string(x),
+                CODEC_PRIVATE => private = String::from_utf8_lossy(x).to_string(),
                 FLAG_DEFAULT => default = mkv::uint(x).unwrap_or(1) != 0,
                 FLAG_FORCED => forced = mkv::uint(x).unwrap_or(0) != 0,
                 CONTENT_ENCODINGS => encoded = true,
@@ -195,7 +287,7 @@ fn mkv_tracks(data: &[u8]) -> Vec<MTrack> {
         }
         let language = if !bcp.is_empty() { lang_clean(&bcp) } else { lang_clean(&lang) };
         let index = v.len();
-        v.push(MTrack { number, kind, out: EmbeddedTrack { index, language, name, default, forced, image, codec, cues: Vec::new() } });
+        v.push(MTrack { number, kind, out: EmbeddedTrack { index, language, name, default, forced, image, codec, cues: Vec::new(), header: if kind == Some(Kind::Ass) { private } else { String::new() } } });
     }
     v
 }
@@ -339,19 +431,23 @@ fn push(t: &mut MTrack, data: &[u8], ticks: i64, dur: Option<u64>, scale: u64) {
     let raw = String::from_utf8_lossy(data);
     let start = secs(ticks, scale).max(0.0);
     let end = start + dur.map_or(3.0, |d| secs(d as i64, scale));
+    let mut keep = None;
     let (text, italic) = match t.kind {
         Some(Kind::Ass) => {
             // ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
             let body = raw.splitn(9, ',').nth(8).unwrap_or("");
             match clean_ass(body) {
-                Some(x) => x,
+                Some(x) => {
+                    keep = raw.split_once(',').map(|(_, r)| r.trim_end_matches(&['\r', '\n'][..]).to_string());
+                    x
+                }
                 None => return,
             }
         }
         _ => clean_plain(&raw),
     };
     if !text.is_empty() && end > start {
-        t.out.cues.push(SubCue { start, end, text, italic });
+        t.out.cues.push(SubCue { start, end, text, italic, raw: keep });
     }
 }
 
@@ -391,11 +487,20 @@ fn read_mp4(mut f: File, len: u64) -> io::Result<Vec<EmbeddedTrack>> {
     }
     let Some(moov) = moov else { return Ok(Vec::new()) };
     let mut out = Vec::new();
+    let chap_ids: Vec<u32> = mp4::children(&moov)
+        .filter(|(t, _)| t == b"trak")
+        .filter_map(|(_, trak)| mp4::child(trak, b"tref").and_then(|r| mp4::child(r, b"chap")))
+        .flat_map(|c| (0..c.len() / 4).filter_map(move |i| be32(c, i * 4)))
+        .collect();
     for (t, trak) in mp4::children(&moov) {
         if &t != b"trak" {
             continue;
         }
-        if let Some(track) = mp4_track(&mut f, trak, out.len())? {
+        let id = mp4::child(trak, b"tkhd").and_then(|k| if k.first() == Some(&1) { be32(k, 20) } else { be32(k, 12) }).unwrap_or(0);
+        if chap_ids.contains(&id) {
+            continue; // a chapter title track is not a subtitle
+        }
+        if let Some(track) = mp4_track(&mut f, trak, out.len(), false)? {
             out.push(track);
         }
     }
@@ -411,7 +516,12 @@ fn table(b: &[u8], fields: usize) -> Vec<u32> {
     (0..n.saturating_mul(fields)).map_while(|i| be32(b, 8 + i * 4)).collect()
 }
 
-fn mp4_track(f: &mut File, trak: &[u8], index: usize) -> io::Result<Option<EmbeddedTrack>> {
+/// The titles of a QuickTime chapter track (a text track the `tref/chap` of another track points at).
+pub(super) fn chapter_cues(f: &mut File, trak: &[u8]) -> io::Result<Option<Vec<SubCue>>> {
+    Ok(mp4_track(f, trak, 0, true)?.map(|t| t.cues))
+}
+
+fn mp4_track(f: &mut File, trak: &[u8], index: usize, chapters: bool) -> io::Result<Option<EmbeddedTrack>> {
     let Some(mdia) = mp4::child(trak, b"mdia") else { return Ok(None) };
     let hdlr = mp4::child(mdia, b"hdlr").unwrap_or(&[]);
     if !matches!(hdlr.get(8..12), Some(b"sbtl" | b"text" | b"subt" | b"subp")) {
@@ -420,7 +530,7 @@ fn mp4_track(f: &mut File, trak: &[u8], index: usize) -> io::Result<Option<Embed
     let Some(stbl) = mp4::child(mdia, b"minf").and_then(|m| mp4::child(m, b"stbl")) else { return Ok(None) };
     let Some(stsd) = mp4::child(stbl, b"stsd") else { return Ok(None) };
     let fmt: [u8; 4] = stsd.get(12..16).and_then(|s| s.try_into().ok()).unwrap_or([0; 4]);
-    let text = &fmt == b"tx3g";
+    let text = &fmt == b"tx3g" || (chapters && &fmt == b"text");
     let image = &fmt == b"mp4s" || &fmt == b"subp";
     if !text && !image {
         return Ok(None);
@@ -441,7 +551,7 @@ fn mp4_track(f: &mut File, trak: &[u8], index: usize) -> io::Result<Option<Embed
     // The handler name is usually a tool's boilerplate ("SubtitleHandler"): not a real name.
     let name = String::from_utf8_lossy(hdlr.get(24..).unwrap_or(&[])).trim_matches(|c: char| c == '\0' || c.is_control()).to_string();
     let name = if name.to_ascii_lowercase().contains("handler") || name.eq_ignore_ascii_case("subtitle") { String::new() } else { name };
-    let mut tr = EmbeddedTrack { index, language, name, default, forced: false, image, codec: String::from_utf8_lossy(&fmt).to_string(), cues: Vec::new() };
+    let mut tr = EmbeddedTrack { index, language, name, default, forced: false, image, codec: String::from_utf8_lossy(&fmt).to_string(), cues: Vec::new(), header: String::new() };
     if image {
         return Ok(Some(tr));
     }
@@ -490,7 +600,7 @@ fn mp4_track(f: &mut File, trak: &[u8], index: usize) -> io::Result<Option<Embed
                     if n > 0 && 2 + n <= b.len() {
                         let (text, italic) = clean_plain(&String::from_utf8_lossy(&b[2..2 + n]));
                         if !text.is_empty() {
-                            tr.cues.push(SubCue { start: dts as f64 / ts, end: (dts + d) as f64 / ts, text, italic });
+                            tr.cues.push(SubCue { start: dts as f64 / ts, end: (dts + d) as f64 / ts, text, italic, raw: None });
                         }
                     }
                 }
@@ -508,6 +618,15 @@ mod tests {
     use super::*;
     use crate::media::container::testdata;
     use std::process::Command;
+
+    #[test]
+    fn ass_blocks_keep_their_styling_line() {
+        let mut t = MTrack { number: 1, kind: Some(Kind::Ass), out: EmbeddedTrack { index: 0, language: String::new(), name: String::new(), default: true, forced: false, image: false, codec: "S_TEXT/ASS".into(), cues: Vec::new(), header: String::new() } };
+        push(&mut t, b"7,0,Sign,,0,0,0,,{\\an8\\pos(10,20)}Top, left", 1000, Some(2000), 1_000_000);
+        let c = &t.out.cues[0];
+        assert_eq!(c.text, "Top, left");
+        assert_eq!(c.raw.as_deref(), Some("0,Sign,,0,0,0,,{\\an8\\pos(10,20)}Top, left"));
+    }
 
     #[test]
     fn text_cleaning() {
@@ -529,6 +648,27 @@ mod tests {
     }
 
     /// An MKV and an MP4 made with ffmpeg: skipped when no ffmpeg is installed.
+    #[test]
+    fn reads_attached_fonts() {
+        let Some(ff) = testdata::ffmpeg() else { return };
+        let font = Path::new("C:/Windows/Fonts/arial.ttf");
+        if !font.exists() {
+            return;
+        }
+        let mkv = tmp("fonts.mkv");
+        assert!(run(
+            &ff,
+            &["-f", "lavfi", "-i", "color=c=black:s=64x64:d=2:r=10", "-attach", font.to_str().unwrap(), "-metadata:s:t", "mimetype=font/ttf", "-c:v", "libx264"],
+            &mkv
+        ));
+        let f = fonts(&mkv).unwrap();
+        assert_eq!(f.len(), 1);
+        assert!(f[0].name.to_lowercase().ends_with(".ttf"));
+        let bytes = std::fs::read(&mkv).unwrap();
+        let sl = &bytes[f[0].offset as usize..(f[0].offset + f[0].len) as usize];
+        assert_eq!(sl, &std::fs::read(font).unwrap()[..]);
+    }
+
     #[test]
     fn reads_mkv_and_mp4_subtitles() {
         let Some(ff) = testdata::ffmpeg() else { return };

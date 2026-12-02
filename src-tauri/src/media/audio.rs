@@ -1564,6 +1564,55 @@ mod imp {
             AUDIO_AT.set("ended");
         }
     }
+
+    /// Hot-path timings for the release opt-level check (ignored by default).
+    #[cfg(test)]
+    mod bench {
+        use super::*;
+        use crate::bench_util::{bench, Lcg};
+
+        #[test]
+        #[ignore]
+        fn bench_audio_resample_downmix() {
+            let mut r = Lcg(11);
+            // 10 ms of the usual device formats.
+            let s441: Vec<f32> = (0..441 * 2).map(|_| r.f() * 0.3).collect();
+            let s96: Vec<f32> = (0..960 * 2).map(|_| r.f() * 0.3).collect();
+            let mut out: Vec<f32> = Vec::with_capacity(4096);
+            let mut ph = 0.0f64;
+            bench("resample_44k1_to_48k_10ms", 20, 2000, || {
+                out.clear();
+                resample_stereo(&s441, 44_100, 48_000, &mut ph, &mut out);
+                std::hint::black_box(&out);
+            });
+            let mut ph = 0.0f64;
+            bench("resample_96k_to_48k_10ms", 20, 2000, || {
+                out.clear();
+                resample_stereo(&s96, 96_000, 48_000, &mut ph, &mut out);
+                std::hint::black_box(&out);
+            });
+            for ch in [1u32, 2, 6, 8] {
+                let src: Vec<f32> = (0..480 * ch as usize).map(|_| r.f() * 0.3).collect();
+                bench(&format!("downmix_{ch}ch_10ms"), 50, 2000, || {
+                    out.clear();
+                    downmix(&src, ch, &mut out);
+                    std::hint::black_box(&out);
+                });
+            }
+            // The i16 -> f32 convert the 16-bit endpoints do first.
+            let i16s: Vec<i16> = (0..480 * 2).map(|_| (r.f() * 9000.0) as i16).collect();
+            bench("i16_to_f32_collect_10ms", 50, 2000, || {
+                let tmp: Vec<f32> = i16s.iter().map(|s| *s as f32 / 32768.0).collect();
+                std::hint::black_box(&tmp);
+            });
+            let st: Vec<i16> = (0..480 * 2).map(|_| (r.f() * 9000.0) as i16).collect();
+            bench("mono_downmix_i16_10ms", 50, 2000, || {
+                let mut o: Vec<i16> = Vec::with_capacity(480);
+                downmix_mono(&st, &mut o);
+                std::hint::black_box(&o);
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

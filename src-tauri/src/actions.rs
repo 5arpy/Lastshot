@@ -32,7 +32,7 @@ pub fn name(id: &str) -> &'static str {
 mod tests {
     #[test]
     fn every_action_has_words() {
-        for id in ["save", "toggle", "record", "pause", "mark", "recmic", "hub", "area", "draw", "text", "colour", "last", "window", "rec", "live", "bars"] {
+        for id in ["save", "toggle", "record", "pause", "mark", "unmark", "recmic", "lastopen", "lastdelete", "cardhide", "hub", "area", "draw", "text", "colour", "last", "window", "rec", "live", "bars", "delay"] {
             assert!(!super::label(id).is_empty() && !super::name(id).is_empty(), "{id}");
         }
         assert_eq!(super::label("hub"), "Open the capture hub");

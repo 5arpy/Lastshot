@@ -14,13 +14,20 @@ import { whenVisible } from "../lib/whenVisible";
 import { thumbFor } from "../lib/thumbQueue";
 import { getCachedThumbnail } from "../lib/thumbCache";
 import QuickSettings from "./QuickSettings";
+import { Slider } from "./ValueControl";
 import { HUB_LABEL, hubKeymap } from "../editor/keys";
 import { hubKey, toRegistry } from "../editor/keyTables";
 import { useShortcuts } from "../lib/useShortcuts";
 import { frames, popOutClip, popOutPicturePath } from "../popout/frames";
 import { openPage } from "../lib/shell";
+import { useClipMenu } from "./ClipMenu";
+import { postToEditor } from "../editor/inbox";
+import { captionText, loadCaptionTemplate } from "../lib/share";
 import { ACTIONS } from "../lib/actions";
 import { errSentence } from "../lib/errors";
+import { fs } from "../lib/files";
+import { recycleSafely } from "../lib/safeDelete";
+import { popDeleted, pushDeleted, type Deleted } from "../lib/deleteStack";
 import { overLimitNote } from "../lib/copyNote";
 import EmptyState from "./EmptyState";
 
@@ -34,7 +41,7 @@ import EmptyState from "./EmptyState";
  * widgets for snipping; Esc / Alt+S closes the layer.
  */
 
-export type HubAction = "snip" | "rec-area" | "rec-screen" | "text" | "colour" | "free" | "draw" | "live";
+export type HubAction = "snip" | "last" | "rec-area" | "rec-screen" | "text" | "colour" | "free" | "draw" | "live";
 type TileId = HubAction | "replay" | "pin" | "screen";
 
 interface Props {
@@ -87,6 +94,7 @@ export function stepLength(s: number, dir: 1 | -1, max: number): number {
 
 const ICONS: Record<string, string> = {
   snip: "M2 5V3a1 1 0 0 1 1-1h2M11 2h2a1 1 0 0 1 1 1v2M14 11v2a1 1 0 0 1-1 1h-2M5 14H3a1 1 0 0 1-1-1v-2",
+  last: "M2 5V3a1 1 0 0 1 1-1h2M11 2h2a1 1 0 0 1 1 1v2M14 11v2a1 1 0 0 1-1 1h-2M5 14H3a1 1 0 0 1-1-1v-2M8 5.5V8l1.6 1",
   "rec-area": "M2 5V3a1 1 0 0 1 1-1h2M11 2h2a1 1 0 0 1 1 1v2M14 11v2a1 1 0 0 1-1 1h-2M5 14H3a1 1 0 0 1-1-1v-2",
   "rec-screen": "M2 3.5h12v8H2zM6 14h4M8 11.5V14",
   screen: "M2 3.5h12v8H2zM6 14h4M8 11.5V14M6.5 7.5l1.5-1.5 1.5 1.5",
@@ -103,6 +111,7 @@ const ICONS: Record<string, string> = {
   copy: "M5.5 5.5h7v8h-7zM3.5 10.5v-8h7",
   pin: "M9.5 2.5l4 4-2 .6-2.2 2.2.3 3-1.3 1.3L6 11 3 14M6 11L2.4 7.4l1.3-1.3 3 .3 2.2-2.2z",
   folder: "M2 4.5h4l1.5 1.5H14v6.5H2z",
+  trash: "M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4M9 7v4",
 };
 
 const icon = (id: string, cls = "h-4 w-4") => (
@@ -126,8 +135,11 @@ function agoText(ms: number): string {
   return d === 1 ? "yesterday" : `${d} days ago`;
 }
 
+/** How long the Undo strip stays after a delete (ms). */
+const UNDO_MS = 8000;
+
 /** One recent clip: its picture, length and age; Copy and Show in folder on it. */
-function ClipTile({ clip, fresh, onOpen, onPin, onNote }: { clip: ClipMetadata; fresh?: boolean; onOpen: () => void; onPin: () => void; onNote: (text: string) => void }) {
+function ClipTile({ clip, fresh, onOpen, onPin, onNote, onMenu, onDelete }: { clip: ClipMetadata; fresh?: boolean; onOpen: () => void; onPin: () => void; onNote: (text: string) => void; onMenu?: (e: React.MouseEvent) => void; onDelete?: () => void }) {
   const [thumb, setThumb] = useState<string | null>(clip.thumbnail ?? getCachedThumbnail(clip.path) ?? null);
   useEffect(() => {
     let alive = true;
@@ -144,7 +156,7 @@ function ClipTile({ clip, fresh, onOpen, onPin, onNote }: { clip: ClipMetadata; 
       stop();
     };
   }, [clip.path, clip.thumbnail, clip.duration_seconds, clip.writing]);
-  const copy = (e: React.MouseEvent) => {
+  const copy = (e: { stopPropagation: () => void }) => {
     e.stopPropagation();
     void lastshot
       .copyClip(clip.path)
@@ -161,8 +173,19 @@ function ClipTile({ clip, fresh, onOpen, onPin, onNote }: { clip: ClipMetadata; 
       tabIndex={0}
       title={clip.writing ? `${clip.file_name}\nStill being saved (${formatBytes(clip.size_bytes)} so far)` : `${clip.file_name}\n${clockOf(clip.duration_seconds)} · ${formatBytes(clip.size_bytes)} · ${agoText(clip.created_unix_ms)}\nClick to open it in Lastshot`}
       onClick={onOpen}
+      onContextMenu={onMenu}
       // Only the card itself opens on Enter or Space: Copy, Pin and Show inside it run their own button.
-      onKeyDown={(e) => e.target === e.currentTarget && (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen())}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") (e.preventDefault(), onOpen());
+        // One-key copy on the focused card (Explorer's Ctrl+C).
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !clip.writing) (e.preventDefault(), copy(e));
+        // Delete puts it in the Recycle Bin; the strip below offers Undo.
+        else if (e.key === "Delete" && !clip.writing && onDelete) (e.preventDefault(), onDelete());
+      }}
+      // A real file drag out of the hub: Discord, Explorer and other apps take it.
+      draggable={!clip.writing}
+      onDragStart={(e) => (e.preventDefault(), !clip.writing && void fs.startDrag([clip.path]).catch(() => undefined))}
       className={cn(
         "group relative aspect-video cursor-pointer overflow-hidden rounded-lg border border-white/10 bg-black/40 outline-none hover:border-white/40 focus-visible:border-[#8ea0ff]",
         fresh && "lib-fresh",
@@ -213,15 +236,28 @@ function ClipTile({ clip, fresh, onOpen, onPin, onNote }: { clip: ClipMetadata; 
         >
           {icon("folder", "h-3.5 w-3.5")}
         </button>
+        <button
+          type="button"
+          title="Delete (Recycle Bin): Undo stays on screen for a few seconds"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete?.();
+          }}
+          className="grid h-6 w-6 place-items-center rounded-md bg-black/70 text-white/85 hover:bg-[#b3261e]"
+          data-testid="hub-clip-delete"
+          hidden={!onDelete || clip.writing}
+        >
+          {icon("trash", "h-3.5 w-3.5")}
+        </button>
       </div>
     </div>
   );
 }
 
 /** One recent screenshot: the picture itself; Copy, Pin and Show in folder on it. */
-function ShotTile({ shot, fresh, onOpen, onPin, onNote }: { shot: RecentShot; fresh?: boolean; onOpen: () => void; onPin: () => void; onNote: (text: string) => void }) {
+function ShotTile({ shot, fresh, onOpen, onPin, onNote, onDelete }: { shot: RecentShot; fresh?: boolean; onOpen: () => void; onPin: () => void; onNote: (text: string) => void; onDelete?: () => void }) {
   const [broken, setBroken] = useState(false);
-  const copy = (e: React.MouseEvent) => {
+  const copy = (e: { stopPropagation: () => void }) => {
     e.stopPropagation();
     void lastshot
       .copyPictureFile(shot.path)
@@ -236,7 +272,14 @@ function ShotTile({ shot, fresh, onOpen, onPin, onNote }: { shot: RecentShot; fr
       title={`${shot.file_name}\n${formatBytes(shot.size_bytes)} · ${agoText(shot.modified_ms)}\nClick to open it in Lastshot`}
       onClick={onOpen}
       // Only the card itself opens on Enter or Space: Copy, Pin and Show inside it run their own button.
-      onKeyDown={(e) => e.target === e.currentTarget && (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen())}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") (e.preventDefault(), onOpen());
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") (e.preventDefault(), copy(e));
+        else if (e.key === "Delete" && onDelete) (e.preventDefault(), onDelete());
+      }}
+      draggable
+      onDragStart={(e) => (e.preventDefault(), void fs.startDrag([shot.path]).catch(() => undefined))}
       className={cn(
         "group relative aspect-video cursor-pointer overflow-hidden rounded-lg border border-white/10 bg-black/40 outline-none hover:border-white/40 focus-visible:border-[#8ea0ff]",
         fresh && "lib-fresh",
@@ -279,6 +322,19 @@ function ShotTile({ shot, fresh, onOpen, onPin, onNote }: { shot: RecentShot; fr
           className="grid h-6 w-6 place-items-center rounded-md bg-black/70 text-white/85 hover:bg-black/90"
         >
           {icon("folder", "h-3.5 w-3.5")}
+        </button>
+        <button
+          type="button"
+          title="Delete (Recycle Bin): Undo stays on screen for a few seconds"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete?.();
+          }}
+          className="grid h-6 w-6 place-items-center rounded-md bg-black/70 text-white/85 hover:bg-[#b3261e]"
+          data-testid="hub-shot-delete"
+          hidden={!onDelete}
+        >
+          {icon("trash", "h-3.5 w-3.5")}
         </button>
       </div>
     </div>
@@ -605,26 +661,19 @@ function Widget({
           </button>
           {opOpen && (
             <div data-pop="" role="group" aria-label="Opacity" data-esc-layer="" onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), setOpOpen(false))} className="absolute right-0 top-full z-20 mt-1 flex w-[190px] items-center gap-2 rounded-lg border border-white/10 bg-[#1c1e25] p-2 shadow-2xl">
-              <input
-                type="range"
+              <Slider
+                onDark
                 min={40}
                 max={100}
+                step={1}
+                unit="%"
                 value={Math.round(opacity * 100)}
-                onChange={(e) => setOpacity(Number(e.target.value) / 100)}
-                onDoubleClick={() => setOpacity(1)}
-                className="min-w-0 flex-1"
+                defaultValue={100}
+                onChange={(n) => setOpacity(n / 100)}
                 aria-label="Opacity"
+                testid={`hub-widget-${id}-opacity-slider`}
+                className="min-w-0 flex-1"
               />
-              <input
-                type="number"
-                min={40}
-                max={100}
-                value={Math.round(opacity * 100)}
-                onChange={(e) => e.target.value && setOpacity(Number(e.target.value) / 100)}
-                className="w-12 rounded border border-white/15 bg-black/40 px-1 py-0.5 text-right font-mono text-[11px] text-white"
-                aria-label="Opacity in percent"
-              />
-              <span className="text-[11px] text-white/45">%</span>
             </div>
           )}
         </div>
@@ -739,6 +788,7 @@ function SettingsWidget({ settings, stats, onPatch, focus, failed, onRetry }: { 
           onOpenPath={(p) => void lastshot.openFolder(p)}
           onCheckForUpdates={() => setMsg("Check for updates from Lastshot's window (Settings › About).")}
           onOpenScreenshots={() => void lastshot.openScreenshotsFolder()}
+          page={focus ?? null}
         />
       </Suspense>
     </div>
@@ -899,6 +949,71 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
     void openPage(address);
     onClose();
   };
+  // Right-click on a clip tile: the registry's hub menu (quick verbs only: nothing that types or deletes).
+  const clipMenu = useClipMenu({
+    surface: "hub",
+    say: (_tone, title, body) => say(body ? `${title}: ${body}` : title),
+    own: (clip) => ({
+      open: () => go(clip.path),
+      "open-editor": () => {
+        postToEditor([clip.path], { mode: "open" });
+        go("lastshot://editor");
+      },
+      pin: () => void popOutClip(clip).then(onClose).catch((e) => say(errSentence(e))),
+      // The hub has no share hub: the caption is built here from the clip's own facts.
+      "copy-caption": () => {
+        const text = captionText(loadCaptionTemplate(), { title: clip.title || clip.file_name, game: clip.game, createdMs: clip.created_unix_ms, seconds: clip.duration_seconds });
+        void navigator.clipboard?.writeText(text).then(() => say(`Caption copied: ${text}`), () => say("Could not copy the caption"));
+      },
+    }),
+  });
+  // Delete from a card: the Recycle Bin, then a strip with Undo for a few seconds (the hub never asks "for good": no bin, no delete).
+  const [undo, setUndo] = useState<Deleted[]>([]);
+  const undoRef = useRef(undo);
+  undoRef.current = undo;
+  const undoTimer = useRef<number | null>(null);
+  useEffect(() => () => void (undoTimer.current && window.clearTimeout(undoTimer.current)), []);
+  const deleteItem = async (path: string, name: string) => {
+    try {
+      const r = await recycleSafely([path], async () => false);
+      if (!r.recycled.length) return say("Not deleted: that drive has no Recycle Bin, so Lastshot leaves it alone.");
+      setUndo((st) => pushDeleted(st, { paths: r.recycled, name }));
+      if (undoTimer.current) window.clearTimeout(undoTimer.current);
+      undoTimer.current = window.setTimeout(() => setUndo([]), UNDO_MS);
+      readShots();
+    } catch (e) {
+      say(errSentence(e));
+    }
+  };
+  const undoDelete = async () => {
+    const { item: u, rest } = popDeleted(undoRef.current);
+    if (!u) return;
+    setUndo(rest);
+    if (undoTimer.current) window.clearTimeout(undoTimer.current);
+    // The strip stays for the ones still to take back.
+    if (rest.length) undoTimer.current = window.setTimeout(() => setUndo([]), UNDO_MS);
+    try {
+      const back = await fs.restore(u.paths);
+      if (!back.length) return say("It is no longer in the Recycle Bin.");
+      say(`Put back “${u.name}”`);
+      readShots();
+    } catch (e) {
+      say(errSentence(e));
+    }
+  };
+  // Ctrl+Z in the hub takes back the last delete (nothing else in the hub is undoable).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "z" || !undoRef.current.length) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      e.preventDefault();
+      void undoDelete();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const openSettings = (section: string | null) => {
     setSettingsFocus(section);
     toggle("settings", true);
@@ -935,6 +1050,7 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
       .catch(() => say("No picture on the clipboard: copy one first (a screenshot, or a picture from any app)."));
   const tiles: { id: TileId; label: string; sub: string; key: string; global?: string; run: () => void; off?: boolean; why?: string | null }[] = [
     { id: "snip", label: HUB_LABEL.snip, sub: "Drag an area or click a window", key: hk(HUB_LABEL.snip), global: keys.snip, run: () => onAction("snip") },
+    { id: "last", label: "Last area", sub: "The area you picked last, to adjust", key: hk(HUB_LABEL.last), global: keys.last, run: () => onAction("last") },
     { id: "rec-area", label: HUB_LABEL.recArea, sub: "Drag a box or click a window", key: hk(HUB_LABEL.recArea), global: keys["rec-area"], run: () => onAction("rec-area") },
     { id: "rec-screen", label: HUB_LABEL.recScreen, sub: "Starts at once", key: hk(HUB_LABEL.recScreen), global: keys["rec-screen"], run: () => onAction("rec-screen") },
     {
@@ -950,7 +1066,7 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
     { id: "text", label: HUB_LABEL.text, sub: "From anything on screen", key: hk(HUB_LABEL.text), global: keys.text, run: () => onAction("text") },
     { id: "colour", label: HUB_LABEL.colour, sub: "Click anywhere", key: hk(HUB_LABEL.colour), global: keys.colour, run: () => onAction("colour") },
     { id: "free", label: HUB_LABEL.free, sub: "Draw round what you want", key: hk(HUB_LABEL.free), run: () => onAction("free") },
-    { id: "live", label: HUB_LABEL.live, sub: "A part of the screen, live, in a frame", key: hk(HUB_LABEL.live), global: keys.live, run: () => onAction("live") },
+    { id: "live" as const, label: HUB_LABEL.live, sub: "A part of the screen, live, in a frame", key: hk(HUB_LABEL.live), global: keys.live, run: () => onAction("live") },
     { id: "pin", label: HUB_LABEL.pin, sub: "The copied picture stays on top", key: hk(HUB_LABEL.pin), run: pinClipboard },
   ];
   if (live) {
@@ -964,7 +1080,7 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
     }, { id: "snip", label: ACTIONS.area.label, sub: "Drag an area or click a window", key: hk(HUB_LABEL.snip), run: () => onAction("snip") });
     // The clip block has the replay; drawing needs the live desktop.
     for (let i = tiles.length - 1; i >= 0; i--) if (tiles[i].id === "replay" || (noFocus && tiles[i].id === "draw")) tiles.splice(i, 1);
-    if (live.toolsOff) for (const t of tiles) if (t.id === "snip" || t.id === "rec-area" || t.id === "text" || t.id === "colour" || t.id === "free" || t.id === "live") t.why = live.toolsOff;
+    if (live.toolsOff) for (const t of tiles) if (t.id === "snip" || t.id === "last" || t.id === "rec-area" || t.id === "text" || t.id === "colour" || t.id === "free" || t.id === "live") t.why = live.toolsOff;
   }
   const tileRun = (id: TileId) => () => {
     const t = tiles.find((x) => x.id === id);
@@ -977,6 +1093,7 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
   const hubList = toRegistry(
     hubKeymap({
       snip: tileRun("snip"),
+      last: tileRun("last"),
       recArea: tileRun("rec-area"),
       recScreen: tileRun("rec-screen"),
       replay: tileRun("replay"),
@@ -1042,6 +1159,7 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
       onContextMenu={(e) => e.preventDefault()}
       data-testid="snip-hub"
     >
+      {clipMenu.node}
       {/* The layer's top bar: status, widget switches, the ways into the app, close. */}
       {!pinnedOnly && (
       <div
@@ -1272,6 +1390,8 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
                         .catch((e) => say(errSentence(e)))
                     }
                     onNote={say}
+                    onMenu={(e) => clipMenu.open(e, it.clip)}
+                    onDelete={() => void deleteItem(it.clip.path, it.clip.title || it.clip.file_name)}
                   />
                 ) : (
                   <ShotTile
@@ -1285,6 +1405,7 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
                         .catch((e) => say(errSentence(e)))
                     }
                     onNote={say}
+                    onDelete={() => void deleteItem(it.shot.path, it.shot.file_name)}
                   />
                 ),
               )}
@@ -1324,6 +1445,22 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
       {loadFailed && !settings && (
         <div className="pointer-events-auto absolute left-1/2 top-16 -translate-x-1/2 rounded-xl bg-black/75 px-4 text-white" data-testid="hub-load-failed">
           <LoadState failed="Could not load your settings." onRetry={() => setLoadTry((n) => n + 1)} />
+        </div>
+      )}
+
+      {/* A card was deleted: Undo for a few seconds (Ctrl+Z too). */}
+      {undo.length > 0 && (
+        <div
+          className="pointer-events-auto absolute flex -translate-x-1/2 items-center gap-2 rounded-full bg-[#262a35]/95 py-1 pl-3 pr-1.5 text-[12px] text-white shadow-lg"
+          style={{ left: work.x + work.w / 2, top: work.y + work.h - 82, maxWidth: work.w - 24 }}
+          role="status"
+          data-testid="hub-undo"
+        >
+          <span className="min-w-0 truncate">Deleted “{undo[undo.length - 1].name}”{undo.length > 1 ? ` (and ${undo.length - 1} more)` : ""}</span>
+          <button type="button" onClick={() => void undoDelete()} className="rounded-full bg-[#5d72db] px-2.5 py-0.5 font-medium text-white hover:bg-[#6f83e6]" data-testid="hub-undo-btn">
+            Undo
+          </button>
+          <CloseX testid="hub-undo-x" onClick={() => setUndo([])} />
         </div>
       )}
 
@@ -1447,4 +1584,33 @@ function LiveClips({ live, onSaved }: { live: LiveHub; onSaved: (text: string) =
       )}
     </div>
   );
+}
+
+/**
+ * Warm-up (warm.rs idle scheduler): everything the first open would wait on,
+ * done while the PC is idle and the layer is hidden: the clip list, settings,
+ * stats, the recent shots, the first pictures, the Settings chunk. The same
+ * caches the open reads (hubCache, library, thumbCache), so the first open
+ * paints like the second. Costs about 1 to 3 MB of the layer's page.
+ */
+export async function warmHub(): Promise<void> {
+  library.start();
+  void import("./SettingsPanel");
+  void lastshot.getMonitors().catch(() => undefined);
+  const [s, st, sh] = await Promise.all([lastshot.getSettings().catch(() => null), lastshot.getStats().catch(() => null), lastshot.recentShots(12).catch(() => null)]);
+  if (s) hubCache.settings = s;
+  if (st) hubCache.stats = st;
+  if (sh) {
+    hubCache.shots = sh;
+    for (const shot of sh.slice(0, 8)) {
+      const im = new Image();
+      im.decoding = "async";
+      im.src = assetUrl(shot.path);
+    }
+  }
+  // The clip list: wait for its first read (10 s at most), then the first pictures, in turn.
+  for (let i = 0; i < 50 && library.getSnapshot().status !== "ready"; i++) await new Promise((r) => setTimeout(r, 200));
+  for (const clip of library.getSnapshot().clips.slice(0, 8)) {
+    await thumbFor(clip.path, { at: Math.min(1, clip.duration_seconds / 2) }).catch(() => null);
+  }
 }

@@ -37,6 +37,8 @@ export interface ListHeaderProps<T> {
   minWidth: number;
   gap: number;
   pad: number;
+  /** Extra room on the right (the list's scrollbar), so the columns line up with the rows. */
+  endPad?: number;
   sort?: SortSpec | null;
   onSort?: (col: string) => void;
   onResize: (col: string, width: number, done: boolean) => void;
@@ -142,6 +144,11 @@ export default function ListHeader<T>(p: ListHeaderProps<T>) {
       if (e.key === "ArrowLeft" && i > 1) p.onMove(c.def.id, ids[i - 1]);
       if (e.key === "ArrowRight" && i < ids.length - 1)
         p.onMove(c.def.id, ids[i + 2] ?? null);
+    } else if (!e.ctrlKey && !e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      // Left and Right walk along the headers.
+      e.preventDefault();
+      const cells = Array.from(row.current?.querySelectorAll<HTMLElement>("[role=columnheader]") ?? []);
+      cells[Math.max(0, Math.min(cells.length - 1, i + (e.key === "ArrowLeft" ? -1 : 1)))]?.focus();
     } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
       e.preventDefault();
       const r = e.currentTarget.getBoundingClientRect();
@@ -171,7 +178,7 @@ export default function ListHeader<T>(p: ListHeaderProps<T>) {
           gridTemplateColumns: p.template,
           columnGap: p.gap,
           paddingLeft: p.pad / 2,
-          paddingRight: p.pad / 2,
+          paddingRight: p.pad / 2 + (p.endPad ?? 0),
         }}
       >
         {p.cols.map((c, i) => {

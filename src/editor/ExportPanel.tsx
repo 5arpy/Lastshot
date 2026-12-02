@@ -19,6 +19,7 @@ import {
   warnings,
 } from "./exportSettings";
 import { Seg } from "./ui";
+import { type EndCard, cleanEndCard, loadEndCard, saveEndCard } from "./endCard";
 
 /**
  * Export…: a target in one click (the best export is picked already), what
@@ -49,6 +50,14 @@ export default function ExportPanel({
   onMakeVertical: () => void;
 }) {
   const list = useMemo(() => presets(shareMb), [shareMb]);
+  // The end card is its own saved choice (it applies to every export from the editor while it is on).
+  const [card, setCardState] = useState<EndCard>(loadEndCard);
+  const setCard = (c: EndCard, draft = false) => {
+    if (draft) return setCardState(c);
+    const k = cleanEndCard(c);
+    setCardState(k);
+    saveEndCard(k);
+  };
   const [s, setS] = useState<ExportSettings>(() => {
     const c = clean(initial);
     return { ...c, preset: matchPreset(c, list) };
@@ -179,6 +188,28 @@ export default function ExportPanel({
               { v: "copy", label: "Copy to paste", title: "On the clipboard, ready to paste in Discord, a browser or Explorer" },
             ]}
           />
+        </Row>
+
+        <Row label="End card">
+          <div className="flex flex-wrap items-center gap-2">
+            <Seg value={card.on ? "on" : "off"} onChange={(v) => setCard({ ...card, on: v === "on" })} options={[{ v: "off", label: "Off" }, { v: "on", label: "On", title: "A second or two of text after the last picture" }]} />
+            {card.on && (
+              <>
+                <input
+                  value={card.text}
+                  maxLength={80}
+                  onChange={(e) => setCard({ ...card, text: e.target.value }, true)}
+                  onBlur={() => setCard(card)}
+                  aria-label="End card text"
+                  data-testid="endcard-text"
+                  className="w-44 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-[11px] text-ink focus:border-accent focus:outline-none"
+                />
+                <NumberField value={card.seconds} min={0.5} max={6} step={0.5} digits={1} onChange={(v) => setCard({ ...card, seconds: v })} aria-label="End card seconds" testid="endcard-seconds" className="w-14 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none" />
+                s
+              </>
+            )}
+            {!card.on && <span className="text-[10.5px] text-ink-4">Off: nothing is added to your video.</span>}
+          </div>
         </Row>
 
         <div className="rounded-lg border border-line bg-surface-2 px-3 py-2" data-testid="export-summary">

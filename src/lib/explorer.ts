@@ -34,6 +34,8 @@ export interface FolderEntry {
   latest: ClipMetadata | null;
   /** An extra library folder shown at the top level. */
   external?: boolean;
+  /** When the folder itself changed (from a real listing). */
+  modified?: number;
 }
 export interface ClipEntry {
   kind: "clip";
@@ -211,15 +213,188 @@ export function recentClips(clips: readonly ClipMetadata[], now = Date.now()): E
     .map((clip) => ({ kind: "clip" as const, clip }));
 }
 
-function matches(q: string, ...fields: string[]) {
-  return fields.some((f) => f.toLowerCase().includes(q));
+/**
+ * A search as typed (the same rules as the Rust side, src-tauri/src/fs_search.rs):
+ * words (all must match), "a phrase", -not, wildcards (*.mp4, r?d*), ext:png,jpg,
+ * is:folder or is:file.
+ */
+export interface SearchQuery {
+  words: string[];
+  not: string[];
+  globs: RegExp[];
+  exts: string[];
+  kind: "any" | "file" | "folder";
+  /** `size:>100mb`, `size:large` (bytes; a size filter leaves folders out, like Explorer). */
+  minSize?: number;
+  maxSize?: number;
+  /** `date:today`, `date:7d`, `date:>2026-01-01` (ms since 1970, resolved on the local clock). */
+  after?: number;
+  before?: number;
+  /** `game:valorant` (a clip's game; on disk, part of the name). */
+  games: string[];
+}
+
+/** `kind:` words and the extensions they stand for. */
+export const KIND_EXTS: Record<string, string[]> = {
+  video: ["mp4", "mkv", "mov", "webm", "avi", "wmv", "flv", "m4v", "ts", "mts"],
+  picture: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "svg", "ico"],
+  audio: ["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma"],
+  document: ["txt", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "md", "rtf", "csv", "json", "odt"],
+  archive: ["zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst"],
+  app: ["exe", "msi", "lnk", "bat", "cmd", "ps1"],
+};
+const KIND_ALIAS: Record<string, string> = {
+  video: "video", videos: "video", movie: "video", clip: "video", clips: "video",
+  picture: "picture", pictures: "picture", image: "picture", images: "picture", photo: "picture", photos: "picture", pic: "picture", screenshot: "picture", screenshots: "picture",
+  audio: "audio", music: "audio", sound: "audio", song: "audio", songs: "audio",
+  doc: "document", docs: "document", document: "document", documents: "document", text: "document",
+  archive: "archive", archives: "archive", zip: "archive", compressed: "archive",
+  app: "app", apps: "app", program: "app", programs: "app",
+};
+
+/** `100mb`, `1.5 GB`, `20k`, `512` → bytes (null when it is not a size). */
+export function parseSize(s: string): number | null {
+  const m = /^(\d+(?:\.\d+)?)\s*(k|m|g|t)?i?b?$/i.exec(s.trim());
+  if (!m) return null;
+  const unit = (m[2] ?? "").toLowerCase();
+  const mult = unit === "k" ? 1024 : unit === "m" ? 1024 ** 2 : unit === "g" ? 1024 ** 3 : unit === "t" ? 1024 ** 4 : 1;
+  return Math.round(parseFloat(m[1]) * mult);
+}
+const SIZE_WORDS: Record<string, [number | undefined, number | undefined]> = {
+  empty: [undefined, 0],
+  tiny: [undefined, 16 * 1024],
+  small: [undefined, 1024 ** 2],
+  medium: [1024 ** 2, 128 * 1024 ** 2],
+  large: [128 * 1024 ** 2, 1024 ** 3],
+  huge: [1024 ** 3, 4 * 1024 ** 3],
+  gigantic: [4 * 1024 ** 3, undefined],
+};
+
+/** Local midnight of the day `now` is in. */
+const dayStart = (now: number) => {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+};
+/** `today`, `yesterday`, `week`, `month`, `year`, `7d`, `2w`, `3m`, `>2026-01-01`, `<2026-01-01`, `2026-11-30` → [after, before). */
+export function parseDate(v: string, now = Date.now()): [number | undefined, number | undefined] | null {
+  const DAY = 86_400_000;
+  const t = dayStart(now);
+  switch (v) {
+    case "today":
+      return [t, undefined];
+    case "yesterday":
+      return [t - DAY, t];
+    case "week":
+    case "thisweek":
+      return [t - 6 * DAY, undefined];
+    case "month":
+    case "thismonth": {
+      const d = new Date(now);
+      return [new Date(d.getFullYear(), d.getMonth(), 1).getTime(), undefined];
+    }
+    case "year":
+    case "thisyear":
+      return [new Date(new Date(now).getFullYear(), 0, 1).getTime(), undefined];
+  }
+  const rel = /^(\d+)(d|w|m|y)$/.exec(v);
+  if (rel) {
+    const n = parseInt(rel[1], 10);
+    const days = rel[2] === "d" ? n : rel[2] === "w" ? n * 7 : rel[2] === "m" ? n * 30 : n * 365;
+    return [t - (days - 1) * DAY, undefined];
+  }
+  const abs = /^(>=?|<=?)?(\d{4})-(\d{1,2})(?:-(\d{1,2}))?$/.exec(v);
+  if (abs) {
+    const from = new Date(+abs[2], +abs[3] - 1, abs[4] ? +abs[4] : 1).getTime();
+    const to = abs[4] ? from + DAY : new Date(+abs[2], +abs[3], 1).getTime();
+    if (abs[1]?.startsWith(">")) return [abs[1] === ">=" ? from : to, undefined];
+    if (abs[1]?.startsWith("<")) return [undefined, abs[1] === "<=" ? to : from];
+    return [from, to];
+  }
+  return null;
+}
+
+export function parseQuery(input: string, now = Date.now()): SearchQuery {
+  const out: SearchQuery = { words: [], not: [], globs: [], exts: [], kind: "any", games: [] };
+  const toks: string[] = [];
+  let cur = "";
+  let quoted = false;
+  for (const c of input) {
+    if (c === '"') quoted = !quoted;
+    else if (/\s/.test(c) && !quoted) {
+      if (cur) toks.push(cur);
+      cur = "";
+    } else cur += c;
+  }
+  if (cur) toks.push(cur);
+  for (const t of toks) {
+    const l = t.toLowerCase();
+    const ext = /^(?:ext|type):(.*)$/.exec(l);
+    const is = /^(?:is|kind):(.*)$/.exec(l);
+    const size = /^size:(.*)$/.exec(l);
+    const date = /^(?:date|modified|dm):(.*)$/.exec(l);
+    const game = /^game:(.+)$/.exec(l);
+    if (ext) out.exts.push(...ext[1].split(/[,;|]/).map((e) => e.trim().replace(/^[.*]+/, "")).filter(Boolean));
+    else if (is) {
+      for (const k of is[1].split(/[,;|]/)) {
+        if (/^(folders?|dir|directory)$/.test(k)) out.kind = "folder";
+        else if (/^files?$/.test(k)) out.kind = "file";
+        else if (KIND_ALIAS[k]) out.exts.push(...KIND_EXTS[KIND_ALIAS[k]]);
+      }
+    } else if (size) {
+      const v = size[1];
+      const w = SIZE_WORDS[v];
+      const cmp = /^(>=?|<=?)(.+)$/.exec(v);
+      if (w) [out.minSize, out.maxSize] = w;
+      else if (cmp && parseSize(cmp[2]) !== null) {
+        if (cmp[1].startsWith(">")) out.minSize = parseSize(cmp[2])!;
+        else out.maxSize = parseSize(cmp[2])!;
+      }
+    } else if (date) {
+      const r = parseDate(date[1], now);
+      if (r) [out.after, out.before] = r;
+    } else if (game) out.games.push(game[1]);
+    else if (l.length > 1 && l.startsWith("-")) out.not.push(l.slice(1));
+    else if (/[*?]/.test(l)) out.globs.push(new RegExp("^" + l.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "s"));
+    else out.words.push(l);
+  }
+  return out;
+}
+
+/** Nothing to look for yet (only "-x" or "ext:" with no value). */
+export const queryEmpty = (q: SearchQuery) =>
+  !q.words.length && !q.globs.length && !q.exts.length && q.kind === "any" && !q.games.length && q.minSize === undefined && q.maxSize === undefined && q.after === undefined && q.before === undefined;
+
+/** The name test plus size, date and game (`game` = a clip's game; files on disk have none and match by name). */
+export function entryMatches(q: SearchQuery, name: string, dir: boolean, o: { extra?: string; size?: number; modified?: number; game?: string } = {}): boolean {
+  if ((q.minSize !== undefined || q.maxSize !== undefined) && (dir || o.size === undefined || (q.minSize !== undefined && o.size < q.minSize) || (q.maxSize !== undefined && o.size > q.maxSize))) return false;
+  if ((q.after !== undefined || q.before !== undefined) && (o.modified === undefined || (q.after !== undefined && o.modified < q.after) || (q.before !== undefined && o.modified >= q.before))) return false;
+  if (q.games.length) {
+    const g = (o.game ?? "").toLowerCase();
+    const lower = name.toLowerCase();
+    if (!q.games.every((x) => (g ? g.includes(x) : lower.includes(x)))) return false;
+  }
+  return nameMatches(q, name, dir, o.extra ?? "");
+}
+
+/** Whether a name fits; `extra` is more text the words may also match (a clip's game, tags). */
+export function nameMatches(q: SearchQuery, name: string, dir: boolean, extra = ""): boolean {
+  if ((q.kind === "file" && dir) || (q.kind === "folder" && !dir)) return false;
+  const lower = name.toLowerCase();
+  if (q.exts.length) {
+    const i = lower.lastIndexOf(".");
+    if (dir || i < 0 || !q.exts.includes(lower.slice(i + 1))) return false;
+  }
+  const hay = extra ? lower + " | " + extra.toLowerCase() : lower;
+  return q.words.every((w) => hay.includes(w)) && !q.not.some((w) => lower.includes(w)) && q.globs.every((g) => g.test(lower));
 }
 
 /** Search: in the current folder (and its subfolders), or everywhere. */
 export function searchClips(clips: readonly ClipMetadata[], q: string, within: string | null): Entry[] {
-  const s = q.trim().toLowerCase();
+  const pq = parseQuery(q);
+  if (queryEmpty(pq)) return [];
   return clips
-    .filter((c) => (!within || isInside(c.path, within)) && matches(s, c.file_name, c.title, clipGame(c), ...c.tags))
+    .filter((c) => (!within || isInside(c.path, within)) && entryMatches(pq, c.file_name, false, { extra: [c.title, clipGame(c), ...c.tags].join(" | "), size: c.size_bytes, modified: c.created_unix_ms, game: clipGame(c) }))
     .sort(byNewest)
     .map((clip) => ({ kind: "clip" as const, clip }));
 }
@@ -240,7 +415,7 @@ function key(e: Entry, col: SortCol): number | string {
   if (e.kind === "folder") {
     switch (col) {
       case "date":
-        return e.latest?.created_unix_ms ?? 0;
+        return e.latest?.created_unix_ms ?? e.modified ?? 0;
       case "size":
         return e.bytes;
       case "length":
@@ -341,16 +516,46 @@ export function locText(loc: Loc): string {
     case "folder":
       return loc.path;
     case "all":
-      return "All clips";
+      return "lastshot://clips/all";
     case "recent":
-      return "Recent";
+      return "lastshot://clips/recent";
     case "starred":
-      return "Starred";
+      return "lastshot://clips/starred";
     case "tag":
-      return `#${loc.tag}`;
+      return `lastshot://clips/tag/${encodeURIComponent(loc.tag)}`;
     case "pc":
-      return "This PC";
+      return "lastshot://clips/pc";
   }
+}
+
+/** A `lastshot://clips/...` address (or a place's name) as a place, or null. */
+export function placeOfText(text: string): Loc | null {
+  const t = text.trim().replace(/[\\/]+$/, "");
+  const m = /^lastshot:\/\/(?:clips|files|explorer)(?:\/(.*))?$/i.exec(t);
+  const sub = m ? (m[1] ?? "").toLowerCase() : null;
+  if (sub !== null) {
+    if (sub === "" || sub === "all") return { kind: "all" };
+    if (sub === "recent") return { kind: "recent" };
+    if (sub === "starred") return { kind: "starred" };
+    if (sub === "pc") return { kind: "pc" };
+    if (sub.startsWith("tag/")) {
+      // A broken "%" (typed by hand) is taken as it is, never an error.
+      const raw = m![1].slice(4);
+      let tag = raw;
+      try {
+        tag = decodeURIComponent(raw);
+      } catch {
+        /* as typed */
+      }
+      return { kind: "tag", tag };
+    }
+    return null;
+  }
+  if (/^(all|all clips|clips|library)$/i.test(t)) return { kind: "all" };
+  if (/^recent$/i.test(t)) return { kind: "recent" };
+  if (/^starred$/i.test(t)) return { kind: "starred" };
+  if (/^(this pc|pc|computer|my computer)$/i.test(t)) return { kind: "pc" };
+  return null;
 }
 
 /** One level up: the parent folder (a drive goes up to This PC), or null at This PC. */
@@ -453,7 +658,7 @@ export function mergeListing(base: readonly Entry[], listing: readonly Listed[],
     if (seen.has(k)) continue;
     out.push(
       l.dir
-        ? { kind: "folder", path: l.path, name: l.name, count: 0, bytes: 0, latest: null }
+        ? { kind: "folder", path: l.path, name: l.name, count: 0, bytes: 0, latest: null, modified: l.modifiedMs }
         : { kind: "file", path: l.path, name: l.name, size: l.size, modified: l.modifiedMs, readonly: l.readonly || undefined },
     );
   }
@@ -470,7 +675,7 @@ export function extraHits(clipHits: readonly Entry[], disk: readonly Listed[], c
     shown.add(k);
     out.push(
       l.dir
-        ? { kind: "folder", path: l.path, name: l.name, count: 0, bytes: 0, latest: null }
+        ? { kind: "folder", path: l.path, name: l.name, count: 0, bytes: 0, latest: null, modified: l.modifiedMs }
         : { kind: "file", path: l.path, name: l.name, size: l.size, modified: l.modifiedMs, readonly: l.readonly || undefined },
     );
   }
@@ -555,4 +760,204 @@ export function moveFocus(key: string, at: number, count: number, cols: number, 
 export function keepsOwnFocus(target: EventTarget | null): boolean {
   const t = target as { closest?: (s: string) => unknown } | null;
   return !!t?.closest?.('[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"] input,input,textarea,select,[contenteditable]:not([contenteditable="false"]),[data-keeps-focus]');
+}
+
+/** Search scope: only this folder (type to filter), it and everything below (default), or all of Files. */
+/** Where a search looks: this folder, this folder and below, the whole library (clips and linked folders), the whole PC (index). */
+export type SearchScope = "here" | "below" | "library" | "pc";
+export const SCOPES: readonly SearchScope[] = ["here", "below", "library", "pc"];
+export const SCOPE_LABEL: Record<SearchScope, string> = { here: "This folder", below: "This folder and subfolders", library: "All clips", pc: "This PC" };
+export const SCOPE_SHORT: Record<SearchScope, string> = { here: "This folder", below: "+ Subfolders", library: "All clips", pc: "This PC" };
+/** The scope in force at `loc`: folders use the pick; This PC searches the PC; library places search the library (or the PC when picked). */
+export function scopeAt(scope: SearchScope, loc: Loc): SearchScope {
+  if (loc.kind === "folder") return scope;
+  if (loc.kind === "pc") return "pc";
+  return scope === "pc" ? "pc" : "library";
+}
+export const SCOPE_KEY = "lastshot.files.searchScope";
+export const RECENT_KEY = "lastshot.files.recentSearches";
+
+export function readScope(): SearchScope {
+  try {
+    const v = localStorage.getItem(SCOPE_KEY);
+    if (v === "all") return "library"; // the old "Everywhere"
+    return v === "here" || v === "library" || v === "pc" ? v : "below";
+  } catch {
+    return "below";
+  }
+}
+
+export function readRecentSearches(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(0, 12) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Puts a search first in the recent list (no duplicates, at most 12). */
+export function rememberSearch(q: string): string[] {
+  const t = q.trim();
+  const list = readRecentSearches();
+  if (t.length < 2) return list;
+  const next = [t, ...list.filter((x) => x.toLowerCase() !== t.toLowerCase())].slice(0, 12);
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    /* not remembered */
+  }
+  return next;
+}
+
+/** A search a new Files tab starts with ("open the results in a new tab"); the tab that opens next takes it. */
+let pendingSearch: { q: string; scope: SearchScope; loc: Loc; at: number } | null = null;
+export const setPendingSearch = (q: string, scope: SearchScope, loc: Loc) => void (pendingSearch = { q, scope, loc, at: Date.now() });
+export function takePendingSearch(): { q: string; scope: SearchScope; loc: Loc } | null {
+  const p = pendingSearch;
+  pendingSearch = null;
+  return p && Date.now() - p.at < 8000 ? p : null;
+}
+
+/** The same item once (by path), first one wins. */
+export function dedupeEntries(list: readonly Entry[]): Entry[] {
+  const seen = new Set<string>();
+  return list.filter((e) => {
+    const k = normPath(entryPath(e));
+    return seen.has(k) ? false : (seen.add(k), true);
+  });
+}
+
+// ---------------------------------------------------------------- Group by
+/** How the Details list is grouped under header rows. */
+export type GroupBy = "none" | "type" | "date" | "folder" | "game";
+export const GROUP_KEY = "lastshot.files.groupBy";
+export const GROUPS: readonly GroupBy[] = ["none", "type", "date", "folder", "game"];
+
+export function readGroup(): GroupBy {
+  try {
+    const v = localStorage.getItem(GROUP_KEY);
+    return GROUPS.includes(v as GroupBy) ? (v as GroupBy) : "none";
+  } catch {
+    return "none";
+  }
+}
+
+const DOC = /\.(txt|md|pdf|docx?|rtf|odt|pptx?|log|csv)$/i;
+const SHEET = /\.(xlsx?|ods|tsv)$/i;
+const ARCHIVE = /\.(zip|rar|7z|tar|gz|bz2|xz)$/i;
+const CODE = /\.(js|jsx|ts|tsx|json|rs|py|c|cpp|h|cs|java|go|html?|css|ps1|bat|sh|toml|ya?ml|xml)$/i;
+const AUDIO = /\.(mp3|m4a|aac|wav|flac|ogg|oga|opus)$/i;
+const dateOf = (e: Entry): number => (e.kind === "clip" ? e.clip.created_unix_ms : e.kind === "file" ? e.modified : (e.latest?.created_unix_ms ?? e.modified ?? 0));
+
+/** The group an entry sits in: a sort rank (groups come in this order), then its label. */
+export function groupOf(e: Entry, by: GroupBy, now = Date.now()): { rank: number; label: string } {
+  if (by === "type") {
+    if (e.kind === "folder") return { rank: 0, label: "Folders" };
+    const name = e.kind === "clip" ? e.clip.file_name : e.name;
+    if (e.kind === "clip" || VIDEO.test(name)) return { rank: 1, label: "Videos" };
+    if (PICTURE.test(name)) return { rank: 2, label: "Pictures" };
+    if (AUDIO.test(name)) return { rank: 3, label: "Sounds" };
+    if (DOC.test(name)) return { rank: 4, label: "Documents" };
+    if (SHEET.test(name)) return { rank: 5, label: "Spreadsheets" };
+    if (ARCHIVE.test(name)) return { rank: 6, label: "Archives" };
+    if (CODE.test(name)) return { rank: 7, label: "Code" };
+    return { rank: 8, label: "Other files" };
+  }
+  if (by === "date") {
+    const t = dateOf(e);
+    if (!t) return { rank: 9, label: "No date" };
+    const d = new Date(now);
+    const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const dow = (d.getDay() + 6) % 7; // Monday first
+    const buckets: [number, string][] = [
+      [day, "Today"],
+      [day - 86400000, "Yesterday"],
+      [day - dow * 86400000, "Earlier this week"],
+      [new Date(d.getFullYear(), d.getMonth(), 1).getTime(), "Earlier this month"],
+      [new Date(d.getFullYear(), 0, 1).getTime(), "Earlier this year"],
+    ];
+    const i = buckets.findIndex(([from]) => t >= from);
+    return i >= 0 ? { rank: i, label: buckets[i][1] } : { rank: 5, label: "Older" };
+  }
+  if (by === "game") {
+    if (e.kind === "folder") return { rank: 0, label: "Folders" };
+    if (e.kind === "clip") {
+      const g = clipGame(e.clip);
+      return g ? { rank: 1, label: g } : { rank: 2, label: "No game" };
+    }
+    return { rank: 3, label: "Other files" };
+  }
+  if (by === "folder") {
+    const p = parentOf(entryPath(e)).replace(/\//g, "\\");
+    return { rank: 0, label: p };
+  }
+  return { rank: 0, label: "" };
+}
+
+/** Entries gathered by group, each group keeping the order it had. */
+export function groupSort(entries: readonly Entry[], by: GroupBy, now = Date.now()): Entry[] {
+  if (by === "none") return [...entries];
+  const g = entries.map((e, i) => ({ e, i, ...groupOf(e, by, now) }));
+  g.sort((a, b) => a.rank - b.rank || (by === "folder" || by === "game" ? a.label.localeCompare(b.label, undefined, { numeric: true }) : 0) || a.i - b.i);
+  return g.map((x) => x.e);
+}
+
+export type GroupRow = { header: string; count: number } | { index: number };
+
+/** The flat list the Details view draws: a header row before each group, then its entries (indexes into `entries`, already group-sorted). */
+export function groupRows(entries: readonly Entry[], by: GroupBy, label: (g: string) => string = (s) => s, now = Date.now()): GroupRow[] {
+  if (by === "none") return entries.map((_, index) => ({ index }));
+  const out: GroupRow[] = [];
+  let cur: string | null = null;
+  let head: { header: string; count: number } | null = null;
+  let exts = new Set<string>();
+  const close = () => {
+    // A group of one kind of file says which (Documents .txt).
+    if (by === "type" && head && exts.size === 1 && !/^(Folders|Videos|Pictures)/.test(head.header)) head.header += ` (.${[...exts][0]})`;
+  };
+  entries.forEach((e, index) => {
+    const l = groupOf(e, by, now).label;
+    if (l !== cur) {
+      close();
+      cur = l;
+      head = { header: label(l), count: 0 };
+      exts = new Set();
+      out.push(head);
+    }
+    head!.count++;
+    const n = entryName(e);
+    exts.add(e.kind === "folder" ? "" : (n.includes(".") ? n.slice(n.lastIndexOf(".") + 1).toLowerCase() : ""));
+    out.push({ index });
+  });
+  close();
+  return out;
+}
+
+// ---------------------------------------------------------------- sort per folder
+export const SORT_MAP_KEY = "lastshot.files.sortByFolder";
+export function readSortMap(): Record<string, SortSpec> {
+  try {
+    const v = JSON.parse(localStorage.getItem(SORT_MAP_KEY) ?? "{}");
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
+  }
+}
+export function writeSortMap(m: Record<string, SortSpec>): void {
+  try {
+    const keys = Object.keys(m);
+    // Keeps the newest few hundred folders.
+    const keep = keys.length > 400 ? Object.fromEntries(keys.slice(-300).map((k) => [k, m[k]])) : m;
+    localStorage.setItem(SORT_MAP_KEY, JSON.stringify(keep));
+  } catch {
+    /* not remembered */
+  }
+}
+
+/** A plain folder opens on Name, A to Z, like File Explorer; a place that is mostly clips, videos or pictures on Date, newest first. */
+export function autoSort(entries: readonly Entry[]): SortSpec {
+  const files = entries.filter((e) => e.kind !== "folder");
+  const media = files.filter((e) => e.kind === "clip" || VIDEO.test(e.name) || PICTURE.test(e.name)).length;
+  return files.length && media * 2 >= files.length ? { col: "date", desc: true } : { col: "name", desc: false };
 }

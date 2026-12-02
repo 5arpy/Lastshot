@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Banner, CloseX } from "./Popup";
 import { sourceProblem } from "../lib/clipSound";
-import { EVT_GUARD, guard } from "../lib/devices";
+import { EVT_GUARD, guard, type PendingQuestion } from "../lib/devices";
+import GuardQuestion from "./GuardQuestion";
 import type { AppSettings, BarState, CaptureSource, DiskInfo, EngineStats } from "../lib/types";
 import SourcePicker, { sourceLabel } from "./SourcePicker";
 import QuickSettings from "./QuickSettings";
@@ -42,6 +43,7 @@ interface Props {
   /** Records the full screen or one window / app. */
   onRecordSource: (src: CaptureSource) => void;
   onMarker: () => void;
+  onUndoMarker: () => void;
   onDiscardRecording: () => void;
   /** Opens the control bar again after it was closed. */
   onShowBar: () => void;
@@ -102,6 +104,7 @@ function SoundPill({
   on,
   problem,
   onClick,
+  address,
 }: {
   icon: ReactNode;
   name: string;
@@ -109,11 +112,14 @@ function SoundPill({
   on: boolean;
   problem?: string | null;
   onClick: () => void;
+  /** Ctrl+click / middle-click opens this page in a new tab. */
+  address?: string;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      data-open={address}
       title={problem ?? `${name}: ${what}. Click to change.`}
       className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg border border-line bg-surface px-3 py-2 text-left transition-colors hover:border-accent/60"
     >
@@ -197,6 +203,7 @@ export default function HomeDashboard({
   onRecordArea,
   onRecordSource,
   onMarker,
+  onUndoMarker,
   onDiscardRecording,
   onShowBar,
   onScreenshot,
@@ -205,7 +212,7 @@ export default function HomeDashboard({
   onOpenClips,
   onOpenAudio,
 }: Props) {
-  const questions = useGuardQuestions();
+  const [questions, reloadQuestions] = useGuardQuestions();
   // One truth with the top pill, the tray and the hub (replayStatus): a
   // replay that recovers stays on, the switch can turn it off, Record stays
   // open, and Save still saves what it holds (beta test, 2026-11-30).
@@ -263,6 +270,21 @@ export default function HomeDashboard({
 
   return (
     <section className="space-y-3">
+      {/* The Audio guard asked something: nothing changes until it is answered, so say it here too, above everything else while it is open. */}
+      {questions.length > 0 && (
+        <div className="mb-1" data-testid="home-guard-question">
+          {/* One compact card; the rest wait behind a link, so Save replay never moves out of view. */}
+          <GuardQuestion
+            key={questions[0].id}
+            q={questions[0]}
+            compact
+            extra={questions.length > 1 && onOpenAudio ? { n: questions.length - 1, onOpen: onOpenAudio } : undefined}
+            onAnswered={reloadQuestions}
+            onError={() => undefined}
+          />
+        </div>
+      )}
+
       {/* Status line: the switch first, then what it is and its state, then its cost (APP-MODEL 2.13). */}
       <div className="panel flex flex-wrap items-center justify-between gap-3 rounded-xl px-4 py-3">
         <ControlRow
@@ -308,8 +330,8 @@ export default function HomeDashboard({
             </span>
           )}
           {eco?.active && (
-            <span title="ECO: a shorter, lighter replay while on battery or low on memory. Settings › Instant replay." className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-warn">
-              ECO ({eco.reason === "battery" ? "battery" : "low RAM"})
+            <span title="A shorter, lighter replay while on battery or low on memory. Settings › Instant replay." className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-warn">
+              Shorter replay ({eco.reason === "battery" ? "battery" : "low memory"})
             </span>
           )}
         </ControlRow>
@@ -349,6 +371,23 @@ export default function HomeDashboard({
                     : "Turn on instant replay first"}
           </button>
           <LengthChips seconds={settings.bufferSeconds} onSelect={onSelectDuration} />
+          {on && (
+            <div className="flex items-center gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={onMarker}
+                title={`Mark this moment in the replay; the clip you save has it${settings.hotkeyMark ? ` · Shortcut: ${settings.hotkeyMark}` : ""}`}
+                className="flex-1 rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-ink-2 hover:border-line-3 hover:text-ink"
+              >
+                ⚑ Mark moment{bar?.replayMarks ? ` (${bar.replayMarks})` : ""}
+              </button>
+              {!!bar?.replayMarks && (
+                <button type="button" onClick={onUndoMarker} title="Take back the last mark" className="rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-ink-2 hover:border-line-3 hover:text-ink">
+                  Undo mark
+                </button>
+              )}
+            </div>
+          )}
         </ActionCard>
 
         <ActionCard
@@ -427,6 +466,11 @@ export default function HomeDashboard({
               >
                 ⚑ Mark moment{bar?.markers ? ` (${bar.markers})` : ""}
               </button>
+              {!!bar?.markers && (
+                <button type="button" onClick={onUndoMarker} title="Take back the last mark" className="rounded-md border border-line bg-surface-2 px-2 py-1 font-medium text-ink-2 hover:border-line-3 hover:text-ink">
+                  Undo mark
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -533,6 +577,7 @@ export default function HomeDashboard({
           </button>
           <button
             type="button"
+            data-open="lastshot://settings/snip"
             onClick={() => onOpenSettings("snip")}
             className="w-full text-left text-[11px] text-ink-3 hover:text-ink"
           >
@@ -557,6 +602,7 @@ export default function HomeDashboard({
           what="Everything you hear: game, Discord, music"
           on={settings.captureSystemAudio}
           problem={pcProblem}
+          address="lastshot://settings/audio"
           onClick={() => onOpenSettings("audio")}
         />
         <SoundPill
@@ -570,27 +616,16 @@ export default function HomeDashboard({
           what={bar?.micMuted ? "Muted from the control bar" : "Your voice"}
           on={settings.captureMicrophone && !bar?.micMuted}
           problem={micProblem}
+          address="lastshot://settings/audio"
           onClick={() => onOpenSettings("audio")}
         />
       </div>
-
-      {/* The Audio guard asked something: nothing changes until it is answered, so say it here too. */}
-      {questions.length > 0 && onOpenAudio && (
-        <button
-          type="button"
-          data-testid="home-guard-question"
-          onClick={onOpenAudio}
-          className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-left text-[12px] text-warn"
-        >
-          Sound needs your answer: {questions[0].text}
-          {questions.length > 1 ? ` (and ${questions.length - 1} more)` : ""} Answer in Audio ›
-        </button>
-      )}
 
       {lowDisk && disk && (
         <Banner>
           <button
             type="button"
+            data-open="lastshot://clips/all"
             onClick={onOpenClips}
             className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 py-2 pl-3.5 pr-9 text-left text-[12px] text-warn"
           >
@@ -604,14 +639,21 @@ export default function HomeDashboard({
 
 /** The Audio guard's open questions, kept current by its event. */
 function useGuardQuestions() {
-  const [q, setQ] = useState<{ id: number; text: string }[]>([]);
+  const [q, setQ] = useState<PendingQuestion[]>([]);
+  const reload = useRef<() => void>(() => undefined);
+  // The same list again changes nothing on screen (no re-render, no flash).
+  const sameList = (a: PendingQuestion[], b: PendingQuestion[]) => a.length === b.length && a.every((x, i) => x.id === b[i].id && x.text === b[i].text);
   useEffect(() => {
     let alive = true;
     const load = () =>
       void guard
         .questions()
-        .then((x) => alive && setQ(x))
+        .then((x) => {
+          const next = [...x].sort((a, b) => a.id - b.id);
+          if (alive) setQ((cur) => (sameList(cur, next) ? cur : next));
+        })
         .catch(() => undefined);
+    reload.current = load;
     load();
     let un: (() => void) | undefined;
     window.__TAURI__?.event
@@ -626,7 +668,7 @@ function useGuardQuestions() {
       un?.();
     };
   }, []);
-  return q;
+  return [q, () => reload.current()] as const;
 }
 
 /** The Length chips of Save replay: five presets and a last chip that turns into a field to type any length. */

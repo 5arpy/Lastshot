@@ -343,10 +343,17 @@ fn regrid_aac(t: &mut TrackData) {
 /// or a power cut mid-remux leaves no half-made `clip.mp4` for the library to
 /// list (the part file is not a video name and the next start sweeps it).
 pub fn remux_to_mp4(src: &Path, dst: &Path, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
+    remux_pick(src, dst, None, progress)
+}
+
+/// Like [`remux_to_mp4`], keeping only the `audio`-th sound track (of the AAC ones the readers
+/// know) beside the picture: the Viewer's way to "switch" the audio track, since the player
+/// cannot. `None` keeps every track.
+pub fn remux_pick(src: &Path, dst: &Path, audio: Option<usize>, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
     let mut name = dst.file_name().map(|s| s.to_os_string()).unwrap_or_default();
     name.push(".lastshot-remux");
     let part = dst.with_file_name(name);
-    let r = remux_inner(src, &part, progress).and_then(|secs| {
+    let r = remux_inner(src, &part, audio, progress).and_then(|secs| {
         std::fs::rename(&part, dst)?;
         // An index that outgrew its reserve: moov to the front, off this thread.
         mp4::faststart_hint(dst);
@@ -358,7 +365,7 @@ pub fn remux_to_mp4(src: &Path, dst: &Path, progress: &mut dyn FnMut(f32)) -> io
     r
 }
 
-fn remux_inner(src: &Path, dst: &Path, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
+fn remux_inner(src: &Path, dst: &Path, audio: Option<usize>, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
     let h = head(src)?;
     let mut tracks: Vec<TrackData> = if mkv::is_mkv(&h) {
         let mut t = mkv::read(src)?.tracks;
@@ -375,6 +382,19 @@ fn remux_inner(src: &Path, dst: &Path, progress: &mut dyn FnMut(f32)) -> io::Res
         mp4::read_with(src, false)?.tracks
     };
     tracks.retain(|t| !t.samples.is_empty());
+    if let Some(pick) = audio {
+        let mut n = 0;
+        tracks.retain(|t| {
+            if t.config.is_video() {
+                return true;
+            }
+            n += 1;
+            n - 1 == pick
+        });
+        if !tracks.iter().any(|t| !t.config.is_video()) {
+            return Err(bad("that sound track cannot be read here"));
+        }
+    }
     if tracks.is_empty() {
         return Err(bad("no video or sound in this file"));
     }

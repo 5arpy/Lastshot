@@ -6,6 +6,8 @@ import { lengthText } from "../lib/quality";
 import { escClearsField } from "../lib/focusTrap";
 import type { BarKeys, SnipOpen } from "../lib/types";
 import { errSentence } from "../lib/errors";
+import { openIntent } from "./snipMods";
+import HubSelectList from "./HubSelectList";
 
 /**
  * The live hub: the full hub's widgets drawn over the live screen (nothing
@@ -32,11 +34,12 @@ import { errSentence } from "../lib/errors";
 /** The wheel tip was hidden for good (only when the mouse hook could not be set). */
 const WHEEL_TIP_KEY = "lastshot.liveHub.wheelTipHidden";
 
-export default function LiveHub({ seq, keys, replay, onExpand }: { seq: number; keys: BarKeys; replay?: SnipOpen["replay"]; onExpand: (m: "shot" | "rec" | "text" | "colour" | "free") => void }) {
+export default function LiveHub({ seq, keys, replay, onExpand }: { seq: number; keys: BarKeys; replay?: SnipOpen["replay"]; onExpand: (m: "shot" | "rec" | "text" | "colour" | "free" | "live") => void }) {
   const onExpandRef = useRef(onExpand);
   onExpandRef.current = onExpand;
   const [note, setNote] = useState<string | null>(null);
   const [tip, setTip] = useState<{ text: string; x: number; y: number } | null>(null);
+  const [list, setList] = useState<HTMLSelectElement | null>(null);
   const [size, setSize] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
   const focus = !!keys.focus;
   const [wheelTip, setWheelTip] = useState(() => {
@@ -82,6 +85,7 @@ export default function LiveHub({ seq, keys, replay, onExpand }: { seq: number; 
     const mouse = startHubMouse({
       onTip: (t) => alive && setTip(t),
       onNeedsTyping: () => alive && setNote("Typing needs Lastshot in front, and the game would lose that. Take a screenshot or open Lastshot's window to type."),
+      onSelect: (el) => alive && setList(el),
     });
     // Esc is the hub's own key (it has no focus): an open popover closes
     // first, then the hub. The answer must come within 700 ms, or the hub
@@ -143,11 +147,15 @@ export default function LiveHub({ seq, keys, replay, onExpand }: { seq: number; 
         onClose={close}
         onAction={(a) => {
           if (a === "snip") onExpand("shot");
+          else if (a === "last") {
+            openIntent.last = true;
+            onExpand("shot");
+          }
           else if (a === "rec-area") onExpand("rec");
           else if (a === "text") onExpand("text");
           else if (a === "colour") onExpand("colour");
           else if (a === "free") onExpand("free");
-          else if (a === "live") onExpand("shot"); // pick the part, then "Pin live" in its … menu
+          else if (a === "live") onExpand("live");
           else if (a === "rec-screen") {
             const r = window.devicePixelRatio || 1;
             void lastshot.snipRecord({ x: 0, y: 0, w: Math.round(size.w * r), h: Math.round(size.h * r) }).catch((e) => setNote(errSentence(e)));
@@ -178,6 +186,7 @@ export default function LiveHub({ seq, keys, replay, onExpand }: { seq: number; 
           </button>
         </div>
       )}
+      {list && <HubSelectList el={list} onClose={() => setList(null)} />}
       {tip && (
         <div
           className="pointer-events-none fixed z-[200] max-w-[320px] whitespace-pre-line rounded-md border border-white/10 bg-[#101116]/95 px-2 py-1 text-[11px] leading-snug text-white shadow-lg"

@@ -69,8 +69,10 @@ pub async fn shrink_clip(
     end: Option<f32>,
     copy: bool,
     keep: bool,
+    limit_mb: Option<f32>,
 ) -> Result<ShareResult, String> {
-    let target_mb = state.settings.read().share_size_mb.clamp(1.0, 2000.0);
+    // The Share menu can pick a limit for this one share (10, 25, 50, your own); Settings is the default.
+    let target_mb = limit_mb.filter(|v| v.is_finite() && *v >= 1.0).unwrap_or_else(|| state.settings.read().share_size_mb).clamp(1.0, 2000.0);
     let target_bytes = (target_mb as f64 * 1_000_000.0) as u64;
     let source = PathBuf::from(&path);
     let dir = if keep {
@@ -358,5 +360,98 @@ mod drag {
     /// Files tab uses.
     pub unsafe fn run(hwnd: isize, files: &[PathBuf]) -> windows::core::Result<()> {
         crate::explorer_fs::drag::run(hwnd, files)
+    }
+}
+
+// ------------------------------------------------------------------ GIF
+
+/// A GIF the page made (frames decoded and encoded there: no encoder is in the exe).
+#[derive(Serialize)]
+pub struct GifSaved {
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_warning: Option<String>,
+}
+
+/// A real, finished GIF (a cut-off or wrong file never gets the .gif name).
+pub(crate) fn is_gif(b: &[u8]) -> bool {
+    b.len() > 16 && (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")) && b[b.len() - 1] == 0x3B
+}
+
+/// `dir/<stem>.gif`, or `<stem> (2).gif`, ... when taken.
+pub(crate) fn gif_path(dir: &std::path::Path, stem: &str) -> PathBuf {
+    let base = crate::projects::safe_name(stem);
+    let mut p = dir.join(format!("{base}.gif"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{base} ({n}).gif"));
+        n += 1;
+    }
+    p
+}
+
+/// Saves a finished GIF (`data` is base64) next to its clip (`keep`) or in the share temp folder,
+/// and puts it on the clipboard when asked (a locked clipboard is a warning, never a failed save).
+#[tauri::command]
+pub async fn save_gif(state: State<'_, AppState>, data: String, source: Option<String>, stem: String, keep: bool, copy: bool) -> Result<GifSaved, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("bad GIF data: {e}"))?;
+    if !is_gif(&bytes) {
+        return Err("The picture was not a finished GIF, so nothing was saved.".into());
+    }
+    let dir = match (&source, keep) {
+        (Some(s), true) => state.edit_dir_for(std::path::Path::new(s)),
+        (None, true) => state.output_dir(),
+        _ => crate::paths::share_temp_dir(),
+    };
+    let size = bytes.len() as u64;
+    let path = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = gif_path(&dir, &stem);
+        let tmp = path.with_extension("gif.lastshot-tmp");
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        Ok(path)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let mut copy_warning = None;
+    if copy {
+        let p = path.clone();
+        let r = tauri::async_runtime::spawn_blocking(move || clipboard::copy_files(&[p])).await.map_err(|e| e.to_string()).and_then(|r| r);
+        if let Err(e) = r {
+            copy_warning = Some(format!("The GIF is saved, but it could not be copied: {e}"));
+        }
+    }
+    Ok(GifSaved { file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), path: path.to_string_lossy().into_owned(), size_bytes: size, copy_warning })
+}
+
+#[cfg(test)]
+mod gif_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_finished_gif_is_saved() {
+        assert!(is_gif(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3b"));
+        // No trailer: cut off.
+        assert!(!is_gif(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"));
+        assert!(!is_gif(b"\x89PNG\r\n\x1a\n................."));
+        assert!(!is_gif(b""));
+    }
+
+    #[test]
+    fn names_are_safe_and_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("lastshot-gif-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let a = gif_path(&dir, "ace: clutch/1v5");
+        assert_eq!(a.file_name().unwrap().to_string_lossy(), "ace clutch 1v5.gif");
+        std::fs::write(&a, b"x").unwrap();
+        assert_eq!(gif_path(&dir, "ace: clutch/1v5").file_name().unwrap().to_string_lossy(), "ace clutch 1v5 (2).gif");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

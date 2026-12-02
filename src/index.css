@@ -10,6 +10,10 @@
   --color-surface-2: #eceff2;
   --color-surface-3: #f1f3f5;
   --color-surface-4: #e3e7eb;
+  /* Popups over the page (suggestions, folder lists): a solid colour of their own, never the page's or the bar's. */
+  --color-pop: #ffffff;
+  --color-pop-line: #aab5c3;
+  --color-pop-hover: #e8eefb;
   --color-line: #d3d9e0;
   --color-line-2: #cdd5df;
   --color-line-3: #bcc5cf;
@@ -70,6 +74,9 @@
   --color-surface-2: #23262f;
   --color-surface-3: #20222a;
   --color-surface-4: #2a2d37;
+  --color-pop: #2b2f3b;
+  --color-pop-line: #565d73;
+  --color-pop-hover: #383e52;
   --color-line: #2c2f3a;
   --color-line-2: #343845;
   --color-line-3: #414656;
@@ -127,6 +134,15 @@
   ::highlight(settings-hit) {
     background: color-mix(in oklab, #f5c518 45%, transparent);
     color: var(--color-ink);
+  }
+
+  /* Find in a note. */
+  ::highlight(note-find) {
+    background: color-mix(in oklab, #f5c518 35%, transparent);
+  }
+  ::highlight(note-find-cur) {
+    background: color-mix(in oklab, #ff9f1a 70%, transparent);
+    color: #111;
   }
 
   ::-webkit-scrollbar {
@@ -212,7 +228,11 @@
     outline-offset: 1px !important;
   }
   /* The explorer window itself takes the keys; the items inside show the focus, not a ring round everything. */
-  .explorer-root:focus-visible {
+  [data-by-mouse] :focus-visible {
+    outline: none !important;
+  }
+  .explorer-root:focus-visible,
+  .explorer-root [role="listbox"]:focus-visible {
     outline: none !important;
   }
 
@@ -423,3 +443,21 @@
 /* Settings: the "Changed" filter shows only rows (and sections) that differ from the default. */
 [data-changed-only] [data-setting-row]:not([data-changed]) { display: none; }
 [data-changed-only] section[data-settings-section]:not(:has([data-changed])) { display: none; }
+
+/* A control the viewer's bottom bar had no room for (viewer/barFit.ts): its place is the All controls menu and its key. */
+[data-shed] {
+  display: none !important;
+}
+
+/* A docked panel (playlist, media) opens by growing, and the picture refits in the room that is left. */
+@keyframes dock-in {
+  from {
+    width: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-testid="viewer-side"],
+  [data-testid="viewer-media-panel"] {
+    animation: none !important;
+  }
+}

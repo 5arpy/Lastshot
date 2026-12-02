@@ -3,30 +3,51 @@
  * files to (button or drop), remove from, shuffle and repeat. Hidden by
  * default (P). Long lists are windowed, so 5000 files stay light.
  */
-import { useEffect, useRef, useState } from "react";
+import { openCompare } from "../lib/compareUi";
+import { useEffect, useMemo, useRef, useState } from "react";
 import PopMenu, { type PopMenuItem } from "../components/PopMenu";
+import { buildClipMenuTree, subjectOf, type ClipHandlers } from "../lib/clipActions";
 import { cn } from "../utils/cn";
-import { baseName, dirOf, findByTyping, kindOf, type Repeat, type SortBy } from "./playlist";
+import { baseName, dirOf, findByTyping, kindOf, type Repeat } from "./playlist";
+import { DESC_FIRST, NO_SORT, SORT_LABEL, isSortedBy, nextSpec, restoreOrder, sortByColumn, type SortCtx, type Stat } from "./playlistSort";
+import { loadStats, onStats, statOf } from "./playlistStats";
 import { MediaThumb } from "../fileview/thumbs";
 import { NameCell } from "../fileview/NameCell";
-import { factsOfPath, useFacts } from "../fileview/facts";
+import { factsOfPath, requestFacts, useFacts } from "../fileview/facts";
 import { modulePrefs, rowHeight, THUMB_MAX, THUMB_MIN, useModulePrefs } from "../fileview/prefs";
-import { formatDuration } from "../lib/format";
+import { formatBytes, formatDuration } from "../lib/format";
 import ListHeader from "../fileview/ListHeader";
 import { gridTemplate, isShown, moveColumn, setWidth, toggleColumn, visibleColumns, type ColumnDef } from "../fileview/columns";
 import EmptyState from "../components/EmptyState";
 
 const folderName = (path: string) => baseName(dirOf(path)) || dirOf(path);
 const KIND_WORD = { video: "Video", audio: "Audio", picture: "Picture" } as const;
-/** The playlist's columns (the same model as Files and the Folder tab): the name, then what you choose. */
+const shortDate = (ms: number) => {
+  const d = new Date(ms);
+  const now = new Date();
+  return d.toDateString() === now.toDateString()
+    ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString(undefined, { year: d.getFullYear() === now.getFullYear() ? undefined : "2-digit", month: "short", day: "numeric" });
+};
+/** The playlist's columns (the same model as Files and the Folder tab): the name, then what you choose. Every one sorts. */
+const sortable = () => 0;
 const QCOLS: ColumnDef<string>[] = [
-  { id: "name", label: "Name", width: 120, min: 80, fixed: true, sortValue: (x) => baseName(x).toLowerCase(), text: (x) => baseName(x) },
-  { id: "length", label: "Length", width: 54, min: 40, max: 120, align: "right" },
-  { id: "folder", label: "Folder", width: 110, min: 50, max: 400, hiddenByDefault: true, sortValue: (x) => folderName(x).toLowerCase(), text: folderName },
-  { id: "kind", label: "Kind", width: 60, min: 40, max: 120, hiddenByDefault: true, sortValue: (x) => kindOf(x), text: (x) => KIND_WORD[kindOf(x) as keyof typeof KIND_WORD] ?? "" },
+  { id: "name", label: "Name", width: 120, min: 80, fixed: true, sortValue: sortable, text: (x) => baseName(x) },
+  { id: "length", label: "Length", width: 54, min: 40, max: 120, align: "right", sortValue: sortable, descFirst: true },
+  { id: "date", label: "Date", width: 62, min: 44, max: 160, align: "right", sortValue: sortable, descFirst: true },
+  { id: "size", label: "Size", width: 62, min: 44, max: 120, align: "right", hiddenByDefault: true, sortValue: sortable, descFirst: true },
+  { id: "folder", label: "Folder", width: 110, min: 50, max: 400, hiddenByDefault: true, sortValue: sortable, text: folderName },
+  { id: "kind", label: "Kind", width: 60, min: 40, max: 120, hiddenByDefault: true, sortValue: sortable, text: (x) => KIND_WORD[kindOf(x) as keyof typeof KIND_WORD] ?? "" },
 ];
+/** The order before the first sort, so "Unsorted" brings your own order back. */
+let beforeSort: string[] | null = null;
+/** Changes when more facts become known, so the "is it still sorted" check runs again for dates, sizes and lengths. */
+const bumpKey = (items: string[], col: string) => (col === "date" || col === "size" || col === "length" ? items.reduce((n, x) => n + (statOf(x) || factsOfPath(x) ? 1 : 0), 0) : 0);
 const QGAP = 8;
 const QPAD = 8;
+
+/** Said by the slideshow button and menu row while a video is on screen. */
+export const SLIDE_PAUSED_TIP = "Slideshow: paused on a video, resumes on the next picture";
 
 export interface PlaylistPanelProps {
   items: string[];
@@ -38,6 +59,8 @@ export interface PlaylistPanelProps {
   shuffle: boolean;
   repeat: Repeat;
   slideshow: { on: boolean; interval: number };
+  /** The slideshow is on, but a video is on screen: it waits (nothing advances) and resumes on the next picture. */
+  slidePaused?: boolean;
   hasPictures: boolean;
   tip: (label: string, id: string) => string;
   onPlay: (path: string) => void;
@@ -55,12 +78,19 @@ export interface PlaylistPanelProps {
   onClear: () => void;
   onReset: () => void;
   onAddFolder: () => void;
-  onSort: (by: SortBy) => void;
+  /** Puts the list in this order (one undoable step). */
+  onReorder: (list: string[], label: string) => void;
+  /** A short message under the picture (what was sorted, what could not be). */
+  onNote?: (message: string) => void;
+  /** A library clip's size and date, known without reading the folder. */
+  clipStat?: (path: string) => Stat | undefined;
   onShuffleNow: () => void;
   stopAfter: boolean;
   onStopAfter: () => void;
   canUndo: boolean;
   onUndo: () => void;
+  canRedo: boolean;
+  onRedo: () => void;
   hasLast: boolean;
   onRestoreLast: () => void;
   onCopyPath: (path: string) => void;
@@ -100,6 +130,8 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
   const box = useRef<HTMLDivElement | null>(null);
   const [scroll, setScroll] = useState(0);
   const [h, setH] = useState(400);
+  /** The list's scrollbar: the header keeps clear of it so the columns line up with the rows. */
+  const [sbw, setSbw] = useState(0);
   const [drag, setDrag] = useState<{ from: number; to: number } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; i: number } | null>(null);
   const [listMenu, setListMenu] = useState<{ x: number; y: number } | null>(null);
@@ -109,15 +141,102 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
   const template = gridTemplate(qcols);
   const setCols = (f: (c: typeof lq.cols) => typeof lq.cols) => modulePrefs.setList("queue", (l) => ({ cols: f(l.cols) }));
   const [sel, setSel] = useState(-1);
+  // ---- sorting: a column click sorts the list itself (undoable); the arrow shows while it is still in that order.
+  const [, bumpStats] = useState(0);
+  useEffect(() => onStats(() => bumpStats((n) => n + 1)), []);
+  const itemsRef = useRef(p.items);
+  itemsRef.current = p.items;
+  const ctx: SortCtx = {
+    stat: (x) => p.clipStat?.(x) ?? statOf(x),
+    length: (x) => p.lengthOf?.(x) ?? factsOfPath(x)?.length,
+  };
+  const spec = lq.sort;
+  // Is the list still in the order the remembered sort gives? A hand move, an undo or an add says no.
+  const sortedNow = useMemo(
+    () => !!spec.col && p.items.length > 1 && isSortedBy(p.items, spec, ctx),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [p.items, spec.col, spec.desc, bumpKey(p.items, spec.col)],
+  );
+  const wasSorted = useRef(false);
+  const sorting = useRef(0);
+  /** The columns' facts for the whole list (dates and sizes from the folders, lengths from the files), then the list in order. */
+  const applySort = async (col: string, desc?: boolean) => {
+    if (itemsRef.current.length < 2) return;
+    const want = desc === undefined ? nextSpec(sortedNow ? spec : null, col) : { col, desc };
+    const run = ++sorting.current;
+    let missing = 0;
+    if (col === "date" || col === "size") {
+      await loadStats(itemsRef.current.filter((x) => !p.clipStat?.(x)), () => run !== sorting.current);
+      missing = itemsRef.current.filter((x) => !ctx.stat(x)).length;
+    } else if (col === "length") {
+      const list = itemsRef.current;
+      const need = list.filter((x) => p.lengthOf?.(x) == null && factsOfPath(x)?.length == null);
+      if (need.length) {
+        requestFacts(need.map((path) => ({ path })));
+        for (let i = 0; i < 40 && run === sorting.current && need.some((x) => factsOfPath(x)?.length == null); i++) await new Promise((r) => setTimeout(r, 150));
+      }
+      missing = list.filter((x) => !(ctx.length(x) && (ctx.length(x) as number) > 0)).length;
+    }
+    if (run !== sorting.current) return;
+    const cur = itemsRef.current;
+    const out = sortByColumn(cur, want, ctx);
+    if (!sortedNow) beforeSort = cur;
+    modulePrefs.setList("queue", { sort: want });
+    wasSorted.current = true;
+    if (out.some((x, i) => x !== cur[i])) p.onReorder(out, `Sort by ${SORT_LABEL[col] ?? col}`);
+    const way = col === "name" || col === "folder" ? (want.desc ? "Z to A" : "A to Z") : col === "kind" ? "video, sound, pictures" : want.desc ? (col === "date" ? "newest first" : col === "size" ? "biggest first" : "longest first") : col === "date" ? "oldest first" : col === "size" ? "smallest first" : "shortest first";
+    p.onNote?.(`Sorted by ${SORT_LABEL[col] ?? col}, ${way}${missing ? ` \u00B7 ${missing} without a ${SORT_LABEL[col]} at the end` : ""}`);
+  };
+  /** Your own order: a hand move turns the sort off, and what you had before the sort is what "Unsorted" brings back. */
+  const handOrder = () => {
+    sorting.current++;
+    wasSorted.current = false;
+    beforeSort = null;
+    if (modulePrefs.get().lists.queue.sort.col) modulePrefs.setList("queue", { sort: NO_SORT });
+  };
+  const unsort = () => {
+    sorting.current++;
+    const back = beforeSort;
+    modulePrefs.setList("queue", { sort: NO_SORT });
+    wasSorted.current = false;
+    beforeSort = null;
+    if (back) {
+      const out = restoreOrder(back, itemsRef.current);
+      if (out.some((x, i) => x !== itemsRef.current[i])) p.onReorder(out, "Back to your own order");
+      p.onNote?.("Unsorted: your own order is back");
+    }
+  };
+  const reverseList = () => {
+    if (sortedNow) return void applySort(spec.col, !spec.desc);
+    handOrder();
+    p.onReorder(itemsRef.current.slice().reverse(), "Reverse the order");
+  };
+  // Files added while the list is sorted slot in where the sort puts them (the arrow stays true).
+  const prevLen = useRef(p.items.length);
+  useEffect(() => {
+    const grew = p.items.length > prevLen.current;
+    prevLen.current = p.items.length;
+    if (grew && wasSorted.current && spec.col && !sortedNow) void applySort(spec.col, spec.desc);
+    else wasSorted.current = sortedNow;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.items]);
+  const moveRow = (from: number, to: number) => {
+    handOrder();
+    p.onMove(from, to);
+  };
   const [interval, setIntervalText] = useState(String(p.slideshow.interval));
   useEffect(() => setIntervalText(String(p.slideshow.interval)), [p.slideshow.interval]);
 
   useEffect(() => {
     const el = box.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setH(el.clientHeight));
+    const measure = () => {
+      setH(el.clientHeight);
+      setSbw(Math.max(0, el.offsetWidth - el.clientWidth));
+    };
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
-    setH(el.clientHeight);
+    measure();
     return () => ro.disconnect();
   }, []);
 
@@ -183,7 +302,7 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
       setDrag(null);
-      if (to !== from) p.onMove(from, to);
+      if (to !== from) moveRow(from, to);
     };
     window.addEventListener("pointermove", mv);
     window.addEventListener("pointerup", up);
@@ -228,10 +347,10 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
       }
     };
     if (e.key === "ArrowDown" && e.altKey) {
-      p.onMove(i, i + 1);
+      moveRow(i, i + 1);
       go(i + 1);
     } else if (e.key === "ArrowUp" && e.altKey) {
-      p.onMove(i, i - 1);
+      moveRow(i, i - 1);
       go(i - 1);
     } else if (e.key === "ArrowDown") go(i + 1);
     else if (e.key === "ArrowUp") go(i - 1);
@@ -249,17 +368,23 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
     e.stopPropagation();
   };
 
-  const rowItems = (i: number): PopMenuItem[] => [
-    { label: "Play now", run: () => p.onPlay(p.items[i]) },
-    { label: "Play next", run: () => p.onPlayNext(p.items[i]), off: p.items[i] === p.current },
-    { label: "Show in folder", run: () => p.onReveal(p.items[i]) },
-    { label: "Copy the path", run: () => p.onCopyPath(p.items[i]) },
-    "-",
-    { label: "Move to the top", run: () => p.onMove(i, 0), off: i === 0 },
-    { label: "Move to the end", run: () => p.onMove(i, p.items.length - 1), off: i === p.items.length - 1 },
-    "-",
-    { label: "Remove from the list (the file stays)", run: () => p.onRemove(i) },
-  ];
+  // A playlist row's menu: the registry's verbs for this surface (lib/clipActions.ts); the list only says how it does each.
+  const rowHandlers = (i: number): ClipHandlers => ({
+    open: () => p.onPlay(p.items[i]),
+    "play-next": () => {
+      handOrder();
+      p.onPlayNext(p.items[i]);
+    },
+    "show-folder": () => p.onReveal(p.items[i]),
+    "copy-path": () => p.onCopyPath(p.items[i]),
+    // This row next to the one playing (the list selects one row at a time).
+    compare: () => p.current && openCompare({ a: p.current, b: p.items[i] }),
+    "list-top": () => moveRow(i, 0),
+    "list-end": () => moveRow(i, p.items.length - 1),
+    "remove-from-list": () => p.onRemove(i),
+  });
+  const rowItems = (i: number): PopMenuItem[] =>
+    buildClipMenuTree("viewer-list", subjectOf([p.items[i]], { busy: { ...(p.items[i] === p.current ? { "play-next": "It is the one playing", compare: "It is the one playing: pick another row" } : {}), ...(i === 0 ? { "list-top": "It is at the top already" } : {}), ...(i === p.items.length - 1 ? { "list-end": "It is at the end already" } : {}) } }), rowHandlers(i)) as PopMenuItem[];
 
   const btn = "grid h-7 w-7 shrink-0 place-items-center rounded-md text-ink-3 transition-colors hover:bg-surface-2 hover:text-ink";
 
@@ -307,9 +432,10 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
           minWidth={0}
           gap={QGAP}
           pad={QPAD}
-          sort={null}
-          // A playlist is your order: a column click sorts it once (Ctrl+Z puts it back).
-          onSort={(col) => p.items.length > 1 && p.onSort(col === "folder" ? "folder" : col === "kind" ? "type" : "name")}
+          sort={sortedNow ? spec : null}
+          // A click sorts the list by that column (again: the other way round); Ctrl+Z puts the old order back.
+          onSort={(col) => void applySort(col)}
+          endPad={sbw}
           onResize={(col, w, done) => {
             if (!done) return setLiveW({ id: col, w: Math.round(Math.max(40, w)) });
             setLiveW(null);
@@ -412,6 +538,10 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
                   {qcols.slice(1).map((c) =>
                     c.def.id === "length" ? (
                       <span key="length" className="truncate text-right font-mono text-[10.5px] tabular-nums text-ink-4">{lengthText(path)}</span>
+                    ) : c.def.id === "date" ? (
+                      <span key="date" className="truncate text-right text-[10.5px] tabular-nums text-ink-4" title={ctx.stat(path) ? new Date(ctx.stat(path)!.modifiedMs).toLocaleString() : undefined}>{ctx.stat(path) ? shortDate(ctx.stat(path)!.modifiedMs) : ""}</span>
+                    ) : c.def.id === "size" ? (
+                      <span key="size" className="truncate text-right text-[10.5px] tabular-nums text-ink-4">{ctx.stat(path) ? formatBytes(ctx.stat(path)!.size) : ""}</span>
                     ) : (
                       <span key={c.def.id} className="truncate text-[11px] text-ink-4" title={c.def.id === "folder" ? dirOf(path) : undefined}>{c.def.text?.(path)}</span>
                     ),
@@ -447,10 +577,10 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
         <div className="flex shrink-0 items-center gap-2 border-t border-line px-2 py-1.5 text-[12px]">
           <button
             type="button"
-            className={cn("flex h-7 items-center gap-1.5 rounded-md px-2 font-medium hover:bg-surface-2", p.slideshow.on ? "bg-accent/15 text-accent-fg" : "text-ink-2")}
+            className={cn("flex h-7 items-center gap-1.5 rounded-md px-2 font-medium hover:bg-surface-2", p.slideshow.on && !p.slidePaused ? "bg-accent/15 text-accent-fg" : p.slideshow.on ? "text-accent-fg ring-1 ring-inset ring-accent/40" : "text-ink-2")}
             onClick={p.onSlideshow}
-            title={p.tip("Slideshow: pictures advance by themselves", "slideshow")}
-            aria-pressed={p.slideshow.on}
+            title={p.tip(p.slidePaused ? SLIDE_PAUSED_TIP : "Slideshow: pictures advance by themselves", "slideshow")}
+            aria-pressed={p.slideshow.on && p.slidePaused ? "mixed" : p.slideshow.on}
             data-testid="viewer-slideshow"
           >
             <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 fill-current"><path d="M4.5 2.8v10.4L13 8z" /></svg>
@@ -498,6 +628,7 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
           items={[
             ...QCOLS.filter((c) => !c.fixed).map((c) => ({ label: `${c.label}${isShown(QCOLS, lq.cols, c.id) ? "  ✓" : ""}`, run: () => setCols((x) => toggleColumn(QCOLS, x, c.id)) })),
             "-" as const,
+            { label: `Unsorted: your own order${!sortedNow ? "  \u2713" : ""}`, run: unsort, off: !sortedNow || !beforeSort },
             { label: "Reset the columns", run: () => modulePrefs.setList("queue", { cols: { order: [], hidden: [], shown: [], widths: {} } }) },
           ]}
         />
@@ -513,13 +644,20 @@ export default function PlaylistPanel(p: PlaylistPanelProps) {
             { label: "Bring back the list from last time", run: p.onRestoreLast, off: !p.hasLast },
             "-",
             { label: `Stop after the one playing${p.stopAfter ? "  ✓" : ""}`, run: p.onStopAfter },
-            { label: "Mix the list once (shuffle the order)", run: p.onShuffleNow, off: p.items.length < 2 },
-            { label: "Sort by name", run: () => p.onSort("name"), off: p.items.length < 2 },
-            { label: "Sort by folder, then name", run: () => p.onSort("folder"), off: p.items.length < 2 },
-            { label: "Sort by kind: video, audio, pictures", run: () => p.onSort("type"), off: p.items.length < 2 },
-            { label: "Reverse the order", run: () => p.onSort("reverse"), off: p.items.length < 2 },
+            { label: "Mix the list once (shuffle the order)", run: () => {
+              handOrder();
+              p.onShuffleNow();
+            }, off: p.items.length < 2 },
+            ...(["name", "folder", "kind", "date", "size", "length"] as const).map((c) => ({
+              label: `Sort by ${c === "folder" ? "folder, then name" : c === "kind" ? "kind: video, sound, pictures" : c}${sortedNow && spec.col === c ? (spec.desc ? "  \u25BC" : "  \u25B2") : ""}`,
+              run: () => void applySort(c, sortedNow && spec.col === c ? undefined : DESC_FIRST.has(c) ? true : false),
+              off: p.items.length < 2,
+            })),
+            { label: "Reverse the order", run: reverseList, off: p.items.length < 2 },
+            { label: `Unsorted: your own order${!sortedNow ? "  \u2713" : ""}`, run: unsort, off: !sortedNow || !beforeSort },
             "-",
             { label: "Undo the last change to the list", run: p.onUndo, off: !p.canUndo },
+            { label: "Redo", run: p.onRedo, off: !p.canRedo },
             { label: "Back to this folder", run: p.onReset, off: p.folderMode },
             { label: "Clear the list", run: p.onClear, off: p.items.length === 0, danger: true },
             "-",

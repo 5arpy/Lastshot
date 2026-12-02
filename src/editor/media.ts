@@ -19,11 +19,15 @@ const RETRIES = 2;
 export interface ThumbApi {
   thumbs: (path: string, times: number[], height: number) => Promise<string[]>;
   peaks: (path: string) => Promise<Peaks>;
+  /** The same as a stream: `onPart` gets the waveform as it fills (the lane shows at once, then the wave left to right). */
+  peaksStream?: (path: string, onPart: (p: Peaks) => void, hint?: number) => Promise<Peaks>;
 }
 
 export class MediaStore {
   private peaks = new Map<string, Peaks | "none">();
   private peakJobs = new Map<string, Promise<void>>();
+  /** Waveforms still being read (drawn as they fill; never used for gain). */
+  private partialPeaks = new Map<string, Peaks>();
   /** Shown pictures in least-recently-used order. */
   private thumbs = new Map<string, string>();
   private thumbChars = 0;
@@ -56,14 +60,21 @@ export class MediaStore {
   private loadPeaks(path: string): Promise<void> {
     let job = this.peakJobs.get(path);
     if (!job) {
-      job = this.api
-        .peaks(path)
+      const read = this.api.peaksStream
+        ? this.api.peaksStream(path, (p) => {
+            this.partialPeaks.set(path, p);
+            this.bump();
+          })
+        : this.api.peaks(path);
+      job = read
         .then((p) => {
           this.peaks.set(path, p.data.length ? p : "none");
+          this.partialPeaks.delete(path);
           this.bump();
         })
         .catch(() => {
           this.peaks.set(path, "none");
+          this.partialPeaks.delete(path);
         });
       this.peakJobs.set(path, job);
     }
@@ -75,7 +86,7 @@ export class MediaStore {
     const v = this.peaks.get(path);
     if (v && typeof v === "object") return v;
     if (!v) void this.loadPeaks(path);
-    return null;
+    return this.partialPeaks.get(path) ?? null;
   }
 
   /** True once the waveform could not be read (a silent or unreadable file). */
@@ -96,8 +107,9 @@ export class MediaStore {
   /** Gain that brings an item's loudest peak to -1 dBFS (1 when unknown). */
   normGain(it: EdItem): number {
     if (!it.path) return 1;
-    const p = this.peaksOf(it.path);
-    if (!p) return 1;
+    this.peaksOf(it.path);
+    const p = this.peaks.get(it.path);
+    if (!p || p === "none") return 1;
     const a = Math.max(0, Math.floor(it.srcIn * p.rate));
     const b = Math.min(p.data.length, Math.ceil((it.srcIn + it.duration * (it.rate ?? 1)) * p.rate));
     let peak = 0;

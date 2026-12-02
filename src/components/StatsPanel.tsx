@@ -54,7 +54,7 @@ export default function StatsPanel({ clips }: Props) {
     <section className="panel rounded-xl p-5 space-y-4">
       <div className="border-b border-line pb-3">
         <h3 className="text-[13px] font-semibold text-ink">
-          Library Statistics
+          Clip statistics
         </h3>
         <p className="text-[11px] text-ink-3 mt-0.5">
           Overview of recorded gameplay storage and tagged games

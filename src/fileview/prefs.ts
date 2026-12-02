@@ -50,6 +50,8 @@ export interface ModulePrefs {
   openInPlace: boolean;
   /** Songs, pictures and other videos (not clips) opened from Files: Lastshot's viewer or their default app. */
   openOthers: "viewer" | "app";
+  /** A new-tab gesture (Ctrl+click, middle-click) on something a tab already shows: go to that tab, or open another one. */
+  openAgain: "goto" | "another";
 }
 
 export const THUMB_MIN = 16;
@@ -64,7 +66,7 @@ const LIST_DEFAULTS: Record<ListKind, ListPrefs> = {
   files: { cols: emptyColumnPrefs(), thumbs: "always", thumbSize: 18, names: "middle", density: "comfortable", hoverCard: false, sort: { col: "date", desc: true }, extensions: true },
 };
 const SIDE_DEFAULTS: SidePrefs = { open: true, tab: "folder", width: SIDE_DEFAULT, height: 260, dock: "right", follow: true, tree: false, treeH: 160 };
-export const DEFAULT_MODULE_PREFS: ModulePrefs = { lists: LIST_DEFAULTS, side: SIDE_DEFAULTS, openInPlace: true, openOthers: "viewer" };
+export const DEFAULT_MODULE_PREFS: ModulePrefs = { lists: LIST_DEFAULTS, side: SIDE_DEFAULTS, openInPlace: true, openOthers: "viewer", openAgain: "another" };
 
 const KEY = "lastshot.fileview.v1";
 const clamp = (v: unknown, lo: number, hi: number, d: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
@@ -106,6 +108,7 @@ export function parseModulePrefs(raw: unknown): ModulePrefs {
     },
     openInPlace: typeof o.openInPlace === "boolean" ? o.openInPlace : true,
     openOthers: o.openOthers === "app" ? "app" : "viewer",
+    openAgain: o.openAgain === "goto" ? "goto" : "another",
   };
 }
 
@@ -153,12 +156,14 @@ export const modulePrefs = {
     const cur = read();
     write({ ...cur, side: { ...cur.side, ...patch } });
   },
-  set: (patch: Partial<Pick<ModulePrefs, "openInPlace" | "openOthers">>) => write({ ...read(), ...patch }),
+  set: (patch: Partial<Pick<ModulePrefs, "openInPlace" | "openOthers" | "openAgain">>) => write({ ...read(), ...patch }),
   resetList: (kind: ListKind) => {
     const cur = read();
     write({ ...cur, lists: { ...cur.lists, [kind]: LIST_DEFAULTS[kind] } });
   },
   resetAll: () => write(parseModulePrefs(null)),
+  /** Puts a whole saved set back (an import, an Undo): checked like a file read, so a bad one cannot break the lists. */
+  replaceAll: (raw: unknown) => write(parseModulePrefs(raw)),
   /** For tests. */
   _drop: () => {
     cache = null;

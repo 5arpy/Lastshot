@@ -7,6 +7,7 @@
  * opening.
  */
 import { VIEWABLE } from "../viewer/viewable";
+import { isDocRoute } from "./fileKinds";
 import { fileKind, type DroppedItem } from "./files";
 import { insertIndex } from "./shell";
 
@@ -23,6 +24,8 @@ export interface DropPlan {
   media: string[];
   /** Folders: Files. */
   folders: string[];
+  /** Markdown, text, code and PDF: a tab each (the open router: Notes, the text tab, a PDF tab). */
+  docs: string[];
   /** Editor projects. */
   projects: string[];
   rejected: Rejected[];
@@ -44,17 +47,17 @@ export function whyNot(path: string): string {
     case "picture":
       return `${ext} pictures can't be shown here yet (Lastshot shows PNG, JPG, GIF, WebP, BMP and AVIF).`;
     case "doc":
-      return `It is a document, not a video, song or picture.`;
+      return `Lastshot opens PDF, Markdown and text files itself; this kind of document opens in the Windows app (right-click it in Files: Open with Windows app).`;
     case "archive":
       return `It is an archive. Unpack it first, then drop what is inside.`;
     default:
-      return ext ? `Lastshot doesn't open ${ext} files: it opens videos, songs and pictures (and folders).` : `It has no file type, so Lastshot can't tell what it is.`;
+      return ext ? `Lastshot doesn't show ${ext} files: it opens videos, songs, pictures, PDF, Markdown, text and code (and folders). Right-click it in Files for Open with Windows app.` : `It has no file type, so Lastshot can't tell what it is.`;
   }
 }
 
 /** Sorts a drop into what opens where, dropping duplicates and keeping the order. */
 export function planDrop(items: DroppedItem[]): DropPlan {
-  const plan: DropPlan = { media: [], folders: [], projects: [], rejected: [] };
+  const plan: DropPlan = { media: [], folders: [], docs: [], projects: [], rejected: [] };
   const seen = new Set<string>();
   for (const it of items) {
     const key = it.path.toLowerCase();
@@ -63,6 +66,7 @@ export function planDrop(items: DroppedItem[]): DropPlan {
     if (it.dir) plan.folders.push(it.path);
     else if (/\.lsproj$/i.test(it.path)) plan.projects.push(it.path);
     else if (VIEWABLE.test(it.path)) plan.media.push(it.path);
+    else if (isDocRoute(it.path)) plan.docs.push(it.path);
     else plan.rejected.push({ name: baseName(it.path), why: whyNot(it.path) });
   }
   // Explorer hands over the dragged file first: the playlist runs in name order (1, 2, 10), like the folder view.

@@ -8,6 +8,12 @@
 
 export type EditorMode = "open" | "add" | "bin";
 
+/**
+ * What the sender wants done once the clip is open: "vertical" lays a 9:16
+ * window over it (Make vertical short), "export" opens the Export panel.
+ */
+export type EditorIntent = "vertical" | "export";
+
 export interface EditorRequest {
   id: string;
   paths: string[];
@@ -17,6 +23,11 @@ export interface EditorRequest {
    */
   mode?: EditorMode;
   flushMs?: number;
+  /** A part to keep (the viewer's in-out), seconds into the clip. */
+  range?: { start: number; end: number };
+  intent?: EditorIntent;
+  /** A transparent picture of the marks made in the snip, laid over the picture as its own object ("Marks"). */
+  marks?: string;
   at: number;
 }
 
@@ -43,7 +54,7 @@ const BIN_MAX_AGE = 24 * 3600_000;
 const fresh = (r: EditorRequest) => Date.now() - r.at < (r.mode === "bin" ? BIN_MAX_AGE : MAX_AGE);
 
 /** Queues a request and wakes every window's editor. */
-export function postToEditor(paths: string[], opts: { mode?: EditorMode; flushMs?: number } = {}): void {
+export function postToEditor(paths: string[], opts: { mode?: EditorMode; flushMs?: number; range?: { start: number; end: number }; intent?: EditorIntent; marks?: string } = {}): void {
   if (!paths.length) return;
   const req: EditorRequest = { id: `${Date.now().toString(36)}-${(seq += 1)}-${Math.random().toString(36).slice(2, 6)}`, paths, ...opts, at: Date.now() };
   try {

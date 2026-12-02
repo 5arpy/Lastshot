@@ -57,9 +57,10 @@ pub fn set_shown(app: &tauri::AppHandle, on: bool) {
     let a = app.clone();
     let _ = app.run_on_main_thread(move || {
         for (label, w) in a.webview_windows() {
+            // Never the drawing itself (CAP-080): it is in captures always,
+            // its tools follow this setting.
             if label == crate::recording::BAR_LABEL
                 || label == crate::snip::SNIP_LABEL
-                || label == crate::present::PRESENT_LABEL
                 || label == crate::present::DRAW_BAR_LABEL
                 || label.starts_with(crate::frames::BAR_PREFIX)
             {
@@ -144,10 +145,116 @@ impl Places {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The one store: every floating bar's places in one file
+// ---------------------------------------------------------------------------
+
+/// Every bar's [`Places`] by its kind ("record", "draw", "pick", "mark",
+/// "scroll", ...): one file (`floating.json`), read once, saved on each
+/// change. The recording bar's older `bar_position.json` moves in once.
+static STORE: parking_lot::Mutex<Option<BTreeMap<String, Places>>> = parking_lot::Mutex::new(None);
+
+fn store_file() -> std::path::PathBuf {
+    crate::paths::app_file("floating.json")
+}
+
+fn load_store() -> BTreeMap<String, Places> {
+    let mut m: BTreeMap<String, Places> = crate::paths::load_state(&store_file(), |raw| serde_json::from_str(raw).ok()).unwrap_or_default();
+    if !m.contains_key("record") {
+        if let Some(old) = crate::paths::load_state(&crate::paths::app_file("bar_position.json"), Places::parse) {
+            m.insert("record".into(), old);
+        }
+    }
+    m
+}
+
+fn save_store(m: &BTreeMap<String, Places>) {
+    // Test copies leave the user's places alone.
+    if crate::startup::test_offscreen() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(m) {
+        let _ = crate::paths::save_state(&store_file(), json.as_bytes());
+    }
+}
+
+/// Reads (once) and changes what is remembered about the bar `kind`; saved
+/// when `f` changed it.
+pub fn with_kind<R>(kind: &str, f: impl FnOnce(&mut Places) -> R) -> R {
+    let mut g = STORE.lock();
+    let m = g.get_or_insert_with(load_store);
+    let p = m.entry(kind.to_string()).or_default();
+    let before = p.clone();
+    let r = f(p);
+    if *p != before {
+        save_store(m);
+    }
+    r
+}
+
+/// Every bar's places (the pages' bars read them once and keep a copy).
+#[tauri::command]
+pub fn float_places() -> BTreeMap<String, Places> {
+    let mut g = STORE.lock();
+    g.get_or_insert_with(load_store).clone()
+}
+
+/// A page's bar changed: its place on `monitor` (a page key; None = back to
+/// the default place there), collapsed, locked.
+#[tauri::command]
+pub fn float_set(kind: String, monitor: String, at: Option<(i32, i32)>, mini: bool, locked: bool) {
+    with_kind(&kind, |p| {
+        match at {
+            Some(xy) => {
+                p.at.insert(monitor, xy);
+            }
+            None => {
+                p.at.remove(&monitor);
+            }
+        }
+        p.mini = mini;
+        p.locked = locked;
+    });
+}
+
+/// A bar's collapsed / locked flags only (its places stay).
+#[tauri::command]
+pub fn float_flags(kind: String, mini: Option<bool>, locked: Option<bool>) {
+    with_kind(&kind, |p| {
+        if let Some(m) = mini {
+            p.mini = m;
+        }
+        if let Some(l) = locked {
+            p.locked = l;
+        }
+    });
+}
+
+/// Windows 11 draws windows with rounded corners (a window capture then has transparent corners).
+#[tauri::command]
+pub fn rounded_windows() -> bool {
+    crate::hotkeys::windows_build().is_some_and(|b| b >= 22000)
+}
+
+/// Every bar back to its default place, expanded and unlocked (Settings).
+#[tauri::command]
+pub fn float_reset_all(app: tauri::AppHandle) {
+    use tauri::Emitter;
+    // The pages keep a copy: they drop it (their bars open in the default places).
+    let _ = app.emit("lastshot://float-reset", ());
+    let mut g = STORE.lock();
+    let m = g.get_or_insert_with(load_store);
+    m.clear();
+    save_store(m);
+    drop(g);
+    crate::recording::places_reset();
+}
+
 /// Keeps a bar of `size` (w, h) whole inside `work` (x, y, w, h).
 pub fn clamp_into(at: (i32, i32), size: (i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32) {
-    let x = at.0.min(work.0 + work.2 - size.0).max(work.0);
-    let y = at.1.min(work.1 + work.3 - size.1).max(work.1);
+    let m = 8; // every bar keeps a little air from the screen edges
+    let x = at.0.min(work.0 + work.2 - size.0 - m).max(work.0 + m);
+    let y = at.1.min(work.1 + work.3 - size.1 - m).max(work.1 + m);
     (x, y)
 }
 
@@ -296,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_bar_stays_whole_on_its_screen() {
-        assert_eq!(clamp_into((1900, 1070), (600, 46), (0, 0, 1920, 1040)), (1320, 994));
-        assert_eq!(clamp_into((-30, -5), (600, 46), (0, 0, 1920, 1040)), (0, 0));
+        assert_eq!(clamp_into((1900, 1070), (600, 46), (0, 0, 1920, 1040)), (1312, 986));
+        assert_eq!(clamp_into((-30, -5), (600, 46), (0, 0, 1920, 1040)), (8, 8));
     }
 }

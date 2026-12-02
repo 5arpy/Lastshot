@@ -225,6 +225,14 @@ export const QUALITY_LEVELS: { value: QualityLevel; label: string; hint: string 
   { value: "max", label: "Max", hint: "Twice the bitrate and the most detail: big files" },
 ];
 
+/** One line of what recording quality is now ("Balanced, 60 fps, 12 Mbit/s, H.264, sound 128 kbit/s"): the Screen recording page shows it, because instant replay owns the values. */
+export function qualitySummary(s: { recordQuality?: string; targetFps: number; bitrateKbps: number; codec: string; audioKbps?: number }): string {
+  const level = QUALITY_LEVELS.find((q) => q.value === s.recordQuality)?.label ?? "Custom";
+  const mbit = Math.round((s.bitrateKbps / 1000) * 10) / 10;
+  const codec = s.codec.toUpperCase().replace("H264", "H.264").replace("HEVC", "H.265");
+  return `${level}, ${s.targetFps} fps, ${mbit} Mbit/s, ${codec}${s.audioKbps ? `, sound ${s.audioKbps} kbit/s` : ""}`;
+}
+
 /** What the picture will be like: after Game Mode's 1080p / 60 fps cap, if it is on. */
 export interface QualityContext {
   width: number;

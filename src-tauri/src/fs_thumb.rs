@@ -34,7 +34,16 @@ mod imp {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
-    use windows::Win32::UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY};
+    use windows::Win32::UI::Shell::{IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY};
+
+    /// A file whose data is not on this PC yet (cloud placeholder: recall on open or on data access, or offline).
+    pub fn is_placeholder(path: &str) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_OPEN: u32 = 0x40000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x400000;
+        std::fs::symlink_metadata(path).map(|m| m.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0).unwrap_or(false)
+    }
 
     pub fn thumbnail(path: &str, size: i32, thumb_only: bool) -> Result<Option<String>, String> {
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -50,6 +59,11 @@ mod imp {
             let mut flags = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK;
             if thumb_only {
                 flags |= SIIGBF_THUMBNAILONLY;
+            }
+            // A OneDrive (or other cloud) placeholder is never downloaded just to draw its thumbnail:
+            // only a picture Windows already has is used.
+            if is_placeholder(path) {
+                flags |= SIIGBF_INCACHEONLY | SIIGBF_THUMBNAILONLY;
             }
             let bmp = match f.GetImage(SIZE { cx: size, cy: size }, flags) {
                 Ok(b) => b,

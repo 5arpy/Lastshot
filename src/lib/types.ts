@@ -72,6 +72,12 @@ export interface EngineStats {
   last_save_start_hns?: number;
   /** The replay's memory cap right now (bytes): lower than the ceiling while the PC is short of memory. */
   ring_cap_bytes?: number;
+  /** The replay's disk part (long replays): bytes and seconds there, the drive short of space. */
+  replay_disk_bytes?: number;
+  replay_disk_seconds?: number;
+  replay_disk_full?: boolean;
+  /** Where the replay keeps its history and why. */
+  replay_store_note?: string | null;
   /** Most memory the replay may hold (a share of the RAM, or the typed limit). */
   ring_ceiling_bytes?: number;
   /** The replay gave memory back because free memory fell below the floor. */
@@ -282,6 +288,8 @@ export interface SnipCapture {
   origin?: [number, number];
   /** The window that was in front, relative to the picture. */
   active?: SnipWindowRect | null;
+  /** The mouse pointer at the press (relative to the picture), drawn in when "Include the pointer" is on. */
+  pointer?: { x: number; y: number; w: number; h: number; image: string } | null;
 }
 
 export type SnipWindowRectNoTitle = Omit<SnipWindowRect, "title">;
@@ -338,7 +346,7 @@ export interface OcrResult {
   language: string;
 }
 
-export type SnipKeyAction = "area" | "draw" | "text" | "colour" | "last" | "window" | "rec" | "hub" | "live" | "bars";
+export type SnipKeyAction = "area" | "draw" | "text" | "colour" | "last" | "window" | "rec" | "hub" | "live" | "bars" | "delay";
 /** The extra screenshot hotkeys ("" = none). */
 export type SnipKeys = Record<SnipKeyAction, string>;
 /** An extra replay save key with its own length (seconds, 0 = the whole replay) and an optional wait after the press. */
@@ -369,6 +377,8 @@ export interface ClipSavedPayload {
   warning?: string;
   /** What a save key with its own length saved: "the last 30 s". */
   length?: string;
+  /** The engine played the save chime already (the window plays none). */
+  chimed?: boolean;
 }
 
 /** What Lastshot records (instant replay and recordings alike). */
@@ -462,6 +472,10 @@ export interface AppSettings {
   minimizeToTray: boolean;
   /** Closing to the tray only hides the window (opens instantly, keeps its memory). */
   keepWindowWarm?: boolean;
+  /** Load the hub, pages and lists ahead while the PC is idle (warm.rs). */
+  warmLoading?: boolean;
+  /** Warm items switched off ("hub", "chunks"). */
+  warmSkip?: string[];
   /** Double-click on a video or picture: nothing (default), full screen or play/pause. */
   mediaDoubleClick?: "none" | "fullscreen" | "playpause" | "zoom";
   /** The modules the user added (first run, Home); null/absent until the first run picked. */
@@ -472,6 +486,8 @@ export interface AppSettings {
   playSaveSound: boolean;
   /** Windows notifications make Windows' ding (default off). */
   notifySound?: boolean;
+  /** Windows notifications for what went fine ("Clip saved"); off: only problems show (default on). */
+  notifyInfo?: boolean;
   /** The live hub over the desktop closes itself after this many idle minutes (0 = never; default 2). */
   idleHubMinutes?: number;
   /** Our bars, frames and overlays appear in screenshots and recordings (default off). */
@@ -501,6 +517,28 @@ export interface AppSettings {
   organizeByGame: boolean;
   /** When the foreground game leaves focus, save its last 30 s automatically. */
   autosaveOnGameExit: boolean;
+  /** The save card: "auto" (windowed games and the desktop; never over a full-screen game: another screen, else sound, tray dot and summary), "always" (over borderless games too) or "off". */
+  saveCard?: "auto" | "always" | "off";
+  /** The save card's size. */
+  saveCardSize?: "small" | "normal" | "large";
+  /** Seconds the save card stays (1-10). */
+  saveCardSeconds?: number;
+  /** Seconds before the press a mark lands (default 5). */
+  marksPreroll?: number;
+  /** A mark also saves the replay (default off). */
+  marksSaveClip?: boolean;
+  /** A short sound on a mark (default off). */
+  marksChime?: boolean;
+  /** Corner of the save card (default bottom right). */
+  saveCardCorner?: "top-right" | "top-left" | "top-middle" | "bottom-left" | "bottom-right" | "bottom-middle";
+  /** How strong the save card is, percent (30-100; default 80: a bit see-through). */
+  saveCardOpacity?: number;
+  /** The kinds whose card is off: "clip", "recording", "screenshot", "mark". */
+  saveCardOff?: string[];
+  /** Games the card never shows over (name or exe). */
+  saveCardNeverGames?: string[];
+  /** Where the replay keeps its history: "auto", "memory" or "disk". */
+  replayStore?: "auto" | "memory" | "disk";
   /**
    * Game Mode: cap capture at 1080p/60, tune the encoder for speed and keep
    * background UI work quiet while a game is running. Applies on engine start.
@@ -511,6 +549,14 @@ export interface AppSettings {
    * accumulating (and is cleared), so clips can never contain desktop content.
    */
   privacyPauseWhenUnfocused: boolean;
+  /** Discord status ("Clipping Roblox") while Lastshot is in use. Local only: it talks to the Discord app on this PC. */
+  discordPresence: boolean;
+  /** Name the game in the Discord status. */
+  discordShowGame: boolean;
+  /** A "Get Lastshot" button on the Discord status. */
+  discordShowButton: boolean;
+  /** Also show a status while nothing is being captured. */
+  discordShowIdle: boolean;
   /** System (game) audio volume in the mix, 0-100. Applies live. */
   gameVolume: number;
   /** Microphone volume in the mix, 0-100. Applies live. */
@@ -536,6 +582,8 @@ export interface AppSettings {
    * always works.
    */
   checkUpdatesOnStartup: boolean;
+  /** Which versions the update check tells about: "auto" = betas while you run a beta. */
+  updateTrack: "auto" | "stable" | "beta";
   /** "Shrink & copy" size limit in MB (Discord's free cap is 10). */
   shareSizeMb: number;
   /** Hotkey that opens the snipping overlay. */
@@ -563,8 +611,16 @@ export interface AppSettings {
   hotkeyPause: string;
   /** Optional ("" = none): marks a moment while recording. */
   hotkeyMark: string;
+  /** Optional ("" = none): takes back the last mark. */
+  hotkeyUnmark: string;
   /** Optional ("" = none): mutes the microphone in the recording. */
   hotkeyRecMic: string;
+  /** Optional ("" = none): opens the last save. */
+  hotkeyLastOpen: string;
+  /** Optional ("" = none): the last save to the Recycle Bin; again within 10 s puts it back. */
+  hotkeyLastDelete: string;
+  /** Optional ("" = none): hides the save card now. */
+  hotkeyCardHide: string;
   /** Seconds counted down before a recording starts (0 = off). */
   recordCountdown: number;
   /** The recording stops and saves after this many minutes, pauses not counted (0 = no limit). */
@@ -597,6 +653,14 @@ export interface AppSettings {
   displayMethod?: DisplayMethod;
   /** "Open with Lastshot" on MP4 files in Explorer. */
   explorerOpenWith: boolean;
+  /** Lastshot is offered in Windows' Open with list and Default apps. */
+  registerFileTypes: boolean;
+  /** Files opened from outside: their own viewer window, or a tab in the main window. */
+  openOutsideIn: "window" | "tab";
+  /** Files opened from outside reuse the one open viewer window. */
+  reuseViewerWindow: boolean;
+  /** Files' This PC search index (Settings › Viewer and files; changed by the Plus module). */
+  pcIndex?: { on: boolean; drives: string[]; capMb: number };
   /** Screenshot folder; empty = `<save location>\Screenshots`. */
   screenshotDir: string;
   screenshotFormat: "png" | "jpg";
@@ -604,6 +668,24 @@ export interface AppSettings {
   screenshotQuality: number;
   /** Put screenshots on the clipboard. */
   screenshotCopy: boolean;
+  /** Also put the saved file's path on the clipboard, as text next to the picture. Off by default. */
+  screenshotCopyPath?: boolean;
+  /** File name template ({app} {date} {clock} {stamp} {w} {h} {n}); empty = "{app} {date} {clock}". */
+  screenshotName?: string;
+  /** Also done to a finished screenshot: "" nothing, "pin" pins it on screen. */
+  screenshotAfter?: "" | "pin";
+  /** What a capture key does when the capture is made ("copy" | "save" | "pin" | "markup" | "ask"); empty = the key's usual behaviour. */
+  snipAfterArea?: string;
+  snipAfterLast?: string;
+  snipAfterWindow?: string;
+  /** A window capture keeps a margin of screen round the window, where its shadow falls. Off by default. */
+  snipWindowShadow?: boolean;
+  /** Resize on save: "" (as taken), "50%" or "1280w". */
+  snipResize?: string;
+  /** Draw the mouse pointer (where it was at the press) into screenshots. Off by default. */
+  snipPointer?: boolean;
+  /** Seconds before a delayed screenshot from its key (1-60). */
+  snipDelaySecs?: number;
   /** More screenshot hotkeys (none by default). */
   snipKeys?: SnipKeys;
   /** Extra replay save keys, each with its own length (none by default). */
@@ -666,6 +748,8 @@ export interface BarState {
   saved?: { path: string; fileName: string; seconds: number; bytes: number; width: number; height: number } | null;
   /** Moments marked so far in this recording. */
   markers?: number;
+  /** Marks of the live replay inside its buffer. */
+  replayMarks?: number;
   /** Recording file size so far. */
   bytes?: number;
   /** 0-1 while a stopped recording is being finished. */
@@ -717,6 +801,8 @@ export interface RepairProgress {
 export interface Notice {
   message: string;
   level: "info" | "warning";
+  /** One button that puts settings back ("Keep top right"), through the Settings page's own path. */
+  action?: { label: string; patch: Partial<AppSettings> };
 }
 
 /** Small picture of the recorded screen (Studio preview). */
@@ -736,7 +822,42 @@ export interface EmbeddedSubtitleTrack {
   forced: boolean;
   image: boolean;
   codec: string;
-  cues: { start: number; end: number; text: string; italic: boolean }[];
+  cues: { start: number; end: number; text: string; italic: boolean; /** ASS tracks: Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text with the tags. */ raw?: string }[];
+  /** ASS / SSA tracks: the script header (styles, resolution). */
+  header?: string;
+}
+
+/** One chapter of a video (MKV or MP4), from the Rust `viewer_media_info` command. */
+export interface FileChapter {
+  start: number;
+  end: number;
+  title: string;
+}
+
+/** One track of a video file: picture, sound or subtitles. */
+export interface FileTrack {
+  kind: "video" | "audio" | "subtitle";
+  /** 0-based among the tracks of its kind. */
+  index: number;
+  codec: string;
+  language: string;
+  name: string;
+  default: boolean;
+  width: number;
+  height: number;
+  fps: number;
+  channels: number;
+  sampleRate: number;
+  /** Which AAC sound track this is for the audio-track switch; null when Lastshot cannot switch to it. */
+  remuxIndex: number | null;
+}
+
+/** What is inside a video file (tracks and chapters). */
+export interface FileMediaInfo {
+  container: string;
+  duration: number;
+  tracks: FileTrack[];
+  chapters: FileChapter[];
 }
 
 /** A file added to the Editor: what it is. */
@@ -803,6 +924,16 @@ export interface ProfileMapEntry {
 }
 
 /** The window currently owning focus, as reported by the native backend. */
+/** What the Discord status shows right now (Settings › App › Discord status). */
+export interface DiscordStatus {
+  enabled: boolean;
+  /** Connected to a running Discord. */
+  connected: boolean;
+  /** "" = nothing is shown. */
+  details: string;
+  state: string;
+}
+
 export interface ForegroundGame {
   exe: string;
   title: string;

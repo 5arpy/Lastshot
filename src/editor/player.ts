@@ -1,4 +1,4 @@
-import { scrubSeek } from "../lib/scrub";
+import { scrubIdle, scrubSeek } from "../lib/scrub";
 /**
  * Preview playback: a clock, a small pool of <video>/<audio> elements (one
  * per item under or just ahead of the playhead, so cuts do not stall), and
@@ -71,6 +71,15 @@ export class Player {
     this.time = Math.max(0, Math.min(endRoom(this.length()), t));
     this.sync(true);
     this.emit();
+  }
+
+  /** A video under the playhead is still seeking to the frame asked for (a held step waits for it). */
+  seeking(): boolean {
+    for (const e of this.pool.values()) {
+      const it = e.item;
+      if (it.kind === "video" && this.time >= it.start - 0.05 && this.time < end(it) + 0.05 && (e.el.seeking || !scrubIdle(e.el))) return true;
+    }
+    return false;
   }
 
   play(rate = 1) {

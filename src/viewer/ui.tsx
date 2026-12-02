@@ -2,20 +2,27 @@
 import { CloseX } from "../components/Popup";
 import { useEffect, useRef, type ReactNode } from "react";
 import { cn } from "../utils/cn";
+import { holdStep } from "./frameStep";
 import { attachDismiss, useFitInWindow } from "../lib/popupDismiss";
+import { Slider as ValueSlider } from "../components/ValueControl";
 
 export function Btn({
   title,
   on,
   onClick,
+  hold,
   children,
   disabled,
   wide,
   className,
+  testid,
 }: {
+  testid?: string;
   title: string;
   on?: boolean;
   onClick: (e: React.MouseEvent) => void;
+  /** A step button: holding it repeats like a held key (frameStep.ts). */
+  hold?: ReturnType<typeof holdStep>;
   children: ReactNode;
   disabled?: boolean;
   wide?: boolean;
@@ -27,9 +34,13 @@ export function Btn({
       title={title}
       aria-label={title}
       aria-pressed={on}
+      data-testid={testid}
       disabled={disabled}
-      onClick={onClick}
-      onPointerDown={(e) => e.stopPropagation()}
+      onClick={hold ? hold.onClick : onClick}
+      onPointerDown={hold ? hold.onPointerDown : (e) => e.stopPropagation()}
+      onPointerUp={hold?.onPointerUp}
+      onPointerLeave={hold?.onPointerLeave}
+      onPointerCancel={hold?.onPointerCancel}
       className={cn(
         "grid h-7 shrink-0 place-items-center rounded-md text-[11px] font-medium transition-colors disabled:opacity-35",
         wide ? "px-2" : "w-7",
@@ -105,7 +116,15 @@ export function Slider({
   onChange,
   fmt,
   title,
+  reset,
+  loudness,
+  curve,
+  wheelOver,
 }: {
+  curve?: number;
+  wheelOver?: boolean;
+  /** Double-click and the right-click "Reset" put the slider back here (nothing happens when absent: no value is made up). */
+  reset?: number;
   label: string;
   value: number;
   min: number;
@@ -114,33 +133,27 @@ export function Slider({
   onChange: (v: number) => void;
   fmt?: (v: number) => string;
   title?: string;
+  /** A loudness value: "linear" (1 = unity). Shows the dB while dragging and takes "-6 dB" typed. */
+  loudness?: "linear" | "percent";
 }) {
+  // The app's value control (see components/ValueControl.tsx): typed values with units, Shift fine, Esc, right-click menu, a tick at the default.
   return (
-    <label className="flex items-center gap-2 py-0.5" title={title}>
+    <div className="flex items-center gap-2 py-0.5" title={title}>
       <span className="w-[74px] shrink-0 text-white/65">{label}</span>
-      <input
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
-        onDoubleClick={() => onChange(Number(((min + max) / 2).toFixed(4)))}
-        className="h-1 min-w-0 flex-1 accent-[#7d8ff0]"
-      />
-      <span className="w-10 shrink-0 text-right font-mono text-[10px] text-white/70">{fmt ? fmt(value) : value}</span>
-    </label>
+      <ValueSlider onDark value={value} min={min} max={max} step={step} defaultValue={reset} format={fmt} loudness={loudness} curve={curve} wheelOver={wheelOver} onChange={onChange} aria-label={label} title={title} className="min-w-0 flex-1" />
+    </div>
   );
 }
 
-export function Chip({ on, onClick, children, title }: { on?: boolean; onClick: () => void; children: ReactNode; title?: string }) {
+export function Chip({ on, onClick, children, title, compact }: { on?: boolean; onClick: () => void; children: ReactNode; title?: string; compact?: boolean }) {
   return (
     <button
       type="button"
       title={title}
       onClick={onClick}
       className={cn(
-        "rounded px-2 py-0.5 text-[11px] transition-colors",
+        "shrink-0 whitespace-nowrap rounded py-0.5 transition-colors",
+        compact ? "px-1 text-[10px]" : "px-2 text-[11px]",
         on ? "bg-[#5d72db] text-white" : "bg-white/8 text-white/75 hover:bg-white/15",
       )}
     >
@@ -152,6 +165,7 @@ export function Chip({ on, onClick, children, title }: { on?: boolean; onClick: 
 /** Icon paths (16×16 grid). */
 export const I = {
   fit: "M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4",
+  hand: "M5.5 8V3.8a1 1 0 0 1 2 0V7M7.5 7V2.8a1 1 0 0 1 2 0V7M9.5 7V3.8a1 1 0 0 1 2 0V9M11.5 6.5a1 1 0 0 1 2 0V10a4.5 4.5 0 0 1-4.5 4.5H8A4 4 0 0 1 5.2 13.3L2.6 10.2a1 1 0 0 1 1.5-1.3L5.5 10.4",
   fill: "M2 2h12v12H2zM5 5h6v6H5z",
   rotL: "M3 8a5 5 0 1 0 1.5-3.5M3 2v3h3",
   rotR: "M13 8a5 5 0 1 1-1.5-3.5M13 2v3h-3",

@@ -22,6 +22,8 @@ export function takeQueue(tab: string, on: (list: string[]) => void): () => void
     on(w);
   }
   listeners.set(tab, on);
+  // Files opened together from Explorer: the engine holds their list for this tab.
+  void import("../lib/bridge").then((m) => m.lastshot.takeViewerQueue(tab)).then((l) => l.length > 0 && listeners.get(tab) === on && on(l)).catch(() => undefined);
   return () => {
     if (listeners.get(tab) === on) listeners.delete(tab);
   };

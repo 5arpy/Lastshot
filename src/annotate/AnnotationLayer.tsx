@@ -25,6 +25,12 @@ import {
   fontOf,
   bounds,
   DEFAULT_TAIL,
+  bindEnds,
+  cloneShapes,
+  followBinds,
+  linePath,
+  untieMoved,
+  withGroups,
 } from "./shapes";
 
 /**
@@ -38,6 +44,13 @@ import {
  *   handle rotates (Shift snaps to 15°), drag on empty space selects a box.
  *   Double-click a text to edit it.
  * - Other tools: drag to draw; the text tool places a text and starts typing.
+ * - Lines and arrows tie to the object an end is dropped on, and follow it
+ *   when it moves or changes size (Excalidraw's bound arrows). The middle
+ *   handle bends them.
+ * - Eraser: drag over objects to remove them (one undo step). Colour picker:
+ *   click the picture, the host takes the colour.
+ * - Grouped objects select together; Alt+drag (when the host allows it)
+ *   drags a copy.
  */
 
 export interface LayerView {
@@ -83,6 +96,14 @@ interface Props {
   onRevert?: () => void;
   /** The key in effect for an action label ("Lock / unlock"), from the host's shortcut registry. */
   keyFor?: (label: string) => string;
+  /** Alt+drag on an object drags a copy (hosts where Alt does not pan). */
+  altDuplicates?: boolean;
+  /** Several new objects at once (an Alt+drag copy): one undo step; without it each goes through onCreate. */
+  onAdd?: (shapes: Shape[]) => void;
+  /** The colour of the picture at a content point (the colour picker tool). */
+  pickColour?: (pt: Pt) => string | null;
+  /** The colour picker took a colour. */
+  onPickColour?: (hex: string) => void;
 }
 
 type Drag =
@@ -91,7 +112,11 @@ type Drag =
   | { kind: "move"; start: Pt; orig: Shape[]; moved: boolean }
   | { kind: "resize"; h: Handle; s0: Shape }
   | { kind: "rotate"; start: Pt; s0: Shape }
-  | { kind: "marquee"; start: Pt; cur: Pt; add: boolean; before: string[] };
+  | { kind: "marquee"; start: Pt; cur: Pt; add: boolean; before: string[] }
+  | { kind: "erase"; ids: Set<string> };
+
+const ERASER_CURSOR = `url("data:image/svg+xml,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><circle cx='10' cy='10' r='7' fill='white' fill-opacity='0.35' stroke='black' stroke-width='1.5'/></svg>")}") 10 10, crosshair`;
+const DROPPER_CURSOR = `url("data:image/svg+xml,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 16 16'><path d='M10 2.5l3.5 3.5M11.5 4.5L5 11l-2.5.5.5-2.5L9.5 2.5' fill='white' stroke='black' stroke-width='1.2'/></svg>")}") 2 18, crosshair`;
 
 const HANDLE_CURSOR: Record<string, string> = {
   nw: "nwse-resize",
@@ -105,6 +130,7 @@ const HANDLE_CURSOR: Record<string, string> = {
   p0: "move",
   p1: "move",
   tail: "crosshair",
+  mid: "pointer",
   rot: "grab",
 };
 
@@ -115,6 +141,9 @@ export default function AnnotationLayer(p: Props) {
   const [marquee, setMarquee] = useState<{ a: Pt; b: Pt } | null>(null);
   const [guides, setGuides] = useState<{ x: number[]; y: number[] }>({ x: [], y: [] });
   const [cursor, setCursor] = useState<string>("default");
+  const [erasing, setErasing] = useState<string[]>([]);
+  /** The object a dragged line end would tie to (outlined while dragging). */
+  const [tieTo, setTieTo] = useState<string | null>(null);
   const { scale, ox, oy } = p.view;
   // Esc while a button is held cancels that drag (Photoshop, Figma, Explorer): what it changed goes back, nothing is added to Undo.
   const pRef = useRef(p);
@@ -129,6 +158,8 @@ export default function AnnotationLayer(p: Props) {
       setGuides({ x: [], y: [] });
       setMarquee(null);
       setDraft(null);
+      setErasing([]);
+      setTieTo(null);
       if (d.kind === "move" || d.kind === "resize" || d.kind === "rotate") pRef.current.onRevert?.();
       else if (d.kind === "marquee") pRef.current.onSelect(d.before);
     };
@@ -206,14 +237,24 @@ export default function AnnotationLayer(p: Props) {
         const s = topHit(pt);
         if (s) {
           let ids = p.selected;
+          // A grouped object brings its whole group.
+          const mine = withGroups(p.shapes, [s.id]);
           if (e.shiftKey || e.ctrlKey) {
-            ids = ids.includes(s.id) ? ids.filter((x) => x !== s.id) : [...ids, s.id];
+            ids = ids.includes(s.id) ? ids.filter((x) => !mine.includes(x)) : [...ids, ...mine.filter((x) => !ids.includes(x))];
             p.onSelect(ids);
           } else if (!ids.includes(s.id)) {
-            ids = [s.id];
+            ids = mine;
             p.onSelect(ids);
           }
-          const orig = ids.map((id) => byId.get(id)).filter((x): x is Shape => !!x && !x.locked);
+          let orig = ids.map((id) => byId.get(id)).filter((x): x is Shape => !!x && !x.locked);
+          if (e.altKey && p.altDuplicates && orig.length) {
+            // Alt+drag: the copies move, the originals stay (Figma, Excalidraw, PowerPoint).
+            const copies = cloneShapes(orig);
+            if (p.onAdd) p.onAdd(copies);
+            else copies.forEach((c) => p.onCreate(c));
+            p.onSelect(copies.map((c) => c.id));
+            orig = copies;
+          }
           drag.current = { kind: "move", start: pt, orig, moved: false };
         } else {
           if (p.onEmptyPointer?.(e)) return;
@@ -221,6 +262,17 @@ export default function AnnotationLayer(p: Props) {
           if (!e.shiftKey && !e.ctrlKey) p.onSelect([]);
         }
       }
+    } else if (tool === "eraser") {
+      const ids = new Set<string>();
+      const s = topHit(pt);
+      if (s && !s.locked) ids.add(s.id);
+      drag.current = { kind: "erase", ids };
+      setErasing([...ids]);
+    } else if (tool === "eyedropper") {
+      const c = p.pickColour?.(pt);
+      if (c) p.onPickColour?.(c);
+      e.preventDefault();
+      return;
     } else if (tool === "emoji") {
       // A sticker: a text shape in the emoji font, placed by one click (the picker sets which).
       const size = Math.max(48, p.style.size);
@@ -280,6 +332,11 @@ export default function AnnotationLayer(p: Props) {
         width: p.style.width,
         opacity: tool === "blur" || tool === "pixelate" ? 1 : p.style.opacity,
         dash: p.style.dash,
+        ...(p.style.dot ? { dot: true } : {}),
+        ...(p.style.sketch && ["rect", "ellipse", "diamond", "line", "arrow"].includes(tool) ? { sketch: true, hatch: p.style.hatch } : {}),
+        ...((tool === "rect" || tool === "spotlight") && p.style.radius ? { radius: p.style.radius } : {}),
+        ...(IS_LINE(tool) && p.style.line === "elbow" ? { elbow: true } : {}),
+        ...(tool === "magnifier" ? { zoom: 2, fill: null, color: p.style.color === "#ff4d4f" ? "#ffffff" : p.style.color, width: Math.max(2, Math.min(p.style.width, 8)) } : {}),
         n: p.nextStep,
         ...(tool === "step" ? { fmt: p.style.stepFmt } : {}),
         ...(tool === "arrow" ? { head: p.style.head, double: p.style.double } : {}),
@@ -304,7 +361,7 @@ export default function AnnotationLayer(p: Props) {
     const d = drag.current;
     if (!d) {
       if (p.tool !== "select") {
-        setCursor("crosshair");
+        setCursor(p.tool === "eraser" ? ERASER_CURSOR : p.tool === "eyedropper" ? DROPPER_CURSOR : "crosshair");
         return;
       }
       const h = handleAt(pt);
@@ -322,6 +379,13 @@ export default function AnnotationLayer(p: Props) {
           q = [d.start[0] + Math.cos(a) * len, d.start[1] + Math.sin(a) * len];
         }
         shape = fromPts(s, [d.start, q]);
+        if (pRef.current.style.line === "curved") {
+          // A new curved line starts with a gentle bend (drag the middle handle for more).
+          const len = Math.hypot(q[0] - d.start[0], q[1] - d.start[1]);
+          shape = { ...shape, curve: Math.round(len * 0.25) || undefined };
+        }
+        const end = bindEnds(p.shapes, shape, tol, ["b"]);
+        setTieTo(end.bind?.b?.id ?? null);
       } else {
         let w = pt[0] - d.start[0];
         let h = pt[1] - d.start[1];
@@ -334,6 +398,12 @@ export default function AnnotationLayer(p: Props) {
       }
       d.shape = shape;
       setDraft(shape);
+    } else if (d.kind === "erase") {
+      const s = topHit(pt);
+      if (s && !s.locked && !d.ids.has(s.id)) {
+        d.ids.add(s.id);
+        setErasing([...d.ids]);
+      }
     } else if (d.kind === "pen") {
       d.points.push(pt);
       const base = { id: "draft", kind: p.tool as Shape["kind"], rot: 0, color: p.style.color, width: p.tool === "highlight" ? Math.max(p.style.width * 3, 14) : p.style.width, opacity: p.style.opacity };
@@ -349,27 +419,35 @@ export default function AnnotationLayer(p: Props) {
         else dx = 0;
       }
       ({ dx, dy } = snapMove(d.orig, dx, dy, e.ctrlKey));
-      p.onChange(
-        d.orig.map((s) => moveBy(s, dx, dy)),
-        false,
-        "Move",
-      );
+      const moved = d.orig.map((s) => moveBy(s, dx, dy));
+      p.onChange([...moved, ...followBinds(p.shapes, moved)], false, "Move");
     } else if (d.kind === "resize") {
-      p.onChange([resize(d.s0, d.h, pt, { shift: e.shiftKey, fromCentre: e.altKey })], false, "Resize");
+      let next = resize(d.s0, d.h, pt, { shift: e.shiftKey, fromCentre: e.altKey });
+      if (IS_LINE(next.kind) && (d.h === "p0" || d.h === "p1")) {
+        // A dragged end ties to what it is dropped on (shown while dragging; Ctrl: no tie).
+        if (!e.ctrlKey) next = bindEnds(p.shapes, next, tol, [d.h === "p0" ? "a" : "b"]);
+        else next = { ...next, bind: next.bind ? { ...next.bind, [d.h === "p0" ? "a" : "b"]: null } : undefined };
+        setTieTo((d.h === "p0" ? next.bind?.a?.id : next.bind?.b?.id) ?? null);
+      }
+      p.onChange([next, ...followBinds(p.shapes, [next])], false, "Resize");
     } else if (d.kind === "rotate") {
-      p.onChange([rotateTo(d.s0, d.start, pt, e.shiftKey)], false, "Rotate");
+      const next = rotateTo(d.s0, d.start, pt, e.shiftKey);
+      p.onChange([next, ...followBinds(p.shapes, [next])], false, "Rotate");
     } else if (d.kind === "marquee") {
       d.cur = pt;
       setMarquee({ a: d.start, b: pt });
       const lo: Pt = [Math.min(d.start[0], pt[0]), Math.min(d.start[1], pt[1])];
       const hi: Pt = [Math.max(d.start[0], pt[0]), Math.max(d.start[1], pt[1])];
-      const inside = p.shapes
-        .filter((s) => !s.hidden)
-        .filter((s) => {
-          const b = bounds(corners(s));
-          return b.x < hi[0] && b.x + b.w > lo[0] && b.y < hi[1] && b.y + b.h > lo[1];
-        })
-        .map((s) => s.id);
+      const inside = withGroups(
+        p.shapes,
+        p.shapes
+          .filter((s) => !s.hidden)
+          .filter((s) => {
+            const b = bounds(IS_LINE(s.kind) && s.pts ? linePath(s) : corners(s));
+            return b.x < hi[0] && b.x + b.w > lo[0] && b.y < hi[1] && b.y + b.h > lo[1];
+          })
+          .map((s) => s.id),
+      );
       p.onSelect(d.add ? [...new Set([...d.before, ...inside])] : inside);
     }
   };
@@ -380,6 +458,8 @@ export default function AnnotationLayer(p: Props) {
     setGuides({ x: [], y: [] });
     setMarquee(null);
     setDraft(null);
+    setErasing([]);
+    setTieTo(null);
     if (!d) return;
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
@@ -387,11 +467,18 @@ export default function AnnotationLayer(p: Props) {
       /* not captured */
     }
     if (d.kind === "create") {
-      const s = d.shape;
+      let s = d.shape;
       const tiny = IS_LINE(s.kind) ? Math.hypot(s.w, s.h) * scale < 4 : s.w * scale < 4 || s.h * scale < 4;
-      if (tiny) return;
+      if (tiny && s.kind === "magnifier") {
+        // A click places a lens of a useful size.
+        const r = Math.max(60, 90 / scale);
+        s = { ...s, x: d.start[0] - r, y: d.start[1] - r, w: r * 2, h: r * 2 };
+      } else if (tiny) return;
+      if (IS_LINE(s.kind)) s = bindEnds(p.shapes, s, tol);
       p.onCreate(s);
       p.onSelect([s.id]);
+    } else if (d.kind === "erase") {
+      if (d.ids.size) p.onDelete([...d.ids]);
     } else if (d.kind === "pen") {
       const pts = thin(d.points, 1 / scale);
       const width = p.tool === "highlight" ? Math.max(p.style.width * 3, 14) : p.style.width;
@@ -404,12 +491,14 @@ export default function AnnotationLayer(p: Props) {
       }
     } else if (d.kind === "move") {
       if (d.moved) {
-        const live = d.orig.map((s) => byId.get(s.id) ?? s);
-        p.onChange(live, true, "Move");
+        // A line moved without what it is tied to lets go of it.
+        const movedIds = new Set(d.orig.map((s) => s.id));
+        const live = d.orig.map((s) => byId.get(s.id) ?? s).map((s) => (IS_LINE(s.kind) ? untieMoved(s, movedIds) : s));
+        p.onChange([...live, ...followBinds(p.shapes, live)], true, "Move");
       }
     } else if (d.kind === "resize" || d.kind === "rotate") {
       const live = byId.get(d.s0.id);
-      if (live) p.onChange([live], true, d.kind === "resize" ? "Resize" : "Rotate");
+      if (live) p.onChange([live, ...followBinds(p.shapes, [live])], true, d.kind === "resize" ? "Resize" : "Rotate");
     }
   };
 
@@ -443,10 +532,25 @@ export default function AnnotationLayer(p: Props) {
     >
       <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible">
         {draft && <DraftOutline s={draft} sx={sx} sy={sy} />}
+        {[...erasing, ...(tieTo ? [tieTo] : [])].map((id, k) => {
+          const s = byId.get(id);
+          if (!s) return null;
+          const tie = k >= erasing.length;
+          return (
+            <polygon
+              key={`x${id}${k}`}
+              points={(IS_LINE(s.kind) && s.pts ? linePath(s) : corners(s)).map(([x, y]) => `${sx(x)},${sy(y)}`).join(" ")}
+              fill={tie ? "rgba(79,140,255,0.10)" : "rgba(255,77,79,0.18)"}
+              stroke={tie ? "#4f8cff" : "#ff4d4f"}
+              strokeWidth={2}
+              strokeDasharray={tie ? undefined : "4 3"}
+            />
+          );
+        })}
         {sel.map((s) => (
           <polygon
             key={s.id}
-            points={(IS_LINE(s.kind) && s.pts ? s.pts : corners(s)).map(([x, y]) => `${sx(x)},${sy(y)}`).join(" ")}
+            points={(IS_LINE(s.kind) && s.pts ? linePath(s) : corners(s)).map(([x, y]) => `${sx(x)},${sy(y)}`).join(" ")}
             fill="none"
             stroke={s.locked ? "#9aa0ae" : "#4f8cff"}
             strokeWidth={1.5}
@@ -465,7 +569,11 @@ export default function AnnotationLayer(p: Props) {
                   <line x1={sx(top.p[0])} y1={sy(top.p[1])} x2={sx(rot.p[0])} y2={sy(rot.p[1])} stroke="#4f8cff" strokeWidth={1.5} />
                 )}
                 {hs.map((h) =>
-                  h.h === "rot" ? (
+                  h.h === "mid" ? (
+                    <circle key={h.h} cx={sx(h.p[0])} cy={sy(h.p[1])} r={4.5} fill="#4f8cff" stroke="#fff" strokeWidth={1.5}>
+                      <title>Drag to bend</title>
+                    </circle>
+                  ) : h.h === "rot" ? (
                     <circle key={h.h} cx={sx(h.p[0])} cy={sy(h.p[1])} r={5.5} fill="#fff" stroke="#4f8cff" strokeWidth={1.5} />
                   ) : (
                     <rect key={h.h} x={sx(h.p[0]) - 4.5} y={sy(h.p[1]) - 4.5} width={9} height={9} rx={2} fill="#fff" stroke="#4f8cff" strokeWidth={1.5} />
@@ -532,10 +640,16 @@ function DraftOutline({ s, sx, sy }: { s: Shape; sx: (x: number) => number; sy: 
     );
   }
   if (IS_LINE(s.kind) && s.pts) {
-    return <line x1={sx(s.pts[0][0])} y1={sy(s.pts[0][1])} x2={sx(s.pts[1][0])} y2={sy(s.pts[1][1])} stroke={s.color} strokeWidth={2} strokeDasharray="5 3" />;
+    return <polyline points={linePath(s).map(([x, y]) => `${sx(x)},${sy(y)}`).join(" ")} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray="5 3" />;
+  }
+  if (s.kind === "diamond") {
+    const cx = s.x + s.w / 2;
+    const cy = s.y + s.h / 2;
+    const pts = [[cx, s.y], [s.x + s.w, cy], [cx, s.y + s.h], [s.x, cy]];
+    return <polygon points={pts.map(([x, y]) => `${sx(x)},${sy(y)}`).join(" ")} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray="5 3" />;
   }
   const k = sx(1) - sx(0);
-  if (s.kind === "ellipse")
+  if (s.kind === "ellipse" || s.kind === "magnifier")
     return <ellipse cx={sx(s.x + s.w / 2)} cy={sy(s.y + s.h / 2)} rx={(s.w / 2) * k} ry={(s.h / 2) * k} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray="5 3" />;
   return <rect x={sx(s.x)} y={sy(s.y)} width={s.w * k} height={s.h * k} fill="none" stroke={s.kind === "blur" || s.kind === "pixelate" ? "#fff" : s.color} strokeWidth={2} strokeDasharray="5 3" />;
 }

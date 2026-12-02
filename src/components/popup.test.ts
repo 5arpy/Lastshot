@@ -47,6 +47,7 @@ const EXEMPT_STATUS_FILES: Record<string, string> = {
   "AppTools.tsx": "an inline result line next to a button, not a popup",
   "ClipViewer.tsx": "the scrub HUD shows only while the pointer drags (no pointer to reach an x)",
   "App.tsx": "the toast region: its toasts and the saving card carry CloseX",
+  "DevicesSection.tsx": "two inline lines that state a current fact (device list stale, routing off); hiding them would hide a true state. The guard's question cards are GuardQuestion, with Not now",
 };
 
 describe("no popup is drawn without the shared x", () => {

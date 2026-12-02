@@ -74,6 +74,9 @@ pub struct Inputs {
     pub notice: Option<String>,
     /// Extra words about the capture method's own retry (the DupProbe line).
     pub retry_line: Option<String>,
+    /// A long replay's disk part is short of space: it holds less than its
+    /// length (`disk_ring`).
+    pub disk_full: bool,
 }
 
 /// A "Starting" longer than this is said as a recovery with its reason.
@@ -100,6 +103,10 @@ pub fn status(i: &Inputs) -> ReplayStatus {
                 reason = Some("Paused to leave the game room.".into());
                 Paused
             } else {
+                if i.disk_full {
+                    reason = Some("The drive is short of space, so the replay holds less than its length.".into());
+                    next = Some("Free some space and it fills up again by itself.".into());
+                }
                 On
             }
         }
@@ -152,6 +159,17 @@ pub fn status(i: &Inputs) -> ReplayStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_drive_is_said_while_the_replay_stays_on() {
+        let mut i = Inputs { state: Some(EngineState::Buffering), running: true, wanted: true, ring_frames: 600, buffered_seconds: 10.0, ..Default::default() };
+        assert_eq!(status(&i).reason, None);
+        i.disk_full = true;
+        let s = status(&i);
+        assert_eq!(s.phase, ReplayPhase::On);
+        assert!(s.can_save);
+        assert!(s.reason.unwrap().contains("short of space"));
+    }
 
     fn running(state: EngineState) -> Inputs {
         Inputs { state: Some(state), running: true, wanted: true, ring_frames: 600, buffered_seconds: 10.0, ..Default::default() }
@@ -254,5 +272,37 @@ mod tests {
         assert_eq!(v["phase"], "recovering");
         assert_eq!(v["switch_on"], true);
         assert_eq!(v["can_save"], true);
+    }
+}
+
+/// IPC / status timings for the release opt-level check (ignored by default).
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::bench_util::bench;
+
+    #[test]
+    #[ignore]
+    fn bench_status_poll_json() {
+        let inp = Inputs { state: Some(EngineState::Buffering), running: true, wanted: true, ring_frames: 1800, buffered_seconds: 30.0, ..Inputs::default() };
+        bench("replay_status_compute_and_json", 100, 1000, || {
+            let st = status(&inp);
+            std::hint::black_box(serde_json::to_string(&st).unwrap());
+        });
+        let l = crate::media::voice::take_levels();
+        bench("audio_levels_json", 200, 1000, || {
+            std::hint::black_box(serde_json::to_string(&l).unwrap());
+        });
+        // A library-sized listing: 2000 clips' worth of small records, as JSON out and back.
+        let rows: Vec<serde_json::Value> = (0..2000)
+            .map(|i| serde_json::json!({"path": format!("C:/Users/x/Videos/Lastshot/clip_{i}.mp4"), "name": format!("clip_{i}"), "size": 52_000_000u64 + i, "mtimeMs": 1_764_000_000_000u64 + i, "duration": 31.5, "game": "Game", "tags": ["a", "b"], "favorite": i % 7 == 0}))
+            .collect();
+        bench("json_serialize_2000_row_listing", 1, 100, || {
+            std::hint::black_box(serde_json::to_string(&rows).unwrap());
+        });
+        let text = serde_json::to_string(&rows).unwrap();
+        bench("json_parse_2000_row_listing", 1, 100, || {
+            std::hint::black_box(serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap());
+        });
     }
 }

@@ -94,6 +94,9 @@ pub struct ClipSavedPayload {
     /// What a save key with its own length saved ("the last 30 s"); none for the main key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<String>,
+    /// The engine played the save chime already (the window plays none).
+    #[serde(default)]
+    pub chimed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +210,45 @@ pub fn get_engine_stats(state: State<'_, AppState>) -> Result<EngineStats, Strin
 #[tauri::command]
 pub fn recorder_counters(state: State<'_, AppState>) -> serde_json::Value {
     state.engine.counters()
+}
+
+/// Settings' "Show me": the save card as a save would show it, with the
+/// current corner, size and time (no sound).
+#[tauri::command]
+pub fn preview_save_card(app: tauri::AppHandle, corner: Option<String>, size: Option<String>, opacity: Option<u32>) -> bool {
+    crate::save_card::preview(&app, corner, size, opacity)
+}
+
+/// Settings' Esc after "Show me": the preview goes at once.
+#[tauri::command]
+pub fn hide_save_card(app: tauri::AppHandle) {
+    crate::save_card::hide(&app);
+}
+
+/// The games Settings suggests for "Never show over these games": the
+/// per-game folders of the clips and recordings folders (no scan of files).
+#[tauri::command]
+pub fn notice_games(state: State<'_, AppState>) -> Vec<String> {
+    let (out, rec, shots) = {
+        let s = state.settings.read();
+        (s.output_dir.clone(), s.recording_dir.clone(), s.screenshots_dir())
+    };
+    let mut names: Vec<String> = Vec::new();
+    for dir in [out, rec] {
+        let Ok(rd) = std::fs::read_dir(dir.trim()) else { continue };
+        for e in rd.flatten().take(500) {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) || e.path() == shots {
+                continue;
+            }
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with('.') || n.eq_ignore_ascii_case("Desktop") || n.eq_ignore_ascii_case("Screenshots") || names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                continue;
+            }
+            names.push(n);
+        }
+    }
+    names.sort_by_key(|n| n.to_lowercase());
+    names
 }
 
 #[tauri::command]
@@ -384,7 +426,7 @@ pub async fn get_recorded_clips(
     state: State<'_, AppState>,
     with_thumbnails: Option<bool>,
 ) -> Result<Vec<ClipMetadata>, String> {
-    let thumbs = with_thumbnails.unwrap_or(true);
+    let thumbs = with_thumbnails.unwrap_or(false);
     if !thumbs {
         // The live library's list (from memory after the first scan).
         let app = app.clone();
@@ -794,6 +836,21 @@ pub fn open_releases_page(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// The few links About offers. Only these names open, never a URL the page
+/// passes in.
+#[tauri::command]
+pub fn open_about_link(app: AppHandle, which: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = match which.as_str() {
+        "repo" => "https://github.com/5arpy/Lastshot",
+        "issues" => "https://github.com/5arpy/Lastshot/issues/new/choose",
+        "notices" => "https://github.com/5arpy/Lastshot/blob/main/THIRD-PARTY-NOTICES.md",
+        "licence" => "https://github.com/5arpy/Lastshot/blob/main/LICENSE",
+        _ => return Err("unknown link".into()),
+    };
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
 /// Decodes one frame of a clip (hardware accelerated) into a full-resolution
 /// PNG data URL — powers the "snapshot" button in the trimmer without ever
 /// touching the webview's canvas (which asset-protocol media would taint).
@@ -894,6 +951,7 @@ pub struct SettingsPatch {
     pub autostart_buffer: Option<bool>,
     pub play_save_sound: Option<bool>,
     pub notify_sound: Option<bool>,
+    pub notify_info: Option<bool>,
     pub show_ui_in_captures: Option<bool>,
     pub clip_warn: Option<String>,
     pub idle_hub_minutes: Option<u32>,
@@ -911,8 +969,23 @@ pub struct SettingsPatch {
     pub cleanup_max_gb: Option<f32>,
     pub organize_by_game: Option<bool>,
     pub autosave_on_game_exit: Option<bool>,
+    pub save_card: Option<String>,
+    pub save_card_size: Option<String>,
+    pub save_card_seconds: Option<f32>,
+    pub marks_preroll: Option<f32>,
+    pub marks_save_clip: Option<bool>,
+    pub marks_chime: Option<bool>,
+    pub save_card_corner: Option<String>,
+    pub save_card_opacity: Option<u32>,
+    pub save_card_off: Option<Vec<String>>,
+    pub save_card_never_games: Option<Vec<String>>,
+    pub replay_store: Option<String>,
     pub performance_mode: Option<bool>,
     pub privacy_pause_when_unfocused: Option<bool>,
+    pub discord_presence: Option<bool>,
+    pub discord_show_game: Option<bool>,
+    pub discord_show_button: Option<bool>,
+    pub discord_show_idle: Option<bool>,
     pub game_volume: Option<u32>,
     pub mic_volume: Option<u32>,
     pub mic_device_id: Option<String>,
@@ -921,6 +994,7 @@ pub struct SettingsPatch {
     pub eco_battery_threshold_pct: Option<u32>,
     pub eco_ram_free_gbs: Option<u32>,
     pub check_updates_on_startup: Option<bool>,
+    pub update_track: Option<String>,
     pub share_size_mb: Option<f32>,
     pub hotkey_snip: Option<String>,
     pub snip_save_to_folder: Option<bool>,
@@ -929,10 +1003,23 @@ pub struct SettingsPatch {
     pub control_bar: Option<String>,
     pub studio_layers: Option<String>,
     pub explorer_open_with: Option<bool>,
+    pub register_file_types: Option<bool>,
+    pub open_outside_in: Option<String>,
+    pub reuse_viewer_window: Option<bool>,
     pub screenshot_dir: Option<String>,
     pub screenshot_format: Option<String>,
     pub screenshot_quality: Option<u8>,
     pub screenshot_copy: Option<bool>,
+    pub screenshot_copy_path: Option<bool>,
+    pub screenshot_name: Option<String>,
+    pub screenshot_after: Option<String>,
+    pub snip_after_area: Option<String>,
+    pub snip_after_last: Option<String>,
+    pub snip_after_window: Option<String>,
+    pub snip_window_shadow: Option<bool>,
+    pub snip_resize: Option<String>,
+    pub snip_pointer: Option<bool>,
+    pub snip_delay_secs: Option<u32>,
     pub recording_dir: Option<String>,
     pub recording_format: Option<crate::media::container::stream::Format>,
     pub remux_mkv: Option<bool>,
@@ -943,7 +1030,11 @@ pub struct SettingsPatch {
     pub encoder_backend: Option<crate::media::recorder::EncoderBackend>,
     pub hotkey_pause: Option<String>,
     pub hotkey_mark: Option<String>,
+    pub hotkey_unmark: Option<String>,
     pub hotkey_rec_mic: Option<String>,
+    pub hotkey_last_open: Option<String>,
+    pub hotkey_last_delete: Option<String>,
+    pub hotkey_card_hide: Option<String>,
     pub record_countdown: Option<u32>,
     pub record_max_minutes: Option<f32>,
     pub record_max_gb: Option<f32>,
@@ -962,6 +1053,8 @@ pub struct SettingsPatch {
     /// "auto", "all", "cursor" or "monitor:N".
     pub snip_scope: Option<String>,
     pub snip_keep_ready: Option<bool>,
+    pub warm_loading: Option<bool>,
+    pub warm_skip: Option<Vec<String>>,
     /// Minutes before an unused tab is unloaded: 0 (never) or 1 to 240.
     pub tab_unload_minutes: Option<u32>,
 }
@@ -1019,8 +1112,12 @@ pub fn update_settings(
         if let Some(v) = &patch.hotkey_record { eff.hotkey_record = v.clone(); }
         if let Some(v) = &patch.hotkey_pause { eff.hotkey_pause = v.clone(); }
         if let Some(v) = &patch.hotkey_mark { eff.hotkey_mark = v.clone(); }
+        if let Some(v) = &patch.hotkey_unmark { eff.hotkey_unmark = v.clone(); }
         if let Some(v) = &patch.hotkey_rec_mic { eff.hotkey_rec_mic = v.clone(); }
-        const OWN: [&str; 7] = ["save", "toggle", "snip", "record", "pause", "mark", "recmic"];
+        if let Some(v) = &patch.hotkey_last_open { eff.hotkey_last_open = v.clone(); }
+        if let Some(v) = &patch.hotkey_last_delete { eff.hotkey_last_delete = v.clone(); }
+        if let Some(v) = &patch.hotkey_card_hide { eff.hotkey_card_hide = v.clone(); }
+        const OWN: [&str; 11] = ["save", "toggle", "snip", "record", "pause", "mark", "unmark", "recmic", "lastopen", "lastdelete", "cardhide"];
         let table = eff.key_table();
         let keys: Vec<_> = table.iter().filter(|k| OWN.contains(&k.id)).collect();
         for (i, a) in keys.iter().enumerate() {
@@ -1032,7 +1129,7 @@ pub fn update_settings(
         }
         // ...nor any other Windows-wide shortcut (the mic, the sound keys, frames, screenshots).
         let own_names: Vec<&str> = keys.iter().map(|k| k.name).collect();
-        for changed in [&patch.hotkey_save, &patch.hotkey_toggle, &patch.hotkey_snip, &patch.hotkey_record, &patch.hotkey_pause, &patch.hotkey_mark, &patch.hotkey_rec_mic].into_iter().flatten().filter(|k| !k.is_empty()) {
+        for changed in [&patch.hotkey_save, &patch.hotkey_toggle, &patch.hotkey_snip, &patch.hotkey_record, &patch.hotkey_pause, &patch.hotkey_mark, &patch.hotkey_unmark, &patch.hotkey_rec_mic, &patch.hotkey_last_open, &patch.hotkey_last_delete, &patch.hotkey_card_hide].into_iter().flatten().filter(|k| !k.is_empty()) {
             // (The seven above are checked against each other already.)
             let other = crate::hotkeys::used_by(&app, changed, "main").filter(|n| !own_names.contains(n));
             if let Some(name) = other {
@@ -1066,10 +1163,30 @@ pub fn update_settings(
         crate::hotkey_guard::set(&app, "mark", &v)?;
         s.hotkey_mark = v;
     }
+    if let Some(v) = patch.hotkey_unmark.as_ref() {
+        let v = v.trim().to_string();
+        crate::hotkey_guard::set(&app, "unmark", &v)?;
+        s.hotkey_unmark = v;
+    }
     if let Some(v) = patch.hotkey_rec_mic.as_ref() {
         let v = v.trim().to_string();
         crate::hotkey_guard::set(&app, "recmic", &v)?;
         s.hotkey_rec_mic = v;
+    }
+    if let Some(v) = patch.hotkey_last_open.as_ref() {
+        let v = v.trim().to_string();
+        crate::hotkey_guard::set(&app, "lastopen", &v)?;
+        s.hotkey_last_open = v;
+    }
+    if let Some(v) = patch.hotkey_last_delete.as_ref() {
+        let v = v.trim().to_string();
+        crate::hotkey_guard::set(&app, "lastdelete", &v)?;
+        s.hotkey_last_delete = v;
+    }
+    if let Some(v) = patch.hotkey_card_hide.as_ref() {
+        let v = v.trim().to_string();
+        crate::hotkey_guard::set(&app, "cardhide", &v)?;
+        s.hotkey_card_hide = v;
     }
     if let Some(v) = patch.recording_format {
         s.recording_format = v;
@@ -1154,8 +1271,38 @@ pub fn update_settings(
     if let Some(v) = patch.screenshot_quality {
         s.screenshot_quality = v.clamp(50, 100);
     }
+    if let Some(v) = patch.snip_delay_secs {
+        s.snip_delay_secs = v.clamp(1, 60);
+    }
+    if let Some(v) = patch.snip_pointer {
+        s.snip_pointer = v;
+    }
     if let Some(v) = patch.screenshot_copy {
         s.screenshot_copy = v;
+    }
+    if let Some(v) = patch.screenshot_copy_path {
+        s.screenshot_copy_path = v;
+    }
+    if let Some(v) = patch.screenshot_after.as_ref() {
+        s.screenshot_after = if v == "pin" { "pin".into() } else { String::new() };
+    }
+    for (v, slot) in [
+        (patch.snip_after_area.as_ref(), &mut s.snip_after_area),
+        (patch.snip_after_last.as_ref(), &mut s.snip_after_last),
+        (patch.snip_after_window.as_ref(), &mut s.snip_after_window),
+    ] {
+        if let Some(v) = v {
+            *slot = if matches!(v.as_str(), "copy" | "save" | "pin" | "markup" | "ask") { v.clone() } else { String::new() };
+        }
+    }
+    if let Some(v) = patch.snip_window_shadow {
+        s.snip_window_shadow = v;
+    }
+    if let Some(v) = patch.snip_resize.as_ref() {
+        s.snip_resize = crate::snip_name::clean_resize(v);
+    }
+    if let Some(v) = patch.screenshot_name.as_ref() {
+        s.screenshot_name = v.trim().chars().take(120).collect();
     }
     if let Some(v) = patch.recording_dir.as_ref() {
         s.recording_dir = v.trim().to_string();
@@ -1194,6 +1341,12 @@ pub fn update_settings(
             log::warn!("[settings] snipScope '{v}' is unknown: kept {}", s.snip_scope);
         }
     }
+    if let Some(v) = patch.warm_loading {
+        s.warm_loading = v;
+    }
+    if let Some(v) = patch.warm_skip.clone() {
+        s.warm_skip = v.into_iter().filter(|x| matches!(x.as_str(), "hub" | "chunks")).collect();
+    }
     let keep_ready_before = s.snip_keep_ready;
     if let Some(v) = patch.snip_keep_ready {
         s.snip_keep_ready = v;
@@ -1204,6 +1357,20 @@ pub fn update_settings(
     if let Some(v) = patch.explorer_open_with {
         crate::files::set_explorer_verb(v)?;
         s.explorer_open_with = v;
+        // The right-click entry and the Open with list are written together.
+        if s.register_file_types {
+            let _ = crate::assoc::apply(true, v);
+        }
+    }
+    if let Some(v) = patch.register_file_types {
+        crate::assoc::apply(v, s.explorer_open_with)?;
+        s.register_file_types = v;
+    }
+    if let Some(v) = patch.reuse_viewer_window {
+        s.reuse_viewer_window = v;
+    }
+    if let Some(v) = patch.open_outside_in {
+        s.open_outside_in = if v == "tab" { "tab".into() } else { "window".into() };
     }
 
     if let Some(v) = patch.buffer_seconds {
@@ -1279,6 +1446,62 @@ pub fn update_settings(
     }
     if let Some(v) = patch.notify_sound {
         s.notify_sound = v;
+    }
+    if let Some(v) = patch.save_card {
+        if matches!(v.as_str(), "auto" | "always" | "off") {
+            s.save_card = v;
+        }
+    }
+    if let Some(v) = patch.save_card_size {
+        if matches!(v.as_str(), "small" | "normal" | "large") {
+            s.save_card_size = v;
+        }
+    }
+    if let Some(v) = patch.marks_preroll.filter(|v| v.is_finite()) {
+        s.marks_preroll = v.clamp(0.0, 30.0);
+    }
+    if let Some(v) = patch.marks_save_clip {
+        s.marks_save_clip = v;
+    }
+    if let Some(v) = patch.marks_chime {
+        s.marks_chime = v;
+    }
+    if let Some(v) = patch.save_card_seconds {
+        if v.is_finite() {
+            s.save_card_seconds = v.clamp(1.0, 10.0);
+        }
+    }
+    if let Some(v) = patch.save_card_corner {
+        if matches!(v.as_str(), "top-right" | "top-left" | "top-middle" | "bottom-left" | "bottom-right" | "bottom-middle") {
+            s.save_card_corner = v;
+        }
+    }
+    if let Some(v) = patch.save_card_opacity {
+        s.save_card_opacity = v.clamp(30, 100);
+    }
+    if let Some(v) = patch.save_card_off {
+        let mut v: Vec<String> = v.into_iter().filter(|k| matches!(k.as_str(), "clip" | "recording" | "screenshot" | "mark")).collect();
+        v.sort();
+        v.dedup();
+        s.save_card_off = v;
+    }
+    if let Some(v) = patch.save_card_never_games {
+        let mut out: Vec<String> = Vec::new();
+        for g in v.into_iter().map(|g| g.trim().chars().take(120).collect::<String>()).filter(|g| !g.is_empty()) {
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(&g)) {
+                out.push(g);
+            }
+        }
+        out.truncate(100);
+        s.save_card_never_games = out;
+    }
+    if let Some(v) = patch.replay_store.clone() {
+        if matches!(v.as_str(), "auto" | "memory" | "disk") {
+            s.replay_store = v;
+        }
+    }
+    if let Some(v) = patch.notify_info {
+        s.notify_info = v;
     }
     if let Some(v) = patch.show_ui_in_captures {
         s.show_ui_in_captures = v;
@@ -1356,6 +1579,18 @@ pub fn update_settings(
     if let Some(v) = patch.privacy_pause_when_unfocused {
         s.privacy_pause_when_unfocused = v;
     }
+    if let Some(v) = patch.discord_presence {
+        s.discord_presence = v;
+    }
+    if let Some(v) = patch.discord_show_game {
+        s.discord_show_game = v;
+    }
+    if let Some(v) = patch.discord_show_button {
+        s.discord_show_button = v;
+    }
+    if let Some(v) = patch.discord_show_idle {
+        s.discord_show_idle = v;
+    }
     if let Some(v) = patch.game_volume {
         s.game_volume = v.clamp(0, 100);
     }
@@ -1383,6 +1618,12 @@ pub fn update_settings(
     }
     if let Some(v) = patch.check_updates_on_startup {
         s.check_updates_on_startup = v;
+    }
+    if let Some(v) = patch.update_track {
+        if !["auto", "stable", "beta"].contains(&v.as_str()) {
+            return Err("update track must be auto, stable or beta".into());
+        }
+        s.update_track = v;
     }
     if let Some(v) = patch.share_size_mb {
         if !v.is_finite() {
@@ -1413,6 +1654,9 @@ pub fn update_settings(
     }
     if patch.buffer_seconds.is_some() {
         state.engine.set_buffer_seconds(s.buffer_seconds);
+    }
+    if patch.replay_store.is_some() {
+        state.engine.set_replay_store(&s.replay_store);
     }
     if let Some(dir) = patch.output_dir {
         // Point the running engine at the new folder so the next Alt+C flush
@@ -1459,6 +1703,9 @@ pub fn update_settings(
     }
 
     *state.settings.write() = s.clone();
+    if patch.discord_presence.is_some() || patch.discord_show_game.is_some() || patch.discord_show_button.is_some() || patch.discord_show_idle.is_some() {
+        crate::discord::poke();
+    }
     // Every window (tabs in their own windows too) shows the same settings.
     let _ = app.emit(EVT_SETTINGS, &s);
     if patch.ui_scale.is_some() {
@@ -1475,7 +1722,7 @@ pub fn update_settings(
     }
     // After the write: the bar reads the new mode and hotkey.
     if patch.studio_layers.is_some() || patch.monitor_index.is_some() {
-        crate::studio::sync(&app);
+        crate::ext::studio_sync(&app);
     }
     if patch.control_bar.is_some() || patch.hotkey_record.is_some() || patch.hotkey_pause.is_some() || patch.hotkey_mark.is_some() || patch.hotkey_rec_mic.is_some() {
         crate::recording::sync_bar(&app);
@@ -1708,6 +1955,12 @@ pub async fn get_foreground_game() -> Result<Option<ForegroundGame>, String> {
         .map_err(|e| format!("foreground query panicked: {e}"))
 }
 
+/// What the Discord status shows right now (Settings › App › Discord status).
+#[tauri::command]
+pub fn get_discord_status() -> crate::discord::Status {
+    crate::discord::status()
+}
+
 #[tauri::command]
 pub fn get_profiles(state: State<'_, AppState>) -> Result<Vec<CaptureProfile>, String> {
     Ok(state.settings.read().profiles.clone())
@@ -1841,6 +2094,8 @@ pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
 pub fn quit_app(app: AppHandle, _state: State<'_, AppState>) -> Result<(), String> {
     // Only called after the page asked (App and Settings both do): the same exit as the tray's, which
     // also tells every page to write what it holds first.
+    // An update waiting for "when I quit" goes in now.
+    crate::updater::apply_on_quit();
     crate::quit_now(&app);
     Ok(())
 }
@@ -1973,12 +2228,18 @@ mod tests {
     fn every_setting_has_a_patch_field_or_its_own_command() {
         // Settings with their own command, not part of update_settings.
         const OWN_COMMAND: &[&str] = &[
-            "appOutputs", "audioGuard", "cables", "popoutPlaces", "profileMap", "profiles",
-            "quickBarAt", "shell", "snipKeys", "saveKeys", "snipRule", "startModulesRule",
+            "appOutputs", "appOutputsNotice", "appOutputsRetired", "audioGuard", "cables", "popoutPlaces", "profileMap", "profiles",
+            "quickBarAt", "shell", "snipKeys", "saveKeys", "snipRule", "startModulesRule", "modulesRule",
             // No page writes it and nothing reads it; old files carry it (kept, see settings.rs).
             "snipInFullscreen",
             // Written by the guard itself once it has explained its steps.
             "guardStepsExplained",
+            // Written by the load (the corner move) and by the save card's one-time news.
+            "saveCardRule",
+            // Written by the hub itself once it has said why it cannot show over a game.
+            "hubBlindTold",
+            // Files' This PC index (Plus): its own command starts, stops and deletes the index.
+            "pcIndex",
         ];
         let src = include_str!("commands.rs");
         // From the struct's name to its first closing brace at line start

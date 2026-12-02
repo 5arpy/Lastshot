@@ -51,7 +51,7 @@ export function useMenuKeys(ref: RefObject<HTMLElement | null>, onClose: () => v
     else if (e.key === "ArrowRight" && at?.getAttribute("aria-haspopup") === "menu") {
       at.click();
       // The submenu mounts on the click; its first row takes focus once it is there.
-      requestAnimationFrame(() => at.parentElement?.querySelector<HTMLElement>('[role="menu"] ' + MENU_ITEM)?.focus({ preventScroll: true }));
+      requestAnimationFrame(() => at.parentElement?.querySelector<HTMLElement>('[role="menu"]')?.querySelector<HTMLElement>(MENU_ITEM)?.focus({ preventScroll: true }));
     } else if (e.key === "ArrowLeft" && at?.closest('[role="menu"]') !== root && onLeaveSub) {
       const parent = at?.closest('[role="menu"]')?.parentElement?.querySelector<HTMLElement>('[aria-haspopup="menu"]');
       onLeaveSub();

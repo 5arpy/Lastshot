@@ -49,6 +49,7 @@ export type DrawBarCmd =
   | { t: "snip" }
   | { t: "restore" }
   | { t: "board"; b: Board }
+  | { t: "zoom" }
   | { t: "fade"; s: number }
   | { t: "keys" }
   | { t: "close" }
@@ -405,6 +406,15 @@ export default function DrawToolbar({ s, act, grip, low = false }: Props) {
                     </button>
                   ))}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => act({ t: "zoom" })}
+                  title="Magnify the screen like ZoomIt: the pointer moves the view, the wheel zooms, a click holds it still so you can draw on it. Z or Esc leaves."
+                  className="mt-1 w-full rounded-md border border-white/10 px-2 py-1 text-left hover:bg-white/10"
+                  data-testid="draw-zoom-menu"
+                >
+                  Zoom the screen{keyOf("Zoom the screen (wheel zooms, a click holds it, Esc leaves)") && <span className="ml-1 text-white/40">{keyOf("Zoom the screen (wheel zooms, a click holds it, Esc leaves)")}</span>}
+                </button>
               </div>
               <div>
                 <div className="mb-1 text-white/50">Ink fades away after</div>

@@ -1,11 +1,18 @@
 /**
- * The clip viewer's prepared frames (see frameCache.ts): what part is held,
- * the frame on show while stepping ("held" time, ahead of the video's own
- * seek), the auto window around a paused playhead, and freeing it all when the
- * file changes, the tab closes or (for the auto window) the tab is left.
+ * The clip viewer's pre-render (see frameCache.ts): what part is held, the
+ * frame on show while stepping ("held" time, ahead of the video's own seek),
+ * the window pre-rendered by itself (when the user steps or scrubs a frame, or
+ * around every pause, per the setting), and freeing it all when the file
+ * changes, the tab closes or (for the automatic window) the tab is left.
+ *
+ * Rules (2026-12-01, after a 700 MB episode broke the viewer): nothing runs
+ * before the first frame or while the video plays (Play pauses any job at once,
+ * keeping what is made; a part the user asked for carries on at the next
+ * pause), and the automatic window is small and capped by the fixed memory size.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FrameCache, IDLE, forgetIndex, planSize, type CacheStatus, type FrameRange } from "./frameCache";
+import type { PrerenderMode } from "./prefs";
 
 export interface PreparedFramesArgs {
   video: HTMLVideoElement | null;
@@ -17,45 +24,49 @@ export interface PreparedFramesArgs {
   active: boolean;
   /** Size the picture is seen at, in device px. */
   seen: () => { w: number; h: number };
-  auto: boolean;
+  /** When pre-render starts by itself. */
+  mode: PrerenderMode;
+  /** The memory it may use (MB, fixed). */
   budgetMB: number;
+  /** Seconds each side of the playhead the automatic window covers. */
+  span: number;
   /** Changes when the file's bytes change (size, date): the sample table and the frames are dropped. */
   fileVer?: string;
 }
 
-/** Seconds on each side of the playhead the auto window holds. */
-export const AUTO_SPAN = 1;
-/** The auto window never takes more than this. */
-const AUTO_BUDGET = 320 * 1024 * 1024;
 const MB = 1024 * 1024;
 
 /**
- * The memory prepared frames may use. `mb` 0 = Auto: 40 % of the memory free right now, up to 6 GB
- * (at least 256 MB). A size the user set is kept (512 MB or more). Neither ever exceeds 70 % of
- * what is free right now: below that the floors give way and `low` says the memory is what limits it
- * (the part made is shorter, and the note says why). When the free memory is not known: 512 MB Auto,
- * a set size up to 1 GB.
+ * The memory pre-render may use: the fixed size set (256 MB by default, 64 MB to 4 GB), never a
+ * share of the free memory. It only gives way when the PC is short of memory (never more than 70 % of
+ * what is free right now, nor a quarter of all of it): then `low` says the memory is what limits it.
  */
 export async function frameBudgetInfo(mb: number): Promise<{ bytes: number; low: boolean }> {
+  const want = Math.max(64, Math.min(4096, mb > 0 ? mb : 256)) * MB;
   let free = 0;
+  let total = 0;
   try {
     const inv = typeof window !== "undefined" ? window.__TAURI__?.core.invoke : undefined;
-    if (inv) free = ((await inv<[number, number]>("viewer_free_memory")) ?? [0, 0])[0];
+    if (inv) [free, total] = (await inv<[number, number]>("viewer_free_memory")) ?? [0, 0];
   } catch {
     /* not known */
   }
-  if (!(free > 0)) {
-    // No engine (a browser) or not answering: a careful fixed size.
-    if (typeof window !== "undefined" && window.__TAURI__) return { bytes: (mb > 0 ? Math.min(mb, 1024) : 512) * MB, low: true };
-    return { bytes: (mb > 0 ? mb : 1024) * MB, low: false };
-  }
-  const cap = free * 0.7;
-  const want = mb > 0 ? Math.max(128 * MB, mb * MB) : Math.max(256 * MB, Math.min(6144 * MB, free * 0.4));
-  const bytes = Math.min(want, cap);
+  if (!(free > 0)) return { bytes: want, low: false };
+  // Also never more than a quarter of the PC's memory (a 2 GB choice on a 4 GB laptop is 1 GB).
+  const bytes = Math.min(want, free * 0.7, total > 0 ? total * 0.25 : Infinity);
   return { bytes, low: bytes < want * 0.999 };
 }
 export async function frameBudget(mb: number): Promise<number> {
   return (await frameBudgetInfo(mb)).bytes;
+}
+
+/** The window pre-rendered by itself around `at`: `span` seconds each side, more of it ahead in the direction of travel. */
+export function autoWindow(at: number, dir: number, span: number, dur: number): FrameRange {
+  const sp = Math.max(0.5, span);
+  const back = dir > 0 ? sp * 0.4 : dir < 0 ? sp * 1.6 : sp;
+  const ahead = dir > 0 ? sp * 1.6 : dir < 0 ? sp * 0.4 : sp;
+  const end = dur > 0 ? dur : at + ahead;
+  return { from: Math.max(0, at - back), to: Math.min(end, at + ahead) };
 }
 
 /** A prepare that waited for its budget is dropped when the clip, the video or the tab changed meanwhile (or another prepare began). */
@@ -124,10 +135,38 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
     else ours.current = [...ours.current.slice(-3), t]; // only the seeks still in flight (one runs, one waits)
   }, []);
   // Playing, or a seek from anywhere else: the held time is let go (else a stale frame would show).
+  // Play also pauses a part being made (what is made stays): playback never shares the decoder or the
+  // disk with it. A part the user asked for carries on at the next pause; the automatic one waits for
+  // the next step.
+  const resumeAtPause = useRef(false);
+  const asking = useRef<FrameRange | null>(null);
   useEffect(() => {
     const v = a.video;
     if (!v) return;
-    const play = () => hold(null);
+    const play = () => {
+      hold(null);
+      if (asking.current) {
+        // A part asked for a moment ago (its memory check still running): it waits for the next pause.
+        const r = asking.current;
+        asking.current = null;
+        token.current++;
+        resumeAtPause.current = true;
+        cache.waiting(r);
+        return;
+      }
+      if (cache.status.state === "preparing") {
+        resumeAtPause.current = cache.status.explicit;
+        token.current++;
+        cache.pause(cache.status.explicit ? "Paused while playing: it carries on when you pause" : null);
+      }
+    };
+    const paused = () => {
+      if (!resumeAtPause.current) return;
+      resumeAtPause.current = false;
+      const r = cache.status.range;
+      if (cache.status.state === "paused" && cache.status.explicit && r && args.current.active) void prepareRef.current(r, true, cache.status.done > 0);
+    };
+    v.addEventListener("pause", paused);
     const seeking = () => {
       if (held.current !== null && !ours.current.some((x) => Math.abs(x - v.currentTime) < 2e-3)) hold(null);
     };
@@ -135,9 +174,10 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
     v.addEventListener("seeking", seeking);
     return () => {
       v.removeEventListener("play", play);
+      v.removeEventListener("pause", paused);
       v.removeEventListener("seeking", seeking);
     };
-  }, [a.video, hold]);
+  }, [a.video, hold, cache]);
   // Leaving the tab: the auto window is freed at once; a part the user asked for stops being made
   // and is freed after 30 s away (a quick look at another tab keeps it).
   useEffect(() => {
@@ -148,20 +188,31 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
       cache.clear();
       return;
     }
-    if (cache.status.state === "preparing") cache.stopHere();
+    if (cache.status.state === "preparing") cache.pause("Paused when the tab was left");
     const t = window.setTimeout(() => cache.clear(), 30_000);
     return () => window.clearTimeout(t);
   }, [a.active, cache]);
 
   const prepare = useCallback(
-    async (range: FrameRange, explicit = true) => {
+    async (range: FrameRange, explicit = true, keep = false) => {
       const g = args.current;
       const v = g.video;
+      // Never before the first frame; never while playing (a part asked for then starts at the next pause).
       if (!v || !(v.videoWidth > 0)) return;
+      if (!v.paused) {
+        if (explicit) {
+          resumeAtPause.current = true;
+          cache.waiting(range);
+        }
+        return;
+      }
       const tok = ++token.current;
       const path = g.path;
       const at = held.current ?? v.currentTime;
+      // Asked for while the memory is being checked: a Play then keeps it waiting for the next pause.
+      asking.current = explicit ? range : null;
       const { bytes: budget, low } = await frameBudgetInfo(g.budgetMB);
+      if (tok === token.current) asking.current = null;
       // Late: the clip or the tab changed while the memory was being asked (or another prepare began).
       if (prepareStale(tok, token.current, { path, video: v }, args.current)) return;
       void cache.prepare({
@@ -173,13 +224,16 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
         seen: g.seen(),
         range,
         at,
-        budget: explicit ? budget : Math.min(AUTO_BUDGET, budget),
+        budget,
         explicit,
         lowMemory: low,
+        keep,
       });
     },
     [cache],
   );
+  const prepareRef = useRef(prepare);
+  prepareRef.current = prepare;
 
   // The picture was resized (the window, Clean view, the side panel): frames that are now more than
   // about 15 % too small (or much too big) are made again for the new size around the playhead, never silently
@@ -199,10 +253,10 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
   }, [cache, prepare]);
   useEffect(() => () => window.clearTimeout(resizeTimer.current), []);
 
-  // Auto: paused for a moment, the tab in front and the window active, the playhead outside the
-  // held frames (and no part the user asked for): the frames around it are made.
+  // By itself, "Whenever paused": paused for a moment, the tab in front and the window active, the
+  // playhead outside the held frames (and no part the user asked for): the window around it is made.
   const [pausedAt, setPausedAt] = useState<number | null>(null);
-  // Coming back to the window tries again (the auto window waits for the window to be active).
+  // Coming back to the window tries again (the automatic window waits for the window to be active).
   const [focusN, setFocusN] = useState(0);
   useEffect(() => {
     const f = () => setFocusN((n) => n + 1);
@@ -218,33 +272,64 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
     upd();
     return () => evs.forEach((e) => v.removeEventListener(e, upd));
   }, [a.video]);
+  /** The automatic window around the playhead (moving `dir`), unless it is there already or a part the user asked for is held. */
+  const around = useCallback(
+    (dir: number) => {
+      const g = args.current;
+      const v = g.video;
+      if (!v || !v.paused || !g.active || g.mode === "off" || !(v.videoWidth > 0)) return;
+      const st = cache.status;
+      if (st.explicit && st.state !== "idle" && st.state !== "error") return;
+      const at = held.current ?? v.currentTime;
+      const r = st.range;
+      // Already there (or on its way) with room ahead in the direction of travel.
+      const room = Math.min(1, g.span / 3);
+      const inside = !!r && at >= r.from && at <= r.to && (dir < 0 || r.to - at > room || r.to >= (g.dur || v.duration || 0) - 0.05) && (dir > 0 || at - r.from > room || r.from <= 0.05);
+      if (inside && (st.state === "preparing" || st.state === "ready")) return;
+      if (inside && st.state === "paused") {
+        void prepare(r!, false, st.done > 0);
+        return;
+      }
+      void prepare(autoWindow(at, dir, g.span, g.dur || v.duration || 0), false);
+    },
+    [cache, prepare],
+  );
   useEffect(() => {
-    if (!a.auto || !a.active || pausedAt === null || !a.video) return;
+    if (a.mode !== "paused" || !a.active || pausedAt === null || !a.video) return;
     const t = window.setTimeout(() => {
       const v = args.current.video;
       if (!v || !v.paused || (typeof document !== "undefined" && !document.hasFocus())) return;
-      const s = cache.status;
-      if (s.explicit && (s.state === "preparing" || s.state === "ready")) return;
-      const at = held.current ?? v.currentTime;
-      const r = s.range;
-      const inside = !!r && at - r.from > 0.25 && r.to - at > 0.25;
-      // Already there (or on its way); a window still being made elsewhere is dropped for this one.
-      if (inside && (s.state === "preparing" || s.state === "ready")) return;
-      const d = args.current.dur || v.duration || 0;
-      prepare({ from: Math.max(0, at - AUTO_SPAN), to: Math.min(d || at + AUTO_SPAN, at + AUTO_SPAN) }, false);
+      around(0);
     }, 600);
     return () => window.clearTimeout(t);
-  }, [a.auto, a.active, a.video, pausedAt, focusN, cache, prepare]);
+  }, [a.mode, a.active, a.video, pausedAt, focusN, around]);
+  // Turned off: the automatic window goes at once (a part asked for stays).
+  useEffect(() => {
+    if (a.mode === "off" && cache.status.state !== "idle" && !cache.status.explicit) cache.clear();
+  }, [a.mode, cache]);
 
   return {
     cache,
     status,
     version,
     held,
-    /** Shows `t` from the prepared frames (the video's own seek to it follows); null lets go. */
+    /** Shows `t` from the pre-render (the video's own seek to it follows); null lets go. */
     hold,
     prepare,
+    /** A frame step or scrub (`dir` +1 later, -1 earlier, 0 a jump): unless pre-render is off, the window around the playhead is made. */
+    nudge: (dir: number) => {
+      if (args.current.mode === "off") return;
+      // After the step's own seek, so the step is never slowed by it.
+      window.setTimeout(() => around(dir), 0);
+    },
     resized,
+    /** Pauses the part being made: what is made stays and works; `resume` carries on. */
+    pause: () => cache.pause(),
+    /** Carries on a paused part from where it got to. */
+    resume: () => {
+      const r = cache.status.range;
+      if (cache.status.state === "paused" && r) void prepare(r, cache.status.explicit, true);
+    },
     cancel: () => {
       token.current++;
       cache.clear();

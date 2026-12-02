@@ -310,6 +310,16 @@ export const frames = {
   },
   /** Shows (true) or closes the frame's control bar as its own small window. */
   bar: (id: string, on: boolean) => invoke<void>("frame_bar", { id, on }),
+  /** The frame bars' shared state: collapsed to a tiny button, locked (no drag). */
+  barState: () => invoke<BarState>("frame_bar_state"),
+  /** Collapse / lock / put back under the frame (one state for every frame's bar). */
+  barSet: (id: string, p: { mini?: boolean; locked?: boolean; reset?: boolean }) =>
+    invoke<void>("frame_bar_set", { id, mini: p.mini ?? null, locked: p.locked ?? null, reset: !!p.reset }),
+  onBarState(handler: (s: BarState) => void): Promise<() => void> {
+    const t = window.__TAURI__;
+    if (!t) return Promise.resolve(() => undefined);
+    return t.event.listen<BarState>("lastshot://frame-bar-state", (e) => handler(e.payload));
+  },
   /** A clip frame tells the world where it is (its bar and the panel listen). */
   sendState(s: VState): Promise<void> {
     const t = window.__TAURI__;
@@ -385,13 +395,18 @@ export function pickEcho<T>(local: T, remote: T, localAt: number, now: number, m
   return now - localAt < ms ? local : remote;
 }
 
-/** The frame id of this window (`frame-<id>`), or `?frame=<id>` in a browser. */
 /** The frame id of a detached control bar window (`framebar-<id>`), or `?framebar=<id>` in a browser. */
+export interface BarState {
+  mini: boolean;
+  locked: boolean;
+}
+
 export function barIdOf(label: string | null, search: string): string | null {
   if (label?.startsWith("framebar-")) return label.slice("framebar-".length) || null;
   return new URLSearchParams(search).get("framebar") || null;
 }
 
+/** The frame id of this window (`frame-<id>`), or `?frame=<id>` in a browser. */
 export function frameIdOf(label: string | null, search: string): string | null {
   if (label?.startsWith(LABEL_PREFIX)) return label.slice(LABEL_PREFIX.length) || null;
   const q = new URLSearchParams(search).get("frame");

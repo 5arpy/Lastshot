@@ -23,9 +23,17 @@
 //! drawing window as before. Mouse mode then polls GetCursorPos every 40 ms
 //! (no input hooks) to take clicks again while the cursor is over the bar.
 //!
-//! Like any overlay, it takes a full-screen game out of independent flip
-//! while it is open; closing it gives that back. It only opens when the user
-//! asks for it.
+//! It never covers a full-screen app (CAP-004): it does not open over one,
+//! and when one comes to the front on its screen while drawing is on, the
+//! drawing window and its toolbar step aside (hidden, the drawing kept) and
+//! come back without the activation once it leaves (`floating::watch`), so
+//! a game keeps independent flip and its focus.
+//!
+//! Captures (CAP-080, one rule): the drawing is in screenshots, recordings
+//! and the replay (that is what it is for: tutorials, "snip with the
+//! drawing"); its tools never are. The drawing window is never excluded,
+//! also not by "Show Lastshot's bars in captures"; the toolbar always is,
+//! unless that setting is on.
 //!
 //! Test copies put it far off screen, like every other window.
 
@@ -72,6 +80,53 @@ pub struct DrawBarInfo {
 }
 
 static BAR_INFO: Mutex<Option<DrawBarInfo>> = Mutex::new(None);
+/// Where Lastshot itself last put the toolbar, and when (a move to it is not the user's).
+static BAR_SET: Mutex<Option<((i32, i32), std::time::Instant)>> = Mutex::new(None);
+
+/// The drawing's screen, as the key of the toolbar's remembered place.
+fn bar_screen() -> Option<(i32, i32, u32, u32)> {
+    BAR_INFO.lock().as_ref().map(|i| (i.work.x, i.work.y, i.work.w.max(0) as u32, i.work.h.max(0) as u32))
+}
+
+/// The toolbar's window moved. A move Lastshot did not make is the user's
+/// drag (by its grip): remembered for that screen in the one store (CAP-072),
+/// so it opens there next time.
+fn on_bar_moved(x: i32, y: i32) {
+    if crate::startup::test_offscreen() || x <= -20000 {
+        return;
+    }
+    if let Some((at, when)) = *BAR_SET.lock() {
+        if at == (x, y) || when.elapsed() < std::time::Duration::from_millis(400) {
+            return;
+        }
+    }
+    if let Some(screen) = bar_screen() {
+        crate::floating::with_kind("draw", |p| {
+            if !p.locked {
+                p.moved(screen, (x, y));
+            }
+        });
+    }
+}
+
+/// Whether the Draw bar is on screen now, and if so whether it is collapsed.
+pub fn bar_mini_state(app: &AppHandle) -> Option<bool> {
+    let w = app.get_webview_window(DRAW_BAR_LABEL)?;
+    w.is_visible().unwrap_or(false).then(|| crate::floating::with_kind("draw", |p| p.mini))
+}
+
+/// The collapse key (global) sets the Draw bar to `mini`.
+pub fn set_bar_mini(app: &AppHandle, mini: bool) {
+    use tauri::Emitter;
+    if app.get_webview_window(DRAW_BAR_LABEL).is_none() {
+        return;
+    }
+    let locked = crate::floating::with_kind("draw", |p| {
+        p.mini = mini;
+        p.locked
+    });
+    let _ = app.emit_to(DRAW_BAR_LABEL, "lastshot://draw-bar-flags", serde_json::json!({ "mini": mini, "locked": locked }));
+}
 /// The newest toolbar state, for a toolbar page that loads after it was sent.
 static BAR_STATE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 
@@ -84,6 +139,29 @@ fn bar_window_wanted() -> bool {
 }
 
 static INFO: Mutex<Option<PresentInfo>> = Mutex::new(None);
+
+/// The drawing window and the toolbar (their HWNDs, 0 = none), for the
+/// full-screen watcher (`floating::watch`).
+static PRESENT_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static BAR_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn present_hwnd() -> isize {
+    PRESENT_HWND.load(Ordering::Acquire)
+}
+
+fn bar_hwnd() -> isize {
+    BAR_HWND.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn hwnd_of(w: &tauri::WebviewWindow) -> isize {
+    w.hwnd().map_or(0, |h| h.0 as isize)
+}
+
+#[cfg(not(windows))]
+fn hwnd_of(_w: &tauri::WebviewWindow) -> isize {
+    0
+}
 /// Bumped to stop the mouse-mode watcher.
 static WATCH: AtomicU64 = AtomicU64::new(0);
 /// Bumped at every open: a late event or timer of an older drawing window
@@ -121,6 +199,8 @@ fn reset(app: &AppHandle) {
 /// window itself, so it is safe from that window's own events).
 fn clear_state(app: &AppHandle) {
     stop_watch();
+    PRESENT_HWND.store(0, Ordering::Release);
+    BAR_HWND.store(0, Ordering::Release);
     // The toolbar first: it is owned by the drawing window.
     if let Some(b) = app.get_webview_window(DRAW_BAR_LABEL) {
         let _ = b.destroy();
@@ -206,6 +286,7 @@ fn build(app: &AppHandle, rect: (i32, i32, u32, u32), monitors: Vec<MonRect>, ho
     BAR_STATE.lock().take();
     PAGE_ALIVE.store(false, Ordering::SeqCst);
     *BUILT.lock() = Some(std::time::Instant::now());
+    *ORIGIN.lock() = (rect.0, rect.1);
     *INFO.lock() = Some(PresentInfo { width: rect.2, height: rect.3, monitors, home, avoid, bar_window: bar_window_wanted() });
     let win = tauri::WebviewWindowBuilder::new(app, PRESENT_LABEL, tauri::WebviewUrl::default())
         .title("Lastshot drawing on screen")
@@ -229,6 +310,9 @@ fn build(app: &AppHandle, rect: (i32, i32, u32, u32), monitors: Vec<MonRect>, ho
     });
     crate::recording::hide_from_alt_tab(&win);
     crate::recording::keep_below_bar(&win);
+    // CAP-004: out of a full-screen app's way while drawing is on.
+    PRESENT_HWND.store(hwnd_of(&win), Ordering::Release);
+    crate::floating::watch("the drawing on screen", present_hwnd);
     // Its place first: the page must find the window at its final size
     // (a page that measured the start size drew everything scaled).
     let place = if crate::startup::test_offscreen() { (-30000, 100, rect.2, rect.3) } else { rect };
@@ -319,7 +403,35 @@ fn open_bar(app: &AppHandle, owner: &tauri::WebviewWindow) -> tauri::Result<()> 
     if !crate::floating::exclude(&win) {
         log::warn!("[present] the toolbar could not be kept out of captures");
     }
+    BAR_HWND.store(hwnd_of(&win), Ordering::Release);
+    crate::floating::watch("the drawing tools", bar_hwnd);
+    win.on_window_event(|e| {
+        if let tauri::WindowEvent::Moved(p) = e {
+            on_bar_moved(p.x, p.y);
+        }
+    });
     Ok(())
+}
+
+/// The drawing window's top-left on the desktop (physical pixels), for a grab
+/// the page asks for in window coordinates.
+static ORIGIN: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+/// A still of a screen part, for the zoom (key Z in Draw on screen). `x, y, w, h`
+/// are in the window's physical pixels. The picture shows what is there now,
+/// the drawing included unless the page hid it for the moment. Never in a test copy.
+#[tauri::command]
+pub async fn present_grab(x: i32, y: i32, w: u32, h: u32) -> Result<String, String> {
+    if crate::startup::test_offscreen() || std::env::var_os("LASTSHOT_TEST_SCREEN").is_some() {
+        return Err("A test copy never reads the screen.".into());
+    }
+    if !(16..=16_384).contains(&w) || !(16..=16_384).contains(&h) {
+        return Err("That area is not a screen.".into());
+    }
+    let (ox, oy) = *ORIGIN.lock();
+    tauri::async_runtime::spawn_blocking(move || crate::snip::zoom_still(ox + x, oy + y, w, h))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -361,7 +473,11 @@ pub fn draw_bar_cmd(app: AppHandle, cmd: serde_json::Value) {
 #[tauri::command]
 pub fn draw_bar_place(app: AppHandle, x: i32, y: i32, w: i32, h: i32) -> Result<(), String> {
     let bar = app.get_webview_window(DRAW_BAR_LABEL).ok_or("no toolbar window")?;
-    let (x, y) = if crate::startup::test_offscreen() { (-30000, 700) } else { (x, y) };
+    // Where the user put it on this screen last time, unless a recording's area is in the way.
+    let free = BAR_INFO.lock().as_ref().is_some_and(|i| i.avoid.is_none());
+    let user = if free { bar_screen().and_then(|s| crate::floating::with_kind("draw", |p| p.place_on(s)).map(|u| crate::floating::clamp_into(u, (w, h), (s.0, s.1, s.2 as i32, s.3 as i32)))) } else { None };
+    let (x, y) = if crate::startup::test_offscreen() { (-30000, 700) } else { user.unwrap_or((x, y)) };
+    *BAR_SET.lock() = Some(((x, y), std::time::Instant::now()));
     set_bar_rect(&bar, MonRect::new(x, y, w.max(1), h.max(1)))
 }
 
@@ -377,6 +493,7 @@ pub fn draw_bar_fit(app: AppHandle, w: i32, h: i32, up: bool) -> Result<(), Stri
         return Ok(());
     }
     let y = if up { pos.y + size.height as i32 - h } else { pos.y };
+    *BAR_SET.lock() = Some(((pos.x, y), std::time::Instant::now()));
     set_bar_rect(&bar, MonRect::new(pos.x, y, w, h))
 }
 

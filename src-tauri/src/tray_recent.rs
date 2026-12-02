@@ -15,6 +15,8 @@ const PICTURE: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 
 static SLOT: Mutex<Option<Submenu<Wry>>> = Mutex::new(None);
 static SHOWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// "Put it back" was offered when the menu was last built.
+static PUT_BACK_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn ext_in(p: &Path, list: &[&str]) -> bool {
@@ -102,9 +104,11 @@ pub fn refresh(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let list = newest(&dirs, SHOW);
+        let put_back = crate::last_saved::deleted();
         let changed = {
             let mut shown = SHOWN.lock();
-            let c = *shown != list;
+            let offer_changed = PUT_BACK_SHOWN.swap(put_back.is_some(), Ordering::AcqRel) != put_back.is_some();
+            let c = *shown != list || offer_changed;
             if c {
                 *shown = list.clone();
             }
@@ -132,6 +136,36 @@ pub fn refresh(app: &AppHandle) {
                     let _ = sub.append(&it);
                 }
             }
+            // The clip registry's verbs (src/lib/clipActions.ts, "tray"): the same words, for the newest file.
+            // One click on a name still opens it; these two act on the first one.
+            if !list.is_empty() || put_back.is_some() {
+                if let Ok(sep) = tauri::menu::PredefinedMenuItem::separator(&h) {
+                    let _ = sub.append(&sep);
+                }
+                let (open_key, delete_key) = h
+                    .try_state::<crate::commands::AppState>()
+                    .map(|s| {
+                        let s = s.settings.read();
+                        (s.hotkey_last_open.clone(), s.hotkey_last_delete.clone())
+                    })
+                    .unwrap_or_default();
+                let with_key = |t: &str, k: &str| if k.trim().is_empty() { t.to_string() } else { format!("{t}	{k}") };
+                let mut items: Vec<(&str, String)> = Vec::new();
+                if !list.is_empty() {
+                    items.push(("recent:open", with_key("Open the newest", &open_key)));
+                    items.push(("recent:copy", "Copy the newest".into()));
+                    items.push(("recent:folder", "Show the newest in folder".into()));
+                    items.push(("recent:delete", with_key("Delete the newest (Recycle Bin)", &delete_key)));
+                }
+                if let Some(p) = put_back.as_ref() {
+                    items.push(("recent:putback", format!("Put back {}", label(p))));
+                }
+                for (id, text) in items {
+                    if let Ok(it) = MenuItem::with_id(&h, id, text, true, None::<&str>) {
+                        let _ = sub.append(&it);
+                    }
+                }
+            }
         });
     });
 }
@@ -140,19 +174,46 @@ pub fn refresh(app: &AppHandle) {
 /// False when `id` is not one of ours.
 pub fn on_menu(app: &AppHandle, id: &str) -> bool {
     let Some(rest) = id.strip_prefix("recent:") else { return false };
+    if rest == "putback" {
+        crate::last_saved::put_back(app);
+        return true;
+    }
+    if rest == "copy" || rest == "folder" || rest == "open" || rest == "delete" {
+        let Some(p) = SHOWN.lock().first().cloned() else { return true };
+        if !p.is_file() {
+            refresh(app);
+            return true;
+        }
+        if rest == "open" {
+            open_path(app, &p);
+        } else if rest == "delete" {
+            crate::last_saved::remember(&p.to_string_lossy());
+            crate::last_saved::delete(app);
+        } else if rest == "copy" {
+            let _ = crate::commands::clipboard::copy_files(&[p]);
+        } else {
+            crate::open_safe::open(app, crate::open_safe::Open::Reveal(p.clone()));
+        }
+        return true;
+    }
     let Some(p) = rest.parse::<usize>().ok().and_then(|i| SHOWN.lock().get(i).cloned()) else { return true };
     if !p.is_file() {
         refresh(app);
         return true;
     }
-    if ext_in(&p, &VIDEO) {
-        crate::files::request_open(app, p.display().to_string());
-        crate::startup::show_main(app);
-    } else {
-        use tauri_plugin_opener::OpenerExt;
-        let _ = app.opener().open_path(p.display().to_string(), None::<&str>);
-    }
+    open_path(app, &p);
     true
+}
+
+/// Opens a saved file: a clip in Lastshot, a picture in its app; over a
+/// full-screen game, when the game lets go (`open_safe`).
+pub fn open_path(app: &AppHandle, p: &Path) {
+    crate::open_safe::open(app, crate::open_safe::Open::Saved(p.to_path_buf()));
+}
+
+/// A video Lastshot opens itself (the rest opens in its own app).
+pub fn is_video(p: &Path) -> bool {
+    ext_in(p, &VIDEO)
 }
 
 #[cfg(test)]

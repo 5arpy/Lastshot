@@ -49,3 +49,6 @@ export function comboRest(combo: string, h: ModsHeld): string | null {
   for (const m of want) if (!mods.has(m)) return null;
   return key;
 }
+
+/** What the next open of the layer should do first (set by the live hub before it expands; read once). */
+export const openIntent: { last: boolean } = { last: false };

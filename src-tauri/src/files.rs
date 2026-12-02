@@ -176,13 +176,23 @@ pub const OPENABLE: [&str; 21] = [
     "mp4", "m4v", "mov", "mkv", "webm", "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "lsproj",
 ];
 
+/// Documents Lastshot shows in its own tabs (the open router: Markdown in the
+/// Notes editor, text and code in the text tab, PDF in the PDF tab). They come
+/// from "Open with" and the command line too, but never get a viewer window of
+/// their own (`is_viewable` is for the viewer only). Keep in step with
+/// `src/lib/fileKinds.ts`.
+pub const DOCUMENTS: [&str; 52] = [
+    "md", "markdown", "pdf", "txt", "text", "log", "json", "jsonc", "jsonl", "csv", "tsv", "ini", "cfg", "conf", "config", "xml", "yaml", "yml", "toml", "env", "properties", "srt", "ass", "ssa", "vtt", "lrc",
+    "nfo", "diff", "patch", "rst", "tex", "js", "jsx", "mjs", "cjs", "tsx", "py", "rs", "go", "c", "h", "cpp", "hpp", "cs", "java", "kt", "lua", "rb", "php", "sh", "html", "css",
+];
+
 /// A file Lastshot opens among command-line arguments, if any.
 pub fn video_arg(args: &[String]) -> Option<String> {
     args.iter()
         .skip(1)
         .find(|a| {
             let ext = Path::new(a).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            OPENABLE.contains(&ext.as_str()) && Path::new(a).is_file()
+            (OPENABLE.contains(&ext.as_str()) || DOCUMENTS.contains(&ext.as_str())) && Path::new(a).is_file()
         })
         .cloned()
 }
@@ -207,6 +217,70 @@ pub fn request_open(app: &AppHandle, path: String) {
     crate::shell::open_soon(app, path);
 }
 
+/// Pictures, sound and video the viewer plays (not projects, pages or folders).
+pub fn is_viewable(path: &str) -> bool {
+    let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    ext != "lsproj" && OPENABLE.contains(&ext.as_str())
+}
+
+/// A playlist waiting for the viewer tab that was made for it.
+static QUEUES: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>> = std::sync::LazyLock::new(Default::default);
+
+/// The viewer of `tab` asks (once, when it mounts) for the playlist made for it.
+#[tauri::command]
+pub fn take_viewer_queue(tab: String) -> Vec<String> {
+    QUEUES.lock().remove(&tab).unwrap_or_default()
+}
+
+/// Files waiting for the short window in which a multi-selection arrives
+/// (Explorer starts one process per file).
+static OUTSIDE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// A file opened from outside the app (Explorer, Open with, a double-click,
+/// a second launch). By default it gets a viewer window of its own, so the
+/// user's main window is not taken over; the setting can send it to a tab.
+/// Files that arrive together are one window (the viewer steps through the
+/// folder); the same file twice focuses the window it is already in.
+pub fn request_open_outside(app: &AppHandle, path: String) {
+    let own_window = app.try_state::<crate::commands::AppState>().map(|s| s.settings.read().open_outside_in != "tab").unwrap_or(true);
+    if !own_window || !is_viewable(&path) {
+        return request_open(app, path);
+    }
+    let first = {
+        let mut q = OUTSIDE.lock();
+        q.push(path);
+        q.len() == 1
+    };
+    if !first {
+        return;
+    }
+    let h = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let mut got: Vec<String> = std::mem::take(&mut *OUTSIDE.lock());
+        // The same file twice is one file.
+        let mut seen = std::collections::HashSet::new();
+        got.retain(|p| seen.insert(p.to_ascii_lowercase()));
+        let Some(first) = got.first().cloned() else { return };
+        if got.len() > 1 {
+            log::info!("[open] {} files opened together: one viewer window, starting at the first", got.len());
+        }
+        if h.try_state::<AppState>().is_some_and(|s| s.settings.read().reuse_viewer_window) && crate::shell::reuse_viewer(&h, &first, is_viewable) {
+            return;
+        }
+        tauri::async_runtime::block_on(async {
+            match crate::shell::open(&h, &first, crate::shell::Where::Window, None, None).await {
+                // Several files at once: the window plays them as a list (its viewer asks for it when it is up).
+                Ok((tab, _)) if got.len() > 1 => {
+                    QUEUES.lock().insert(tab, got.clone());
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("[open] viewer window for {first}: {e}"),
+            }
+        });
+    });
+}
+
 /// The page asks once it is ready (an event sent before that is lost).
 #[tauri::command]
 pub fn take_pending_open() -> Option<String> {
@@ -216,6 +290,9 @@ pub fn take_pending_open() -> Option<String> {
 /// Adds or removes "Open with Lastshot" on MP4 files in Explorer's right-click
 /// menu (current user only; nothing is made the default player).
 pub fn set_explorer_verb(enabled: bool) -> Result<(), String> {
+    if crate::assoc::blocked() {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

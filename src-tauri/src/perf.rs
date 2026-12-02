@@ -330,6 +330,19 @@ fn open_file() -> Option<std::fs::File> {
     std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
+/// One line of its own in perf.log, sampler on or off (an event the user
+/// waits for, such as the capture hub's open timeline: rare, tiny). Written
+/// off the caller's thread.
+pub fn append_line(text: &str) {
+    let line = format!("{} {}", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"), text.replace(['\r', '\n'], " "));
+    let _ = std::thread::Builder::new().name("perf-line".into()).spawn(move || {
+        use std::io::Write;
+        if let Some(mut f) = open_file() {
+            let _ = writeln!(f, "{line}");
+        }
+    });
+}
+
 /// Starts the sampler thread when `LASTSHOT_PERF_LOG` is set; returns at once
 /// otherwise. Call once, after the state exists.
 pub fn start(app: &tauri::AppHandle) {

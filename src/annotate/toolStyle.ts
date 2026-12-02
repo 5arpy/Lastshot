@@ -24,6 +24,11 @@ export function cleanToolStyle(v: unknown): Partial<Style> {
   if (r.stepFmt === "1" || r.stepFmt === "A" || r.stepFmt === "i") out.stepFmt = r.stepFmt;
   if (r.head === "filled" || r.head === "open" || r.head === "dot") out.head = r.head;
   if (typeof r.double === "boolean") out.double = r.double;
+  if (typeof r.dot === "boolean") out.dot = r.dot;
+  if (typeof r.sketch === "boolean") out.sketch = r.sketch;
+  if (typeof r.hatch === "boolean") out.hatch = r.hatch;
+  if (num(r.radius, 0, 400)) out.radius = r.radius;
+  if (r.line === "straight" || r.line === "curved" || r.line === "elbow") out.line = r.line;
   return out;
 }
 

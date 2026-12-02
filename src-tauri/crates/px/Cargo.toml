@@ -1,0 +1,18 @@
+[package]
+name = "lastshot-px"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lastshot export maths: NV12 picture composing, blur/pixelate, the blurred-fill upscale, audio effects and the time stretch. Built for speed (opt-level s) while the app crate is built for size."
+
+[lib]
+name = "lastshot_px"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0.215", features = ["derive"] }
+
+# Same windows version and feature unification as the app (one copy in the exe).
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.58.0"
+features = ["Win32_System_Threading"]

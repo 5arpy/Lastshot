@@ -13,7 +13,8 @@ import { APP_SCOPE, ak } from "../lib/appKeys";
 import ShortcutsOverlay from "../components/ShortcutsOverlay";
 import type { PresentInfo } from "../lib/types";
 import DrawToolbar, { type DrawBarCmd, type DrawBarState, ICON, svg } from "./DrawToolbar";
-import { History } from "../timeline/history";
+import { type Scope, getScope, setFocusScope } from "../lib/history/scope";
+import { panel as historyPanel, useScopeVersion } from "../lib/history/panel";
 import { cn } from "../utils/cn";
 import PopMenu from "../components/PopMenu";
 import { openPage } from "../lib/shell";
@@ -22,12 +23,15 @@ import {
   type DrawPrefs,
   type DrawTool,
   along,
+  ZOOM_START,
   boardCss,
   clampBar,
   fadeAlpha,
   parseDrawPrefs,
   stepWidth,
+  stepZoom,
   toggleBoard,
+  zoomTransform,
 } from "./drawPrefs";
 
 /**
@@ -115,6 +119,13 @@ export default function PresentWindow() {
   useEffect(() => {
     if (mouse) kept.current = shapesRef.current;
   }, [mouse]);
+  /** ZoomIt: a still of one screen, magnified. Ink drawn on it is its own (gone when it ends); `base` is the drawing from before, kept out of sight meanwhile. */
+  const [zoom, setZoom] = useState<{ src: string; mon: { x: number; y: number; w: number; h: number }; level: number; fx: number; fy: number; held: boolean; base: string[] } | null>(null);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const zoomBusy = useRef(false);
+  /** Where the pointer was last (CSS px of the window). */
+  const lastPtr = useRef({ x: 0, y: 0 });
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
   hiddenRef.current = hidden;
@@ -127,7 +138,17 @@ export default function PresentWindow() {
   const [snipping, setSnipping] = useState(false);
   const [barPos, setBarPos] = useState<{ x: number; y: number } | null>(null);
   const [last, setLast] = useState<Shape[] | null>(readLast);
-  const hist = useRef(new History<Shape[]>());
+  /** This drawing's history: a tree (Ctrl+Z, Ctrl+Y; the history panel shows the branches). */
+  const hist = useRef<Scope<Shape[]>>(getScope<Shape[]>("draw", { title: "Drawing", kind: "state", group: "Draw on screen", rootState: [] }));
+  useScopeVersion(hist.current);
+  useEffect(() => {
+    setFocusScope("draw");
+    return hist.current.attach((st) => {
+      gesture.current = null;
+      setEditing(null);
+      setShapes(st);
+    });
+  }, []);
   const gesture = useRef<Shape[] | null>(null);
   const [, setHv] = useState(0);
   const born = useRef(new Map<string, number>());
@@ -172,22 +193,14 @@ export default function PresentWindow() {
     } else if (phase === "end") {
       const before = gesture.current ?? cur;
       gesture.current = null;
-      if (before !== next) hist.current.push(before, label);
+      if (before !== next) hist.current.record(before, next, label);
     } else {
-      hist.current.push(cur, label);
+      hist.current.record(cur, next, label);
     }
     setShapes(next);
   }, []);
-  const undo = useCallback(() => {
-    const prev = hist.current.undo(shapesRef.current);
-    if (!prev) return;
-    setEditing(null);
-    setShapes(prev);
-  }, []);
-  const redo = useCallback(() => {
-    const next = hist.current.redo(shapesRef.current);
-    if (next) setShapes(next);
-  }, []);
+  const undo = useCallback(() => void hist.current.undo(), []);
+  const redo = useCallback(() => void hist.current.redo(), []);
   const clear = useCallback(() => {
     if (!shapesRef.current.length) return;
     setEditing(null);
@@ -276,7 +289,7 @@ export default function PresentWindow() {
     const list = shapesRef.current;
     const ordered = [...list.filter((s) => s.kind === "spotlight"), ...list.filter((s) => s.kind !== "spotlight")];
     for (const s of ordered) {
-      if (s.id === editingRef.current || s.hidden) continue;
+      if (s.id === editingRef.current || s.hidden || zoomRef.current?.base.includes(s.id)) continue;
       const a = f > 0 ? fadeAlpha(now - (born.current.get(s.id) ?? now), f) : 1;
       if (a <= 0) continue;
       drawShape(g, a < 1 ? { ...s, opacity: s.opacity * a } : s, { content: { w: c.width, h: c.height } });
@@ -290,7 +303,7 @@ export default function PresentWindow() {
     for (const s of shapes) if (!born.current.has(s.id)) born.current.set(s.id, now);
     for (const id of [...born.current.keys()]) if (!ids.has(id)) born.current.delete(id);
     paint();
-  }, [shapes, editing, hidden, fade, paint]);
+  }, [shapes, editing, hidden, fade, paint, zoom !== null]);
 
   // Fading ink: redraw while something fades, drop what has gone.
   useEffect(() => {
@@ -385,8 +398,52 @@ export default function PresentWindow() {
     const m = r ? mons[monitorAt(mons, (r.left + r.width / 2) * scale, (r.top + r.height / 2) * scale)] : undefined;
     return m ? { left: m.x / scale, top: m.y / scale, width: m.w / scale, height: m.h / scale } : { left: work.x, top: work.y, width: work.w, height: work.h };
   };
+  const leaveZoom = useCallback(() => {
+    const z = zoomRef.current;
+    if (!z) return;
+    const keep = new Set(z.base);
+    const next = shapesRef.current.filter((s) => keep.has(s.id));
+    setZoom(null);
+    if (next.length !== shapesRef.current.length) {
+      setEditing(null);
+      setPickedState([]);
+      commitShapes(next, "once", "Zoom out");
+    }
+  }, [commitShapes]);
+  const toggleZoom = useCallback(async () => {
+    if (zoomRef.current) return leaveZoom();
+    if (!isTauri() || !info || zoomBusy.current) return;
+    const p = lastPtr.current;
+    const m = mons[monitorAt(mons, p.x * scale, p.y * scale)] ?? mons[home];
+    if (!m) return;
+    zoomBusy.current = true;
+    const wasHidden = hiddenRef.current;
+    // The still shows the screen without the drawing (it comes back un-magnified after).
+    setHidden(true);
+    await new Promise((r) => window.setTimeout(r, 90));
+    try {
+      const src = await lastshot.presentGrab(m.x, m.y, m.w, m.h);
+      setPickedState([]);
+      setMouse(false);
+      setZoom({
+        src,
+        mon: { x: m.x / scale, y: m.y / scale, w: m.w / scale, h: m.h / scale },
+        level: ZOOM_START,
+        fx: (p.x * scale - m.x) / m.w,
+        fy: (p.y * scale - m.y) / m.h,
+        held: false,
+        base: shapesRef.current.map((s) => s.id),
+      });
+    } catch (e) {
+      setError(errSentence(e));
+    } finally {
+      setHidden(wasHidden);
+      zoomBusy.current = false;
+    }
+  }, [info, mons, home, scale, leaveZoom]);
   const drawList = toRegistry(
     drawKeymap({
+      zoom: () => void toggleZoom(),
       undo,
       redo,
       selectAll: () => {
@@ -419,7 +476,8 @@ export default function PresentWindow() {
       // since it was last kept (gone, and the mouse is back), then the
       // mouse back with the drawing kept; with no drawing at all, Draw closes.
       escape: () => {
-        if (menuOpen) closeMenu();
+        if (zoomRef.current) leaveZoom();
+        else if (menuOpen) closeMenu();
         else if (picked.length) setPickedState([]);
         else if (shapesRef.current.length !== kept.current.length || shapesRef.current.some((x, i) => x !== kept.current[i])) {
           commitShapes(kept.current, "once", "Cancel the drawing");
@@ -491,6 +549,12 @@ export default function PresentWindow() {
 
   // Ctrl + wheel: pen width (ZoomIt), anywhere on the window.
   const onWheel = (e: React.WheelEvent) => {
+    // While zoomed the wheel zooms (ZoomIt); Ctrl+wheel stays the pen width.
+    if (zoomRef.current && !e.ctrlKey) {
+      const dir = e.deltaY < 0 ? 1 : -1;
+      setZoom((z) => (z ? { ...z, level: stepZoom(z.level, dir) } : z));
+      return;
+    }
     if (!e.ctrlKey || mouse) return;
     chooseWidth(stepWidth(prefsRef.current.style.width, e.deltaY < 0 ? 1 : -1));
   };
@@ -554,8 +618,8 @@ export default function PresentWindow() {
     mouse,
     color: style.color,
     width: style.width,
-    canUndo: !!hist.current.undoLabel,
-    canRedo: !!hist.current.redoLabel,
+    canUndo: hist.current.canUndo,
+    canRedo: hist.current.canRedo,
     count: shapes.length,
     hidden,
     canRestore: !!last && !shapes.length,
@@ -587,6 +651,8 @@ export default function PresentWindow() {
         return restore();
       case "board":
         return setPrefs({ board: c.b });
+      case "zoom":
+        return void toggleZoom();
       case "fade":
         return setPrefs({ fade: c.s });
       case "keys":
@@ -635,6 +701,12 @@ export default function PresentWindow() {
       data-count={shapes.length}
       data-mouse={mouse ? "1" : "0"}
       onWheel={onWheel}
+      onPointerMove={(e) => {
+        lastPtr.current = { x: e.clientX, y: e.clientY };
+        // The pointer moves the magnified view until a click holds it.
+        const z = zoomRef.current;
+        if (z && !z.held && e.buttons === 0) setZoom({ ...z, fx: (e.clientX - z.mon.x) / z.mon.w, fy: (e.clientY - z.mon.y) / z.mon.h });
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         if (!mouse) setCtx({ x: e.clientX, y: e.clientY });
@@ -648,6 +720,7 @@ export default function PresentWindow() {
           items={[
             { label: "Undo", key: keyOf("Undo"), run: undo },
             { label: "Redo", key: keyOf("Redo"), run: redo },
+            { label: "History tree: every step and branch", run: () => historyPanel.open("tab", "draw") },
             "-",
             { label: "Select all", key: keyOf("Select all"), run: () => runDraw("Select all"), off: !shapes.length },
             { label: "Duplicate", key: keyOf("Duplicate"), run: () => runDraw("Duplicate"), off: !picked.length },
@@ -658,6 +731,11 @@ export default function PresentWindow() {
         />
       )}
       {penCursor && <style>{`[data-draw-layer] > div { cursor: ${penCursor} !important; }`}</style>}
+      {zoom && (
+        <div className="pointer-events-none absolute overflow-hidden bg-black" style={{ left: zoom.mon.x, top: zoom.mon.y, width: zoom.mon.w, height: zoom.mon.h }} data-testid="draw-zoom" data-level={zoom.level} data-held={zoom.held ? "1" : "0"}>
+          <img src={zoom.src} alt="" draggable={false} style={{ width: zoom.mon.w, height: zoom.mon.h, transformOrigin: "0 0", transform: zoomTransform(zoom.level, zoom.fx, zoom.fy, zoom.mon.w, zoom.mon.h) }} />
+        </div>
+      )}
       <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" data-testid="draw-canvas" />
       {info && (
         <div
@@ -665,6 +743,8 @@ export default function PresentWindow() {
           className="absolute inset-0"
           style={{ pointerEvents: mouse ? "none" : "auto" }}
           onPointerDownCapture={(e) => {
+            // A click on the magnified view holds it still: now it is drawn on.
+            if (zoomRef.current && !zoomRef.current.held) setZoom((z) => (z ? { ...z, held: true } : z));
             // A click that closes a menu only closes it.
             if (menuOpen) {
               closeMenu();
@@ -681,7 +761,7 @@ export default function PresentWindow() {
           <AnnotationLayer
             keyFor={keyOf}
             className="absolute inset-0"
-            shapes={shapes}
+            shapes={zoom ? shapes.filter((x) => !zoom.base.includes(x.id)) : shapes}
             content={{ w: info.width, h: info.height }}
             view={layerView}
             tool={tool === "eraser" ? "select" : tool}

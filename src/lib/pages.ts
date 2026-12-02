@@ -6,11 +6,12 @@
  * history). This file says which page an address is, its name and icon,
  * and the pages Home links to.
  */
-import { VIEWABLE } from "../viewer/viewable";
+import { fileRoute, notesSubOf } from "./fileKinds";
+import { SETTINGS_CATEGORIES } from "./settingsCategories";
 
 export const HOME = "lastshot://home";
 
-export type PageKind = "home" | "explorer" | "viewer" | "editor" | "studio" | "audio" | "settings";
+export type PageKind = "home" | "explorer" | "viewer" | "text" | "pdf" | "editor" | "studio" | "audio" | "notes" | "settings";
 
 export interface Page {
   kind: PageKind;
@@ -27,8 +28,9 @@ const NAMED: Record<string, PageKind> = {
   home: "home",
   clips: "explorer",
   editor: "editor",
-  studio: "studio",
+  ...(__PRO__ ? { studio: "studio" as PageKind } : {}),
   audio: "audio",
+  notes: "notes",
   settings: "settings",
 };
 
@@ -42,27 +44,46 @@ export function pageOf(address: string): Page {
     return { kind, address: a, sub, hash: m[3] || undefined };
   }
   if (!a) return { kind: "home", address: HOME };
-  if (/\.lsproj$/i.test(a)) return { kind: "editor", address: a, path: a };
-  if (VIEWABLE.test(a)) return { kind: "viewer", address: a, path: a };
+  // A file's address is its path; what shows it is decided by fileKinds (the one table).
+  switch (fileRoute(a)) {
+    case "editor":
+      return { kind: "editor", address: a, path: a };
+    case "viewer":
+      return { kind: "viewer", address: a, path: a };
+    case "notes":
+      // A Markdown file anywhere is a note, edited in place.
+      return { kind: "notes", address: a, path: a, sub: notesSubOf(a) };
+    case "text":
+      return { kind: "text", address: a, path: a };
+    case "pdf":
+      return { kind: "pdf", address: a, path: a };
+  }
   return { kind: "explorer", address: a, path: a };
 }
 
 /** The pages Home and the address bar offer, in this order. */
-export const PAGES: { kind: Exclude<PageKind, "home" | "viewer">; address: string; name: string; about: string; icon: string }[] = [
-  { kind: "explorer", address: "lastshot://clips", name: "Clips", about: "Your clips, recordings and shots, and any folder", icon: "clips" },
+const ALL_PAGES: { kind: Exclude<PageKind, "home" | "viewer" | "text" | "pdf">; address: string; name: string; about: string; icon: string }[] = [
+  { kind: "explorer", address: "lastshot://clips", name: "Clips", about: "Your clips, recordings and shots, and the folders they are in", icon: "clips" },
   { kind: "editor", address: "lastshot://editor", name: "Editor", about: "Cut, join and caption clips", icon: "editor" },
   { kind: "studio", address: "lastshot://studio", name: "Studio", about: "What goes into a recording: text, webcam, pictures", icon: "studio" },
   { kind: "audio", address: "lastshot://audio", name: "Audio", about: "Your speakers, mic and each app's sound", icon: "audio" },
+  { kind: "notes", address: "lastshot://notes", name: "Notes", about: "Quick notes beside your clips and files", icon: "notes" },
   { kind: "settings", address: "lastshot://settings", name: "Settings", about: "Everything Lastshot does, and its keys", icon: "settings" },
 ];
+
+/** Studio is a Pro module: the free build has no Studio page. */
+export const PAGES = ALL_PAGES.filter((p) => __PRO__ || p.kind !== "studio");
 
 const ICONS: Record<PageKind, string> = {
   home: "home",
   explorer: "clips",
   viewer: "viewer",
+  text: "text",
+  pdf: "pdf",
   editor: "editor",
   studio: "studio",
   audio: "audio",
+  notes: "notes",
   settings: "settings",
 };
 
@@ -72,7 +93,7 @@ const ICONS: Record<PageKind, string> = {
  */
 export function pageIcon(address: string): string {
   const p = pageOf(address);
-  if (p.kind === "explorer" && p.path) return "folder";
+  if (p.kind === "explorer" && (p.path || p.sub === "pc")) return "folder";
   if (p.kind === "viewer" && p.path) {
     if (/\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(p.path)) return "picture";
     if (/\.(mp3|m4a|aac|wav|flac|ogg|oga|opus)$/i.test(p.path)) return "sound";
@@ -84,19 +105,44 @@ const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ||
 const EXPLORER_VIEWS: Record<string, string> = { recent: "Recent", all: "All clips", starred: "Starred", pc: "This PC" };
 
 /** The name a tab shows for an address. */
+let clipsRoot = "";
+/** The folder clips are saved in: the Clips tab's start place, so its tab says "Clips", not the folder's name. */
+export function setClipsRoot(p: string | undefined) {
+  clipsRoot = (p ?? "").replace(/[\\/]+$/, "").toLowerCase();
+}
+export const getClipsRoot = () => clipsRoot;
+const isClipsRoot = (p: string) => clipsRoot !== "" && p.replace(/[\\/]+$/, "").toLowerCase() === clipsRoot;
+
 export function pageTitle(address: string): string {
   const p = pageOf(address);
   switch (p.kind) {
     case "home":
       return "Home";
     case "viewer":
+    case "text":
+    case "pdf":
       return baseName(p.path ?? "");
     case "editor":
       return p.path ? baseName(p.path).replace(/\.lsproj$/i, "") : "Editor";
     case "explorer":
+      if (p.path && isClipsRoot(p.path)) return "Clips";
       if (p.path) return /^[a-z]:\\?$/i.test(p.path) ? `Drive ${p.path.slice(0, 2)}` : baseName(p.path);
       if (p.sub?.startsWith("tag/")) return `#${decodeURIComponent(p.sub.slice(4))}`;
+      if (p.sub?.startsWith("find/")) return "Search";
       return EXPLORER_VIEWS[p.sub ?? ""] ?? "Clips";
+    case "notes": {
+      if (!p.sub) return "Notes";
+      try {
+        return decodeURIComponent(p.sub.split("/").pop() ?? "").replace(/\.(md|markdown)$/i, "") || "Notes";
+      } catch {
+        return "Notes";
+      }
+    }
+    case "settings": {
+      // Several Settings tabs tell themselves apart by their category.
+      const cat = SETTINGS_CATEGORIES.find((c) => c.id === (p.sub ?? "").split("/")[0]) ?? SETTINGS_CATEGORIES[0];
+      return cat ? `Settings: ${cat.title}` : "Settings";
+    }
     default:
       return PAGES.find((x) => x.kind === p.kind)?.name ?? "Lastshot";
   }
@@ -139,7 +185,7 @@ export function readAddress(raw: string): { open: string } | { text: string } {
     return { open: path };
   }
   // A page by its name ("settings", "clips").
-  const named = PAGES.find((x) => x.name.toLowerCase() === t.toLowerCase());
+  const named = PAGES.find((x) => x.name.toLowerCase() === t.toLowerCase() || (x.kind === "explorer" && /^(clips|explorer|file manager)$/i.test(t)));
   if (named) return { open: named.address };
   if (t.toLowerCase() === "home") return { open: HOME };
   return { text: t };

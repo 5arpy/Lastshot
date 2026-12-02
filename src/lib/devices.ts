@@ -93,13 +93,26 @@ export interface AutoChange {
   quiet: boolean;
 }
 
+/** One open question. `kind: "conflict"` = an app keeps flipping between two outputs and Lastshot stopped fighting. */
+export interface PendingQuestion {
+  id: number;
+  text: string;
+  title?: string;
+  kind?: "default" | "app" | "conflict";
+  asked?: number;
+  restore?: string;
+  keep?: string;
+  alwaysRestore?: string;
+  alwaysKeep?: string;
+}
+
 export interface GuardView {
   settings: GuardSettings;
   /** Per-app output rules the preview keeps (the app reads them from its own settings). */
   appOutputs?: { exe: string; deviceId: string; deviceName: string }[];
   status: { tone: "ok" | "warn" | "err" | "info"; text: string };
   /** Open questions; `asked` = ms since 1970. They wait for an answer and never expire. */
-  pending: { id: number; text: string; asked?: number; restore?: string; keep?: string; alwaysRestore?: string; alwaysKeep?: string }[];
+  pending: PendingQuestion[];
   render: Endpoint[];
   capture: Endpoint[];
   defaults: SnapDefault[];
@@ -187,30 +200,23 @@ export const guard = {
     isTauri() ? invoke("guard_set_app_options", { exe, policy, noDuck, forgetVolume }) : simGuard.setAppOptions(exe, policy),
   solo: (exe: string | null): Promise<void> => (isTauri() ? invoke("guard_solo", { exe }) : simGuard.solo()),
   answer: (id: number, choice: "restore" | "keep" | "alwaysRestore" | "alwaysKeep"): Promise<GuardView> =>
-    invoke("guard_answer", { id, choice }),
+    isTauri() ? invoke("guard_answer", { id, choice }) : simGuard.answer(id, choice),
   levels: (): Promise<{ output: number; mic: number }> => (isTauri() ? invoke("guard_levels") : Promise.resolve({ output: 0.3, mic: 0.1 })),
   micMute: (mute: boolean): Promise<boolean> => (isTauri() ? invoke("guard_mic_mute", { mute }) : simGuard.micMute(mute)),
   /** Windows' master volume (0..1) and mute of the default output (`render`) or microphone; sets what is given and returns what it is now. */
   master: (render: boolean, volume?: number, mute?: boolean): Promise<[number, boolean]> =>
     isTauri() ? invoke("guard_master", { render, volume: volume ?? null, mute: mute ?? null }) : simGuard.master(render, volume, mute),
-  log: (limit = 500): Promise<LogEntry[]> => (isTauri() ? invoke("guard_log", { limit }) : Promise.resolve([])),
-  exportLog: (path: string): Promise<number> => invoke("guard_export_log", { path }),
-  snapshots: (): Promise<SnapshotMeta[]> => (isTauri() ? invoke("guard_snapshots") : Promise.resolve([])),
-  take: (name: string | null): Promise<SnapshotMeta> => invoke("guard_snapshot_take", { name }),
-  preview: (id: string): Promise<Change[]> => invoke("guard_snapshot_preview", { id }),
-  restore: (id: string): Promise<Change[]> => invoke("guard_snapshot_restore", { id }),
-  /** Moves it to the bin (kept 30 days); `undelete` brings it back. */
-  remove: (id: string): Promise<void> => invoke("guard_snapshot_delete", { id }),
-  undelete: (id: string): Promise<void> => invoke("guard_snapshot_undelete", { id }),
   /** Puts one automatic change back; the guard does not redo it. */
   undo: (id: number): Promise<GuardView> => invoke("guard_undo", { id }),
   /** Open questions only (cheap), for Home. */
-  questions: (): Promise<{ id: number; text: string; asked?: number }[]> => (isTauri() ? invoke("guard_questions") : Promise.resolve([])),
+  questions: (): Promise<PendingQuestion[]> => (isTauri() ? invoke("guard_questions") : simGuard.questions()),
   /** Each remembered per-app output rule, as it is now. */
   ruleStatus: (): Promise<RuleStatus[]> => (isTauri() ? invoke("app_output_status") : simGuard.ruleStatus()),
-  rename: (id: string, name: string): Promise<void> => invoke("guard_snapshot_rename", { id, name }),
-  exportSnapshot: (id: string, path: string): Promise<void> => invoke("guard_snapshot_export", { id, path }),
-  importSnapshot: (path: string): Promise<SnapshotMeta> => invoke("guard_snapshot_import", { path }),
+  /** "Try again" on a rule that did not switch. */
+  retryRule: (exe: string): Promise<void> => (isTauri() ? invoke("app_output_retry", { exe }) : Promise.resolve()),
+  /** Names of old rules that were moved aside (a shared runtime hit unrelated apps); empty once dismissed. */
+  ruleNotice: (): Promise<string[]> => (isTauri() ? invoke("app_output_notice") : simGuard.ruleNotice()),
+  dismissRuleNotice: (): Promise<void> => (isTauri() ? invoke("app_output_notice_dismiss") : Promise.resolve()),
 };
 
 /** Who changed it, in plain words. */

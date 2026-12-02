@@ -6,9 +6,16 @@
 
 pub mod actions;
 pub mod appname;
+mod discord;
 mod area_frame;
 mod floating;
 mod countdown_overlay;
+pub mod save_card;
+pub mod marks;
+pub mod notes;
+pub mod textfile;
+mod storage_watch;
+mod game_names;
 mod browser_keys;
 pub mod audio_guard;
 pub mod background;
@@ -26,13 +33,20 @@ pub mod fs_thumb;
 pub mod commands;
 pub mod editor;
 pub mod editor_media;
+pub mod wave_stream;
 pub mod errors;
 pub mod explorer_fs;
+pub mod fs_search;
+pub mod pc_live;
+pub mod ext;
 pub mod focus;
 pub mod foreground;
 pub mod frames;
 mod frame_quiet;
 pub mod hub_input;
+#[cfg(test)]
+mod bench_util;
+pub mod hub_cursor;
 pub mod hotkey_guard;
 #[cfg(feature = "pro-board")]
 pub mod pro_board;
@@ -43,6 +57,8 @@ mod pro;
 pub mod guard;
 pub mod hotkeys;
 pub mod keytable;
+pub mod last_saved;
+pub mod open_safe;
 pub mod library_feed;
 pub mod live_view;
 pub mod library_ops;
@@ -56,21 +72,27 @@ pub mod settings;
 pub mod shell;
 pub mod share;
 mod save_as;
+mod markup_store;
 pub mod snip;
 mod ocr;
 mod screen_probe;
 mod snip_scroll;
 pub mod snip_geo;
+pub mod snip_name;
 pub mod present;
 pub mod projects;
 pub mod startup;
+pub mod updater;
+pub mod assoc;
+pub mod about;
 pub mod viewer_io;
+pub mod media_server;
 mod media_facts;
 mod file_id;
-pub mod studio;
 pub mod tray_recent;
 pub mod tray_sound;
 pub mod toast;
+mod warm;
 mod webmem;
 
 use std::sync::Arc;
@@ -87,6 +109,11 @@ use commands::{AppState, EVT_STATS};
 pub fn run() {
     // The crash watchdog is this exe started with --watchdog: no WebView.
     if startup::run_watchdog_if_asked() {
+        return;
+    }
+    // Updates: the helper run (`--update-apply`), the roll back of a
+    // version that never started, an update left for this start.
+    if updater::early() {
         return;
     }
     // Start fresh / restore (`--reset`, `--restore`): before anything opens
@@ -122,7 +149,7 @@ pub fn run() {
                 return;
             }
             if let Some(address) = files::address_arg(&argv) {
-                files::request_open(app, address);
+                files::request_open_outside(app, address);
                 return;
             }
             // `Lastshot.exe --save-replay` (Stream Deck, scripts): act, and
@@ -169,7 +196,10 @@ pub fn run() {
             let handle = app.handle().clone();
             // Started by Windows (or quietly by a flag): only the tray. The
             // window (WebView) is made when it is opened.
-            if !startup::is_autostart() && !cli::own().quiet_start() {
+            // A file opened from Explorer shows only the viewer: no main window
+            // (and no welcome) in front of what the user wanted to see.
+            let file_launch = files::address_arg(&std::env::args().collect::<Vec<_>>()).is_some_and(|a| files::is_viewable(&a));
+            if !startup::is_autostart() && !cli::own().quiet_start() && !file_launch {
                 startup::ensure_main(&handle, true);
             }
             // Game-aware work that needs no window (auto profiles, auto-save
@@ -178,10 +208,21 @@ pub fn run() {
             background::sync(&handle);
             startup::watch_jobs(&handle);
             startup::register_restart();
+            toast::register_identity(&handle);
+            {
+                let (on, verb) = {
+                    let st = handle.state::<AppState>();
+                    let s = st.settings.read();
+                    (s.register_file_types, s.explorer_open_with)
+                };
+                std::thread::spawn(move || assoc::refresh_if_moved(on, verb));
+            }
             startup::record_start();
             clipmeta::announce(&handle);
             guard::start(&handle);
             startup::spawn_watchdog();
+            // A new version's heartbeat (the update helper waits for it) and tidying.
+            updater::on_setup();
 
             // Old "Shrink & copy" files from previous sessions.
             std::thread::spawn(paths::cleanup_share_temp);
@@ -226,7 +267,7 @@ pub fn run() {
             pro::init(&handle);
 
             if let Some(address) = files::address_arg(&std::env::args().collect::<Vec<_>>()) {
-                files::request_open(&handle, address);
+                files::request_open_outside(&handle, address);
             }
             // Started with flags (`--screenshot`): act once the app is up.
             let flags = cli::own();
@@ -285,8 +326,9 @@ pub fn run() {
             recording::sync_bar(&handle);
             // Recordings cut off last time (crash, power cut) get finished.
             recording::recover_unfinished(&handle);
-            studio::init(&handle);
+            ext::after_start(&handle);
             appname::start_tracker();
+            discord::start(&handle);
             // The live library: our saves and file actions, plus a folder
             // watch, sent to every window as deltas.
             library_feed::start(&handle);
@@ -326,7 +368,7 @@ pub fn run() {
                 let optional = {
                     let state = handle.state::<AppState>();
                     let s = state.settings.read();
-                    [("pause", s.hotkey_pause.clone()), ("mark", s.hotkey_mark.clone()), ("recmic", s.hotkey_rec_mic.clone())]
+                    [("pause", s.hotkey_pause.clone()), ("mark", s.hotkey_mark.clone()), ("unmark", s.hotkey_unmark.clone()), ("recmic", s.hotkey_rec_mic.clone()), ("lastopen", s.hotkey_last_open.clone()), ("lastdelete", s.hotkey_last_delete.clone()), ("cardhide", s.hotkey_card_hide.clone())]
                 };
                 for (action, key) in optional {
                     if !key.is_empty() {
@@ -474,6 +516,9 @@ pub fn run() {
                 if window.label() == snip::SNIP_LABEL {
                     snip::on_moved(window.app_handle(), pos.x, pos.y);
                 }
+                if window.label().starts_with(frames::BAR_PREFIX) {
+                    frames::on_bar_moved(window.app_handle(), window.label(), pos.x, pos.y);
+                }
             }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 // The capture layer stays for the next open: a close (Alt+F4)
@@ -485,8 +530,7 @@ pub fn run() {
                 }
                 if window.label() == present::PRESENT_LABEL
                     || window.label() == present::DRAW_BAR_LABEL
-                    || window.label() == recording::BAR_LABEL
-                    || window.label() == studio::SCENE_LABEL {
+                    || window.label() == recording::BAR_LABEL {
                     return;
                 }
                 // Closing the main window never stops the engine: it goes to
@@ -503,6 +547,9 @@ pub fn run() {
             commands::get_engine_stats,
             commands::recorder_counters,
             commands::set_buffer_seconds,
+            commands::preview_save_card,
+            commands::hide_save_card,
+            commands::notice_games,
             commands::save_instant_replay,
             commands::get_recorded_clips,
             commands::get_clip_thumbnail,
@@ -529,6 +576,7 @@ pub fn run() {
             commands::get_monitors,
             commands::get_audio_input_devices,
             commands::get_foreground_game,
+            commands::get_discord_status,
             commands::get_profiles,
             commands::save_profile,
             commands::delete_profile,
@@ -538,6 +586,7 @@ pub fn run() {
             commands::take_quit_ask,
             busy::quit_reasons,
             busy::set_window_work,
+            busy::set_tray_job,
             commands::preview_old_clips,
             commands::open_recycle_bin,
             commands::set_clip_favorite,
@@ -545,11 +594,18 @@ pub fn run() {
             commands::set_privacy_gate,
             commands::get_power_state,
             commands::open_releases_page,
+            commands::open_about_link,
+            assoc::open_default_apps,
+            about::about_info,
+            updater::update,
+            files::take_viewer_queue,
+            about::open_data_folder,
             commands::hide_main_window,
             background::background_status,
             commands::quit_app,
             commands::simulate_device_loss,
             share::shrink_clip,
+            share::save_gif,
             share::export_clip,
             share::cancel_shrink,
             recording::start_recording,
@@ -567,6 +623,7 @@ pub fn run() {
             recording::discard_recording,
             recording::cancel_area_crop,
             recording::add_marker,
+            recording::undo_mark,
             recording::hide_bar,
             recording::show_bar,
             recording::set_bar_compact,
@@ -583,12 +640,16 @@ pub fn run() {
             snip::snip_get_capture,
             snip::snip_picture,
             snip::snip_ready,
+            warm::warm_ask,
             snip::snip_shown,
             snip::snip_cleared,
             snip::snip_expand,
             snip::snip_live,
             snip::snip_live_cursor,
             snip::snip_live_areas,
+            snip::snip_rehearsed,
+            snip::snip_warm_now,
+            snip::snip_test_pointer,
             snip::snip_clip,
             hotkeys::hub_key_note,
             snip::snip_timings,
@@ -600,12 +661,16 @@ pub fn run() {
             editor::media_info,
             editor::allow_media,
             editor::embedded_subtitles,
+            editor::embedded_fonts,
+            editor::viewer_media_info,
+            editor::audio_variant,
             viewer_io::viewer_read_text,
             viewer_io::viewer_write_text,
             viewer_io::viewer_real_ts,
             viewer_io::viewer_video_index,
             viewer_io::viewer_read_span,
             viewer_io::viewer_free_memory,
+            media_server::media_base,
             media_facts::media_facts,
             file_id::file_ids,
             editor::render_project,
@@ -615,20 +680,41 @@ pub fn run() {
             projects::project_write,
             projects::project_read,
             projects::project_recycle,
+            notes::notes_prefs,
+            notes::notes_set_prefs,
+            notes::notes_list,
+            notes::notes_search,
+            notes::note_read,
+            notes::note_stat_time,
+            notes::note_write,
+            notes::note_create,
+            notes::note_today,
+            notes::note_append,
+            notes::note_rename,
+            notes::note_move,
+            notes::note_recycle,
+            notes::note_folder_new,
+            notes::note_folder_rename,
+            notes::note_folder_recycle,
+            notes::note_asset,
+            notes::note_versions,
+            notes::note_version_text,
+            notes::notes_stat,
+            notes::note_open_url,
+            textfile::text_read,
+            textfile::text_write,
+            textfile::text_stat_time,
+            textfile::pdf_allow,
             editor_media::audio_peaks,
             editor_media::audio_peaks_cancel,
+            wave_stream::audio_wave_stream,
+            wave_stream::audio_wave_front,
             editor_media::video_thumbs,
             editor_media::export_audio,
             editor_media::audio_formats,
             commands::list_windows,
             recording::start_recording_source,
             recording::set_capture_source,
-            studio::screen_snapshot,
-            studio::sync_layers,
-            studio::set_studio_layers,
-            studio::get_studio_layers,
-            studio::list_cameras,
-            studio::get_preview_frame,
             library_feed::get_library,
             library_feed::library_watch_dirs,
             library_ops::library_dirs,
@@ -641,7 +727,10 @@ pub fn run() {
             library_ops::delete_items_permanently,
             explorer_fs::fs_list_dir,
             explorer_fs::fs_drives,
+            explorer_fs::fs_known_folders,
             explorer_fs::fs_search,
+            fs_search::fs_search_start,
+            fs_search::fs_search_cancel,
             explorer_fs::fs_transfer,
             explorer_fs::fs_restore,
             explorer_fs::fs_move_back,
@@ -659,9 +748,15 @@ pub fn run() {
             guard::recorder_health,
             // Studio scenes are Lastshot Pro (the `pro` module's commands).
             snip::snip_cancel,
+            snip::snip_take_focus,
             snip::open_screenshots_folder,
             snip::recent_shots,
             recording::reset_bar_position,
+            floating::float_places,
+            floating::float_set,
+            floating::float_flags,
+            floating::rounded_windows,
+            floating::float_reset_all,
             recording::set_bar_mode,
             recording::get_bar_mode,
             recording::toggle_bar_collapsed_cmd,
@@ -669,15 +764,14 @@ pub fn run() {
             recording::set_area_locked,
             recording::resnip_recording,
             snip::copy_picture_file,
-            audio_routing::vm_status,
-            audio_routing::vm_levels,
-            audio_routing::vm_set,
-            audio_routing::vm_launch,
             audio_routing::list_render_devices,
             audio_routing::list_audio_apps,
             audio_routing::get_app_output,
             audio_routing::set_app_output,
             audio_routing::app_output_status,
+            audio_routing::app_output_retry,
+            audio_routing::app_output_notice,
+            audio_routing::app_output_notice_dismiss,
             shell::shell_restore,
             fresh::fresh_backups,
             fresh::fresh_start,
@@ -711,6 +805,11 @@ pub fn run() {
             shell::shell_focus_self,
             shell::shell_apply_scale,
             frames::viewer_copy_png,
+            markup_store::markup_put,
+            markup_store::markup_save,
+            markup_store::markup_get,
+            markup_store::markup_forget,
+            markup_store::markup_ocr,
             frames::viewer_save_png,
             frames::frame_open,
             live_view::live_start,
@@ -730,6 +829,8 @@ pub fn run() {
             frames::frame_keys,
             frames::frame_chrome,
             frames::frame_bar,
+            frames::frame_bar_state,
+            frames::frame_bar_set,
             frames::frame_fullscreen,
             frames::frame_raise,
             frames::frame_close,
@@ -756,6 +857,8 @@ pub fn run() {
             logs::log_view,
             logs::open_log_folder,
             settings::settings_export,
+            settings::settings_export_with,
+            settings::settings_read_extra,
             settings::settings_read_file,
             settings::settings_defaults,
             snip::snip_copy_text,
@@ -766,6 +869,7 @@ pub fn run() {
             hotkeys::open_windows_print_screen_settings,
             errors::open_windows_page,
             present::present_info,
+            present::present_grab,
             present::draw_bar_info,
             present::draw_bar_state,
             present::draw_bar_get_state,
@@ -796,19 +900,8 @@ pub fn run() {
             audio_guard::guard_answer,
             audio_guard::guard_levels,
             audio_guard::guard_mic_mute,
-            audio_guard::guard_log,
-            audio_guard::guard_export_log,
-            audio_guard::guard_snapshots,
-            audio_guard::guard_snapshot_take,
-            audio_guard::guard_snapshot_preview,
-            audio_guard::guard_snapshot_restore,
-            audio_guard::guard_snapshot_delete,
-            audio_guard::guard_snapshot_undelete,
             audio_guard::guard_undo,
             audio_guard::guard_questions,
-            audio_guard::guard_snapshot_rename,
-            audio_guard::guard_snapshot_export,
-            audio_guard::guard_snapshot_import,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building Lastshot")
@@ -889,6 +982,7 @@ pub(crate) fn quit_or_ask(app: &tauri::AppHandle) {
     });
     let worth_asking = core_lost || !others.is_empty();
     if !worth_asking {
+        updater::apply_on_quit();
         quit_now(app);
         return;
     }
@@ -931,7 +1025,9 @@ static QUIT_ARMED: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot:
 /// release Voicemeeter.
 pub(crate) fn quit_cleanup(app: &tauri::AppHandle) {
     guard::want_replay(false);
+    discord::shutdown();
     startup::mark_clean_exit();
+    updater::on_clean_quit();
     frames::flush();
     // Window places and tabs, as they are now (a quit never docks tabs).
     shell::save_now(app);
@@ -940,7 +1036,6 @@ pub(crate) fn quit_cleanup(app: &tauri::AppHandle) {
     #[cfg(feature = "pro")]
     pro::shutdown(app);
     audio_guard::shutdown(app);
-    audio_routing::voicemeeter::shutdown();
 }
 
 /// Adds `dir` to the `asset:` protocol scope so the webview can stream clips
@@ -1040,7 +1135,8 @@ fn refresh_tray_labels(app: &tauri::AppHandle) {
                 Off => "Lastshot - instant replay off",
             }
         };
-        let _ = tray.set_tooltip(Some(tip));
+        let _ = &tray;
+        busy::apply_tip(app, Some(tip));
     }
 }
 
@@ -1057,6 +1153,8 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         MenuItem::with_id(app, "save_k1", "Save the last 2 min", true, None::<&str>)?,
     ];
     let toggle = MenuItem::with_id(app, "toggle", "Turn off instant replay", true, None::<&str>)?;
+    let mark_item = MenuItem::with_id(app, "mark", "Mark a moment", true, None::<&str>)?;
+    let unmark_item = MenuItem::with_id(app, "unmark", "Undo the last mark", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let pause_item = MenuItem::with_id(app, "pause", "Pause recording", false, None::<&str>)?;
     let record_key = app
@@ -1089,6 +1187,8 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         MenuItem::with_id(app, "bar", "Show the control bar", true, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "Open Lastshot", true, None::<&str>)?;
     let gather = MenuItem::with_id(app, "gather", "Bring all windows here", true, None::<&str>)?;
+    let keys_item = MenuItem::with_id(app, "keys", "Keyboard shortcuts", true, None::<&str>)?;
+    let about_item = MenuItem::with_id(app, "about", "About Lastshot", true, None::<&str>)?;
     let folder = MenuItem::with_id(app, "folder", "Open save folder", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Lastshot", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
@@ -1098,13 +1198,13 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         "capture",
         "Capture",
         true,
-        &[&save, &record_item, &pause_item, &snip_item, &area_item, &snip_rec_item, &bar_item, &toggle],
+        &[&save, &mark_item, &unmark_item, &record_item, &pause_item, &snip_item, &area_item, &snip_rec_item, &bar_item, &toggle],
     )?;
     let frames_menu = frames::tray_menu(app)?;
     // The newest clips and screenshots, one click to open.
     let recent = tray_recent::menu(app)?;
     let [sound_out, sound_in] = tray_sound::menus(app)?;
-    let menu = Menu::with_items(app, &[&capture, &recent, &sound_out, &sound_in, &frames_menu, &sep, &show, &settings_item, &gather, &folder, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&capture, &recent, &sound_out, &sound_in, &frames_menu, &sep, &show, &settings_item, &gather, &folder, &sep, &keys_item, &about_item, &sep, &quit])?;
     // These items follow the settings and the state: their text is set again when the pointer enters the icon.
     app.manage(TrayItems { capture: capture.clone(), extra: extra.clone(), extra_shown: std::sync::Mutex::new([false; 2]), save: save.clone(), record: record_item.clone(), pause: pause_item.clone(), hub: snip_item.clone(), area: area_item.clone(), toggle: toggle.clone() });
     // "Frames: turn off click-through" on top while any frame ignores the mouse.
@@ -1119,21 +1219,29 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             "save_k0" => hotkeys::trigger_save_key(app.clone(), 0),
             "save_k1" => hotkeys::trigger_save_key(app.clone(), 1),
             "toggle" => hotkeys::trigger_toggle(app.clone()),
+            "mark" => {
+                marks::press(app, true);
+            }
+            "unmark" => {
+                marks::undo(app, true);
+            }
             "snip" => snip::begin_with(app.clone(), false, "hub-full"),
             "snip_area" => snip::begin(app.clone()),
             "snip_rec" => snip::begin_with(app.clone(), false, "rec"),
-            "bar" => recording::show_bar(app.clone()),
+            "bar" => recording::bring_bar(app),
             "record" => recording::toggle(app.clone()),
-            "show" => startup::show_main(app),
+            "show" => {
+                open_safe::open(app, open_safe::Open::Main);
+            }
             "settings" => shell::open_soon(app, "lastshot://settings".to_string()),
             "pause" => recording::toggle_pause(app),
             "gather" => shell::shell_gather(app.clone()),
+            "keys" => shell::open_soon(app, "lastshot://settings/shortcuts".to_string()),
+            "about" => shell::open_soon(app, "lastshot://settings/app#about".to_string()),
             "folder" => {
-                use tauri_plugin_opener::OpenerExt;
                 if let Some(state) = app.try_state::<AppState>() {
                     let dir = state.settings.read().output_dir.clone();
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = app.opener().open_path(dir, None::<&str>);
+                    open_safe::open(app, open_safe::Open::Folder(std::path::PathBuf::from(dir)));
                 }
             }
             "quit" => quit_or_ask(app),
@@ -1152,7 +1260,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     button_state: MouseButtonState::Up,
                     ..
                 } => {
-                    startup::show_main(tray.app_handle());
+                    open_safe::open(tray.app_handle(), open_safe::Open::Main);
                 }
                 // Before its menu can open: Recent is read again.
                 TrayIconEvent::Enter { .. } => {

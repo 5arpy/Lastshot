@@ -1,0 +1,6 @@
+# winget manifest (version file). Not submitted: see distribution/README.md.
+PackageIdentifier: 5arpy.Lastshot
+PackageVersion: 2.0.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

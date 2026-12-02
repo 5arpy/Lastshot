@@ -23,7 +23,7 @@ import { useFitInWindow } from "../lib/popupDismiss";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cn } from "../utils/cn";
 import { MAIN, shell, tabAddress, tabIcon, tabKind, tabTitle, type ShellLayout, type ShellWin, type TabId } from "../lib/shell";
-import { PAGES } from "../lib/pages";
+import { PAGES, getClipsRoot } from "../lib/pages";
 import { shownPath } from "../lib/pathDisplay";
 import TabIcon from "./TabIcon";
 import { keyHint, withKeys } from "../lib/shortcuts";
@@ -76,6 +76,8 @@ interface Props {
 /** Tab widths, like Chrome's. */
 export const TAB_MAX = 240;
 export const TAB_MIN = 52;
+/** The active tab never gets narrower than this (a readable name). */
+export const ACTIVE_MIN = 168;
 const PIN_W = 40;
 /** Below this, an inactive tab shows its icon only and the active one its x only. */
 const TAB_TINY = 72;
@@ -154,7 +156,7 @@ export default function TabStrip(props: Props) {
   const cardTimer = useRef(0);
   const cardUp = useRef(0);
   /** Names with the folder added where two tabs would read the same. */
-  const labels = useMemo(() => tabLabelsById(layout.windows.flatMap((x) => x.tabs).map((t) => ({ id: t, address: tabAddress(t, layout) }))), [layout]);
+  const labels = useMemo(() => tabLabelsById(layout.windows.flatMap((x) => x.tabs).map((t) => ({ id: t, address: tabAddress(t, layout) }))), [layout, getClipsRoot()]);
   const nameOf = (t: TabId) => labels.get(t) ?? tabTitle(t, layout);
   const pinnedSet = useMemo(() => new Set(layout.pinned ?? []), [layout.pinned]);
   const shown = order ?? tabs;
@@ -164,8 +166,13 @@ export default function TabStrip(props: Props) {
 
   // How wide the tabs are: the room in the title bar, shared evenly.
   const fit = tabWidth(room - pinnedTabs.length * PIN_W - PLUS_W - SEARCH_W, rest.length);
-  const scrolls = fit.scroll || (frozen !== null && frozen * rest.length > room - pinnedTabs.length * PIN_W - PLUS_W - SEARCH_W);
-  const w = frozen ?? fit.w;
+  // The active tab keeps a readable name (Chrome's way): when the share is too narrow, it takes ACTIVE_MIN and the others share the rest.
+  const avail = room - pinnedTabs.length * PIN_W - PLUS_W - SEARCH_W;
+  const activeBig = frozen === null && rest.includes(active) && rest.length > 1 && fit.w < ACTIVE_MIN;
+  const fitRest = activeBig ? tabWidth(avail - ACTIVE_MIN, rest.length - 1) : fit;
+  const w = frozen ?? fitRest.w;
+  const activeW = activeBig ? ACTIVE_MIN : w;
+  const scrolls = fit.scroll || fitRest.scroll || (frozen !== null && frozen * rest.length > room - pinnedTabs.length * PIN_W - PLUS_W - SEARCH_W);
   const tiny = w < TAB_TINY;
 
   useLayoutEffect(() => {
@@ -637,8 +644,9 @@ export default function TabStrip(props: Props) {
     const closable = isClosable({ pinned: pin }); // the last tab too: closing it closes the window (like a browser)
     const kind = tabIcon(id, layout);
     const isRec = props.recording === id;
-    const iconOnly = !pin && tiny && !on;
-    const xOnly = !pin && tiny && on && closable;
+    const tinyHere = on && activeBig ? false : tiny;
+    const iconOnly = !pin && tinyHere && !on;
+    const xOnly = !pin && tinyHere && on && closable;
     const isDragged = dragging === id;
     const n = counts?.[id];
     const tabLabel = [title, n !== undefined ? `${n} items` : "", isBusy ? "working" : "", isRec ? "recording" : "", pin ? "pinned" : "", off ? "sleeping" : ""].filter(Boolean).join(", ");
@@ -650,7 +658,7 @@ export default function TabStrip(props: Props) {
           else boxRefs.current.delete(id);
         }}
         className={cn("no-drag relative flex h-[34px] shrink-0 items-end", isDragged && "z-30")}
-        style={{ width: pin ? PIN_W : w, transform: isDragged && dragDx ? `translateX(${dragDx}px)` : undefined }}
+        style={{ width: pin ? PIN_W : on ? activeW : w, transform: isDragged && dragDx ? `translateX(${dragDx}px)` : undefined }}
       >
         {/* A thin divider between two tabs that are not active (Chrome). */}
         {prev && !on && prev !== active && !isDragged && <span className="pointer-events-none absolute left-0 top-[12px] h-[18px] w-px bg-line-2" aria-hidden="true" />}
@@ -747,7 +755,7 @@ export default function TabStrip(props: Props) {
               {title}
             </span>
           )}
-          {!pin && !tiny && on && counts?.[id] !== undefined && w > 130 && (
+          {!pin && !tinyHere && on && counts?.[id] !== undefined && w > 130 && (
             <span className="shrink-0 rounded-full bg-accent/20 px-1.5 font-mono text-[10px] text-accent-fg">{counts[id]}</span>
           )}
           {closable && !iconOnly && (

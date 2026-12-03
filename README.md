@@ -2,6 +2,8 @@
   <img src="assets/readme/hero.jpg" alt="Lastshot: clip the shot you just hit. Instant replay, recording and screenshots for Windows." width="100%">
 </p>
 
+<p align="center"><b>Free instant replay, screen recording and snipping for Windows. Press a key and the last minute is saved.</b></p>
+
 <p align="center">
   <a href="https://github.com/5arpy/Lastshot/releases/latest"><img src="https://img.shields.io/badge/Download_for_Windows-6b80e4?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
   <img src="https://img.shields.io/badge/size-under_10_MB-2b3040?style=for-the-badge" alt="Under 10 MB">

@@ -15,6 +15,7 @@ export const SAME: string[][] = [
   ["screenshot", "snip", "snipping", "screen shot", "capture"],
   ["notification", "notifications", "toast", "popup", "alert", "notify", "warning", "warn", "card"],
   ["mic", "microphone", "voice"],
+  ["track", "tracks", "multitrack", "multi track", "stems", "separate audio", "audio tracks", "split audio"],
   ["quality", "bitrate", "resolution"],
   ["fps", "frame rate", "framerate", "frames per second"],
   ["start", "startup", "launch", "boot", "autostart", "windows start", "login", "sign in"],
@@ -31,7 +32,10 @@ export const SAME: string[][] = [
   ["tray", "system tray", "notification area"],
   ["update", "updates", "upgrade", "version"],
   ["log", "logs", "diagnostics", "debug"],
-  ["share", "sharing", "discord", "upload"],
+  ["share", "sharing", "discord", "upload", "webhook", "channel", "server"],
+  ["discord status", "rich presence", "presence", "activity status", "activity", "playing", "medal", "hide"],
+  ["away", "afk", "idle", "inactive", "away from keyboard", "not at my pc", "discord status"],
+  ["second card", "own card", "game card", "card mode", "sdk", "no details"],
   ["delay", "countdown", "timer"],
   ["split", "part", "parts", "new file", "segment", "auto split", "automatic file splitting"],
   ["repair", "fix", "cut off", "corrupt", "broken", "remux"],
@@ -56,6 +60,11 @@ export const SAME: string[][] = [
   ["opacity", "transparent", "transparency", "see-through", "see through", "translucent", "solid"],
   ["corner", "position", "placement", "bottom right", "top right"],
   ["fullscreen", "full screen", "full-screen", "in game", "in-game", "overlay", "over games"],
+  // What clips record ("what channels lastshot captures", "only the game", "leave out spotify", "two mics").
+  ["channel", "channels", "output", "outputs", "device", "devices", "speakers", "headphones", "cable", "vb"],
+  ["except", "exclude", "leave out", "without", "ignore", "block"],
+  ["several", "multiple", "two", "both", "many", "more than one"],
+  ["app", "apps", "program", "programs", "process"],
 ];
 
 /** The Settings categories' own names, so a row is found by its page too. */

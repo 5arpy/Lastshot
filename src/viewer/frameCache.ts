@@ -117,6 +117,111 @@ export function frameIndexAt(pts: number[], t: number): number {
   return best;
 }
 
+/**
+ * How many of the sorted times `pts` lie in [from, to): a time within 0.1 ms of `from` counts, one within 0.1 ms of `to`
+ * does not (it is the next group's key frame). frameIndexAt's own 0.1 ms slack must not be used for this: with it, a
+ * group counted its last frame only when the next group's key frame was held too, so the playhead's own group and the
+ * ones ahead of it never became steppable (fix/viewer-prerender, 2026-12-06).
+ */
+export function framesIn(pts: number[], from: number, to: number): number {
+  const lower = (t: number) => {
+    let lo = 0;
+    let hi = pts.length;
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (pts[m] < t) lo = m + 1;
+      else hi = m;
+    }
+    return lo;
+  };
+  return Math.max(0, lower(to - 1e-4) - lower(from - 1e-4));
+}
+
+/** The run (of whole decoded groups) that holds `t`, if any. Runs are sorted, apart and [from, to). */
+export function spanAt(runs: FrameRange[], t: number): FrameRange | null {
+  let lo = 0;
+  let hi = runs.length - 1;
+  while (lo <= hi) {
+    const m = (lo + hi) >> 1;
+    if (t < runs[m].from - 1e-6) hi = m - 1;
+    else if (t >= runs[m].to - 1e-6) lo = m + 1;
+    else return runs[m];
+  }
+  return null;
+}
+
+/** Adds a span to the runs, joining the ones it touches (a group ends where the next one starts). */
+export function addRun(runs: FrameRange[], r: FrameRange): FrameRange[] {
+  const out: FrameRange[] = [];
+  let cur = { ...r };
+  for (const x of runs) {
+    if (x.to < cur.from - 1e-4 || x.from > cur.to + 1e-4) out.push(x);
+    else cur = { from: Math.min(x.from, cur.from), to: Math.max(x.to, cur.to) };
+  }
+  out.push(cur);
+  return out.sort((a, b) => a.from - b.from);
+}
+
+/**
+ * The frame at `p` was let go (the farthest from the playhead, so the first or the last held): the run holding it now
+ * ends at `p`, or starts at `next` (the next frame held) when it was the first. A run left empty goes.
+ */
+export function cutRun(runs: FrameRange[], p: number, next: number | null): FrameRange[] {
+  const out: FrameRange[] = [];
+  for (const x of runs) {
+    if (p < x.from - 1e-6 || p >= x.to - 1e-6) out.push(x);
+    else if (next !== null) {
+      if (next < x.to - 1e-6) out.push({ from: next, to: x.to });
+    } else if (p > x.from + 1e-6) out.push({ from: x.from, to: p });
+  }
+  return out;
+}
+
+/** A key-frame group of the sample table: samples [k0, k1) in decode order, shown from `from` to `to`. */
+export interface Gop {
+  k0: number;
+  k1: number;
+  from: number;
+  to: number;
+  /** Frames of the group inside the part asked for. */
+  count: number;
+}
+
+/** The key-frame groups of a sample table that show anything of `range` (`to` of a group is where the next frame starts). */
+export function gopsOf(samples: [number, number, number, number][], range: FrameRange, fps: number): Gop[] {
+  const sorted = samples.map((s) => s[0]).sort((a, b) => a - b);
+  const fd = 1 / Math.max(1, fps);
+  const nextAfter = (t: number) => {
+    const i = frameIndexAt(sorted, t);
+    return i + 1 < sorted.length ? sorted[i + 1] : t + fd;
+  };
+  const out: Gop[] = [];
+  let k0 = -1;
+  const close = (k1: number) => {
+    if (k0 < 0) return;
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let k = k0; k < k1; k++) {
+      lo = Math.min(lo, samples[k][0]);
+      hi = Math.max(hi, samples[k][0]);
+    }
+    const to = nextAfter(hi);
+    if (to > range.from + 1e-6 && lo < range.to + 1e-6) {
+      let count = 0;
+      for (let k = k0; k < k1; k++) if (samples[k][0] >= range.from - 0.02 && samples[k][0] <= range.to + 1e-3) count++;
+      out.push({ k0, k1, from: lo, to, count });
+    }
+  };
+  for (let k = 0; k < samples.length; k++) {
+    if (samples[k][2]) {
+      close(k);
+      k0 = k;
+    }
+  }
+  close(samples.length);
+  return out;
+}
+
 /** The WebCodecs codec string from the codec and its config record (avcC / hvcC / av1C). */
 export function codecString(codec: string, cfg: Uint8Array): string | null {
   const hx = (n: number) => n.toString(16).padStart(2, "0");
@@ -202,22 +307,85 @@ function videoIndex(path: string, part?: FrameRange): Promise<VideoIndex> {
  * Null: not known (yet), or a fragmented file (never read whole): steps then go by the clip's fps.
  */
 const ptsOf = new Map<string, number[] | null>();
+/** The first read of a file's table, while it is on its way (a step waits for it instead of guessing by the fps). */
+const ptsLoad = new Map<string, Promise<void>>();
 export function framePts(path: string): number[] | null {
   if (ptsOf.has(path)) return ptsOf.get(path) ?? null;
   if (!invoke || fragmented.has(path)) return null;
   ptsOf.set(path, null);
-  videoIndex(path)
+  const load = videoIndex(path)
     .then((ix) => {
-      if (ix.partial) return;
+      if (ix.partial) {
+        // A fragmented file: the part that came back is kept (the first steps there are exact at once).
+        rememberPts(path, ix);
+        return;
+      }
       const a = ix.samples.map((s) => s[0]).sort((x, y) => x - y);
       ptsOf.set(path, a);
       while (ptsOf.size > 2) ptsOf.delete(ptsOf.keys().next().value!);
     })
-    .catch(() => undefined);
+    .catch(() => undefined)
+    .finally(() => ptsLoad.delete(path));
+  ptsLoad.set(path, load);
   return null;
+}
+/**
+ * A fragmented file is never read whole: the frame times of the parts read so far (by the pre-render, or by a step)
+ * are kept merged, so a step there lands on the file's real next frame too (a recording drops a frame now and then:
+ * stepping by the frame rate would show one frame twice there, measured on a real recording 2026-12-06).
+ */
+const partPts = new Map<string, { pts: number[]; spans: FrameRange[] }>();
+function rememberPts(path: string, ix: VideoIndex, asked?: FrameRange): void {
+  if (!ix.partial || !ix.samples.length) return;
+  const got = ix.samples.map((s) => s[0]).sort((a, b) => a - b);
+  // The part asked for is known whole, also where it runs past the file's start or end (no frames there).
+  const span = { from: Math.min(got[0], asked ? Math.max(0, asked.from) : got[0]), to: Math.max(got[got.length - 1], asked?.to ?? 0) };
+  const was = partPts.get(path) ?? { pts: [], spans: [] };
+  const merged = [...was.pts.filter((p) => p < span.from - 1e-6 || p > span.to + 1e-6), ...got].sort((a, b) => a - b);
+  partPts.set(path, { pts: merged, spans: addRun(was.spans, span) });
+  while (partPts.size > 2) partPts.delete(partPts.keys().next().value!);
+}
+const asking = new Map<string, Promise<void>>();
+const partKey = (path: string, t: number) => `${path}|${Math.floor(t / 10)}`;
+/**
+ * The real frame times around `t` (for a step `n` away), whole-file or from the parts read; null when not known yet
+ * (the part around `t` is then read, a few ms, for the next step).
+ */
+export function framePtsNear(path: string, t: number, n: number): number[] | null {
+  const whole = framePts(path);
+  if (whole && whole.length) return whole;
+  if (!invoke || !fragmented.has(path)) return null;
+  const k = partPts.get(path);
+  const reach = Math.abs(n) / 10 + 0.5;
+  const sp = k ? spanAt(k.spans, t) : null;
+  if (k && sp && t - reach >= sp.from - 1e-6 && t + reach <= sp.to + 1e-6) return k.pts;
+  const key = partKey(path, t);
+  if (!asking.has(key)) {
+    const asked = { from: Math.max(0, t - 10), to: t + 10 };
+    asking.set(
+      key,
+      invoke<VideoIndex>("viewer_video_index", { path, ...asked })
+        .then((ix) => rememberPts(path, ix, asked))
+        .catch(() => undefined)
+        .finally(() => asking.delete(key)),
+    );
+  }
+  return null;
+}
+/**
+ * Settles once the real frame times around `t` are known (the table's first read, or the part of a fragmented file
+ * around `t`, a few ms); null when they are known already or never will be (no engine, an unreadable file). A step
+ * waits for it rather than stepping by the fps: a recording drops frames, and an fps step there shows a frame twice.
+ */
+export function framePtsWhen(path: string, t: number, n: number): Promise<void> | null {
+  if (framePtsNear(path, t, n) || !invoke) return null;
+  const load = ptsLoad.get(path);
+  if (load) return load.then(() => (framePtsNear(path, t, n) ? undefined : asking.get(partKey(path, t))));
+  return asking.get(partKey(path, t)) ?? null;
 }
 /** Forget a file's sample table (it was changed, replaced or deleted). */
 export function forgetIndex(path: string): void {
+  partPts.delete(path);
   ptsOf.delete(path);
   indexes.delete(path);
   fragmented.delete(path);
@@ -242,6 +410,8 @@ export interface PrepareOpts {
   explicit: boolean;
   /** The budget was cut down by the memory free right now (the note says so). */
   lowMemory?: boolean;
+  /** Which way the playhead moves (+1 later, -1 earlier, 0 a jump): that side is made first and kept longer. */
+  dir?: number;
   /** Carry on a paused part: the frames held stay, only the rest is made (the same part, size and memory plan). */
   keep?: boolean;
 }
@@ -303,10 +473,16 @@ export class FrameCache {
 
   private at(t: number): Held | null {
     if (!this.held.length) return null;
-    const r = this.status.range;
-    if (!r || t < r.from - 1e-3 || t > r.to + 1e-3) return null;
     const i = frameIndexAt(this.pts, t);
     if (i < 0) return null;
+    // GPU frames: only inside a run of whole decoded key-frame groups (the file's own frame times say
+    // exactly which frame shows at t; a frame of a group cut short is never used).
+    if (this.exact) {
+      const run = spanAt(this.runs, t);
+      return run && this.pts[i] >= run.from - 1e-6 ? this.held[i] : null;
+    }
+    const r = this.status.range;
+    if (!r || t < r.from - 1e-3 || t > r.to + 1e-3) return null;
     // A gap (a frame not made): never show the wrong one.
     const f = this.held[i];
     const next = this.pts[i + 1];
@@ -349,11 +525,91 @@ export class FrameCache {
 
   /** The start time of the frame `n` frames from the one at `t` (null when that is outside the held frames). */
   neighbour(t: number, n: number): number | null {
+    // The frame on show must be one held here: a playhead outside the held frames (moved by the bar, the
+    // wheel, a jump) never steps from the last frame held somewhere else (2026-12-03: `,` jumped back
+    // seconds into the old pre-rendered spot).
+    if (!this.at(t)) return null;
     const i = frameIndexAt(this.pts, t);
-    if (i < 0) return null;
     const j = i + n;
     if (j < 0 || j >= this.pts.length) return null;
+    if (this.exact) {
+      // Both in the same run of whole groups: every frame between them is held.
+      const a = spanAt(this.runs, this.pts[i]);
+      return a && this.pts[j] >= a.from - 1e-6 && this.pts[j] < a.to - 1e-6 ? this.pts[j] : null;
+    }
+    // Frames from the player: one step at a time, never across a frame that was not made.
+    const fd = 1 / Math.max(1, this.fpsNow);
+    for (let k = Math.min(i, j); k < Math.max(i, j); k++) if (this.pts[k + 1] - this.pts[k] > fd * 1.5) return null;
     return this.pts[j];
+  }
+
+  /** The held runs (seconds) for the strip under the seek bar: what steps and scrubs at once. */
+  spans(): FrameRange[] {
+    if (this.exact) return this.runs.map((r) => ({ ...r }));
+    const out: FrameRange[] = [];
+    const fd = 1 / Math.max(1, this.fpsNow);
+    for (const p of this.pts) {
+      const l = out[out.length - 1];
+      if (l && p - l.to <= fd * 0.6) l.to = p + fd;
+      else out.push({ from: p, to: p + fd });
+    }
+    return out;
+  }
+
+  /** Where the playhead is and which way it moves: the job decodes there first and lets the far side go. */
+  aim(t: number, dir: number): void {
+    this.focusAt = t;
+    if (dir) this.dir = Math.sign(dir);
+    if (this.compact) this.pump();
+  }
+  private dir = 0;
+  /** Seconds from the playhead, weighted: behind the way of travel counts double (kept less, made later). */
+  dist(t: number): number {
+    const f = this.focusAt ?? 0;
+    const d = t - f;
+    return d >= 0 ? d * (this.dir < 0 ? 2 : 1) : -d * (this.dir > 0 ? 2 : 1);
+  }
+  /** The memory is full: the weighted distance of the farthest frame held (a group farther than that waits). */
+  farthest(): number | null {
+    if (!this.refused || !this.pts.length) return null;
+    return Math.max(this.dist(this.pts[0]), this.dist(this.pts[this.pts.length - 1]));
+  }
+  /** The budget changed while it runs (the PC's free memory fell): the far side goes until it fits. */
+  setBudget(b: number): void {
+    if (!(b > 0) || b === this.budget) return;
+    this.budget = b;
+    if (this.used() > b) {
+      this.evictTo(b, null);
+      this.set({ bytes: this.status.bytes, done: this.held.length });
+    }
+  }
+  /** The memory it may use now (bytes). */
+  get limit(): number {
+    return this.budget;
+  }
+  private used(): number {
+    return this.status.bytes + this.hotBytes + this.poolBytes();
+  }
+  /** Lets the frames farthest from the playhead go until `limit` holds (with `room` more); false when the new frame at `newPts` is the farthest. */
+  private evictTo(limit: number, newPts: number | null, room = 0): boolean {
+    while (this.held.length && this.used() + room > limit) {
+      const lo = this.dist(this.pts[0]);
+      const hi = this.dist(this.pts[this.pts.length - 1]);
+      const k = hi >= lo ? this.held.length - 1 : 0;
+      if (newPts !== null && this.dist(newPts) >= Math.max(lo, hi)) return false;
+      const f = this.held[k];
+      if (f.bmp) {
+        if (f.blob) this.hotBytes -= f.bmp.width * f.bmp.height * 4;
+        f.bmp.close();
+      }
+      this.status = { ...this.status, bytes: this.status.bytes - f.bytes };
+      this.held.splice(k, 1);
+      const p = this.pts.splice(k, 1)[0];
+      this.refused = true;
+      // The run it belonged to now ends (or starts) at the next frame held.
+      this.runs = cutRun(this.runs, p, k === 0 ? (this.pts[0] ?? null) : null);
+    }
+    return true;
   }
 
   covers(t: number): boolean {
@@ -363,8 +619,7 @@ export class FrameCache {
 
   /** The playhead moved: keep the frames around it as pictures (compact mode), nearest first. */
   focus(t: number): void {
-    this.focusAt = t;
-    if (this.compact) this.pump();
+    this.aim(t, 0);
   }
 
   private pump(): void {
@@ -411,6 +666,11 @@ export class FrameCache {
     }
   }
 
+  /** A job runs (making frames, or waiting for the playhead with the memory full). */
+  get running(): boolean {
+    return !!this.job;
+  }
+
   cancel(): void {
     this.job?.abort();
     this.job = null;
@@ -421,10 +681,12 @@ export class FrameCache {
    * for stays the part (`range`), and `prepare({ keep: true })` carries on from where it got to.
    */
   pause(note: string | null = null): void {
-    if (!this.job || this.status.state !== "preparing") return;
+    if (!this.job) return;
     const job = this.job;
     this.job = null;
     job.abort();
+    // Waiting for the playhead with the memory full: what is held is the result (nothing is left to carry on).
+    if (this.status.state !== "preparing") return;
     this.set({ state: "paused", note, total: this.status.total });
   }
 
@@ -441,6 +703,10 @@ export class FrameCache {
     for (const h of this.held) h.bmp?.close();
     this.held = [];
     this.pts = [];
+    this.runs = [];
+    this.exact = false;
+    this.refused = false;
+    this.dir = 0;
     this.hotBytes = 0;
     this.loading = 0;
     this.compact = false;
@@ -485,19 +751,44 @@ export class FrameCache {
     const near = !blob || (this.focusAt !== null && Math.abs(pts - this.focusAt) * this.fpsNow <= this.hotN);
     const raw = bmp.width * bmp.height * 4;
     const bytes = blob ? blob.size : raw;
+    let at = i;
+    // GPU frames: over the budget, the frames farthest from the playhead go first; the new one is let go when it is the farthest.
+    if (this.exact && this.used() + bytes + (blob && near ? raw : 0) > this.budget) {
+      if (!this.evictTo(this.budget, pts, bytes + (blob && near ? raw : 0))) {
+        this.refused = true;
+        return bmp.close();
+      }
+      at = frameIndexAt(this.pts, pts);
+    }
+    const i0 = at;
     if (blob && near) this.hotBytes += raw;
     if (!near) bmp.close();
-    this.held.splice(i + 1, 0, { pts, bmp: near ? bmp : null, blob, bytes, loading: false });
-    this.pts.splice(i + 1, 0, pts);
+    this.held.splice(i0 + 1, 0, { pts, bmp: near ? bmp : null, blob, bytes, loading: false });
+    this.pts.splice(i0 + 1, 0, pts);
     const total = this.status.bytes + bytes;
     this.set({ done: this.held.length, bytes: total });
     // The budget holds at run time too (a clip with more frames than its header says, a variable frame rate).
-    if (total + this.hotBytes + this.poolBytes() > this.budget && this.job) {
+    if (!this.exact && total + this.hotBytes + this.poolBytes() > this.budget && this.job) {
       this.full = true;
       this.job.abort();
     }
   }
   private full = false;
+  /** GPU frames, held per whole key-frame group: `runs` are the merged spans of the groups held whole. */
+  private exact = false;
+  private runs: FrameRange[] = [];
+  /** The memory was full once (frames were let go or refused): the job then waits for the playhead to move. */
+  private refused = false;
+  /** A key-frame group was decoded whole (count frames in from..to): held whole, its span joins the runs. */
+  groupDone(from: number, to: number, count: number): void {
+    if (count < 1 || framesIn(this.pts, from, to) !== count) return;
+    this.runs = addRun(this.runs, { from, to });
+    this.version++;
+  }
+  /** Frames from the GPU decoder (runs of whole groups) from now on. */
+  beginExact(): void {
+    this.exact = true;
+  }
 
   async prepare(o: PrepareOpts): Promise<void> {
     // Carrying on keeps what is held (the same plan); anything else starts clean.
@@ -532,9 +823,13 @@ export class FrameCache {
       this.poolMax = h.pool;
       const max = Math.max(1, Math.floor((o.budget * 0.9 - h.reserve) / per));
       if (frames > max) {
-        range = trimAround(range, o.at, max, fps);
-        frames = Math.max(1, Math.ceil((range.to - range.from) * fps));
-        note = `About ${fmtSec(range.to - range.from)} fit the pre-render memory (${fmtMB(o.budget)}${o.lowMemory ? ", limited by the PC's free memory right now" : ""})`;
+        // The GPU decoder keeps the frames nearest the playhead and lets the far side go as it moves (the part stays the
+        // part). The slower way is shortened around the playhead.
+        if (noGpu.has(o.path)) {
+          range = trimAround(range, o.at, max, fps);
+          frames = Math.max(1, Math.ceil((range.to - range.from) * fps));
+        }
+        note = `About ${fmtSec(max / fps)} around the playhead fit the pre-render memory (${fmtMB(o.budget)}${o.lowMemory ? ", limited by the PC's free memory right now" : ""})`;
       }
     } else {
       size = { ...seenSize };
@@ -542,6 +837,7 @@ export class FrameCache {
     this.budget = o.budget;
     this.full = false;
     this.focusAt = o.at;
+    if (o.dir) this.dir = Math.sign(o.dir);
     const job = new AbortController();
     this.job = job;
     // Carrying on: decoding restarts at the last frame held (the ones it meets again are skipped).
@@ -560,7 +856,7 @@ export class FrameCache {
       compact: this.compact,
     });
     const put = (pts: number, bmp: ImageBitmap) => {
-      if (job.signal.aborted || pts < todo.from - 1 / fps || pts > range.to + 1e-3) {
+      if (job.signal.aborted || pts < (this.exact ? range.from - 0.02 : todo.from - 1 / fps) || pts > range.to + 1e-3) {
         bmp.close();
         return;
       }
@@ -570,7 +866,8 @@ export class FrameCache {
       if (gen !== this.gen || this.job !== job) return;
       this.job = null;
       let r = range;
-      if (this.full && this.pts.length) {
+      if (this.refused && this.pts.length) note = `The pre-render memory (${fmtMB(this.budget)}) holds the frames nearest the playhead; the rest are made as you move`;
+      else if (this.full && this.pts.length) {
         // Stopped by the memory: the part is what was made.
         r = { from: Math.min(range.from, this.pts[0]), to: this.pts[this.pts.length - 1] + 1 / fps };
         note = `The pre-render memory (${fmtMB(this.budget)}) was full at ${clockOf(r.to)}`;
@@ -580,7 +877,23 @@ export class FrameCache {
     };
     try {
       let via: CacheStatus["via"] = "gpu";
-      const gpu = noGpu.has(o.path) ? false : await decodeWithWebCodecs(o.path, todo, size, put, job.signal).catch(() => false);
+      if (!noGpu.has(o.path)) this.beginExact();
+      const ctl: Steer = {
+        focus: () => this.focusAt ?? o.at,
+        dist: (t) => this.dist(t),
+        farthest: () => this.farthest(),
+        held: (g) => !!spanAt(this.runs, g.from) && spanAt(this.runs, g.from)!.to >= g.to - 1e-6,
+        done: (g) => {
+          if (gen === this.gen && this.job === job) this.groupDone(Math.max(g.from, range.from), g.to, g.count);
+        },
+        waiting: (w) => {
+          if (gen !== this.gen || this.job !== job) return;
+          if (w && this.status.state === "preparing") this.set({ state: "ready", note: `The pre-render memory (${fmtMB(this.budget)}) holds the frames nearest the playhead; the rest are made as you move` });
+          else if (!w && this.status.state === "ready") this.set({ state: "preparing" });
+        },
+      };
+      const gpu = noGpu.has(o.path) ? false : await decodeWithWebCodecs(o.path, range, size, put, job.signal, ctl).catch(() => false);
+      if (!gpu) this.exact = false;
       if (!gpu && !job.signal.aborted && !o.explicit) {
         // By itself, only the GPU decoder (cheap, off the page's thread). The slower way (a hidden
         // player plus seeks) runs only when asked for (U, the button).
@@ -633,8 +946,50 @@ type VD = {
 type VDCtor = { new (init: { output: (f: VideoFrameLike) => void; error: (e: Error) => void }): VD; isConfigSupported: (c: unknown) => Promise<{ supported: boolean }> };
 type VideoFrameLike = { timestamp: number; close: () => void };
 
-/** Decodes the part with the GPU decoder; false when this clip or this machine cannot (then the player is used). */
-async function decodeWithWebCodecs(path: string, range: FrameRange, size: { w: number; h: number }, put: (pts: number, b: ImageBitmap) => Promise<void> | void, signal: AbortSignal): Promise<boolean> {
+/** What the GPU decoder asks the cache while it runs: where the playhead is, what is held, when the memory is full. */
+export interface Steer {
+  focus(): number;
+  /** Weighted seconds from the playhead (behind the way of travel counts double). */
+  dist(t: number): number;
+  /** The memory is full: the weighted distance of the farthest frame held (null: not full). */
+  farthest(): number | null;
+  /** The group is held whole already (carrying on a part). */
+  held(g: Gop): boolean;
+  /** Every frame of the group came out of the decoder (the ones that fit are held). */
+  done(g: Gop): void;
+  /** Nothing nearer than what is held is left to make: the job waits for the playhead to move (true), or works again. */
+  waiting(w: boolean): void;
+}
+
+/** How far a group is from the playhead (0: it holds the playhead). */
+function gopDist(g: Gop, at: number, dist: (t: number) => number): number {
+  if (at >= g.from - 1e-6 && at < g.to - 1e-6) return 0;
+  return Math.min(dist(g.from), dist(g.to - 1e-4));
+}
+
+/** The next group to make: the nearest to the playhead that is not made yet (index into `gops`, -1: none left). */
+export function nextGop(gops: Gop[], made: boolean[], at: number, dist: (t: number) => number): { i: number; d: number } {
+  let best = -1;
+  let bd = Infinity;
+  for (let i = 0; i < gops.length; i++) {
+    if (made[i]) continue;
+    const d = gopDist(gops[i], at, dist);
+    if (d < bd) {
+      bd = d;
+      best = i;
+    }
+  }
+  return { i: best, d: bd };
+}
+
+/**
+ * Decodes the part with the GPU decoder, one key-frame group at a time, the group under the playhead first, then
+ * the nearest ones (ahead first in the way of travel). The playhead is read again before every group, so a jump or a
+ * step re-aims the job at once: it never carries on from where it was. With the memory full, the frames farthest from
+ * the playhead make room; when nothing nearer is left, it waits for the playhead to move (until it is stopped).
+ * False when this clip or this machine cannot (then the player is used).
+ */
+async function decodeWithWebCodecs(path: string, range: FrameRange, size: { w: number; h: number }, put: (pts: number, b: ImageBitmap) => Promise<void> | void, signal: AbortSignal, ctl: Steer): Promise<boolean> {
   const W = window as unknown as { VideoDecoder?: VDCtor; EncodedVideoChunk?: new (i: unknown) => unknown };
   if (!invoke || !W.VideoDecoder || !W.EncodedVideoChunk) return false;
   const idx = await videoIndex(path, range);
@@ -644,22 +999,12 @@ async function decodeWithWebCodecs(path: string, range: FrameRange, size: { w: n
   const config = { codec, codedWidth: idx.width, codedHeight: idx.height, description: idx.codec === "av1" ? undefined : cfg };
   const ok = await W.VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }));
   if (!ok.supported || signal.aborted) return false;
+  rememberPts(path, idx, range);
 
   const s = idx.samples;
-  // Start at the last key frame (decode order) shown at or before the part's start.
-  let start = 0;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i][2] && s[i][0] <= range.from + 1e-4) start = i;
-    if (s[i][0] > range.from + 1e-4 && s[i][2]) break;
-  }
-  // End: once a key frame after the part is reached, every frame of the part has been decoded.
-  let stop = s.length;
-  for (let i = start + 1; i < s.length; i++) {
-    if (s[i][2] && s[i][0] > range.to + 1e-4) {
-      stop = i;
-      break;
-    }
-  }
+  const fps = Math.max(1, Math.round(1 / Math.max(1e-3, medianGap(s))));
+  const gops = gopsOf(s, range, fps);
+  const made = gops.map((g) => ctl.held(g));
 
   let failed: Error | null = null;
   let pending = 0;
@@ -682,41 +1027,103 @@ async function decodeWithWebCodecs(path: string, range: FrameRange, size: { w: n
     error: (e) => (failed = e),
   });
   dec.configure(config);
-  const wait = () => new Promise((r) => setTimeout(r, 4));
-  try {
-    let i = start;
-    while (i < stop) {
-      if (signal.aborted) return true;
-      if (failed) throw failed;
-      // One read of up to 8 MB of neighbouring samples.
-      const first = i;
-      let lo = s[i][3];
-      let hi = s[i][3] + s[i][1];
-      let j = i + 1;
-      while (j < stop && j - first < 240) {
-        const a = Math.min(lo, s[j][3]);
-        const b = Math.max(hi, s[j][3] + s[j][1]);
-        if (b - a > 8 * 1024 * 1024) break;
-        lo = a;
-        hi = b;
-        j++;
-      }
-      const buf = new Uint8Array(await invoke<ArrayBuffer>("viewer_read_span", { path, offset: lo, len: hi - lo }));
-      for (let k = first; k < j; k++) {
-        while ((dec.decodeQueueSize > 6 || pending > 6) && !signal.aborted && !failed) await wait();
-        if (signal.aborted) return true;
-        const [pts, sz, key, off] = s[k];
-        dec.decode(new W.EncodedVideoChunk!({ type: key ? "key" : "delta", timestamp: Math.round(pts * 1e6), data: buf.subarray(off - lo, off - lo + sz) }));
-      }
-      i = j;
-    }
+  const wait = (ms = 4) => new Promise((r) => setTimeout(r, ms));
+  /** Every frame fed so far is out and held (or let go). */
+  const drain = async () => {
     await dec.flush();
     while (pending > 0 && !signal.aborted) await wait();
+  };
+  try {
+    let last = -1;
+    /** Groups fed since the last drain: they count as made once their frames are out. */
+    let open: Gop[] = [];
+    let fed = 0;
+    let idle = false;
+    for (;;) {
+      if (signal.aborted) return true;
+      if (failed) throw failed;
+      const at = ctl.focus();
+      const { i, d } = nextGop(gops, made, at, ctl.dist);
+      const far = ctl.farthest();
+      // Nothing left, or the memory is full and the next group is no nearer than what is held: finish what was fed,
+      // then wait for the playhead (a job with nothing left at all ends).
+      if (i < 0 || (far !== null && d >= far)) {
+        if (open.length) {
+          await drain();
+          if (signal.aborted) return true;
+          open.forEach((g) => ctl.done(g));
+          open = [];
+          last = -1;
+          continue;
+        }
+        if (i < 0) break;
+        if (!idle) ctl.waiting((idle = true));
+        await wait(120);
+        continue;
+      }
+      if (idle) ctl.waiting((idle = false));
+      // A group that does not follow the last one: the frames fed before come out first (the decoder starts clean at
+      // a key frame either way).
+      if (last >= 0 && i !== last + 1 && open.length) {
+        await drain();
+        if (signal.aborted) return true;
+        open.forEach((g) => ctl.done(g));
+        open = [];
+      }
+      const g = gops[i];
+      made[i] = true;
+      // One read of up to 8 MB of the group's samples at a time.
+      let k = g.k0;
+      while (k < g.k1) {
+        let lo = s[k][3];
+        let hi = s[k][3] + s[k][1];
+        let j = k + 1;
+        while (j < g.k1) {
+          const a = Math.min(lo, s[j][3]);
+          const b = Math.max(hi, s[j][3] + s[j][1]);
+          if (b - a > 8 * 1024 * 1024) break;
+          lo = a;
+          hi = b;
+          j++;
+        }
+        const buf = new Uint8Array(await invoke<ArrayBuffer>("viewer_read_span", { path, offset: lo, len: hi - lo }));
+        for (let q = k; q < j; q++) {
+          while ((dec.decodeQueueSize > 6 || pending > 6) && !signal.aborted && !failed) await wait();
+          if (signal.aborted) return true;
+          if (failed) throw failed;
+          const [pts, sz, key, off] = s[q];
+          dec.decode(new W.EncodedVideoChunk!({ type: key ? "key" : "delta", timestamp: Math.round(pts * 1e6), data: buf.subarray(off - lo, off - lo + sz) }));
+        }
+        k = j;
+      }
+      open.push(g);
+      last = i;
+      fed++;
+      // Every few groups the frames come out, so the runs (what steps at once) grow while it works. The first group
+      // (the playhead's own) comes out alone: the frames the next , or . needs are steppable as soon as they exist.
+      if (open.length >= 2 || fed === 1) {
+        await drain();
+        if (signal.aborted) return true;
+        open.forEach((x) => ctl.done(x));
+        open = [];
+      }
+    }
+    await drain();
+    open.forEach((g) => ctl.done(g));
     if (failed) throw failed;
     return true;
   } finally {
     if (dec.state !== "closed") dec.close();
   }
+}
+
+/** The usual time between frames of a sample table (seconds). */
+function medianGap(s: [number, number, number, number][]): number {
+  const p = s.map((x) => x[0]).sort((a, b) => a - b);
+  const g: number[] = [];
+  for (let i = 1; i < p.length && g.length < 400; i++) if (p[i] > p[i - 1]) g.push(p[i] - p[i - 1]);
+  g.sort((a, b) => a - b);
+  return g.length ? g[g.length >> 1] : 1 / 30;
 }
 
 // ------------------------------------------------------------------ decoder 2: a hidden player

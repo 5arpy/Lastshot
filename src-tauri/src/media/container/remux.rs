@@ -44,7 +44,7 @@ pub struct Diagnosis {
     pub message: String,
 }
 
-fn head(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn head(path: &Path) -> io::Result<Vec<u8>> {
     let mut f = File::open(path)?;
     let mut b = vec![0u8; 64];
     let n = f.read(&mut b)?;
@@ -283,7 +283,7 @@ pub(crate) fn derive_dts(samples: &mut [SampleRef]) {
 /// Puts a video track read with millisecond times on its frame-rate grid when
 /// it is a constant frame rate (clean timing in the MP4); otherwise keeps
 /// milliseconds.
-fn regrid_video(t: &mut TrackData) {
+pub(crate) fn regrid_video(t: &mut TrackData) {
     if t.config.timescale != 1000 || t.samples.len() < 3 {
         return;
     }
@@ -315,7 +315,7 @@ fn regrid_video(t: &mut TrackData) {
 
 /// AAC read with millisecond times: count 1024-sample frames on the sample
 /// rate, jumping only across real gaps.
-fn regrid_aac(t: &mut TrackData) {
+pub(crate) fn regrid_aac(t: &mut TrackData) {
     let rate = t.config.sample_rate.max(1);
     let from = t.config.timescale.max(1);
     if from == rate {
@@ -350,10 +350,21 @@ pub fn remux_to_mp4(src: &Path, dst: &Path, progress: &mut dyn FnMut(f32)) -> io
 /// know) beside the picture: the Viewer's way to "switch" the audio track, since the player
 /// cannot. `None` keeps every track.
 pub fn remux_pick(src: &Path, dst: &Path, audio: Option<usize>, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
+    remux_keep(src, dst, audio, true, progress)
+}
+
+/// The `pick`-th sound track alone, without the picture (an .m4a in an MP4 box): what the
+/// Viewer plays beside the video to mute, solo or mix the tracks of a clip. Its times are the
+/// clip's, so it plays in step with the picture. A track is about 1.2 MB a minute.
+pub fn remux_sound(src: &Path, dst: &Path, pick: usize, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
+    remux_keep(src, dst, Some(pick), false, progress)
+}
+
+fn remux_keep(src: &Path, dst: &Path, audio: Option<usize>, video: bool, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
     let mut name = dst.file_name().map(|s| s.to_os_string()).unwrap_or_default();
     name.push(".lastshot-remux");
     let part = dst.with_file_name(name);
-    let r = remux_inner(src, &part, audio, progress).and_then(|secs| {
+    let r = remux_inner(src, &part, audio, video, None, progress).and_then(|(secs, _)| {
         std::fs::rename(&part, dst)?;
         // An index that outgrew its reserve: moov to the front, off this thread.
         mp4::faststart_hint(dst);
@@ -365,7 +376,33 @@ pub fn remux_pick(src: &Path, dst: &Path, audio: Option<usize>, progress: &mut d
     r
 }
 
-fn remux_inner(src: &Path, dst: &Path, audio: Option<usize>, progress: &mut dyn FnMut(f32)) -> io::Result<f64> {
+/// A key-frame cut from `start` to `end` seconds with no re-encode that keeps every sound
+/// track (`mix_only`: only the first, a Lastshot clip's mix), track names included: Trim and
+/// Split on a clip with separate tracks. Starts at the key frame at or before `start`.
+/// Returns (seconds written, the start it snapped to). `dst` is written whole or not at all.
+pub fn cut(src: &Path, dst: &Path, start: f64, end: f64, mix_only: bool) -> io::Result<(f64, f64)> {
+    let mut name = dst.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    name.push(".lastshot-remux");
+    let part = dst.with_file_name(name);
+    let r = remux_inner(src, &part, mix_only.then_some(0), true, Some((start, end)), &mut |_| {}).and_then(|r| {
+        std::fs::rename(&part, dst)?;
+        mp4::faststart_hint(dst);
+        Ok(r)
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r
+}
+
+/// How many sound tracks the readers see in a file (0 when it cannot be read).
+pub fn sound_tracks(src: &Path) -> usize {
+    let Ok(h) = head(src) else { return 0 };
+    let tracks = if mkv::is_mkv(&h) { mkv::read(src).map(|i| i.tracks) } else { mp4::read_with(src, false).map(|i| i.tracks) };
+    tracks.map(|t| t.iter().filter(|t| !t.config.is_video() && !t.samples.is_empty()).count()).unwrap_or(0)
+}
+
+fn remux_inner(src: &Path, dst: &Path, audio: Option<usize>, video: bool, window: Option<(f64, f64)>, progress: &mut dyn FnMut(f32)) -> io::Result<(f64, f64)> {
     let h = head(src)?;
     let mut tracks: Vec<TrackData> = if mkv::is_mkv(&h) {
         let mut t = mkv::read(src)?.tracks;
@@ -386,7 +423,7 @@ fn remux_inner(src: &Path, dst: &Path, audio: Option<usize>, progress: &mut dyn 
         let mut n = 0;
         tracks.retain(|t| {
             if t.config.is_video() {
-                return true;
+                return video;
             }
             n += 1;
             n - 1 == pick
@@ -402,6 +439,35 @@ fn remux_inner(src: &Path, dst: &Path, audio: Option<usize>, progress: &mut dyn 
     tracks.sort_by_key(|t| !t.config.is_video());
     for t in &mut tracks {
         mp4::fix_durations(&mut t.samples);
+    }
+    // A cut: from the key frame at or before the start (the first key frame when there is none
+    // before it), every track moved so that key frame is at 0.
+    let mut snapped = 0.0;
+    if let Some((a, b)) = window {
+        let k = tracks
+            .iter()
+            .find(|t| t.config.is_video())
+            .and_then(|t| {
+                let ts = t.config.timescale.max(1) as f64;
+                let keys = t.samples.iter().filter(|s| s.key);
+                keys.clone().filter(|s| (s.dts + s.cts as i64) as f64 / ts <= a + 1e-6).last().or_else(|| keys.clone().next()).map(|s| s.dts as f64 / ts)
+            })
+            .unwrap_or(a.max(0.0));
+        snapped = k;
+        for t in &mut tracks {
+            let ts = t.config.timescale.max(1) as f64;
+            let base = (k * ts).round() as i64;
+            let stop = (b * ts).round() as i64;
+            let vid = t.config.is_video();
+            t.samples.retain(|s| if vid { s.dts >= base && s.dts + (s.cts as i64) < stop } else { s.dts + s.duration as i64 > base && s.dts < stop });
+            for s in &mut t.samples {
+                s.dts -= base;
+            }
+        }
+        tracks.retain(|t| !t.samples.is_empty());
+        if !tracks.iter().any(|t| t.config.is_video()) {
+            return Err(bad("nothing of the picture is in that part"));
+        }
     }
     let configs: Vec<TrackConfig> = tracks.iter().map(|t| t.config.clone()).collect();
     let total: usize = tracks.iter().map(|t| t.samples.len()).sum();
@@ -444,7 +510,7 @@ fn remux_inner(src: &Path, dst: &Path, audio: Option<usize>, progress: &mut dyn 
     }
     let fin = w.finish()?;
     progress(1.0);
-    Ok(fin.seconds)
+    Ok((fin.seconds, snapped))
 }
 
 #[cfg(test)]

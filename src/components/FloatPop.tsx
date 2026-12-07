@@ -11,6 +11,8 @@
  */
 import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { usePopupLayer } from "./Popup";
+import { LAYER, type LayerName } from "../lib/layers";
 import { cn } from "../utils/cn";
 
 /** The look every floating popup shares (also for the ones drawn without this component). */
@@ -28,6 +30,8 @@ interface Props {
   /** Line up with the anchor's left (default) or right edge. */
   align?: "left" | "right";
   className?: string;
+  /** Where it sits in the one layer order (src/lib/layers.tsx): a menu or list is `popup` (over a dialog), a panel hung from a bar button is `panel` (under a dialog). */
+  layer?: LayerName;
   role?: string;
   label?: string;
   testid?: string;
@@ -35,15 +39,46 @@ interface Props {
   onMouseDown?: (e: React.MouseEvent) => void;
   onKeyDown?: (e: React.KeyboardEvent) => void;
   id?: string;
+  /** Ends the popup on Esc (a menu or dialog; without it Esc is sent to the popup's own onKeyDown, then counts as a press outside). */
+  onClose?: () => void;
+  /** A menu or panel (not a suggestion list): on the Esc stack; one Esc calls this and focus returns to the opener with no ring (T33). */
+  onEsc?: () => void;
 }
 
+/** The key a menu or dialog ends with, sent to its own handler (not a label). */
+const END_KEY = "Escape";
 const GAP = 6;
 const EDGE = 8;
 
 export default function FloatPop(p: Props) {
   const own = useRef<HTMLDivElement | null>(null);
   const ref = p.popRef ?? own;
+  usePopupLayer(() => p.onEsc?.(), ref, !!p.onEsc, { capture: true });
+  // A menu or panel takes focus when it is shown (a click on its opener leaves focus outside, where Esc would never reach it).
+  useLayoutEffect(() => {
+    if (!p.onEsc) return;
+    const id = requestAnimationFrame(() => {
+      const el = ref.current;
+      if (!el || el.contains(document.activeElement)) return;
+      (el.querySelector<HTMLElement>("[data-autofocus]:not(:disabled), button:not(:disabled), input:not(:disabled)") ?? el).focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [!!p.onEsc]); // eslint-disable-line react-hooks/exhaustive-deps
   const [style, setStyle] = useState<CSSProperties>({ visibility: "hidden", left: 0, top: 0 });
+  // A menu or dialog is an Esc layer (card app-keys-after-click T8, T12): Esc closes it with the focus anywhere (a click leaves the focus on its opener), and the focus goes back there.
+  // The popup ends itself through the Esc its own onKeyDown already handles, so every member of this component gets it without a change.
+  usePopupLayer(
+    () => {
+      if (p.onClose) return p.onClose();
+      ref.current?.dispatchEvent(Object.assign(new KeyboardEvent("keydown", { key: END_KEY, bubbles: true, cancelable: true }), { layerEnd: true }));
+      // A popup with no Esc of its own (the search menus) closes as it does on a press outside it.
+      requestAnimationFrame(() => ref.current?.isConnected && document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
+    },
+    ref,
+    // A popup with its own onEsc is already on the Esc stack above (one layer each, so one Esc never ends two).
+    (p.role === "menu" || p.role === "dialog") && !p.onEsc,
+    { capture: true, anywhere: true },
+  );
 
   useLayoutEffect(() => {
     const place = () => {
@@ -88,9 +123,12 @@ export default function FloatPop(p: Props) {
       aria-label={p.label}
       data-testid={p.testid}
       data-floatpop=""
+      tabIndex={p.onEsc ? -1 : undefined}
+      data-popup-layer={p.onEsc ? "" : undefined}
       onMouseDown={p.onMouseDown}
       onKeyDown={p.onKeyDown}
-      style={{ position: "fixed", zIndex: 1000, ...style }}
+      style={{ position: "fixed", zIndex: LAYER[p.layer ?? "popup"], ...style }}
+      data-viewer-ui=""
       className={cn(POP_CLASS, "overflow-y-auto overscroll-contain py-1 text-[12.5px]", p.className)}
     >
       {p.children}

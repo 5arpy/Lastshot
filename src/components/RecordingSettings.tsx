@@ -4,8 +4,9 @@
  * choice is the default and the main control; every value can be typed.
  */
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCommitBox } from "../lib/commitBox";
 import { lastshot } from "../lib/bridge";
-import type { AppSettings, EncoderBackend, EncoderCaps, EncoderPreset, EngineStats, RateControl, VideoCodec } from "../lib/types";
+import type { AppSettings, EncoderBackend, EncoderCaps, EncoderPreset, EngineStats, MonitorInfo, RateControl, VideoCodec } from "../lib/types";
 import { formatBytes } from "../lib/format";
 import {
   CODEC_LABEL,
@@ -26,6 +27,7 @@ import NumberField from "./NumberField";
 import RangeField from "./RangeField";
 import PresetOrCustom from "./PresetOrCustom";
 import { errSentence } from "../lib/errors";
+import { qualityContext, qualityNow, replayMemoryText } from "../lib/replayTruth";
 
 type Patch = (patch: Partial<AppSettings>) => void;
 
@@ -67,7 +69,7 @@ const MAX_MBIT = 150;
  * Codec, bitrate mode, bitrate or quality level, keyframes and speed /
  * quality, plus the encoder hardware behind its own Advanced button.
  */
-export function VideoQualityRows({ settings, stats, onChange: patchRaw }: { settings: AppSettings; stats: EngineStats; onChange: Patch }) {
+export function VideoQualityRows({ settings, stats, monitors, onChange: patchRaw }: { settings: AppSettings; stats: EngineStats; monitors?: MonitorInfo[]; onChange: Patch }) {
   // A value typed below makes the Quality choice "Custom"; picking a level sets them again.
   const onChange: Patch = (p) =>
     patchRaw("bitrateKbps" in p || "encoderPreset" in p || "rateControl" in p || "cqpLevel" in p ? { ...p, recordQuality: "custom" } : p);
@@ -106,16 +108,11 @@ export function VideoQualityRows({ settings, stats, onChange: patchRaw }: { sett
     !!caps && codecSupport(caps, codec) === "software"
       ? true
       : live && (!stats.encoder.hardware || (/intel/i.test(stats.encoder.friendly_name) && !/arc/i.test(stats.encoder.friendly_name)));
-  const qctx: QualityContext = {
-    width: live ? stats.width : 0,
-    height: live ? stats.height : 0,
-    fps: live && stats.target_fps ? stats.target_fps : settings.targetFps,
-    codec,
-    lightRecording: settings.performanceMode,
-    gentle,
-  };
-  // The level the user picked, not a guess from the numbers: it does not flip with the picture.
-  const quality = settings.recordQuality === "custom" ? null : settings.recordQuality;
+  // The same picture and level as Home's and the hub's Quality chip (replayTruth): the screen's own size, the frame
+  // rate after Light recording's cap, and the level the user picked while the bitrate still is that level's.
+  const qctx: QualityContext = qualityContext(settings, { monitors, stats, gentle });
+  const level = qualityNow(settings, qctx);
+  const quality = level === "custom" ? null : level;
 
   return (
     <>
@@ -184,7 +181,8 @@ export function VideoQualityRows({ settings, stats, onChange: patchRaw }: { sett
             max={51}
             step={1}
             onChange={(v) => onChange({ cqpLevel: v })}
-            aria-label="Quality level"
+            defaultValue={23}
+          aria-label="Quality level"
             className={SELECT}
             fieldClassName={FIELD}
           />
@@ -192,7 +190,7 @@ export function VideoQualityRows({ settings, stats, onChange: patchRaw }: { sett
       ) : (
         <Row
           label={settings.rateControl === "vbr" ? "Bitrate (average)" : "Bitrate"}
-          hint={`Memory the Instant replay uses: about ${formatBytes(stats.ring_ceiling_bytes ? Math.min(projectedRam, stats.ring_ceiling_bytes) : projectedRam)}${stats.ring_ceiling_bytes && projectedRam > stats.ring_ceiling_bytes ? ` (capped at ${formatBytes(stats.ring_ceiling_bytes)}, so the replay comes out shorter than set)` : ""}. Up to ${MAX_MBIT} Mbit/s typed.`}
+          hint={`Instant replay at this bitrate: ${replayMemoryText(settings.bufferSeconds, bitrate)}${stats.ring_ceiling_bytes && projectedRam > stats.ring_ceiling_bytes ? ` (its memory limit is ${formatBytes(stats.ring_ceiling_bytes)}, so the replay comes out shorter than set)` : ""}. Up to ${MAX_MBIT} Mbit/s typed.`}
         >
           <div className="flex items-center gap-2">
             <RangeField
@@ -242,6 +240,7 @@ export function VideoQualityRows({ settings, stats, onChange: patchRaw }: { sett
           digits={2}
           unit="s"
           onChange={(v) => onChange({ keyframeSeconds: v })}
+          defaultValue={1}
           aria-label="Keyframe interval"
           className={SELECT}
           fieldClassName={FIELD}
@@ -309,25 +308,33 @@ export function VideoQualityRows({ settings, stats, onChange: patchRaw }: { sett
 
 /** File name pattern with a live preview, a Default button and token chips. */
 export function RecordFileNameRow({ value, format, onCommit }: { value: string; format: string; onCommit: (v: string) => void }) {
-  const [draft, setDraftState] = useState(value);
-  const draftRef = useRef(draft);
-  const setDraft = (s: string) => {
-    draftRef.current = s;
-    setDraftState(s);
-  };
-  const editing = useRef(false);
   const valueRef = useRef(value);
   valueRef.current = value;
-  useEffect(() => {
-    if (!editing.current) setDraft(value);
-  }, [value]);
+  /** Shown for a moment after a name that could not be saved. */
+  const [rejected, setRejected] = useState<string | null>(null);
+  const save = async (next: string) => {
+    try {
+      await lastshot.previewRecordFileName(next);
+      setRejected(null);
+      onCommit(next);
+    } catch (e) {
+      box.setText(valueRef.current);
+      setRejected(`Not saved: ${plainError(e)}`);
+    }
+  };
+  // One box contract (card T7): Enter saves, Esc undoes, Tab or a click saves a good name, a bad one is said and put back.
+  const box = useCommitBox<string>({
+    value,
+    parse: (t) => (t.trim() ? { ok: true, value: t.trim() } : { ok: false, why: "Not saved: the name was empty." }),
+    commit: (v) => void save(v),
+    note: (why) => setRejected(why),
+  });
+  const draft = box.text;
+  const setDraft = box.setText;
   const input = useRef<HTMLInputElement | null>(null);
   /** Where a token goes when the field is not focused (the last caret). */
   const lastSel = useRef<[number, number] | null>(null);
   const [preview, setPreview] = useState<{ name: string } | { err: string } | null>(null);
-  /** Shown for a moment after a name that could not be saved. */
-  const [rejected, setRejected] = useState<string | null>(null);
-
   // Live preview, a moment after the last key; the newest answer wins.
   const seq = useRef(0);
   useEffect(() => {
@@ -351,45 +358,14 @@ export function RecordFileNameRow({ value, format, onCommit }: { value: string; 
     return () => window.clearTimeout(t);
   }, [rejected]);
 
-  const commit = async (next = draftRef.current.trim()) => {
-    if (next === valueRef.current) {
-      setDraft(next);
-      return;
-    }
-    if (!next) {
-      setDraft(valueRef.current);
-      setRejected("Not saved: the name was empty.");
-      return;
-    }
-    try {
-      await lastshot.previewRecordFileName(next);
-      setRejected(null);
-      onCommit(next);
-    } catch (e) {
-      // Only put the old name back if nothing new was typed meanwhile.
-      if (!editing.current) setDraft(valueRef.current);
-      setRejected(`Not saved: ${plainError(e)}`);
-    }
-  };
-
-  // Leaving Settings while typing still keeps a good name.
-  const commitRef = useRef(commit);
-  commitRef.current = commit;
-  useEffect(
-    () => () => {
-      if (editing.current) void commitRef.current();
-    },
-    [],
-  );
 
   const addToken = (token: string) => {
     const el = input.current;
     const focused = !!el && document.activeElement === el;
     const [a, b] = focused ? [el!.selectionStart ?? draft.length, el!.selectionEnd ?? draft.length] : (lastSel.current ?? [draft.length, draft.length]);
-    const r = insertToken(draftRef.current, a, b, token);
+    const r = insertToken(draft, a, b, token);
     setDraft(r.text);
     lastSel.current = [r.caret, r.caret];
-    editing.current = true;
     el?.focus();
     requestAnimationFrame(() => input.current?.setSelectionRange(r.caret, r.caret));
   };
@@ -410,9 +386,8 @@ export function RecordFileNameRow({ value, format, onCommit }: { value: string; 
             // No blur commit of the half-typed name first.
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
-              editing.current = false;
               setDraft(DEFAULT_RECORD_NAME);
-              void commit(DEFAULT_RECORD_NAME);
+              void save(DEFAULT_RECORD_NAME);
             }}
             title={`Back to ${DEFAULT_RECORD_NAME}`}
             className="shrink-0 rounded border border-line bg-surface-2 px-3 py-1 text-[11px] font-medium text-ink hover:border-accent"
@@ -422,32 +397,17 @@ export function RecordFileNameRow({ value, format, onCommit }: { value: string; 
         )}
       </div>
       <input
-        ref={input}
-        value={draft}
+        {...box.props}
+        ref={(e) => {
+          input.current = e;
+          box.props.ref(e);
+        }}
         spellCheck={false}
         autoComplete="off"
         aria-label="Recording file name"
         aria-invalid={!!preview && "err" in preview}
         data-testid="record-file-name"
-        onFocus={() => (editing.current = true)}
-        onChange={(e) => setDraft(e.target.value)}
         onSelect={(e) => (lastSel.current = [e.currentTarget.selectionStart ?? 0, e.currentTarget.selectionEnd ?? 0])}
-        onBlur={() => {
-          editing.current = false;
-          void commit();
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            // Saves and keeps the cursor here, like the number fields.
-            e.preventDefault();
-            void commit();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            setDraft(valueRef.current);
-            setRejected(null);
-          }
-        }}
         className={cn(
           "mt-2 w-full rounded border bg-app px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none",
           preview && "err" in preview ? "border-red-500/60 focus:border-red-400" : "border-line focus:border-accent",
@@ -576,6 +536,7 @@ export function ScreenRecordingMore({ settings, onChange, top }: { settings: App
           emptyValue={0}
           unit="min"
           onChange={(v) => onChange({ recordMaxMinutes: v })}
+          defaultValue={0}
           aria-label="Stop after minutes"
           className={SELECT}
           fieldClassName={FIELD}
@@ -605,6 +566,7 @@ export function ScreenRecordingMore({ settings, onChange, top }: { settings: App
           emptyValue={0}
           unit="GB"
           onChange={(v) => onChange({ recordMaxGb: v })}
+          defaultValue={0}
           aria-label="Stop at file size in GB"
           className={SELECT}
           fieldClassName={FIELD}
@@ -659,6 +621,7 @@ export function ScreenRecordingMore({ settings, onChange, top }: { settings: App
             scale={1024}
             digits={2}
             unit="GB"
+            defaultValue={1024}
             onChange={(v) => onChange({ diskReserveMb: v })}
             aria-label="Keep free on the drive in GB"
             className={SELECT}
@@ -695,7 +658,8 @@ export function CountdownRow({ value, onChange }: { value: number; onChange: (v:
         emptyValue={0}
         unit="s"
         onChange={onChange}
-        aria-label="Countdown in seconds"
+        defaultValue={0}
+          aria-label="Countdown in seconds"
         className={SELECT}
         fieldClassName={FIELD}
       />
@@ -719,12 +683,12 @@ export function AudioQualityRows({ settings, onChange }: { settings: AppSettings
   const kbps = snapKbps(settings.audioKbps);
   const mono = !!settings.audioMono;
   // About the size of one hour of sound.
-  const mb = Math.round((kbps * 1000 * 3600) / 8 / 1e6);
+  const mb = Math.round((kbps * 1000 * 3600) / 8 / 1048576);
   return (
     <>
       <Row
         label="Sound quality"
-        hint={`Bit rate of the sound in recordings and the replay: about ${mb} MB per hour. 192 is the default; 128 is still clean for games; 96 for voice. Takes effect the next time the replay starts (Apply restarts it).`}
+        hint={`Bit rate of the sound in recordings and the replay: about ${mb} MB per hour. 192 is the default; 128 is still clean for games; 96 for voice. A running replay takes it at once (a quick restart that keeps what it holds).`}
       >
         <Choice
           options={AUDIO_KBPS.map((k) => ({ value: k, label: `${k}`, title: k === 192 ? "192 kbit/s (Default)" : `${k} kbit/s` }))}

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { capToasts, mergeToast, MAX_TOASTS, toastMs, toastWords, visibleToasts } from "./toasts";
+import { describe, expect, it, vi } from "vitest";
+import { batchEdits, editGroup, capToasts, mergeToast, MAX_TOASTS, toastMs, toastRoom, toastWords, visibleToasts } from "./toasts";
 
 const t = (id: number, tone = "ok", action?: boolean) => ({ id, tone, action: action ? { label: "Undo" } : undefined });
 
@@ -62,5 +62,53 @@ describe("toast text and time", () => {
     expect(toastMs({ tone: "err", action: {} })).toBeNull();
     expect(toastMs({ tone: "ok", action: {} })).toBe(7000);
     expect(toastMs({ tone: "ok" })).toBe(4200);
+  });
+});
+
+describe("list removal toasts batch (F62)", () => {
+  const rm = (id: number, name: string) => {
+    const ran: string[] = [];
+    return { id, tone: "info", title: `Removed ${name}`, body: "The file stays on disk.", action: { label: "Undo", run: () => void ran.push(name) }, ran };
+  };
+  it("17 deletes are one toast that counts them", () => {
+    let list: ReturnType<typeof rm>[] = [];
+    for (let i = 1; i <= 17; i++) list = batchEdits(list, rm(i, `f${i}.mp4`)) as typeof list;
+    expect(list).toHaveLength(1);
+    expect(list[0].title).toBe("Removed 17 files");
+    expect(visibleToasts(list).waiting).toBe(0);
+  });
+  it("a many-file removal adds its count; other toasts and other buttons are left alone", () => {
+    const other = { id: 1, tone: "ok", title: "Copied", action: undefined as undefined | { label: string; run: () => void } };
+    let list: { title: string }[] = batchEdits([other as never], rm(2, "a.mp4") as never);
+    list = batchEdits(list as never[], { ...rm(3, "x"), title: "Removed 4 files" } as never);
+    expect(list).toHaveLength(2);
+    expect(list[1].title).toBe("Removed 5 files");
+    expect(editGroup({ title: "Removed a.mp4" })).toBeNull();
+    expect(editGroup({ title: "Cleared 4 items; the one on show stays", action: { label: "Undo" } })).toBeNull();
+  });
+  it("Undo takes every step back, newest first", () => {
+    vi.useFakeTimers();
+    const a = rm(1, "a");
+    const b = rm(2, "b");
+    const list = batchEdits(batchEdits([], a), b);
+    list[0].action!.run();
+    vi.advanceTimersByTime(500);
+    vi.useRealTimers();
+    expect(a.ran).toEqual(["a"]);
+    expect(b.ran).toEqual(["b"]);
+  });
+});
+
+describe("toasts beside an error card", () => {
+  it("fewer toasts show when the room is small, the rest wait", () => {
+    const list = [1, 2, 3, 4, 5];
+    expect(visibleToasts(list, 2)).toEqual({ shown: [1, 2], waiting: 3 });
+    expect(visibleToasts(list, 0).shown).toEqual([1]);
+    expect(visibleToasts(list, 99).shown.length).toBe(MAX_TOASTS);
+  });
+  it("toastRoom counts whole toasts and always keeps one", () => {
+    expect(toastRoom(300, 94)).toBe(2);
+    expect(toastRoom(10, 94)).toBe(1);
+    expect(toastRoom(2000, 94)).toBe(MAX_TOASTS);
   });
 });

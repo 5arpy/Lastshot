@@ -4,6 +4,8 @@
  * start page, `lastshot://notes/<folder>/<note>` is one note (Ctrl+click or
  * middle-click a note anywhere to open it in a new tab, like a web page).
  */
+import { whileBlocking } from "../lib/uiGuard";
+import { isTextField } from "../lib/keyFocus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { withKeys } from "../lib/shortcuts";
 import { cn } from "../utils/cn";
@@ -24,9 +26,11 @@ import NoteTree from "./NoteTree";
 import { NotesMenuHost, popMenu } from "./menu";
 import { Switcher } from "./pickers";
 import FindBar from "./find";
+import { NameBox } from "../components/NameBox";
 import { TEMPLATES, dayName } from "./templates";
 import { useNote } from "./useNote";
 import { exportMarkdown, headings, parseDoc, tagsOf } from "./md";
+import { Portal } from "../lib/layers";
 
 export interface NotesPageProps {
   /** The tab's address (`lastshot://notes[/<note>]`) and the part after `notes/`. */
@@ -277,7 +281,7 @@ export default function NotesPage({ hash, active, host: hostIn, go, noteId }: No
     }
   };
   const renameNote = async (n: NoteInfo, to?: string) => {
-    const name = to ?? (await askText({ title: "Rename note", ok: "Rename", value: n.name }));
+    const name = to ?? (await askText({ title: "Rename note", ok: "Rename", value: n.name, rules: {} }));
     if (!name || !name.trim() || name.trim() === n.name) return;
     try {
       if (n.id === noteId) {
@@ -319,7 +323,7 @@ export default function NotesPage({ hash, active, host: hostIn, go, noteId }: No
     }
   };
   const newFolder = async (parent: string) => {
-    const name = await askText({ title: parent ? `New folder in ${parent}` : "New folder", ok: "Create", placeholder: "Folder name" });
+    const name = await askText({ title: parent ? `New folder in ${parent}` : "New folder", ok: "Create", placeholder: "Folder name", rules: {} });
     if (!name?.trim()) return;
     try {
       await notesApi.folderNew(parent, name.trim());
@@ -329,7 +333,7 @@ export default function NotesPage({ hash, active, host: hostIn, go, noteId }: No
     }
   };
   const renameFolder = async (f: string) => {
-    const name = await askText({ title: "Rename folder", ok: "Rename", value: f.split("/").pop() });
+    const name = await askText({ title: "Rename folder", ok: "Rename", value: f.split("/").pop(), rules: {} });
     if (!name?.trim()) return;
     try {
       await notesApi.folderRename(f, name.trim());
@@ -383,7 +387,7 @@ export default function NotesPage({ hash, active, host: hostIn, go, noteId }: No
   );
   useEffect(() => {
     if (!focus) return;
-    const k = (e: KeyboardEvent) => e.key === "Escape" && !(e.target as HTMLElement)?.closest("textarea") && setFocus(false);
+    const k = (e: KeyboardEvent) => e.key === "Escape" && !isTextField(e.target) && setFocus(false);
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   }, [focus]);
@@ -413,7 +417,8 @@ export default function NotesPage({ hash, active, host: hostIn, go, noteId }: No
   const tags = useMemo(() => (note.status === "ready" ? tagsOf(note.text) : []), [note.text, note.status]);
 
   const printNote = () => {
-    window.print();
+    // The print dialog blocks the page: the UI watchdog must not take it for a hang.
+    void whileBlocking(() => window.print());
   };
 
   // ---- pieces
@@ -543,28 +548,23 @@ export default function NotesPage({ hash, active, host: hostIn, go, noteId }: No
         {note.save === "error" && banner("warn", <><span className="min-w-0 flex-1">{note.saveError} Your words are still here and will be saved when this works.</span>{bbtn("Try again", note.retry, true)}</>)}
         {note.loaded?.readonly && banner("info", <span>This file is read-only: you can read it here, but not change it.</span>)}
         <div className="mx-auto w-full max-w-[760px] px-6 pt-5">
-          <input
-            data-testid="note-title"
-            value={title}
-            title={outsidePath ?? undefined}
-            onChange={(e) => setTitle(e.target.value)}
-            onBlur={() => current && title.trim() && title.trim() !== current.name && void renameNote(current, title)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                (e.target as HTMLInputElement).blur();
-                editorRef.current?.focusBlock(0, 0);
-              } else if (e.key === "Escape") {
-                setTitle(current?.name ?? "");
-                (e.target as HTMLInputElement).blur();
-              }
-            }}
-            readOnly={note.loaded?.readonly || !!outsidePath}
-            aria-label="Note name"
-            spellCheck={false}
-            className="w-full truncate border-0 bg-transparent p-0 text-[26px] font-bold leading-tight text-ink outline-none placeholder:text-ink-5"
-            placeholder="Untitled"
-          />
+          <div className="flex w-full">
+            <NameBox
+              key={noteId ?? ""}
+              testid="note-title"
+              value={title}
+              title={outsidePath ?? undefined}
+              autoFocus={false}
+              all
+              rules={{ taken: current ? notes.filter((n) => n.folder === current.folder && n.id !== current.id).map((n) => n.name) : [], current: current?.name }}
+              onCommit={(v) => current && v !== current.name && void renameNote(current, v)}
+              onEnd={(how) => how === "commit" && editorRef.current?.focusBlock(0, 0)}
+              readOnly={note.loaded?.readonly || !!outsidePath}
+              label="Note name"
+              placeholder="Untitled"
+              className="w-full truncate border-0 bg-transparent p-0 text-[26px] font-bold leading-tight text-ink outline-none placeholder:text-ink-5 focus-visible:ring-2 focus-visible:ring-accent"
+            />
+          </div>
           {tags.length > 0 && (
             <div className="mt-1 flex flex-wrap gap-1">
               {tags.map((t) => (
@@ -707,7 +707,9 @@ export default function NotesPage({ hash, active, host: hostIn, go, noteId }: No
             </div></Banner>
           )}
           {focus && noteId && (
-            <button type="button" onClick={() => setFocus(false)} className="fixed right-4 top-14 z-30 rounded-full bg-surface-4/90 px-3 py-1 text-[11.5px] text-ink-3 shadow hover:bg-surface-4">Esc: leave focus mode</button>
+            <Portal>
+<button type="button" onClick={() => setFocus(false)} className="fixed right-4 top-14 z-[800] rounded-full bg-surface-4/90 px-3 py-1 text-[11.5px] text-ink-3 shadow hover:bg-surface-4">Esc: leave focus mode</button>
+</Portal>
           )}
           {!noteId ? (
             <div className="min-h-0 flex-1 overflow-y-auto">{!wide && listVisible ? null : landing}</div>

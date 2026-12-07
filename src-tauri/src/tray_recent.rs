@@ -185,14 +185,14 @@ pub fn on_menu(app: &AppHandle, id: &str) -> bool {
             return true;
         }
         if rest == "open" {
-            open_path(app, &p);
+            crate::open_safe::open_asked(app, crate::open_safe::Open::Saved(p.clone()));
         } else if rest == "delete" {
             crate::last_saved::remember(&p.to_string_lossy());
             crate::last_saved::delete(app);
         } else if rest == "copy" {
             let _ = crate::commands::clipboard::copy_files(&[p]);
         } else {
-            crate::open_safe::open(app, crate::open_safe::Open::Reveal(p.clone()));
+            crate::open_safe::open_asked(app, crate::open_safe::Open::Reveal(p.clone()));
         }
         return true;
     }
@@ -201,7 +201,8 @@ pub fn on_menu(app: &AppHandle, id: &str) -> bool {
         refresh(app);
         return true;
     }
-    open_path(app, &p);
+    // A click in the tray menu: the user's own ask, opens now.
+    crate::open_safe::open_asked(app, crate::open_safe::Open::Saved(p));
     true
 }
 

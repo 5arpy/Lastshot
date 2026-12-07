@@ -52,6 +52,10 @@ export interface ErrorCardAction {
   label: string;
   run: () => void;
   testid?: string;
+  /** Shown but dead (dimmed, aria-disabled): an end of a list. Its title says why. */
+  off?: boolean;
+  /** The tooltip. */
+  title?: string;
 }
 
 export default function ErrorCard({
@@ -158,7 +162,7 @@ export default function ErrorCard({
           )}
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
             {all.map((a, i) => (
-              <button key={a.label} ref={i === 0 ? first : undefined} type="button" data-testid={a.testid} className={a.main ? main : second} onClick={a.run}>
+              <button key={a.label} ref={i === 0 ? first : undefined} type="button" data-testid={a.testid} className={cn(a.main ? main : second, a.off && "opacity-40")} title={a.title} aria-disabled={a.off || undefined} onClick={a.run}>
                 {a.label}
               </button>
             ))}

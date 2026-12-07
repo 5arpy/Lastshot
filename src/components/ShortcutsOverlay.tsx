@@ -12,6 +12,7 @@ import { readAddress } from "../lib/pages";
 import { shownPath } from "../lib/pathDisplay";
 import { parseCommandText, type OmniRow } from "../lib/omnibox";
 import TabIcon from "./TabIcon";
+import { Portal } from "../lib/layers";
 
 export const SCOPE_NAMES: Record<string, string> = {
   global: "App-wide",
@@ -188,11 +189,12 @@ export default function ShortcutsOverlay({
 
   let lastHead = "";
   return (
-    <div
+    <Portal>
+<div
       ref={panel}
       tabIndex={-1}
       data-kind="dialog"
-      className="fixed inset-0 z-[90] flex items-start justify-center bg-black/45 p-6 pt-[8vh]"
+      className="fixed inset-0 z-[900] flex items-start justify-center bg-black/45 p-6 pt-[8vh]"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
       onKeyDown={onKey}
       role="dialog"
@@ -319,5 +321,6 @@ export default function ShortcutsOverlay({
         </div>
       </div>
     </div>
+</Portal>
   );
 }

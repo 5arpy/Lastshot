@@ -145,11 +145,17 @@ export interface AppView {
   mute: boolean;
   peak: number;
   outputNow: string | null;
+  /** Every output its sessions are on now (an app can be on two). */
+  outputsNow: string[];
   inputNow: string | null;
   output: DevicePick | null;
   input: DevicePick | null;
   pref: AppPref | null;
   solo: boolean;
+  /** Windows' per-app output setting now (null = follows the default), read from the system, not from a session. */
+  routed?: string | null;
+  /** Outputs the app picks itself (its own setting), apart from its route. */
+  ownPicks?: string[];
 }
 
 export interface LogEntry {
@@ -207,7 +213,7 @@ export const guard = {
   master: (render: boolean, volume?: number, mute?: boolean): Promise<[number, boolean]> =>
     isTauri() ? invoke("guard_master", { render, volume: volume ?? null, mute: mute ?? null }) : simGuard.master(render, volume, mute),
   /** Puts one automatic change back; the guard does not redo it. */
-  undo: (id: number): Promise<GuardView> => invoke("guard_undo", { id }),
+  undo: (id: number): Promise<GuardView> => (isTauri() ? invoke("guard_undo", { id }) : simGuard.undo(id)),
   /** Open questions only (cheap), for Home. */
   questions: (): Promise<PendingQuestion[]> => (isTauri() ? invoke("guard_questions") : simGuard.questions()),
   /** Each remembered per-app output rule, as it is now. */

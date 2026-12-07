@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Banner } from "./Popup";
 import type { EngineStats } from "../lib/types";
-import { formatBytes, formatDuration } from "../lib/format";
+import { formatBytes } from "../lib/format";
+import { lengthText } from "../lib/quality";
 import { cn } from "../utils/cn";
 import { replayStatus } from "../lib/replayState";
 
@@ -11,7 +12,6 @@ interface Props {
   /** True when the capture adapter is an integrated GPU (engine or monitor). */
   integratedGpu: boolean;
   onTogglePerformanceMode: () => void;
-  onRestartEngine: () => void;
 }
 
 /**
@@ -24,11 +24,9 @@ export default function PipelinePanel({
   performanceMode,
   integratedGpu,
   onTogglePerformanceMode,
-  onRestartEngine,
 }: Props) {
   const [showDetails, setShowDetails] = useState(false);
   const armed = replayStatus(stats).switch_on;
-  const pendingRestart = stats.performance_mode !== performanceMode;
   const resolution =
     stats.width > 0 ? `${stats.width} × ${stats.height}` : "Native display";
   const encoder = stats.encoder.hardware ? stats.encoder.friendly_name : "Software encoder";
@@ -115,23 +113,11 @@ export default function PipelinePanel({
         </Banner>
       )}
 
-      {pendingRestart && (
-        <Banner><div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/40 bg-warn/10 py-2 pl-3 pr-9">
-          <span className="text-[11px] text-warn">
-            Light recording for games changed: restart instant replay to apply it.
-          </span>
-          <button
-            type="button"
-            onClick={onRestartEngine}
-            className="rounded-md border border-amber-400 bg-surface px-2.5 py-1 text-[11px] font-semibold text-warn hover:bg-warn/20"
-          >
-            Apply now
-          </button>
-        </div></Banner>
-      )}
+      {/* No "restart to apply" here: a change restarts instant replay at once by itself; while a screen recording runs,
+          the page's own "Not running yet" line (SettingsPanel) says it waits (2026-12-07: "Apply now" flashed after every switch). */}
 
       <div className="grid gap-2.5 sm:grid-cols-3">
-        <Metric label="Capture" value={resolution} hint={`${stats.target_fps} FPS target`} />
+        <Metric label="Capture" value={resolution} hint={armed && stats.target_fps > 0 ? `${stats.target_fps} fps` : "Starts with instant replay"} />
         <Metric
           label="Encoder"
           value={stats.encoder.hardware ? "Hardware" : "Software"}
@@ -148,7 +134,7 @@ export default function PipelinePanel({
 
       <div className="flex items-center justify-between border-t border-border pt-3 font-mono text-[11px] text-text-muted">
         <span>
-          {formatDuration(stats.buffered_seconds)} / {stats.buffer_seconds}s buffered
+          {armed ? `${lengthText(Math.round(stats.buffered_seconds))} of ${lengthText(stats.buffer_seconds)} held` : "Instant replay is off"}
         </span>
         <button
           type="button"

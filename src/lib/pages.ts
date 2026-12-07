@@ -7,7 +7,7 @@
  * and the pages Home links to.
  */
 import { fileRoute, notesSubOf } from "./fileKinds";
-import { SETTINGS_CATEGORIES } from "./settingsCategories";
+import { SETTINGS_CATEGORIES, settingsCategory } from "./settingsCategories";
 
 export const HOME = "lastshot://home";
 
@@ -140,7 +140,8 @@ export function pageTitle(address: string): string {
     }
     case "settings": {
       // Several Settings tabs tell themselves apart by their category.
-      const cat = SETTINGS_CATEGORIES.find((c) => c.id === (p.sub ?? "").split("/")[0]) ?? SETTINGS_CATEGORIES[0];
+      // The same rule as the page Settings shows (a section id or a page word names its page; card T40).
+      const cat = SETTINGS_CATEGORIES.find((c) => c.id === settingsCategory(p.sub));
       return cat ? `Settings: ${cat.title}` : "Settings";
     }
     default:

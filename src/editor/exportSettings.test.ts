@@ -66,7 +66,7 @@ describe("export settings", () => {
     expect(videoBps(320, 180, 30, "small")).toBe(875_000);
     // 10 s at 1080p60 high: about 14 MB.
     expect(estimateBytes(10, 1920, 1080, 60, { quality: "high", targetMb: null }, true) / 1e6).toBeCloseTo(14.2, 0);
-    expect(estimateBytes(600, 1920, 1080, 60, { quality: "high", targetMb: 10 }, true)).toBe(10e6);
+    expect(estimateBytes(600, 1920, 1080, 60, { quality: "high", targetMb: 10 }, true)).toBe(10 * 1048576);
   });
 
   it("warns about lengths, upscaling and tiny size aims", () => {

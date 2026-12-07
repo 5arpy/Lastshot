@@ -129,8 +129,10 @@ export const shell = {
   show: (tab: TabId): Promise<void> => invoke("shell_show_tab", { tab }),
   /** Closes a tab (the last tab of a window closes the window: the main window follows its close setting, to the tray or quit, and shows Home when opened again). */
   closeTab: (tab: TabId): Promise<ShellLayout> => invoke("shell_close_tab", { tab }),
-  /** Reopens the last closed tab; its id, or null when none is left. */
-  reopenClosed: (): Promise<string | null> => invoke("shell_reopen_closed"),
+  /** Reopens the last closed tab (or the one at `index` of closedList); its id, or null when none is left. */
+  reopenClosed: (index?: number): Promise<string | null> => invoke("shell_reopen_closed", { index: index ?? null }),
+  /** The addresses of the recently closed tabs, newest first. */
+  closedList: (): Promise<string[]> => invoke("shell_closed_list"),
   pin: (tab: TabId, on: boolean): Promise<void> => invoke("shell_pin_tab", { tab, on }),
   /** Every Lastshot window onto the screen under the mouse ("Bring all windows here"). */
   gather: (): Promise<void> => invoke("shell_gather"),
@@ -149,6 +151,22 @@ export function openPage(address: string, at: Where = "tab"): Promise<TabId | vo
     reportOpenFail(address, e);
   });
 }
+
+/** "Go to Home" from a button (the hub, a menu): the Home tab that is already open comes up; a new one only when none is. (A new-tab gesture still makes a new Home: Home is one per ask in the shell.) */
+export async function openHome(): Promise<TabId | void> {
+  try {
+    const l = await shell.layout();
+    const id = Object.keys(l.tabs).find((k) => /^lastshot:\/\/home\/?$/i.test(l.tabs[k].address.trim()));
+    if (id) {
+      await shell.show(id);
+      return id;
+    }
+  } catch {
+    /* no layout: open one */
+  }
+  return openPage(HOME_ADDRESS);
+}
+const HOME_ADDRESS = "lastshot://home";
 
 export const EVT_OPEN_FAILED = "lastshot://open-failed";
 let openFailHandler: ((address: string, reason: string) => void) | null = null;

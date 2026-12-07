@@ -19,6 +19,7 @@ import type {
   ForegroundGame,
   ProfileMapEntry,
 } from "./types";
+import { simAudioHealth } from "./simRecord";
 
 type Listener<T> = (payload: T) => void;
 
@@ -258,7 +259,8 @@ export class SimEngine {
   // --------------------------------------------------------------- public
   async start(bufferSeconds: number, targetFps: number): Promise<EngineStats> {
     this.bufferSeconds = bufferSeconds;
-    this.targetFps = targetFps;
+    // As the native start: the settings' frame rate after Light recording's cap (to_recorder_config).
+    this.targetFps = this.performanceMode ? Math.min(targetFps, 60) : targetFps;
     if (this.running) return this.stats();
 
     this.state = "starting";
@@ -323,6 +325,27 @@ export class SimEngine {
     this.bufferSeconds = seconds;
   }
 
+  /** Light recording for games, as the engine runs it (settings.rs apply_performance_caps: at most 60 fps). */
+  performanceMode = true;
+
+  /**
+   * Engine states the page cannot make on its own (the resource guard's steps, low memory, a full drive), laid over the
+   * stats: the stub's `__stub.engine({ protect_level: 1, ... })` sets them so Home's and the pill's words can be seen.
+   */
+  overlay: Partial<EngineStats> = {};
+
+  /**
+   * Takes the settings the native engine is started with (frame rate after Light recording's cap, bitrate, Light
+   * recording), so the stub's stats say what the real engine would: the chips, the pill and Settings are checked
+   * against the truth, not against a fixed 60 fps / 12 Mbit/s (2026-12-07: the stub said 144 fps where the exe runs 60).
+   */
+  configure(s: { targetFps: number; bitrateKbps: number; performanceMode: boolean; bufferSeconds?: number }) {
+    this.performanceMode = !!s.performanceMode;
+    this.targetFps = s.performanceMode ? Math.min(s.targetFps, 60) : s.targetFps;
+    this.bitrateKbps = s.bitrateKbps;
+    if (s.bufferSeconds) this.bufferSeconds = s.bufferSeconds;
+  }
+
   stats(): EngineStats {
     const buffered = this.bufferedSeconds();
     const jitter = (Math.sin(performance.now() / 900) + 1) * 0.35;
@@ -340,7 +363,7 @@ export class SimEngine {
       height: 1080,
       target_fps: this.targetFps,
       bitrate_kbps: this.bitrateKbps,
-      performance_mode: true,
+      performance_mode: this.performanceMode,
       integrated_gpu: false,
       capture_fps: this.running ? this.measuredFps || this.targetFps : 0,
       buffer_seconds: this.bufferSeconds,
@@ -357,13 +380,11 @@ export class SimEngine {
       audio_mic: false,
       audio_drift_ms: this.running ? (Math.sin(performance.now() / 4200) * 1.4) : 0,
       audio_error: null,
-      audio_sources: {
-        pc: { wanted: true, state: this.running ? "ok" : "off", device: "Speakers (simulated)", scope: "Everything you hear", note: null },
-        mic: { wanted: false, state: "off", device: "", scope: "", note: null },
-      },
+      audio_sources: simAudioHealth(this.running),
       privacy_active: this.privacyGated,
       uptime_seconds: this.running ? (performance.now() - this.startedAt) / 1000 : 0,
       last_error: this.lastError,
+      ...this.overlay,
     };
   }
 

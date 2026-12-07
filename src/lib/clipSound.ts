@@ -36,6 +36,7 @@ function toneOf(s: SourceHealth): Tone {
     case "waiting":
     case "muted":
     case "silent":
+    case "note":
       return "warn";
     case "failed":
       return "err";
@@ -63,7 +64,7 @@ export function clipSound(stats: Pick<EngineStats, "audio_sources" | "state">, p
   return [sourceLine("PC sound", h.pc, pcVolume), sourceLine("Microphone", h.mic, micVolume)];
 }
 
-/** The problem of one source (for pills and toasts), or null. */
+/** The problem of one source (for pills and toasts), or null. A "note" (recorded, with something worth knowing) stays in Settings. */
 export function sourceProblem(s: SourceHealth | undefined): string | null {
   if (!s || !s.wanted) return null;
   if (s.state === "failed" || s.state === "waiting" || s.state === "muted" || s.state === "silent") return s.note || "Not recorded right now";

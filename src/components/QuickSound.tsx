@@ -4,6 +4,7 @@ import { cycleList, nextInList, setKeys } from "../lib/soundKeys";
 import { cn } from "../utils/cn";
 import { errText } from "../lib/errors";
 import { Slider } from "./ValueControl";
+import { LastshotPlaysOn } from "./LastshotSoundRow";
 
 type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string) => void;
 
@@ -156,6 +157,7 @@ function Card({
         </button>
       </div>
       <Master flow={flow} deviceId={cur?.id ?? ""} />
+      {flow === 0 && <LastshotPlaysOn defaultName={cur?.name} />}
       <div className="mt-2 flex items-center gap-2 text-[11px] text-ink-4">
         <LevelBar level={level} />
         <span className="min-w-0 truncate" title={next?.name}>

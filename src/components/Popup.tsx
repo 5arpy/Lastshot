@@ -15,7 +15,10 @@
  */
 import { useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { cycleTarget, escOwner, focusHome, mayFocus, focusableParent, focusables, layerPop, layerPush, topModal, type Layer } from "../lib/focusTrap";
+import { MENU_ITEM } from "../lib/menuKeys";
+import { fieldOwnsEsc, isTypingTarget } from "../lib/keyFocus";
 import { cn } from "../utils/cn";
+import { Portal, Z } from "../lib/layers";
 
 export const CLOSE_LABEL = "Close";
 export const CLOSE_TITLE = "Close (Esc)";
@@ -73,6 +76,8 @@ export interface LayerOpts {
   restore?: boolean;
   /** Listen in the capture phase (a window whose own keys must not see Esc and Tab). */
   capture?: boolean;
+  /** A popover that takes Esc with the focus anywhere (a click left it on the opener), while it is the top layer. Default false. */
+  anywhere?: boolean;
 }
 
 function focusInto(root: HTMLElement) {
@@ -84,19 +89,45 @@ function focusInto(root: HTMLElement) {
   (first ?? root).focus({ preventScroll: true });
 }
 
-function grabOpener(): { el: HTMLElement | null; parent: HTMLElement | null; home: HTMLElement | null } {
+type Opener = {
+  el: HTMLElement | null;
+  parent: HTMLElement | null;
+  home: HTMLElement | null;
+  /** The opener was clicked (keyFocus marked it data-by-pointer, T10). */
+  pointer?: boolean;
+  /** The opener showed a focus ring when the popup opened (it was reached with Tab). */
+  ring?: boolean;
+};
+
+function grabOpener(): Opener {
   const el = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null);
-  return el && el !== document.body ? { el, parent: focusableParent(el), home: focusHome(el.parentElement) } : { el: null, parent: null, home: null };
+  return el && el !== document.body
+    ? { el, parent: focusableParent(el), home: focusHome(el.parentElement), pointer: el.hasAttribute("data-by-pointer"), ring: el.matches(":focus-visible") }
+    : { el: null, parent: null, home: null };
+}
+
+/** A control that was clicked open gets its focus back with no ring (Esc is a key press, so the browser would draw one); one reached with Tab keeps it. */
+function focusQuiet(c: HTMLElement, ring: boolean | undefined) {
+  if (ring !== false) return c.focus({ preventScroll: true });
+  c.focus({ preventScroll: true, focusVisible: false } as FocusOptions);
+  if (!c.matches(":focus-visible")) return;
+  // A WebView without the focusVisible option: the ring is hidden until the next key (index.css [data-no-ring]).
+  c.setAttribute("data-no-ring", "");
+  const off = () => c.removeAttribute("data-no-ring");
+  c.addEventListener("blur", off, { once: true });
+  window.addEventListener("keydown", off, { once: true, capture: true });
 }
 
 /** Focus back to where it was; falls back to the opener's nearest focusable parent when the opener is gone. */
-function focusBack(o: { el: HTMLElement | null; parent: HTMLElement | null; home: HTMLElement | null }) {
+function focusBack(o: Opener) {
   if (!mayFocus()) return;
   // The opener, else its nearest focusable parent, else the list or panel it lived in (never body).
   for (const c of [o.el, o.parent, o.home]) {
     if (!c || !document.contains(c)) continue;
     if (c.tabIndex < 0 && !c.hasAttribute("tabindex")) c.setAttribute("tabindex", "-1");
-    c.focus?.({ preventScroll: true });
+    // A clicked opener (and a parent or list standing in for it) gets focus back with no ring; one reached with Tab keeps it.
+    focusQuiet(c, c === o.el ? o.ring : false);
+    if (c === o.el && o.pointer) c.setAttribute("data-by-pointer", ""); // opened by a click: keyFocus let go of it on the Esc, the ring stays off (T10)
     return;
   }
 }
@@ -108,7 +139,7 @@ function focusBack(o: { el: HTMLElement | null; parent: HTMLElement | null; home
  * returns to the opener. `ref` is the popup's element.
  */
 export function usePopupLayer(onClose: () => void, ref?: RefObject<HTMLElement | null>, active = true, opts: LayerOpts = {}) {
-  const { modal = false, focusIn = false, restore = true, capture = false } = opts;
+  const { modal = false, focusIn = false, restore = true, capture = false, anywhere = false } = opts;
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   // A modal mounts open, so its opener is read while rendering, before any autoFocus
@@ -121,7 +152,9 @@ export function usePopupLayer(onClose: () => void, ref?: RefObject<HTMLElement |
     if (focusIn && root) focusInto(root);
     const layer: Layer = {
       modal,
+      shown: () => !root || (root.isConnected && root.getClientRects().length > 0),
       focusIn: () => {
+        if (anywhere || root?.getAttribute("role") === "menu") return true; // a menu is the top thing on screen: Esc closes it, though a click left the focus on its opener
         const at = document.activeElement;
         return !root || !at || at === document.body || root.contains(at);
       },
@@ -129,10 +162,19 @@ export function usePopupLayer(onClose: () => void, ref?: RefObject<HTMLElement |
     layerPush(layer);
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (e.defaultPrevented || escOwner() !== layer) return;
+        if (e.defaultPrevented || (e as KeyboardEvent & { layerEnd?: boolean }).layerEnd || fieldOwnsEsc(e) || escOwner() !== layer) return; // layerEnd: the Esc a layer sends its own popup to end itself
         e.preventDefault();
         e.stopPropagation();
         closeRef.current();
+      } else if ((e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") && root?.getAttribute("role") === "menu" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.defaultPrevented && !root.contains(document.activeElement) && escOwner() === layer) {
+        // A click left the focus on the opener: the first arrow (Home, End) steps into the open menu (card T11), whoever built its rows.
+        const rows = Array.from(root.querySelectorAll<HTMLElement>(MENU_ITEM)).filter((r) => r.closest('[role="menu"]') === root && r.getClientRects().length > 0);
+        const row = e.key === "ArrowDown" || e.key === "Home" ? rows[0] : rows[rows.length - 1];
+        if (row) {
+          e.preventDefault();
+          e.stopPropagation();
+          row.focus({ preventScroll: true });
+        }
       } else if (e.key === "Tab" && modal && root && topModal() === layer) {
         const list = focusables(root);
         const target = cycleTarget(list, document.activeElement as HTMLElement | null, e.shiftKey);
@@ -151,15 +193,29 @@ export function usePopupLayer(onClose: () => void, ref?: RefObject<HTMLElement |
       const t = e.target as Node | null;
       if (t && t !== document.body && !root.contains(t) && document.contains(t) && !(t as HTMLElement).closest?.("[data-popup-layer]")) focusInto(root);
     };
+    // A menu whose own keys do not cover a navigation key (nobody took it): it still moves between the rows (card T11).
+    const nav = (e: KeyboardEvent) => {
+      if (!(e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || root?.getAttribute("role") !== "menu") return;
+      const at = document.activeElement as HTMLElement | null;
+      if (!at || !root.contains(at) || isTypingTarget(at) || escOwner() !== layer) return;
+      const rows = Array.from(root.querySelectorAll<HTMLElement>(MENU_ITEM)).filter((r) => r.closest('[role="menu"]') === at.closest('[role="menu"]') && r.getClientRects().length > 0);
+      const i = rows.indexOf(at);
+      if (i < 0) return;
+      const to = e.key === "Home" ? 0 : e.key === "End" ? rows.length - 1 : e.key === "ArrowDown" ? (i + 1) % rows.length : (i - 1 + rows.length) % rows.length;
+      e.preventDefault();
+      rows[to]?.focus({ preventScroll: true });
+    };
     window.addEventListener("keydown", key, capture);
+    window.addEventListener("keydown", nav);
     if (modal) document.addEventListener("focusin", stray);
     return () => {
       window.removeEventListener("keydown", key, capture);
+      window.removeEventListener("keydown", nav);
       if (modal) document.removeEventListener("focusin", stray);
       layerPop(layer);
       if (restore) focusBack(opener);
     };
-  }, [ref, active, modal, focusIn, restore, capture, first]);
+  }, [ref, active, modal, focusIn, restore, capture, anywhere, first]);
 }
 
 /**
@@ -179,7 +235,6 @@ export function Dialog({
   onClose,
   children,
   className,
-  z = "z-[80]",
   testid,
   backdropClose = true,
 }: {
@@ -189,7 +244,6 @@ export function Dialog({
   onClose: () => void;
   children: ReactNode;
   className?: string;
-  z?: string;
   testid?: string;
   backdropClose?: boolean;
 }) {
@@ -197,8 +251,9 @@ export function Dialog({
   const titleId = useId();
   usePopupLayer(onClose, ref, true, { modal: true, focusIn: true });
   return (
+    <Portal>
     <div
-      className={cn("fixed inset-0 grid place-items-center bg-black/55 p-4 backdrop-blur-sm", z)}
+      className={cn("fixed inset-0 grid place-items-center bg-black/55 p-4 backdrop-blur-sm", Z.dialog)}
       onMouseDown={(e) => backdropClose && e.target === e.currentTarget && onClose()}
     >
       <div
@@ -218,6 +273,7 @@ export function Dialog({
         {children}
       </div>
     </div>
+    </Portal>
   );
 }
 

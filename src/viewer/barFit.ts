@@ -13,11 +13,24 @@ export function shedOrder(prios: number[]): number[] {
   return prios.map((p, i) => [p, i] as const).sort((a, b) => a[0] - b[0] || b[1] - a[1]).map(([, i]) => i);
 }
 
-const overflows = (row: HTMLElement) => {
-  if (row.scrollWidth > row.clientWidth + 0.5) return true;
-  const last = Array.from(row.children).reverse().find((c) => (c as HTMLElement).getClientRects().length > 0) as HTMLElement | undefined;
-  return !!last && last.getBoundingClientRect().right > row.getBoundingClientRect().right + 0.5;
+/**
+ * Does a control stick out of the row? Read from the boxes of the row's own children only: the row's scrollWidth
+ * also counts a badge or dot drawn 2 px outside its button (the All controls count), which made a bar that fitted
+ * read as overflowing, shed every control and stay small for good (F168: back at 1280 px after 900 px it kept only
+ * Play, the time and a few icons, with the count it had itself caused).
+ */
+export const overflows = (row: HTMLElement) => {
+  const edge = row.getBoundingClientRect().right + 0.5;
+  for (const c of Array.from(row.children)) {
+    if ((c as HTMLElement).getClientRects().length > 0 && c.getBoundingClientRect().right > edge) return true;
+  }
+  return false;
 };
+
+/** What is hidden right now, by the name each control gives itself. */
+export function shedNames(row: HTMLElement): string[] {
+  return Array.from(row.querySelectorAll<HTMLElement>("[data-shed]")).map((e) => e.getAttribute("aria-label") || e.title || e.textContent || "");
+}
 
 /** Hides optional controls until the row fits. Idempotent; returns how many are hidden. */
 export function fitRow(row: HTMLElement): number {
@@ -36,20 +49,26 @@ export function fitRow(row: HTMLElement): number {
 }
 
 /** `row` is state (a callback ref): the bar moves between the docked and the floating place, which is a new element. */
-export function useBarFit(row: HTMLElement | null, onCount?: (n: number) => void): void {
+export function useBarFit(row: HTMLElement | null, onCount?: (n: number, names: string[]) => void): void {
   useLayoutEffect(() => {
     if (!row || typeof ResizeObserver === "undefined") return;
     let timer = 0;
+    // Every pass reports what is hidden now: the count on the All controls button follows the bar, not the first fit.
+    const now = () => onCount?.(fitRow(row), shedNames(row));
     const later = () => {
-      if (!timer) timer = window.setTimeout(() => ((timer = 0), fitRow(row)), 90);
+      if (!timer) timer = window.setTimeout(() => ((timer = 0), now()), 90);
     };
-    onCount?.(fitRow(row));
+    now();
     // The bar's own width (a panel opens, the window changes) and what is inside it (the time text, a part marked).
     const ro = new ResizeObserver(later);
     ro.observe(row);
+    // Its container and the window too: a row as wide as its content never changes size by itself when the window grows.
+    if (row.parentElement) ro.observe(row.parentElement);
+    window.addEventListener("resize", later);
     const mo = new MutationObserver(later);
     mo.observe(row, { childList: true, subtree: true, characterData: true });
     return () => {
+      window.removeEventListener("resize", later);
       ro.disconnect();
       mo.disconnect();
       window.clearTimeout(timer);

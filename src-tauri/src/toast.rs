@@ -40,12 +40,33 @@ pub fn show_info(app: &AppHandle, title: &str, body: &str) {
     if !info_on(app) {
         return;
     }
-    if app.try_state::<crate::commands::AppState>().is_some_and(|s| s.engine.recording_status().is_some()) {
-        HELD.lock().unwrap_or_else(|e| e.into_inner()).push((title.to_string(), body.to_string()));
-        log::info!("[toast] held until the recording ends: {title}");
+    if hold(app, title, body) {
         return;
     }
     show_now(app, title, body);
+}
+
+/// Why a notification waits now (one place for every notice, T71): a
+/// recording runs (it would be filmed), or Discord streams the screen and the
+/// user keeps notifications quiet then (`discord_hide_toasts_streaming`, default on:
+/// viewers would see it). None = show now.
+pub fn hold_reason(app: &AppHandle) -> Option<&'static str> {
+    let state = app.try_state::<crate::commands::AppState>()?;
+    if state.engine.recording_status().is_some() {
+        return Some("the recording ends");
+    }
+    if state.settings.read().discord_hide_toasts_streaming && crate::discord::streaming() {
+        return Some("Discord stops streaming");
+    }
+    None
+}
+
+/// Keeps the notification for later when a reason holds; true = held.
+fn hold(app: &AppHandle, title: &str, body: &str) -> bool {
+    let Some(until) = hold_reason(app) else { return false };
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).push((title.to_string(), body.to_string()));
+    log::info!("[toast] held until {until}: {title}");
+    true
 }
 
 /// `show_info` for a saved file: clicking the notification opens it (a clip in
@@ -59,9 +80,7 @@ pub fn show_info_file(app: &AppHandle, title: &str, body: &str, path: Option<&st
     if !info_on(app) {
         return;
     }
-    if app.try_state::<crate::commands::AppState>().is_some_and(|s| s.engine.recording_status().is_some()) {
-        HELD.lock().unwrap_or_else(|e| e.into_inner()).push((title.to_string(), body.to_string()));
-        log::info!("[toast] held until the recording ends: {title}");
+    if hold(app, title, body) {
         return;
     }
     show_toast(app, title, body, path);
@@ -82,13 +101,31 @@ fn held_text(held: &[(String, String)]) -> Option<(String, String)> {
             if skip > 0 {
                 lines.insert(0, format!("and {skip} more"));
             }
-            Some(("While you recorded".into(), lines.join("\n")))
+            Some((HELD_TITLE.into(), lines.join("\n")))
         }
     }
 }
 
-/// Shows what was held back during a recording, as one notification.
+/// Notifications are waiting (the presence tick shows them once no reason
+/// holds any more, whatever ended the wait).
+pub fn has_held() -> bool {
+    !HELD.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// The title over several held notifications (a recording or a stream).
+pub const HELD_TITLE: &str = "While you were busy";
+
+/// Shows what was held back (during a recording or a Discord stream), as one
+/// notification; nothing while another reason still holds (a recording ended
+/// but the stream goes on: they wait for that too).
 pub fn show_held(app: &AppHandle) {
+    if let Some(until) = hold_reason(app) {
+        let n = HELD.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if n > 0 {
+            log::info!("[toast] {n} held notification(s) keep waiting until {until}");
+        }
+        return;
+    }
     let held: Vec<(String, String)> = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some((t, b)) = held_text(&held) {
         show_now(app, &t, &b);
@@ -126,9 +163,9 @@ fn open_saved(app: &AppHandle, p: &std::path::Path) {
     if !p.is_file() {
         return;
     }
-    // A notification can be clicked while a game is full screen on another
-    // screen: the one opener waits for the game when it holds the front.
-    crate::open_safe::open(app, crate::open_safe::Open::Saved(p.to_path_buf()));
+    // A click on a notification is the user's own ask (made with the mouse,
+    // out of the game): it opens now, Lastshot on a screen free of the game.
+    crate::open_safe::open_asked(app, crate::open_safe::Open::Saved(p.to_path_buf()));
 }
 
 
@@ -192,7 +229,7 @@ fn show_toast(app: &AppHandle, title: &str, body: &str, file: Option<&str>) {
             let h = app.clone();
             toast = toast.add_button("Show in folder", ACT_FOLDER).on_activated(move |act| {
                 if act.as_deref() == Some(ACT_FOLDER) {
-                    crate::open_safe::open(&h, crate::open_safe::Open::Reveal(p.clone()));
+                    crate::open_safe::open_asked(&h, crate::open_safe::Open::Reveal(p.clone()));
                 } else {
                     open_saved(&h, &p);
                 }

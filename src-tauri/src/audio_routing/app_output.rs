@@ -225,10 +225,12 @@ mod imp {
     pub fn list_audio_apps() -> Vec<AudioApp> {
         let sessions = session_pids();
         let names: BTreeMap<u32, String> = processes().into_iter().collect();
+        let own = crate::audio_self::own_pids();
         let mut by_exe: BTreeMap<String, AudioApp> = BTreeMap::new();
         for (pid, active) in sessions {
             let Some(exe) = names.get(&pid) else { continue };
-            if super::super::owner::is_shared_host(exe) || exe.eq_ignore_ascii_case(&super::super::owner::own_exe()) {
+            // Lastshot (its whole process tree) has its own row; shared runtimes never get one.
+            if own.contains(&pid) || super::super::owner::is_shared_host(exe) || exe.eq_ignore_ascii_case(&super::super::owner::own_exe()) {
                 continue;
             }
             let app = by_exe.entry(exe.to_lowercase()).or_insert_with(|| AudioApp {
@@ -311,10 +313,19 @@ mod imp {
 
     /// The app's own output (`render`) or microphone, None = Windows default.
     pub fn get_app_device(pid: u32, render: bool) -> Result<Option<String>, String> {
+        // eConsole first: games and most apps open their stream in that
+        // role, so its setting is where their sound goes. Only reading
+        // eMultimedia (as before) showed a stale device for apps whose two
+        // roles differ (2026-12-06: "says everything is on vb1").
         let f = Factory::new()?;
-        let s = f.get(pid, if render { eRender } else { eCapture }, eMultimedia)?;
-        let id = unpack_device_id(&s);
-        Ok((!id.is_empty()).then_some(id))
+        let flow = if render { eRender } else { eCapture };
+        for role in [eConsole, eMultimedia] {
+            let id = unpack_device_id(&f.get(pid, flow, role)?);
+            if !id.is_empty() {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
     }
 
     /// Sets (Some) or clears (None) the app's own output or microphone.

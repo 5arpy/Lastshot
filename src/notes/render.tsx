@@ -21,20 +21,39 @@ export interface RenderCtx {
   wikiExists: (name: string) => boolean;
 }
 
-const INLINE = /!\[([^\]]*)\]\(([^)\s]+)\)|\[\[([^\]\n]+)\]\]|\[([^\]\n]+)\]\(([^)\s]+)\)|\[((?:\d{1,2}:)?\d{1,2}:\d{2})\](?!\()|`([^`\n]+)`|\*\*(\S(?:.*?\S)?)\*\*|~~(\S(?:.*?\S)?)~~|\*(\S(?:[^*\n]*?\S)?)\*|(https?:\/\/[^\s<>)\]]+)|(^|[\s(])#([\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*)/gu;
+// A picture's path may have spaces ("assets/clips per app.png") or be written <like this>.
+const INLINE = /!\[([^\]]*)\]\(<?([^)<>\n]*[^)<>\s])>?\)|\[\[([^\]\n]+)\]\]|\[([^\]\n]+)\]\(([^)\s]+)\)|\[((?:\d{1,2}:)?\d{1,2}:\d{2})\](?!\()|`([^`\n]+)`|\*\*(\S(?:.*?\S)??)\*\*|~~(\S(?:.*?\S)??)~~|\*(\S(?:[^*\n]*?\S)?)\*|(https?:\/\/[^\s<>)\]]+)|(^|[\s(])#([\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*)/gu;
 
-/** Inline Markdown to nodes. */
+/** Past this a line is shown as plain text: the lazy patterns above are quadratic on very long lines. */
+export const INLINE_MAX_CHARS = 4000;
+/** At most this many inline pieces in one run of text (each match moves forward, so this only guards a future bug). */
+const INLINE_MAX_PIECES = 4000;
+
+/**
+ * Inline Markdown to nodes.
+ *
+ * Each call has its OWN regex: bold, italic, strike and link text are parsed
+ * again inside (a recursive call), and a shared global regex had its
+ * `lastIndex` reset by that inner call, so the outer loop found the same
+ * bold again forever and grew without end (the welcome note froze the app
+ * and ran the window out of memory, 2026-12-06). The loop also stops when a
+ * match does not move forward, and after INLINE_MAX_PIECES pieces.
+ */
 export function inline(text: string, ctx: RenderCtx, k = "i"): ReactNode[] {
+  if (text.length > INLINE_MAX_CHARS) return [text];
   const out: ReactNode[] = [];
   let last = 0;
   let n = 0;
-  INLINE.lastIndex = 0;
-  for (let m = INLINE.exec(text); m; m = INLINE.exec(text)) {
+  const re = new RegExp(INLINE.source, INLINE.flags);
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    // No progress, or far too many pieces: the rest is plain text, never a loop.
+    if (n >= INLINE_MAX_PIECES || re.lastIndex <= last) break;
     if (m.index > last) out.push(text.slice(last, m.index));
     const key = `${k}${n++}`;
     if (m[2] !== undefined) {
-      const src = /^[a-z]+:/i.test(m[2]) && !/^file:/i.test(m[2]) ? "" : ctx.image(m[2]);
-      out.push(src ? <img key={key} src={src} alt={m[1]} loading="lazy" draggable={false} className="my-1 block max-h-[420px] max-w-full rounded-md border border-line" /> : <span key={key} className="text-ink-5">[picture: {m[1] || m[2]}]</span>);
+      const rel = m[2].trim().replace(/%20/g, " ");
+      const src = /^[a-z]+:/i.test(rel) && !/^file:/i.test(rel) ? "" : ctx.image(rel);
+      out.push(src ? <img key={key} src={src} alt={m[1]} loading="lazy" decoding="async" draggable={false} className="my-1 block max-h-[420px] max-w-full rounded-md border border-line" /> : <span key={key} className="text-ink-5">[picture: {m[1] || m[2]}]</span>);
     } else if (m[3] !== undefined) {
       const name = m[3].split("|")[0].trim();
       const shown = m[3].includes("|") ? m[3].split("|").slice(1).join("|") : m[3];
@@ -72,9 +91,8 @@ export function inline(text: string, ctx: RenderCtx, k = "i"): ReactNode[] {
           {url}
         </a>,
       );
-      m.index += 0;
-      INLINE.lastIndex = m.index + url.length;
-      last = INLINE.lastIndex;
+      re.lastIndex = m.index + url.length;
+      last = re.lastIndex;
       continue;
     } else if (m[13] !== undefined) {
       out.push(m[12]);
@@ -84,7 +102,7 @@ export function inline(text: string, ctx: RenderCtx, k = "i"): ReactNode[] {
         </a>,
       );
     }
-    last = INLINE.lastIndex;
+    last = re.lastIndex;
   }
   if (last < text.length) out.push(text.slice(last));
   return out;

@@ -192,6 +192,13 @@ describe("every keyboard action has a mouse path", () => {
 
 /** Hard-coded keys that are fixed on purpose (no registry owns them). */
 const FIXED_KEYS: Record<string, string> = {
+  "viewer/PlaylistPanel.tsx:Delete": "the playlist's own list keys (focus in the list; no registry owns them)",
+  "viewer/PlaylistPanel.tsx:Alt+Up": "the playlist's own list keys (focus in the list; no registry owns them)",
+  "viewer/PlaylistPanel.tsx:Alt+Down": "the playlist's own list keys (focus in the list; no registry owns them)",
+  "viewer/PlaylistPanel.tsx:Alt+Home": "the playlist's own list keys (focus in the list; no registry owns them)",
+  "viewer/PlaylistPanel.tsx:Alt+End": "the playlist's own list keys (focus in the list; no registry owns them)",
+  "viewer/PlaylistPanel.tsx:Ctrl+Z": "the playlist's own list keys (focus in the list; no registry owns them)",
+  "viewer/PlaylistPanel.tsx:Ctrl+Y": "the playlist's own list keys (focus in the list; no registry owns them)",
   "editor/Preview.tsx:(Enter)": "the crop box's own Done key (Enter or Esc close it)",
   "annotate/CropBox.tsx:(Enter)": "the crop box's own Apply key (Enter applies, Esc cancels)",
   "annotate/CropBox.tsx:(Esc)": "the crop box's own Cancel key (Enter applies, Esc cancels)",

@@ -28,7 +28,8 @@ export interface ViewerPrefs {
   /** The plain wheel over a paused, unzoomed clip steps frames (else it zooms, as on a picture). */
   pausedWheel: "frames" | "zoom";
   /** The wheel over the seek bar: up goes later (mpv's way) instead of down (a timeline's way, the default). */
-  wheelUpLater: boolean;
+  /** Wheel up goes forward (later), wheel down back: frames on the paused picture, time on the bar and the wave, the animation bar (user, 2026-12-06: "scroll up should scroll video forward not backwards"). Off: down goes forward. */
+  wheelUpForward: boolean;
   /**
    * Pre-render: the video decoded ahead into memory so frame steps and scrubbing are instant.
    * By itself: never ("off"), around the playhead once you step or scrub a frame ("step", the default),
@@ -76,6 +77,8 @@ export interface ViewerPrefs {
   replayGain: "off" | "track" | "album";
   /** Added to the ReplayGain level, in dB. */
   rgPreamp: number;
+  /** The loudest the volume control goes (%); 100 % stays in the middle of its travel. */
+  volMax: 200 | 400 | 800;
   /** Leaving the viewer's tab: a video or sound keeps playing (default) or pauses. */
   leaveTab: "play" | "pause";
   /** The viewer's side list asks before opening a file it cannot show in another app (programs always ask). */
@@ -91,7 +94,7 @@ export const PRERENDER_MODES: { value: PrerenderMode; label: string }[] = [
   { value: "paused", label: "Whenever paused" },
 ];
 
-export const DEFAULT_PREFS: ViewerPrefs = { autoplay: true, keepPitch: true, remaining: false, keepAwake: true, afterDelete: "next", wave: true, barMarkers: true, frameNo: false, handAlways: false, pausedWheel: "frames", wheelUpLater: false, prerender: "step", prerenderMB: 256, prerenderSpan: 5, preloadNext: true, waveBig: "paused", waveOutline: true, barsDelay: 2, barsEdgeOnly: false, barsEdge: true, barsKeepPaused: false, hideCursor: true, floatBars: false, animAutoplay: true, audioOnly: false, visualizer: "off", shotName: DEFAULT_SHOT_NAME, cleanPicture: false, cleanVideo: false, fadeMs: 0, crossfadeMs: 0, replayGain: "off", rgPreamp: 0, leaveTab: "play", askOther: true };
+export const DEFAULT_PREFS: ViewerPrefs = { autoplay: true, keepPitch: true, remaining: false, keepAwake: true, afterDelete: "next", wave: true, barMarkers: true, frameNo: false, handAlways: false, pausedWheel: "frames", wheelUpForward: true, prerender: "step", prerenderMB: 256, prerenderSpan: 5, preloadNext: true, waveBig: "paused", waveOutline: true, barsDelay: 2, barsEdgeOnly: false, barsEdge: true, barsKeepPaused: false, hideCursor: true, floatBars: false, animAutoplay: true, audioOnly: false, visualizer: "off", shotName: DEFAULT_SHOT_NAME, cleanPicture: false, cleanVideo: false, fadeMs: 0, crossfadeMs: 0, replayGain: "off", rgPreamp: 0, volMax: 800, leaveTab: "play", askOther: true };
 const KEY = "lastshot.viewer.prefs";
 const RECENT_KEY = "lastshot.viewer.recent";
 const EVENT = "lastshot-viewer-prefs";
@@ -136,7 +139,8 @@ export function readPrefs(store: Store | null = ls()): ViewerPrefs {
         frameNo: o.frameNo === true,
         handAlways: o.handAlways === true,
         pausedWheel: o.pausedWheel === "zoom" ? "zoom" : "frames",
-        wheelUpLater: o.wheelUpLater === true,
+        // A new key: the old "wheel up seeks later" (bar only, off by default) no longer decides it.
+        wheelUpForward: o.wheelUpForward !== false,
         prerender: prerenderOf(o),
         prerenderMB: prerenderMBOf(o),
         prerenderSpan: typeof o.prerenderSpan === "number" && Number.isFinite(o.prerenderSpan) ? Math.max(1, Math.min(60, Math.round(o.prerenderSpan))) : DEFAULT_PREFS.prerenderSpan,
@@ -159,6 +163,7 @@ export function readPrefs(store: Store | null = ls()): ViewerPrefs {
         crossfadeMs: typeof o.crossfadeMs === "number" ? Math.max(0, Math.min(12000, Math.round(o.crossfadeMs))) : 0,
         replayGain: o.replayGain === "track" || o.replayGain === "album" ? o.replayGain : "off",
         rgPreamp: typeof o.rgPreamp === "number" && Number.isFinite(o.rgPreamp) ? Math.max(-15, Math.min(15, o.rgPreamp)) : 0,
+        volMax: o.volMax === 200 || o.volMax === 400 ? o.volMax : 800,
         leaveTab: o.leaveTab === "pause" ? "pause" : "play",
         askOther: o.askOther !== false,
       };

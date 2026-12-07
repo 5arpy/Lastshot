@@ -5,6 +5,7 @@
  * (`save_gif`). Fits a size limit by stepping the width and rate down once or
  * twice when the real file comes out over (the plan is only an estimate).
  */
+import { MB } from "./format";
 import { GifBuilder, toBase64 } from "./gif";
 import { type GifSpec, planGif, stepDown } from "./gifPlan";
 
@@ -119,7 +120,7 @@ export async function makeGif(req: GifRequest, ctl: GifCtl): Promise<GifResult> 
         while (k < 0.7 && s.width > next.width * k && stepDown(s)) s = stepDown(s) as GifSpec;
         spec = s;
         steps++;
-        ctl.progress?.(0.05, `${(bytes.length / 1e6).toFixed(1)} MB is over the limit: trying ${spec.width} px`);
+        ctl.progress?.(0.05, `${(bytes.length / MB).toFixed(1)} MB is over the limit: trying ${spec.width} px`);
         continue;
       }
       return { bytes, base64: toBase64(bytes), width: plan.width, height: plan.height, fps: plan.fps, frames: plan.frames, steps, over };

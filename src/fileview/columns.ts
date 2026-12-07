@@ -60,12 +60,12 @@ export function isShown<T>(defs: ColumnDef<T>[], p: ColumnPrefs, id: string): bo
 }
 
 /** The columns shown, in order, with their widths (the fixed name column first). */
-export function visibleColumns<T>(defs: ColumnDef<T>[], p: ColumnPrefs): { def: ColumnDef<T>; width: number }[] {
+export function visibleColumns<T>(defs: ColumnDef<T>[], p: ColumnPrefs): { def: ColumnDef<T>; width: number; set?: boolean }[] {
   const byId = new Map(defs.map((d) => [d.id, d]));
   return allIds(defs, p)
     .filter((id) => isShown(defs, p, id))
     .map((id) => byId.get(id)!)
-    .map((def) => ({ def, width: clampWidth(def, p.widths[def.id] ?? def.width) }));
+    .map((def) => ({ def, width: clampWidth(def, p.widths[def.id] ?? def.width), set: p.widths[def.id] !== undefined }));
 }
 
 export function clampWidth<T>(d: ColumnDef<T>, w: number): number {
@@ -106,8 +106,9 @@ export function resetWidth(p: ColumnPrefs, id: string): ColumnPrefs {
  * The CSS grid template: fixed px for every column but the name, which takes
  * what is left (never under its minimum, so a narrow list scrolls sideways).
  */
-export function gridTemplate<T>(cols: { def: ColumnDef<T>; width: number }[]): string {
-  return cols.map((c) => (c.def.fixed ? `minmax(${c.width}px, 1fr)` : `${c.width}px`)).join(" ");
+export function gridTemplate<T>(cols: { def: ColumnDef<T>; width: number; set?: boolean }[]): string {
+  // The name takes what is left until the user drags its edge (or an arrow key moves it): then it keeps that width like the others.
+  return cols.map((c) => (c.def.fixed && !c.set ? `minmax(${c.width}px, 1fr)` : `${c.width}px`)).join(" ");
 }
 
 /** The narrowest the row can be (for sideways scrolling). */

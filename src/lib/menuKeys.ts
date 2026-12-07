@@ -19,6 +19,20 @@ export function menuMove(count: number, at: number, key: string): number | null 
   return null;
 }
 
+const typed = { text: "", at: 0 };
+
+/** The row a typed prefix goes to (pure, tested): the next row after `at` whose label (tick and spaces skipped) starts with it, wrapping; one letter repeated cycles. `null` = none. */
+export function typeAhead(labels: string[], at: number, text: string): number | null {
+  const clean = (s: string) => s.replace(/^[\s✓]+/, "").toLowerCase();
+  const same = text.length > 1 && [...text].every((ch) => ch === text[0]);
+  const prefix = same ? text[0] : text;
+  for (let k = 1; k <= labels.length; k++) {
+    const i = (at + k + labels.length) % labels.length;
+    if (clean(labels[i]).startsWith(prefix)) return i;
+  }
+  return null;
+}
+
 /** The rows of the menu level that holds `from` (a submenu is its own level). */
 function level(root: HTMLElement, from: Element | null): HTMLElement[] {
   const menu = (from?.closest('[role="menu"]') as HTMLElement | null) ?? root;
@@ -46,7 +60,14 @@ export function useMenuKeys(ref: RefObject<HTMLElement | null>, onClose: () => v
     // A field inside the menu keeps its own arrows, Home and End (the caret, the value).
     if (at && /^(INPUT|TEXTAREA|SELECT)$/.test(at.tagName) && e.key !== "Tab") return;
     const rows = level(root, at);
-    const go = menuMove(rows.length, at ? rows.indexOf(at) : -1, e.key);
+    let go = menuMove(rows.length, at ? rows.indexOf(at) : -1, e.key);
+    // A letter jumps to the next row that starts with it (Explorer, Chrome); a second letter within a second extends the prefix.
+    if (go == null && e.key.length === 1 && e.key !== " " && !e.shiftKey) {
+      const now = Date.now();
+      typed.text = now - typed.at < 900 ? typed.text + e.key.toLowerCase() : e.key.toLowerCase();
+      typed.at = now;
+      go = typeAhead(rows.map((r) => r.textContent ?? ""), at ? rows.indexOf(at) : -1, typed.text);
+    }
     if (go != null) rows[go].focus({ preventScroll: true });
     else if (e.key === "ArrowRight" && at?.getAttribute("aria-haspopup") === "menu") {
       at.click();

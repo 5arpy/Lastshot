@@ -1,3 +1,7 @@
+import { getScope, setFocusScope, releaseScope } from "../lib/history/scope";
+import { stepHere } from "../lib/history/record";
+import "../lib/history/ops";
+import { TOAST_EVENT } from "../lib/errorFixes";
 import { monitorKey, snapWidget } from "./hubLayout";
 import { CloseX } from "./Popup";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -6,20 +10,25 @@ import { assetUrl, lastshot } from "../lib/bridge";
 import { formatBytes } from "../lib/format";
 import { lengthText } from "../lib/quality";
 import { replayStatus } from "../lib/replayState";
+import { replayBrief } from "../lib/replayTruth";
 import type { AppSettings, ClipMetadata, EngineStats, MonitorInfo, RecentShot } from "../lib/types";
+import { describeQuery, entryMatches, matchClip, parseQuery, setPendingSearch } from "../lib/explorer";
 import { cn } from "../utils/cn";
 import { keyOf, library, useLibrary, useLibraryDelta, FRESH_MS } from "../lib/libraryStore";
 import LoadState from "./LoadState";
+import ConfirmHost from "./ConfirmHost";
+import { onHistoryNotice } from "../lib/history/panel";
 import { whenVisible } from "../lib/whenVisible";
 import { thumbFor } from "../lib/thumbQueue";
 import { getCachedThumbnail } from "../lib/thumbCache";
 import QuickSettings from "./QuickSettings";
 import { Slider } from "./ValueControl";
 import { HUB_LABEL, hubKeymap } from "../editor/keys";
+import { useHubSettingsUndo, type LocalSettingsHistory } from "../lib/hubSettingsUndo";
 import { hubKey, toRegistry } from "../editor/keyTables";
 import { useShortcuts } from "../lib/useShortcuts";
 import { frames, popOutClip, popOutPicturePath } from "../popout/frames";
-import { openPage } from "../lib/shell";
+import { openHome, openPage } from "../lib/shell";
 import { useClipMenu } from "./ClipMenu";
 import { postToEditor } from "../editor/inbox";
 import { captionText, loadCaptionTemplate } from "../lib/share";
@@ -135,11 +144,14 @@ function agoText(ms: number): string {
   return d === 1 ? "yesterday" : `${d} days ago`;
 }
 
+const HUB_SCOPE = "hub";
+const hubScope = () => getScope<unknown>(HUB_SCOPE, { title: "Hub", kind: "cmd", group: "Hub" });
+
 /** How long the Undo strip stays after a delete (ms). */
 const UNDO_MS = 8000;
 
 /** One recent clip: its picture, length and age; Copy and Show in folder on it. */
-function ClipTile({ clip, fresh, onOpen, onPin, onNote, onMenu, onDelete }: { clip: ClipMetadata; fresh?: boolean; onOpen: () => void; onPin: () => void; onNote: (text: string) => void; onMenu?: (e: React.MouseEvent) => void; onDelete?: () => void }) {
+function ClipTile({ clip, fresh, named, onOpen, onPin, onNote, onMenu, onDelete }: { clip: ClipMetadata; fresh?: boolean; /** While searching: the caption is the clip's name (what was matched), not its game. */ named?: boolean; onOpen: () => void; onPin: () => void; onNote: (text: string) => void; onMenu?: (e: React.MouseEvent) => void; onDelete?: () => void }) {
   const [thumb, setThumb] = useState<string | null>(clip.thumbnail ?? getCachedThumbnail(clip.path) ?? null);
   useEffect(() => {
     let alive = true;
@@ -206,7 +218,10 @@ function ClipTile({ clip, fresh, onOpen, onPin, onNote, onMenu, onDelete }: { cl
         <div className="grid h-full place-items-center text-[10px] text-white/30">{clip.file_name.split(".").pop()?.toUpperCase()}</div>
       )}
       <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-between bg-gradient-to-t from-black/85 to-transparent px-1.5 pb-1 pt-4 text-[10px] text-white/90">
-        <span className="min-w-0 truncate">{clip.game ?? agoText(clip.created_unix_ms)}</span>
+        <span className="min-w-0">
+          <span className="block truncate font-medium">{clip.title || clip.file_name.replace(/.[^.]+$/, "")}</span>
+          {!named && <span className="block truncate text-[9px] text-white/60">{clip.game ? `${clip.game} · ${agoText(clip.created_unix_ms)}` : agoText(clip.created_unix_ms)}</span>}
+        </span>
         {!clip.writing && <span className="ml-1 shrink-0 font-mono tabular-nums">{clockOf(clip.duration_seconds)}</span>}
       </div>
       <div className="absolute right-1 top-1 flex gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
@@ -545,7 +560,7 @@ function Widget({
     <div
       ref={ref}
       className="pointer-events-auto absolute flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17191f]/[0.97] text-[12px] text-white shadow-[0_18px_60px_rgba(0,0,0,0.55)] outline-none focus-visible:ring-2 focus-visible:ring-[#8da0ff]"
-      style={{ opacity, zIndex: z || undefined, left: work.x + x, top: work.y + y, width: wNow, ...(size.h ? { height: Math.min(size.h, work.h - y), maxHeight: work.h - y } : { maxHeight: maxHeight ?? work.h - y - 12 }) }}
+      style={{ opacity, zIndex: z || undefined, left: work.x + x, top: work.y + y, width: wNow, ...(size.h ? { height: Math.min(size.h, work.h - y - 56), maxHeight: work.h - y - 56 } : { maxHeight: maxHeight ?? work.h - y - 56 }) }}
       onPointerDownCapture={() => setZ(++topWidget)}
       onPointerDown={(e) => e.stopPropagation()}
       tabIndex={0}
@@ -660,7 +675,7 @@ function Widget({
             </svg>
           </button>
           {opOpen && (
-            <div data-pop="" role="group" aria-label="Opacity" data-esc-layer="" onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), setOpOpen(false))} className="absolute right-0 top-full z-20 mt-1 flex w-[190px] items-center gap-2 rounded-lg border border-white/10 bg-[#1c1e25] p-2 shadow-2xl">
+            <div data-pop="" role="group" aria-label="Opacity" data-esc-layer="" data-note-side="below" onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), setOpOpen(false))} className="absolute right-0 top-full z-20 mt-1 flex w-[190px] items-center gap-2 rounded-lg border border-white/10 bg-[#1c1e25] p-2 pb-7 shadow-2xl">
               <Slider
                 onDark
                 min={40}
@@ -669,8 +684,10 @@ function Widget({
                 unit="%"
                 value={Math.round(opacity * 100)}
                 defaultValue={100}
+                wheelOver
                 onChange={(n) => setOpacity(n / 100)}
                 aria-label="Opacity"
+                id="hub-opacity"
                 testid={`hub-widget-${id}-opacity-slider`}
                 className="min-w-0 flex-1"
               />
@@ -729,7 +746,7 @@ const hubCache: { settings: AppSettings | null; stats: EngineStats | null; shots
 };
 
 /** The full Settings, floating in the layer (not in the main window). */
-function SettingsWidget({ settings, stats, onPatch, focus, failed, onRetry }: { settings: AppSettings; stats: EngineStats | null; onPatch: (p: Partial<AppSettings>) => Promise<void>; focus: string | null; failed?: boolean; onRetry?: () => void }) {
+function SettingsWidget({ history, settings, stats, onPatch, focus, failed, onRetry }: { history: LocalSettingsHistory; settings: AppSettings; stats: EngineStats | null; onPatch: (p: Partial<AppSettings>) => Promise<void>; focus: string | null; failed?: boolean; onRetry?: () => void }) {
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const root = useRef<HTMLDivElement | null>(null);
@@ -741,10 +758,12 @@ function SettingsWidget({ settings, stats, onPatch, focus, failed, onRetry }: { 
     const t = window.setTimeout(() => root.current?.querySelector(`#settings-${focus}`)?.scrollIntoView({ block: "start" }), 150);
     return () => window.clearTimeout(t);
   }, [focus]);
-  const pick = async (title: string): Promise<string | null> => {
+  const pick = async (title: string, start?: string): Promise<string | null> => {
     try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const dir = await open({ directory: true, multiple: false, title });
+      // The window's own dialog API when it has one (the viewer does the same; the driver's stub answers it), else the plugin.
+      const own = (window.__TAURI__ as unknown as { dialog?: { open: (o: object) => Promise<string | string[] | null> } } | undefined)?.dialog?.open;
+      const opts = { directory: true, multiple: false, title, defaultPath: start || undefined };
+      const dir = own ? await own(opts) : await (await import("@tauri-apps/plugin-dialog")).open(opts);
       return typeof dir === "string" && dir ? dir : null;
     } catch (e) {
       setMsg(errSentence(e));
@@ -767,6 +786,7 @@ function SettingsWidget({ settings, stats, onPatch, focus, failed, onRetry }: { 
           monitors={monitors}
           version=""
           native
+          localHistory={history}
           onChange={(p) => void onPatch(p)}
           onApply={async (p) => {
             await onPatch(p);
@@ -775,12 +795,12 @@ function SettingsWidget({ settings, stats, onPatch, focus, failed, onRetry }: { 
           onRestartEngine={() => setMsg("Restart instant replay from Lastshot's window (Settings › Instant replay).")}
           onOpenFolder={() => void lastshot.openOutputFolder()}
           onChooseFolder={() =>
-            void pick("Choose where Lastshot saves clips").then((d) => {
+            void pick("Choose where Lastshot saves clips", settings.outputDir).then((d) => {
               if (d) void onPatch({ outputDir: d });
             })
           }
           onAddLibraryFolder={() =>
-            void pick("Add this folder to Clips").then((d) => {
+            void pick("Add this folder to Clips", settings.outputDir).then((d) => {
               if (d) void onPatch({ libraryFolders: [...(settings.libraryFolders ?? []), d] });
             })
           }
@@ -812,7 +832,10 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
       }
       return next;
     });
-  const showW = (id: WidgetId) => (pinnedOnly ? pinned.includes(id) : true);
+  // Settings is nearly as wide as a small window: it cannot sit beside the other panels, so while it is open (and no room beside them) the unpinned ones rest hidden, not drawn through it; they come back when it closes.
+  // Settings is wide: it sits beside Capture when there is room (Capture stays), else the panels it would cover rest hidden until it closes.
+  const roomBesideCapture = work.w >= Math.min(820, work.w - 32) + 300 + 48;
+  const showW = (id: WidgetId) => (pinnedOnly ? pinned.includes(id) : id !== "settings" && open.settings && !pinned.includes(id) && (id !== "capture" || !roomBesideCapture) ? false : true);
   // What the last open showed, at once; fresh copies follow (hubCache).
   const [settings, setSettings] = useState<AppSettings | null>(hubCache.settings);
   const [stats, setStats] = useState<EngineStats | null>(hubCache.stats);
@@ -855,6 +878,8 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
   useEffect(() => {
     if (firstNote) say(firstNote);
   }, [firstNote, say]);
+  // Settings Undo / Redo say what they took back ("Undone: Light recording for games off"): the hub has no History panel to show it.
+  useEffect(() => onHistoryNotice((m) => say(m)), [say]);
   const toggle = (id: WidgetId, on?: boolean) =>
     setOpen((o) => {
       const next = { ...o, [id]: on ?? !o[id] };
@@ -881,10 +906,13 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
       void lastshot.recentShots(12).then(keep("shots", setShots)).catch(bad);
     }, hubCache.settings && loadTry === 0 ? 120 : 0);
     const off = lastshot.onSettings(keep("settings", setSettings));
+    // The replay state follows the engine (a switch turned here or in Lastshot's window shows at once).
+    const offStats = lastshot.onBufferState(keep("stats", setStats));
     return () => {
       alive = false;
       window.clearTimeout(t);
       void off.then((f) => f());
+      void offStats.then((f) => f());
     };
   }, [loadTry]);
 
@@ -927,27 +955,60 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
       })
       .catch(() => undefined);
   };
+  const readShotsRef = useRef(readShots);
+  readShotsRef.current = readShots;
 
   // The one replay status: Save only when it writes a clip (also while it recovers).
-  const replayOn = replayStatus(stats).can_save;
+  // Over a game it is the same one, read live (the snapshot the layer opened with only stands until the first read).
+  const replayOn = stats ? replayStatus(stats).can_save : (live?.replayOn ?? false);
+  const replaySwitch = stats ? replayStatus(stats).switch_on : replayOn;
+  const [turning, setTurning] = useState(false);
+  /** Turns instant replay on or off from the hub (the same two calls as the Home switch). */
+  const setReplay = (on: boolean) => {
+    if (turning || !settings) return;
+    setTurning(true);
+    void (on ? lastshot.startBuffer(settings.bufferSeconds, settings.targetFps) : lastshot.stopBuffer())
+      .then((st) => {
+        hubCache.stats = st;
+        setStats(st);
+        say(on ? `Instant replay on: it keeps the last ${lengthText(settings.bufferSeconds)}` : "Instant replay off: nothing is kept now");
+      })
+      .catch((e) => say(errSentence(e)))
+      .finally(() => setTurning(false));
+  };
+  /** What the layer shows of the replay: one truth for the pill, the Save tile and the clip block. */
+  const liveShown: LiveHub | null = live
+    ? { ...live, replayOn, kept: stats ? Math.min(stats.buffer_seconds || live.buffer, replayStatus(stats).held_seconds) : live.kept, buffer: stats?.buffer_seconds || live.buffer }
+    : null;
+  // What the replay really does now (paused for the game, shorter, lowered), in the same words as the window's pill.
+  const brief = replayBrief(stats, settings);
   // Clips and screenshots together, newest first (what you just made is first).
-  const shown = useMemo(() => {
-    const q = query.trim().toLowerCase();
+  const { shown, found } = useMemo(() => {
+    const q = query.trim();
+    const pq = parseQuery(query);
     const items: RecentItem[] = [
       ...(filter === "shots"
         ? []
         : (clips ?? [])
-            .filter((c) => !q || `${c.file_name} ${c.title} ${c.game ?? ""} ${c.tags.join(" ")}`.toLowerCase().includes(q))
+            .filter((c) => !q || matchClip(pq, c))
             .map((c) => ({ kind: "clip" as const, at: c.created_unix_ms, clip: c }))),
-      ...(filter === "clips" ? [] : shots.filter((x) => !q || x.file_name.toLowerCase().includes(q)).map((x) => ({ kind: "shot" as const, at: x.modified_ms, shot: x }))),
+      ...(filter === "clips" ? [] : shots.filter((x) => !q || entryMatches(pq, x.file_name, false, { path: x.path, size: x.size_bytes, modified: x.modified_ms, created: x.modified_ms })).map((x) => ({ kind: "shot" as const, at: x.modified_ms, shot: x }))),
     ];
-    return items.sort((x, y) => y.at - x.at).slice(0, 9);
+    items.sort((x, y) => y.at - x.at);
+    return { shown: items.slice(0, 9), found: items.length };
   }, [clips, shots, query, filter]);
 
+  /** The hub's page buttons open pages by their lastshot:// address: a bare "home" is a folder path named home (Files showed an empty folder). */
+  const PAGE_OF = { home: "lastshot://home", clips: "lastshot://clips", editor: "lastshot://editor" } as const;
   /** Opens a page in Lastshot's window (a clip, a picture, Clips) and closes the layer. */
   const go = (address: string) => {
-    void openPage(address);
+    void (address === "lastshot://home" ? openHome() : openPage(address));
     onClose();
+  };
+  /** The hub's search in Lastshot's window: a new Files tab on All clips with the same words (the hub shows the newest 9). */
+  const searchInApp = (text: string) => {
+    setPendingSearch(text.trim(), "library", { kind: "all" });
+    go(`lastshot://clips/find/${Date.now()}`);
   };
   // Right-click on a clip tile: the registry's hub menu (quick verbs only: nothing that types or deletes).
   const clipMenu = useClipMenu({
@@ -977,43 +1038,53 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
     try {
       const r = await recycleSafely([path], async () => false);
       if (!r.recycled.length) return say("Not deleted: that drive has no Recycle Bin, so Lastshot leaves it alone.");
-      setUndo((st) => pushDeleted(st, { paths: r.recycled, name }));
-      if (undoTimer.current) window.clearTimeout(undoTimer.current);
-      undoTimer.current = window.setTimeout(() => setUndo([]), UNDO_MS);
+      // One history step in the hub's scope (fs.bin): Ctrl+Z (keyFocus) and the strip's Undo are the same step (card T29).
+      hubScope().recordCmd(`Delete “${name}”`, { kind: "fs.bin", data: { paths: r.recycled, deleted: true, name } }, { noGroup: true });
       readShots();
     } catch (e) {
       say(errSentence(e));
     }
   };
   const undoDelete = async () => {
-    const { item: u, rest } = popDeleted(undoRef.current);
-    if (!u) return;
-    setUndo(rest);
-    if (undoTimer.current) window.clearTimeout(undoTimer.current);
-    // The strip stays for the ones still to take back.
-    if (rest.length) undoTimer.current = window.setTimeout(() => setUndo([]), UNDO_MS);
-    try {
-      const back = await fs.restore(u.paths);
-      if (!back.length) return say("It is no longer in the Recycle Bin.");
-      say(`Put back “${u.name}”`);
-      readShots();
-    } catch (e) {
-      say(errSentence(e));
-    }
+    // The same step as Ctrl+Z; the strip follows the scope (below), so both ways end alike.
+    const r = await stepHere("undo", null);
+    if (r.moved > 0) readShots();
   };
-  // Ctrl+Z in the hub takes back the last delete (nothing else in the hub is undoable).
+  // Ctrl+Z is keyFocus's: it steps the hub's scope (the delete). What the step says shows in the hub's own note, as the main window shows it as a toast.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "z" || !undoRef.current.length) return;
-      const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
-      e.preventDefault();
-      void undoDelete();
+    setFocusScope(HUB_SCOPE);
+    // The strip follows the history: a step undone (Ctrl+Z, the strip's Undo, the History panel) takes its name off; the rest stays for the timer.
+    const sc = hubScope();
+    let at = sc.tree.cur;
+    const off = sc.subscribe(() => {
+      const now = sc.tree.cur;
+      // A step done or redone puts its name on the strip (the scope is the one source: a delete, then Ctrl+Y after an undo).
+      const d = now.cmd?.kind === "fs.bin" ? (now.cmd.data as { paths: string[]; name?: string }) : null;
+      if (now !== at && now.parent === at.id && d) {
+        setUndo((st) => pushDeleted(st, { paths: d.paths, name: d.name ?? "item" }));
+        if (undoTimer.current) window.clearTimeout(undoTimer.current);
+        undoTimer.current = window.setTimeout(() => setUndo([]), UNDO_MS);
+        readShotsRef.current();
+      } else if (now !== at && at.parent === now.id) {
+        const { rest } = popDeleted(undoRef.current);
+        setUndo(rest);
+        if (undoTimer.current) window.clearTimeout(undoTimer.current);
+        if (rest.length) undoTimer.current = window.setTimeout(() => setUndo([]), UNDO_MS);
+        readShotsRef.current();
+      }
+      at = now;
+    });
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ title?: string; body?: string }>).detail;
+      if (d?.title) say(d.body ? `${d.title}. ${d.body}` : d.title);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    window.addEventListener(TOAST_EVENT, on);
+    return () => {
+      window.removeEventListener(TOAST_EVENT, on);
+      off();
+      releaseScope(HUB_SCOPE);
+    };
+  }, [say]);
   const openSettings = (section: string | null) => {
     setSettingsFocus(section);
     toggle("settings", true);
@@ -1035,12 +1106,21 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
     void window.__TAURI__?.core.invoke("hide_main_window").catch(() => undefined);
     onClose();
   };
-  const patch = async (p: Partial<AppSettings>) => {
+  // The hub window has no app history (it lives in the main window): its changes keep their old values for a minute.
+  const settingsNow = useRef(settings);
+  settingsNow.current = settings;
+  const writeSettings = async (p: Partial<AppSettings>) => {
     try {
       setSettings(await lastshot.updateSettings(p));
     } catch (e) {
       say(errSentence(e));
     }
+  };
+
+  const { history: settingsHistory, record: recordSettingsStep } = useHubSettingsUndo(writeSettings as (p: Record<string, unknown>) => Promise<void>);
+  const patch = async (p: Partial<AppSettings>) => {
+    if (settingsNow.current) recordSettingsStep(settingsNow.current as unknown as Record<string, unknown>, p as Record<string, unknown>);
+    await writeSettings(p);
   };
 
   const pinClipboard = () =>
@@ -1056,11 +1136,11 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
     {
       id: "replay",
       label: saving ? "Saving…" : "Save replay",
-      sub: replayOn ? `The last ${lengthText(settings?.bufferSeconds ?? stats?.buffer_seconds ?? 60)}` : "Instant replay is off",
+      sub: replayOn ? `The last ${lengthText(settings?.bufferSeconds ?? stats?.buffer_seconds ?? 60)}` : replaySwitch ? "Instant replay is starting" : "Instant replay is off: click to turn it on",
       key: hk(HUB_LABEL.replay),
       global: settings?.hotkeySave,
-      run: saveReplay,
-      off: !replayOn,
+      run: replayOn ? saveReplay : () => !replaySwitch && setReplay(true),
+      off: !replayOn && replaySwitch,
     },
     { id: "draw", label: HUB_LABEL.draw, sub: "Pen, arrows, boxes, text", key: hk(HUB_LABEL.draw), global: keys.draw, run: () => onAction("draw") },
     { id: "text", label: HUB_LABEL.text, sub: "From anything on screen", key: hk(HUB_LABEL.text), global: keys.text, run: () => onAction("text") },
@@ -1128,12 +1208,34 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
     return () => window.removeEventListener("keydown", onKey, true);
   }, [pinnedOnly]);
 
-  const tip = (label: string, key: string, global?: string) => `${label}${key ? `\nKey: ${key}` : ""}${global ? `${key ? " · " : "\n"}from anywhere: ${global}` : ""}`;
+  // A bare one-letter key works only while the hub has the keys: it reads "T (in the hub)", and it is never "from anywhere"
+  // (the screenshot overlay's own tool keys are not Windows-wide keys). Any longer name (Alt+C, F8) is a real global key.
+  const tip = (label: string, key: string, global?: string) => {
+    const realGlobal = global && !/^[A-Za-z0-9]$/.test(global) ? global : undefined;
+    const shown = key && /^[A-Za-z0-9]$/.test(key) ? `${key} (in the hub)` : key;
+    return `${label}${shown ? `\nKey: ${shown}` : ""}${realGlobal ? `${shown ? " · " : "\n"}from anywhere: ${realGlobal}` : ""}`;
+  };
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const [barBottom, setBarBottom] = useState(work.w < 1000 ? 98 : 58);
+  useLayoutEffect(() => {
+    const el = barRef.current;
+    if (!el) return;
+    const measure = () => setBarBottom(Math.round(el.getBoundingClientRect().bottom - work.y));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [work.y, work.w, pinnedOnly]);
   const gap = 16;
   const capW = Math.min(300, work.w - 2 * gap);
-  const quickW = Math.min(330, work.w - 2 * gap);
-  const recentW = Math.max(280, Math.min(640, work.w - capW - quickW - 4 * gap));
-  const top = 64;
+  // Three columns need about 974 px; narrower (a small window, 150 % scaling) Recent takes the column beside Capture and Quick settings sits under it, and the top bar wraps: panels never overlap (card T30).
+  const narrow = work.w < 974;
+  const recentW = narrow ? Math.max(MIN_W, work.w - capW - 3 * gap) : Math.max(280, Math.min(640, work.w - capW - Math.min(330, work.w - 2 * gap) - 4 * gap));
+  const quickW = narrow ? recentW : Math.min(330, work.w - 2 * gap);
+  // The panels start under the top bar as it is (one row, or two when the window is small): measured, never guessed.
+  const top = pinnedOnly ? 64 : Math.max(64, barBottom + 6);
+  const recentH = narrow ? Math.max(140, Math.min(300, work.h - top - 200 - 2 * gap - 56)) : Math.min(520, work.h - top - 104); // 104: the widget keeps 56 px above the bottom bar (trial playlist)
   const toggles: [WidgetId, string, string][] = [
     ["capture", "Capture", hk(HUB_LABEL.panels[0])],
     ["recent", "Recent", hk(HUB_LABEL.panels[1])],
@@ -1163,18 +1265,19 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
       {/* The layer's top bar: status, widget switches, the ways into the app, close. */}
       {!pinnedOnly && (
       <div
-        className="absolute flex -translate-x-1/2 items-center gap-1 rounded-2xl border border-white/10 bg-[#17191f]/[0.97] p-1.5 text-[12px] text-white shadow-[0_18px_60px_rgba(0,0,0,0.55)]"
-        style={{ left: work.x + work.w / 2, top: work.y + 12, maxWidth: work.w - 24 }}
+        ref={barRef}
+        className="absolute flex -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-2xl border border-white/10 bg-[#17191f]/[0.97] p-1.5 text-[12px] text-white shadow-[0_18px_60px_rgba(0,0,0,0.55)]"
+        style={{ left: work.x + work.w / 2, top: work.y + 12, width: "max-content", maxWidth: work.w - 24 }}
         onPointerDown={(e) => e.stopPropagation()}
         data-testid="hub-topbar"
       >
         <span
           className="flex items-center gap-1.5 px-2 font-semibold tracking-tight"
-          title={stats ? (replayOn ? `Instant replay on · keeps the last ${lengthText(stats.buffer_seconds)}` : "Instant replay is off") : undefined}
+          title={stats ? brief.title : undefined}
         >
-          <span className={cn("h-2 w-2 shrink-0 rounded-full", replayOn ? "bg-emerald-400" : "bg-white/25")} />
+          <span className={cn("h-2 w-2 shrink-0 rounded-full", brief.tone === "on" ? "bg-emerald-400" : brief.tone === "warn" ? "bg-amber-400" : "bg-white/25")} />
           Lastshot
-          {stats && <span className="hidden text-[11px] font-normal text-white/50 xl:inline">{replayOn ? "Replay on" : "Replay off"}</span>}
+          {stats && <span className={cn("hidden text-[11px] font-normal xl:inline", brief.tone === "warn" ? "text-amber-300/90" : "text-white/50")}>{!replayOn && replaySwitch ? "Starting" : brief.word}</span>}
         </span>
         <div className="mx-0.5 h-6 w-px bg-white/15" />
         {toggles.map(([id, label, k]) => (
@@ -1184,7 +1287,7 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
             aria-pressed={open[id]}
             title={`${open[id] ? "Hide" : "Show"} ${label}${k ? ` · key ${k}` : ""}`}
             onClick={() => toggle(id)}
-            className={cn("flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5", open[id] ? "bg-white/15 text-white" : "text-white/60 hover:bg-white/10 hover:text-white")}
+            className={cn("flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 min-[1000px]:px-2.5", open[id] ? "bg-white/15 text-white" : "text-white/60 hover:bg-white/10 hover:text-white")}
             data-testid={`hub-toggle-${id}`}
           >
             {icon(id === "capture" ? "snip" : id === "recent" ? "clips" : "settings")}
@@ -1199,9 +1302,9 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
             ["editor", "Editor"],
           ] as const
         ).map(([tab, label]) => (
-          <button key={tab} type="button" title={`${live ? `${label}: opens in Lastshot's window (you leave the game)` : `${label}: opens in Lastshot's window`}${hk(HUB_LABEL[tab]) ? ` (${hk(HUB_LABEL[tab])})` : ""}`} onClick={() => go(tab)} className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-[12px] text-white/70 hover:bg-white/10 hover:text-white" data-testid={`hub-go-${tab}`}>
+          <button key={tab} type="button" title={`${live ? `${label}: opens in Lastshot's window (you leave the game)` : `${label}: opens in Lastshot's window`}${hk(HUB_LABEL[tab]) ? ` (${hk(HUB_LABEL[tab])})` : ""}`} onClick={() => go(PAGE_OF[tab])} className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-[12px] text-white/70 hover:bg-white/10 hover:text-white" data-testid={`hub-go-${tab}`}>
             {icon(tab)}
-            {label}
+            <span className="hidden min-[1100px]:inline">{label}</span>
           </button>
         ))}
         <button
@@ -1209,10 +1312,11 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
           onClick={onlyBar}
           title={tip("Only the control bar: hides Lastshot's window and keeps the control bar on screen (record, save replay, screenshot)", hk(HUB_LABEL.onlyBar))}
           className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-[12px] text-white/70 hover:bg-white/10 hover:text-white"
+          aria-label="Control bar"
           data-testid="hub-only-bar"
         >
           {icon("bar")}
-          Control bar
+          <span className="hidden min-[1000px]:inline">Control bar</span>
         </button>
         <button
           type="button"
@@ -1238,7 +1342,7 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
         </button>
         {noFocus && live && (
           <span
-            className="hidden whitespace-nowrap px-1 text-[11px] text-white/45 lg:inline"
+            className="hidden whitespace-nowrap px-1 text-[11px] text-white/45 min-[1360px]:inline"
             title={`While the hub is open, Esc${live.lengths.length ? `, ${live.mods}+1-${live.lengths.length}` : ""}${live.shotKey ? ` and ${live.mods}+${live.shotKey}` : ""} are the hub's; every other key and shortcut goes to the game.`}
             data-testid="hub-live-keys"
           >
@@ -1250,15 +1354,15 @@ export default function SnipHub({ note: firstNote, work, keys, onAction, onBack,
             ?
           </button>
         )}
-        <button type="button" title={live ? `Close (Esc or ${live.closeKey}). Every other key goes to the game` : `Close (Esc${keys.hub ? ` or ${keys.hub}` : ""})`} onClick={onClose} className="grid h-8 w-8 place-items-center rounded-lg text-white/60 hover:bg-white/10 hover:text-white" data-testid="hub-close">
+        <button type="button" title={live ? `Close (${live.closeKey && live.closeKey !== "Esc" ? `Esc or ${live.closeKey}` : "Esc"}). Every other key goes to the game` : `Close (Esc${keys.hub ? ` or ${keys.hub}` : ""})`} onClick={onClose} className="grid h-8 w-8 place-items-center rounded-lg text-white/60 hover:bg-white/10 hover:text-white" data-testid="hub-close">
           ✕
         </button>
       </div>
       )}
 
       {open.capture && showW("capture") && (
-        <Widget key={"capture" + layoutVer} id="capture" title="Capture" work={work} def={{ x: gap, y: top }} width={capW} hotkey={hk(HUB_LABEL.panels[0])} onHide={() => toggle("capture", false)} pinned={pinned.includes("capture")} onPin={() => togglePin("capture")}>
-          {live && <LiveClips live={live} onSaved={(text) => say(text)} />}
+        <Widget key={"capture" + layoutVer} id="capture" title="Capture" work={work} def={{ x: gap, y: top }} width={capW} maxHeight={work.h - top - 56} hotkey={hk(HUB_LABEL.panels[0])} onHide={() => toggle("capture", false)} pinned={pinned.includes("capture")} onPin={() => togglePin("capture")}>
+          {liveShown && <LiveClips live={liveShown} onSaved={(text) => say(text)} onTurnOn={() => setReplay(true)} turning={turning} starting={replaySwitch && !replayOn} />}
           <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(118px, 1fr))" }}>
             {tiles.map((t) => (
               <button
@@ -1292,9 +1396,9 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
           id="recent"
           title="Recent"
           work={work}
-          def={{ x: Math.max(gap, (work.w - recentW) / 2), y: top }}
+          def={{ x: narrow ? capW + 2 * gap : Math.max(gap, (work.w - recentW) / 2), y: top }}
           width={recentW}
-          maxHeight={Math.min(520, work.h - top - 60)}
+          maxHeight={recentH}
           hotkey={hk(HUB_LABEL.panels[1])}
           onHide={() => toggle("recent", false)}
           pinned={pinned.includes("recent")}
@@ -1323,6 +1427,7 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
           }
         >
           <div className="mb-2 flex items-center gap-2">
+            <span className="relative flex min-w-0 flex-1 items-center">
             <input
               aria-label="Search clips and pictures"
               data-esc-clears=""
@@ -1335,15 +1440,32 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
                   e.stopPropagation();
                   setQuery("");
                 } else if (e.key === "Escape") (e.target as HTMLInputElement).blur();
-                else if (e.key !== "Tab") e.stopPropagation();
+                else if (e.key === "Enter" && query.trim() && shown[0]) {
+                  // Enter opens the newest match (Ctrl+Enter: every match, in Lastshot's Files).
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.ctrlKey) searchInApp(query);
+                  else go(shown[0].kind === "clip" ? shown[0].clip.path : shown[0].shot.path);
+                } else if (e.key !== "Tab") e.stopPropagation();
               }}
               placeholder={noFocus ? "Search: open Lastshot to type" : "Search…"}
               disabled={noFocus}
               title={noFocus ? "Typing would take the focus from the game (it could minimise). Search in Lastshot's Clips page." : undefined}
-              className="h-7 min-w-0 flex-1 rounded-md disabled:opacity-60 border border-white/12 bg-black/30 px-2 text-[12px] text-white outline-none placeholder:text-white/35 focus:border-[#6f83e6]"
+              className="h-7 min-w-0 flex-1 rounded-md disabled:opacity-60 border border-white/12 bg-black/30 pl-2 pr-7 text-[12px] text-white outline-none placeholder:text-white/35 focus:border-[#6f83e6]"
               data-testid="hub-search"
             />
-            <button type="button" onClick={() => go("lastshot://clips/all")} title="All clips and pictures, in Lastshot's window" className="shrink-0 rounded-md px-2 py-1 text-[#9fb0ff] hover:bg-white/10">
+            {query && (
+              <button type="button" aria-label="Clear search" title="Clear the search" onMouseDown={(e) => e.preventDefault()} onClick={() => setQuery("")} className="absolute right-1 grid h-5 w-5 place-items-center rounded text-[11px] text-white/55 hover:bg-white/10 hover:text-white" data-testid="hub-search-clear">
+                ✕
+              </button>
+            )}
+            </span>
+            {query.trim() && found > 0 && (
+              <span className="shrink-0 text-[11px] tabular-nums text-white/55" data-testid="hub-search-count" title={describeQuery(query).sentence || undefined}>
+                {found > shown.length ? `${shown.length} of ${found}` : `${found} found`}
+              </span>
+            )}
+            <button type="button" onClick={() => (query.trim() ? searchInApp(query) : go("lastshot://clips/all"))} title={query.trim() ? "Every match, in Lastshot's Files (Ctrl+Enter in the box)" : "All clips and pictures, in Lastshot's window"} className="shrink-0 rounded-md px-2 py-1 text-[#9fb0ff] hover:bg-white/10" data-testid="hub-all">
               All ›
             </button>
           </div>
@@ -1359,7 +1481,7 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
                 testid="hub-recent-empty"
                 title={
                   query
-                    ? "Nothing matches."
+                    ? `Nothing matches ${describeQuery(query).sentence || query.trim()}`
                     : filter === "shots"
                       ? "No screenshots yet. Take one: it shows up here."
                       : filter === "clips"
@@ -1368,7 +1490,7 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
                 }
                 actions={
                   query
-                    ? [{ label: "Clear search", run: () => setQuery("") }]
+                    ? [{ label: "Clear search", run: () => setQuery("") }, { label: "Search all clips", run: () => searchInApp(query) }]
                     : filter === "clips"
                       ? [{ label: "Record an area", run: () => onAction("rec-area") }]
                       : [{ label: "Screenshot", run: () => onAction("snip") }]
@@ -1383,6 +1505,7 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
                     key={it.clip.path}
                     clip={it.clip}
                     fresh={lib.fresh.has(keyOf(it.clip.path))}
+                    named={!!query.trim()}
                     onOpen={() => go(it.clip.path)}
                     onPin={() =>
                       void popOutClip(it.clip)
@@ -1415,7 +1538,25 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
       )}
 
       {open.quick && showW("quick") && settings && (
-        <Widget key={"quick" + layoutVer} id="quick" title="Quick settings" work={work} def={{ x: work.w - quickW - gap, y: top }} width={quickW} hotkey={hk(HUB_LABEL.panels[2])} onHide={() => toggle("quick", false)} pinned={pinned.includes("quick")} onPin={() => togglePin("quick")}>
+        <Widget key={"quick" + layoutVer} id="quick" title="Quick settings" work={work} def={narrow ? { x: capW + 2 * gap, y: top + recentH + gap } : { x: work.w - quickW - gap, y: top }} width={quickW} maxHeight={narrow ? Math.max(120, work.h - top - recentH - gap - 56) : undefined} hotkey={hk(HUB_LABEL.panels[2])} onHide={() => toggle("quick", false)} pinned={pinned.includes("quick")} onPin={() => togglePin("quick")}>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={replaySwitch}
+            aria-label="Instant replay"
+            disabled={turning}
+            onClick={() => setReplay(!replaySwitch)}
+            title={replayOn ? `Instant replay is on: it keeps the last ${lengthText(settings.bufferSeconds)}. Click to turn it off` : "Instant replay is off: nothing is kept to save. Click to turn it on"}
+            className="mb-2 flex w-full items-center justify-between gap-2 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-left text-[12px] text-white/85 hover:bg-white/10 disabled:opacity-60"
+            data-testid="hub-replay-switch"
+          >
+            <span>
+              Instant replay <span className="text-white/50">{turning ? "…" : replaySwitch ? "on" : "off"}</span>
+            </span>
+            <span className={cn("relative h-4 w-7 shrink-0 rounded-full transition-colors", replaySwitch ? "bg-[#5d72db]" : "bg-white/20")}>
+              <span className={cn("absolute top-0.5 h-3 w-3 rounded-full bg-white transition-all", replaySwitch ? "left-3.5" : "left-0.5")} />
+            </span>
+          </button>
           <QuickSettings tone="overlay" drop="down" settings={settings} picture={stats ? { width: stats.width, height: stats.height } : undefined} onPatch={patch} onAdvanced={(section) => openSettings(section)} />
           <button type="button" onClick={() => openSettings(null)} title={tip("Every setting, here over the screen", hk(HUB_LABEL.panels[3]))} className="mt-2 w-full rounded-lg border border-white/12 py-1.5 text-white/80 hover:bg-white/10" data-testid="hub-all-settings">
             All settings
@@ -1429,17 +1570,20 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
           id="settings"
           title="Settings"
           work={work}
-          def={{ x: Math.max(gap, (work.w - settingsW) / 2), y: top + 8 }}
+          def={{ x: roomBesideCapture && open.capture ? capW + 2 * gap : Math.max(gap, (work.w - settingsW) / 2), y: top + 8 }}
           width={settingsW}
-          maxHeight={work.h - top - 40}
+          maxHeight={work.h - top - 84}
           hotkey={hk(HUB_LABEL.panels[3])}
           onHide={() => toggle("settings", false)}
           pinned={pinned.includes("settings")}
           onPin={() => togglePin("settings")}
         >
-          <SettingsWidget settings={settings} stats={stats} onPatch={patch} focus={settingsFocus} failed={loadFailed} onRetry={() => setLoadTry((n) => n + 1)} />
+          <SettingsWidget history={settingsHistory} settings={settings} stats={stats} onPatch={patch} focus={settingsFocus} failed={loadFailed} onRetry={() => setLoadTry((n) => n + 1)} />
         </Widget>
       )}
+
+      {/* Restore defaults and the other questions Settings asks: the hub is a window of its own and needs its own host. */}
+      <ConfirmHost />
 
       {/* The first read of the settings failed: the Quick and Settings panels have nothing to show. */}
       {loadFailed && !settings && (
@@ -1477,6 +1621,22 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
           <span className="font-medium text-[#ffd479]">{note}</span>
         ) : (
           <span className="text-white/55">
+            {noFocus && live ? (
+              <>
+                {live.lengths.length > 0 && (
+                  <>
+                    <b className="font-mono text-white/85">{live.mods}+1-{live.lengths.length}</b> save a clip ·{" "}
+                  </>
+                )}
+                {live.shotKey && (
+                  <>
+                    <b className="font-mono text-white/85">{live.mods}+{live.shotKey}</b> screenshot ·{" "}
+                  </>
+                )}
+                <b className="font-mono text-white/85">Esc{live.closeKey && live.closeKey !== "Esc" ? ` / ${live.closeKey}` : ""}</b> close
+              </>
+            ) : (
+            <>
             {(
               [
                 ["Screenshot", "screenshot"],
@@ -1490,6 +1650,8 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
               </span>
             ))}
             <b className="font-mono text-white/85">Tab</b> screenshot · <b className="font-mono text-white/85">Esc</b> close
+            </>
+            )}
           </span>
         )}
        </span>
@@ -1518,7 +1680,7 @@ Turn instant replay on first (Quick settings, Home, or its shortcut)` : tip(t.la
  * the length you choose (minus / plus, or the wheel over it), and how much is
  * recorded so far. Lengths longer than that are dimmed: they save what there is.
  */
-function LiveClips({ live, onSaved }: { live: LiveHub; onSaved: (text: string) => void }) {
+function LiveClips({ live, onSaved, onTurnOn, turning, starting }: { live: LiveHub; onSaved: (text: string) => void; onTurnOn: () => void; turning: boolean; starting: boolean }) {
   const [custom, setCustom] = useState(() => Math.min(45, Math.max(5, live.buffer)));
   const [busy, setBusy] = useState<number | null | undefined>(undefined);
   const label = (s: number | null) => (s == null ? `All ${lengthText(live.buffer)}` : s < 60 ? `${s} s` : s % 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s / 60} min`);
@@ -1531,17 +1693,22 @@ function LiveClips({ live, onSaved }: { live: LiveHub; onSaved: (text: string) =
       .catch((e) => onSaved(errSentence(e)))
       .finally(() => setBusy(undefined));
   };
+  if (!live.replayOn && starting)
+    return <div className="mb-3 rounded-xl border border-white/10 bg-white/[0.04] p-3 text-[12px] text-white/60" data-testid="hub-live-starting">Instant replay is starting: you can clip in a moment.</div>;
   if (!live.replayOn)
     return (
       <div className="mb-3 rounded-xl border border-white/10 bg-white/[0.04] p-3 text-[12px] text-white/60">
-        Instant replay is off: turn it on in Quick settings to clip what just happened.
+        Instant replay is off: nothing is being kept to clip.
+        <button type="button" onClick={onTurnOn} disabled={turning} className="mt-2 block h-7 rounded-md bg-[#5d72db] px-3 text-[12px] font-medium text-white hover:bg-[#6f83e6] disabled:opacity-60" data-testid="hub-replay-on">
+          {turning ? "Turning on…" : "Turn on instant replay"}
+        </button>
       </div>
     );
   const kbd = "rounded bg-black/40 px-1.5 py-px font-mono text-[10px] text-white/65";
   return (
     <div className="mb-3 rounded-xl border border-white/10 bg-white/[0.04] p-2.5" data-testid="hub-live-clips">
       <div className="mb-2 flex items-baseline justify-between gap-2">
-        <span className="text-[12px] font-semibold text-white/90">Clip the last</span>
+        <span className="whitespace-nowrap text-[12px] font-semibold text-white/90">Clip the last</span>
         <span className="text-[10.5px] text-white/45">{lengthText(Math.round(live.kept))} recorded so far</span>
       </div>
       <div className="grid gap-1.5" style={{ gridTemplateColumns: `repeat(${Math.min(5, Math.max(1, live.lengths.length))}, minmax(0, 1fr))` }}>
@@ -1550,7 +1717,7 @@ function LiveClips({ live, onSaved }: { live: LiveHub; onSaved: (text: string) =
             key={l.key}
             type="button"
             onClick={() => run(l.seconds)}
-            title={`Save the last ${l.seconds == null ? "of the buffer" : label(l.seconds)} as a clip${l.seconds != null && l.seconds > live.kept + 1 ? ` (only ${Math.round(live.kept)} s are recorded yet: that much is saved)` : ""}`}
+            title={`Save the last ${l.seconds == null ? "of the buffer" : label(l.seconds)} as a clip (${live.mods}+${l.key})${l.seconds != null && l.seconds > live.kept + 1 ? ` (only ${Math.round(live.kept)} s are recorded yet: that much is saved)` : ""}`}
             className={cn(
               "flex flex-col items-center gap-1 rounded-lg border border-white/10 bg-white/[0.06] px-1 py-2 transition-colors hover:border-[#6f83e6] hover:bg-white/10",
               l.seconds != null && l.seconds > live.kept + 1 && "opacity-60",
@@ -1559,7 +1726,7 @@ function LiveClips({ live, onSaved }: { live: LiveHub; onSaved: (text: string) =
             data-testid={`hub-clip-${l.seconds ?? "all"}`}
           >
             <span className="text-[13px] font-semibold text-white">{busy === l.seconds ? "Saving…" : label(l.seconds)}</span>
-            <kbd className={kbd}>{live.mods}+{l.key}</kbd>
+            <kbd className={kbd} title={`${live.mods}+${l.key}, from anywhere while the hub is open`}>{l.key}</kbd>
           </button>
         ))}
       </div>

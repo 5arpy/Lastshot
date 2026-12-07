@@ -179,3 +179,21 @@ export function rowHeight(l: ListPrefs): number {
   const base = l.density === "compact" ? 24 : 30;
   return l.thumbs === "always" ? Math.max(base, l.thumbSize + 6) : base;
 }
+
+/** The Clips and list rows of Settings as the values those rows show (one place for Settings and its history steps, card T14). */
+export function moduleRow(m: ModulePrefs = read()): Record<string, unknown> {
+  const l = m.lists;
+  return { openInPlace: m.openInPlace, openOthers: m.openOthers, openAgain: m.openAgain, side: m.side.open ? m.side.dock : "off", follow: m.side.follow, pictures: l.files.thumbs === "always" || l.browse.thumbs === "always" || l.queue.thumbs === "always", names: l.queue.names, all: m };
+}
+/** Puts row values (as `moduleRow` gives them) back: the side panel's place, pictures and names on every list, `all` the whole set. */
+export function putModuleRow(p: Record<string, unknown>): void {
+  if (p.all !== undefined) modulePrefs.replaceAll(p.all);
+  const top = Object.fromEntries(Object.entries(p).filter(([k]) => k === "openInPlace" || k === "openOthers" || k === "openAgain"));
+  if (Object.keys(top).length) modulePrefs.set(top);
+  if (p.side !== undefined) modulePrefs.setSide(p.side === "off" ? { open: false } : { open: true, dock: p.side === "left" ? "left" : "right" });
+  if (p.follow !== undefined) modulePrefs.setSide({ follow: !!p.follow });
+  for (const k of ["files", "browse", "queue"] as const) {
+    if (p.pictures !== undefined) modulePrefs.setList(k, { thumbs: p.pictures ? "always" : "off" });
+    if (p.names === "start" || p.names === "middle" || p.names === "end") modulePrefs.setList(k, { names: p.names });
+  }
+}

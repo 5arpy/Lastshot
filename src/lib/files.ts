@@ -12,6 +12,8 @@ export interface FsEntry {
   dir: boolean;
   size: number;
   modifiedMs: number;
+  /** When it was made (0 or missing = unknown; `dc:` searches read it). */
+  createdMs?: number;
   hidden: boolean;
   readonly: boolean;
 }
@@ -50,6 +52,10 @@ export interface SearchBatch {
   id: number;
   items: FsEntry[];
   scanned: number;
+  /** Folders opened, folders that could not be opened, and the folder being read (progress ticks arrive with no items). */
+  folders?: number;
+  denied?: number;
+  at?: string;
   done: boolean;
 }
 const DROP_MESSAGE = "lastshot-drop:";
@@ -190,6 +196,11 @@ export const fs = {
   moveBack: (pairs: [string, string][]): Promise<number> => invoke("fs_move_back", { pairs }),
   /** Files on the clipboard as File Explorer sees them (cut = move on paste). */
   setClipboard: (paths: string[], cut: boolean): Promise<void> => invoke("fs_set_clipboard", { paths, cut }),
+  /** The clipboard as text; the stub session lets a journey set window.__stubClipText (the real app never does). */
+  clipboardText: (): Promise<string> => {
+    const stub = (window as unknown as { __stubClipText?: string }).__stubClipText;
+    return typeof stub === "string" ? Promise.resolve(stub) : navigator.clipboard.readText().catch(() => "");
+  },
   clipboardFiles: (): Promise<{ paths: string[]; cut: boolean }> =>
     isTauri() ? invoke("fs_clipboard_files") : Promise.resolve({ paths: [], cut: false }),
   /** Native drag of real files (call in `dragstart` after `preventDefault`). */

@@ -16,7 +16,7 @@
 //!
 //! Pure functions; the numbers are tested below.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -33,6 +33,20 @@ static LIMIT_MB: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_limit_mb(mb: u32) {
     LIMIT_MB.store(mb, Ordering::Relaxed);
+}
+
+/// Whether the replay may give back its oldest part when memory is short: the
+/// user's "Shorter replay on low battery or low memory" switch (2026-12-07: it
+/// was off and the replay still dropped to 30 s while a game used the RAM).
+/// Off: the replay keeps its full length and Windows uses the page file.
+static SHORTEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_shorten(on: bool) {
+    SHORTEN.store(on, Ordering::Relaxed);
+}
+
+pub fn shorten() -> bool {
+    SHORTEN.load(Ordering::Relaxed)
 }
 
 pub fn limit_mb() -> u32 {

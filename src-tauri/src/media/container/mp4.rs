@@ -277,8 +277,15 @@ pub(crate) fn build_moov(tracks: &[MoovTrack]) -> Vec<u8> {
     b.u32(tracks.len() as u32 + 1);
     close_box(&mut b, p);
 
+    // Several sound tracks (the mix, then each kind of sound): one choice
+    // group, and only the first is on, so every player plays the mix and
+    // lists the rest (a QuickTime-style player would otherwise play them all).
+    let sounds = tracks.iter().filter(|t| !t.cfg.is_video()).count();
+    let first_sound = tracks.iter().position(|t| !t.cfg.is_video());
     for (i, t) in tracks.iter().enumerate() {
-        trak(&mut b, i as u32 + 1, t);
+        let video = t.cfg.is_video();
+        let group = if !video && sounds > 1 { 1 } else { 0 };
+        trak(&mut b, i as u32 + 1, t, group, video || first_sound == Some(i));
     }
 
     if fragmented {
@@ -298,12 +305,13 @@ pub(crate) fn build_moov(tracks: &[MoovTrack]) -> Vec<u8> {
     b
 }
 
-fn trak(b: &mut Vec<u8>, id: u32, t: &MoovTrack) {
+fn trak(b: &mut Vec<u8>, id: u32, t: &MoovTrack, group: u16, enabled: bool) {
     let cfg = t.cfg;
     let video = cfg.is_video();
     let trak = open_box(b, b"trak");
     let tk_dur = t.table.map(|x| track_movie_duration(cfg, x)).unwrap_or(0);
-    let p = open_full(b, b"tkhd", 1, 3);
+    // Flags: in the movie, and on (enabled) unless another track of its group plays.
+    let p = open_full(b, b"tkhd", 1, if enabled { 3 } else { 2 });
     b.u64(0);
     b.u64(0);
     b.u32(id);
@@ -311,7 +319,7 @@ fn trak(b: &mut Vec<u8>, id: u32, t: &MoovTrack) {
     b.u64(tk_dur);
     b.zeros(8);
     b.u16(0); // layer
-    b.u16(0); // alternate group
+    b.u16(group); // alternate group
     b.u16(if video { 0 } else { 0x0100 });
     b.u16(0);
     for m in MATRIX {
@@ -351,7 +359,16 @@ fn trak(b: &mut Vec<u8>, id: u32, t: &MoovTrack) {
     b.u32(0);
     b.extend_from_slice(if video { b"vide" } else { b"soun" });
     b.zeros(12);
-    b.extend_from_slice(if video { VIDEO_NAME } else { SOUND_NAME }.as_bytes());
+    // Our own handler names mark our files (the reader looks for them; the
+    // picture's is enough); a named sound track ("Mix", "Valorant", "Discord")
+    // carries its own name, which ffmpeg-based players (VLC, mpv, Premiere's
+    // importer) list as the track's name.
+    let hname = match cfg.name.as_deref() {
+        Some(n) if !video && !n.is_empty() => n,
+        _ if video => VIDEO_NAME,
+        _ => SOUND_NAME,
+    };
+    b.extend_from_slice(hname.as_bytes());
     b.u8(0);
     close_box(b, p);
 
@@ -392,6 +409,14 @@ fn trak(b: &mut Vec<u8>, id: u32, t: &MoovTrack) {
     close_box(b, stbl);
     close_box(b, minf);
     close_box(b, mdia);
+    // The track's name (udta/name): VLC, mpv and MPC list it.
+    if let Some(n) = cfg.name.as_deref().filter(|n| !n.is_empty()) {
+        let udta = open_box(b, b"udta");
+        let p = open_box(b, b"name");
+        b.extend_from_slice(&n.as_bytes()[..n.len().min(120)]);
+        close_box(b, p);
+        close_box(b, udta);
+    }
     close_box(b, trak);
 }
 
@@ -592,6 +617,9 @@ struct WTrack {
     /// The newest sample's decode time and nominal duration: its real
     /// duration is known when the next sample arrives.
     pending: Option<(i64, u32)>,
+    /// Left out of the finished index (a separate sound track that stayed
+    /// silent); its samples stay behind as unused bytes.
+    left_out: bool,
 }
 
 /// What a finished file holds.
@@ -634,6 +662,23 @@ pub struct Mp4Writer {
 }
 
 impl Mp4Writer {
+    /// Renames a track before the file is finished (a recording names its
+    /// sound tracks after what was heard in it). The finished index carries
+    /// the new name; a hybrid file cut off before that keeps the first one.
+    pub fn rename(&mut self, track: usize, name: String) {
+        if let Some(t) = self.tracks.get_mut(track) {
+            t.cfg.name = Some(name);
+        }
+    }
+
+    /// Leaves a track out of the finished file (it stays in a fragmented
+    /// file cut off before that).
+    pub fn leave_out(&mut self, track: usize) {
+        if let Some(t) = self.tracks.get_mut(track) {
+            t.left_out = true;
+        }
+    }
+
     pub fn create(path: &Path, mode: Mode, tracks: Vec<TrackConfig>) -> io::Result<Self> {
         Self::create_with(path, mode, tracks, None)
     }
@@ -689,6 +734,7 @@ impl Mp4Writer {
                 frag_dts: 0,
                 last_dts: None,
                 pending: None,
+                left_out: false,
             })
             .collect();
         Ok(Self {
@@ -928,7 +974,7 @@ impl Mp4Writer {
             t.table.trim_durs();
         }
         let list: Vec<MoovTrack> =
-            self.tracks.iter().filter(|t| t.table.samples() > 0).map(|t| MoovTrack { cfg: &t.cfg, table: Some(&t.table) }).collect();
+            self.tracks.iter().filter(|t| t.table.samples() > 0 && !t.left_out).map(|t| MoovTrack { cfg: &t.cfg, table: Some(&t.table) }).collect();
         let info = Finished {
             bytes: self.pos,
             seconds: self
@@ -1327,6 +1373,7 @@ fn parse_stsd(stsd: &[u8], timescale: u32) -> Result<TrackConfig, String> {
             channels: if c2 > 0 { c2 } else { channels },
             config: asc,
             bitrate: avg,
+            name: None,
         })
     }
 }
@@ -1343,6 +1390,28 @@ fn read_table_u32(b: &[u8], fields: usize) -> io::Result<Vec<u32>> {
         v.push(r.u32()?);
     }
     Ok(v)
+}
+
+/// A track's own name: its udta/name (ours, QuickTime, ffmpeg's title), else
+/// a handler name that is not a tool's generic one ("SoundHandler").
+pub(super) fn track_name(trak: &[u8], hdlr: &[u8]) -> Option<String> {
+    let clean = |b: &[u8]| {
+        let b = b.split(|c| *c == 0).next().unwrap_or(&[]);
+        // A QuickTime handler name may start with its length byte.
+        let b = match b.first() {
+            Some(&n) if n as usize == b.len() - 1 && n > 0 => &b[1..],
+            _ => b,
+        };
+        let s = String::from_utf8_lossy(b).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    if let Some(n) = child(trak, b"udta").and_then(|u| child(u, b"name")).and_then(clean) {
+        return Some(n);
+    }
+    let n = clean(hdlr.get(24..)?)?;
+    let l = n.to_ascii_lowercase();
+    let generic = n == VIDEO_NAME || n == SOUND_NAME || l.contains("handler") || l.starts_with("core media") || l.starts_with("gpac") || l.starts_with("mainconcept") || l.starts_with("apple ") || l == "sound" || l == "video" || l == "audio" || l == "stereo" || l == "mono";
+    (!generic).then_some(n)
 }
 
 fn parse_trak(trak: &[u8], movie_ts: u32) -> io::Result<Trak> {
@@ -1369,7 +1438,10 @@ fn parse_trak(trak: &[u8], movie_ts: u32) -> io::Result<Trak> {
     }
     let stbl = child(mdia, b"minf").and_then(|m| child(m, b"stbl")).ok_or_else(|| bad("track without stbl"))?;
     match child(stbl, b"stsd").map(|s| parse_stsd(s, timescale)) {
-        Some(Ok(c)) => out.config = Some(c),
+        Some(Ok(mut c)) => {
+            c.name = track_name(trak, hdlr);
+            out.config = Some(c);
+        }
         Some(Err(name)) => {
             out.unsupported = Some(name);
             return Ok(out);

@@ -3,13 +3,15 @@ import { askText } from "../lib/textAsk";
 import { getHistorySettings, onHistorySettings, setHistorySettings } from "../lib/history/settings";
 import { allScopes, type Scope } from "../lib/history/scope";
 import { ago, layoutTree } from "../lib/history/layout";
-import { describeStep, historyNotice, panel, panelScope, useAnyScope, usePanel, useScopeVersion } from "../lib/history/panel";
+import { DOCK_DEFAULT, DOCK_MIN, dockWidth, describeStep, historyNotice, panel, stepScope, panelScope, useAnyScope, usePanel, useScopeVersion } from "../lib/history/panel";
 import type { HistNode } from "../lib/history/tree";
 import PopMenu, { type PopMenuItem } from "./PopMenu";
+import { UndoSteps } from "./UndoSteps";
 import { cn } from "../utils/cn";
 import { useSyncExternalStore } from "react";
 import { keyHint } from "../lib/shortcuts";
 import { APP_SCOPE } from "../lib/appKeys";
+import { Portal } from "../lib/layers";
 
 const LANE = 14;
 const ROW = 26;
@@ -18,32 +20,102 @@ const COLORS = ["var(--color-accent)", "#d97706", "#059669", "#db2777", "#7c3aed
 /**
  * The history panel: every step of the scope you are in as a graph, with its
  * branches. Click a step to go there; right-click to name it. "Everything"
- * lists the steps of all scopes in time order. It floats where you put it,
- * folds to a small button, and remembers both.
+ * lists the steps of all scopes in time order. It docks beside the page (the
+ * page narrows, nothing is covered; card T42) or floats where you put it,
+ * folds to a small button, and remembers all three.
  *
  * Mount once per window (like ConfirmHost). `onSettings` opens the undo settings.
+ * `place`: a window with a dock mounts it twice, `"dock"` in the row beside its
+ * page and `"float"` over everything; each renders only its own form. A window
+ * without a dock (the present window, the capture hub) omits it: it floats.
  */
-export default function HistoryPanel({ onSettings }: { onSettings?: () => void }) {
+export default function HistoryPanel({ onSettings, place }: { onSettings?: () => void; place?: "dock" | "float" }) {
   const p = usePanel();
   useAnyScope();
   if (!p.open) return null;
-  if (p.folded) return <FoldedButton right={p.right} bottom={p.bottom} />;
-  return <Card onSettings={onSettings} />;
+  const docked = !!place && p.docked && !p.folded;
+  if (place === "dock") return docked ? <Card onSettings={onSettings} docked canDock /> : null;
+  if (docked) return null;
+  if (p.folded) return <FoldedButton />;
+  return <Card onSettings={onSettings} docked={false} canDock={!!place} />;
 }
 
-function FoldedButton({ right, bottom }: { right: number; bottom: number }) {
+/** The folded button sits above the viewer's seek bar and control row (about 76 px at the bottom), never on them. */
+const FOLDED_SPOTS: Array<{ side: "left" | "right"; bottom: number }> = [
+  { side: "left", bottom: 96 },
+  { side: "right", bottom: 96 },
+  { side: "left", bottom: 150 },
+  { side: "right", bottom: 150 },
+  { side: "left", bottom: 56 },
+];
+const FOCUSABLE = "button,input,select,textarea,a[href],[role=slider],[role=option],[role=menuitem],[role=tab]";
+
+/**
+ * Where the folded button covers no control (the viewer's seek bar and playlist, the editor's track list):
+ * the spot it is on while that one stays free (it never hops while you work), else the first free corner.
+ */
+function freeSpot(self: HTMLElement, now: number): number {
+  const w = self.offsetWidth || 32;
+  const h = self.offsetHeight || 32;
+  const others = [...document.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((e) => e !== self).map((e) => e.getBoundingClientRect()).filter((r) => r.width > 0 && r.height > 0);
+  const free = (i: number) => {
+    const sp = FOLDED_SPOTS[i];
+    const x0 = sp.side === "left" ? 16 : window.innerWidth - 16 - w;
+    const y0 = window.innerHeight - sp.bottom - h;
+    return !others.some((r) => x0 < r.right && x0 + w > r.left && y0 < r.bottom && y0 + h > r.top);
+  };
+  if (free(now)) return now;
+  for (let i = 0; i < FOLDED_SPOTS.length; i++) if (free(i)) return i;
+  return 0;
+}
+
+/**
+ * It looks for a free corner only when the layout changes (card T42, "no 0.7 s poll"): the window's size,
+ * a pane's size (a side panel opens, the dock comes or goes), a tab switch (a pane's `hidden`), a layer or
+ * panel mounted. Playback (style and text updates) never wakes it; a burst of changes is one look a frame later.
+ */
+function FoldedButton() {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [spot, setSpot] = useState(0);
+  const spotRef = useRef(0);
+  useEffect(() => {
+    let raf = 0;
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => soon());
+    const look = () => {
+      raf = 0;
+      if (!ref.current) return;
+      document.querySelectorAll("main, [data-pane]").forEach((el) => ro?.observe(el)); // a pane opened since: watch its size too
+      const next = freeSpot(ref.current, spotRef.current);
+      if (next !== spotRef.current) setSpot((spotRef.current = next));
+    };
+    const soon = () => void (raf ||= requestAnimationFrame(look));
+    look();
+    window.addEventListener("resize", soon);
+    const mo = new MutationObserver(soon);
+    mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "open", "aria-expanded", "data-docked"] });
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      window.removeEventListener("resize", soon);
+      ro?.disconnect();
+      mo.disconnect();
+    };
+  }, []);
+  const sp = FOLDED_SPOTS[spot];
   return (
-    <button
+    <Portal>
+<button
+      ref={ref}
       type="button"
       onClick={() => panel.set({ folded: false })}
       title={`History (${keyHint(APP_SCOPE, "history-panel") || "no key"}): click to open`}
       aria-label="Open the history panel"
       data-testid="history-folded"
-      style={{ right, bottom }}
-      className="fixed z-[70] flex h-8 w-8 items-center justify-center rounded-full border border-line-3 bg-surface-2 text-ink-2 shadow-lg outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+      style={{ [sp.side]: 16, bottom: sp.bottom }}
+      className="fixed z-[800] flex h-8 w-8 items-center justify-center rounded-full border border-line-3 bg-surface-2 text-ink-2 shadow-lg outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
     >
       <TreeIcon />
     </button>
+</Portal>
   );
 }
 
@@ -56,8 +128,26 @@ const TreeIcon = () => (
   </svg>
 );
 
-function Card({ onSettings }: { onSettings?: () => void }) {
+function Card({ onSettings, docked, canDock }: { onSettings?: () => void; docked: boolean; canDock: boolean }) {
   const p = usePanel();
+  // The dock's width follows the window (never more than 45 % of it): look again when the window changes.
+  const [, setWin] = useState(0);
+  useEffect(() => {
+    if (!docked) return;
+    const on = () => setWin(window.innerWidth);
+    window.addEventListener("resize", on);
+    return () => window.removeEventListener("resize", on);
+  }, [docked]);
+  const dockW = dockWidth(p.dockW);
+  // Under 400 px (a dock, a small window) "This tab | Everything" takes a row of its own, so the buttons are never cut.
+  const narrow = (docked ? dockW : Math.min(p.w, window.innerWidth - 16)) < 400;
+  // What sits fixed at the window's right edge (the toast stack) moves left of the dock: var(--history-dock).
+  useEffect(() => {
+    if (!docked) return;
+    const root = document.documentElement.style;
+    root.setProperty("--history-dock", `${dockW}px`);
+    return () => void root.removeProperty("--history-dock");
+  }, [docked, dockW]);
   const settings = useSyncExternalStore(onHistorySettings, getHistorySettings, getHistorySettings);
   const scope = panelScope(p);
   const scopes = allScopes();
@@ -70,7 +160,7 @@ function Card({ onSettings }: { onSettings?: () => void }) {
   };
 
   const onDown = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement).closest("button,select,input")) return;
+    if (docked || (e.target as HTMLElement).closest("button,select,input")) return;
     drag.current = { x: e.clientX, y: e.clientY, r: p.right, b: p.bottom };
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   };
@@ -83,12 +173,13 @@ function Card({ onSettings }: { onSettings?: () => void }) {
   };
   const onUp = () => (drag.current = null);
 
-  return (
+  const panelEl = (
     <div
       role="region"
       aria-label="History"
       data-testid="history-panel"
-      style={{ right: p.right, bottom: p.bottom, width: Math.min(p.w, window.innerWidth - 16), height: Math.min(p.h, window.innerHeight - 16) }}
+      data-docked={docked}
+      style={docked ? { width: dockW } : { right: p.right, bottom: p.bottom, width: Math.min(p.w, window.innerWidth - 16), height: Math.min(p.h, window.innerHeight - 16) }}
       onMouseDown={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}
@@ -98,14 +189,18 @@ function Card({ onSettings }: { onSettings?: () => void }) {
           panel.close();
         }
       }}
-      className="fixed z-[70] flex flex-col overflow-hidden rounded-lg border border-line-3 bg-surface-2 text-[12px] text-ink shadow-2xl"
+      className={cn(
+        "flex flex-col overflow-hidden bg-surface-2 text-[12px] text-ink",
+        docked ? "relative z-10 h-full shrink-0 border-l border-line-3 pl-1.5" : "fixed z-[800] rounded-lg border border-line-3 shadow-2xl",
+      )}
     >
-      <div onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} className="flex cursor-move items-center gap-1.5 border-b border-line px-2 py-1.5 select-none">
+      {docked && <DockEdge w={dockW} />}
+      <div onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} className={cn("flex items-center gap-1.5 border-b border-line px-2 py-1.5 select-none", narrow && "flex-wrap gap-y-1.5", !docked && "cursor-move")}>
         <span className="text-ink-3">
           <TreeIcon />
         </span>
         <span className="font-semibold">History</span>
-        <div className="ml-1 flex rounded-md border border-line-3 text-[11px]" role="tablist" aria-label="What to show">
+        <div className={cn("flex rounded-md border border-line-3 text-[11px]", narrow ? "order-last" : "ml-1")} role="tablist" aria-label="What to show">
           {(["tab", "all"] as const).map((v) => (
             <button
               key={v}
@@ -113,7 +208,7 @@ function Card({ onSettings }: { onSettings?: () => void }) {
               role="tab"
               aria-selected={p.view === v}
               onClick={() => panel.set({ view: v })}
-              className={cn("px-2 py-0.5 outline-none first:rounded-l-md last:rounded-r-md focus-visible:ring-2 focus-visible:ring-accent", p.view === v ? "bg-accent text-white" : "text-ink-3 hover:text-ink")}
+              className={cn("whitespace-nowrap px-2 py-0.5 outline-none first:rounded-l-md last:rounded-r-md focus-visible:ring-2 focus-visible:ring-accent", p.view === v ? "bg-accent text-white" : "text-ink-3 hover:text-ink")}
             >
               {v === "tab" ? "This tab" : "Everything"}
             </button>
@@ -134,7 +229,19 @@ function Card({ onSettings }: { onSettings?: () => void }) {
             ⚙
           </button>
         )}
-        <button type="button" title="Fold to a small button (the key opens it again)" aria-label="Fold" onClick={() => panel.set({ folded: true })} className="rounded px-1 text-ink-3 outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent">
+        {canDock && (
+          <button
+            type="button"
+            title={docked ? "Float: a free card over the page that you can move" : "Dock beside the page: the page narrows, nothing is covered"}
+            onClick={() => panel.set({ docked: !docked })}
+            className="rounded px-1.5 py-0.5 text-[11px] text-ink-3 outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent"
+            data-testid="history-dock"
+            data-nav="layout" /* it changes the surface itself (the page's width): a guard's live click must not judge the rest after it */
+          >
+            {docked ? "Float" : "Dock"}
+          </button>
+        )}
+        <button type="button" title="Fold to a small button (the key opens it again)" aria-label="Fold" data-nav="layout" onClick={() => panel.set({ folded: true })} className="rounded px-1 text-ink-3 outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent">
           –
         </button>
         <button type="button" title="Close" aria-label="Close" onClick={() => panel.close()} className="rounded px-1 text-ink-3 outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-accent">
@@ -177,6 +284,45 @@ function Card({ onSettings }: { onSettings?: () => void }) {
       </div>
     </div>
   );
+  // Docked it is part of the page; floating it is drawn at the top of the page like every panel.
+  return docked ? panelEl : <Portal>{panelEl}</Portal>;
+}
+
+/** The dock's left edge: drag it, or arrow keys (16 px a press, Home / End the narrowest / widest); a double-click puts the default width back. Remembered. */
+function DockEdge({ w }: { w: number }) {
+  const drag = useRef<{ x: number; w: number } | null>(null);
+  const setW = (n: number) => panel.set({ dockW: dockWidth(n) });
+  const max = dockWidth(Infinity);
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="History width"
+      aria-valuenow={w}
+      aria-valuemin={Math.min(DOCK_MIN, max)}
+      aria-valuemax={max}
+      tabIndex={0}
+      title="Drag to change the width (arrow keys too; double-click: default)"
+      data-testid="history-dock-edge"
+      onPointerDown={(e) => {
+        drag.current = { x: e.clientX, w };
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={(e) => drag.current && setW(drag.current.w - (e.clientX - drag.current.x))}
+      onPointerUp={() => (drag.current = null)}
+      onPointerCancel={() => (drag.current = null)}
+      onDoubleClick={() => setW(DOCK_DEFAULT)}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 64 : 16;
+        const to = e.key === "ArrowLeft" ? w + step : e.key === "ArrowRight" ? w - step : e.key === "Home" ? DOCK_MIN : e.key === "End" ? max : null;
+        if (to == null) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setW(to);
+      }}
+      className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-col-resize outline-none hover:bg-accent/40 focus-visible:bg-accent"
+    />
+  );
 }
 
 function ScopeView({ scope, say }: { scope: Scope<unknown>; say: (t: string, tone?: "info" | "warn") => void }) {
@@ -203,7 +349,7 @@ function ScopeView({ scope, say }: { scope: Scope<unknown>; say: (t: string, ton
   const nameIt = async (id: number) => {
     const n = t.node(id);
     if (!n) return;
-    const v = await askText({ title: n.name ? "Rename this state" : "Name this state", ok: "Save", value: n.name ?? n.label, placeholder: "Before the colour pass" });
+    const v = await askText({ title: n.name ? "Rename this state" : "Name this state", ok: "Save", value: n.name ?? n.label, placeholder: "Before the colour pass", rules: { free: true } });
     if (v === null) return;
     if (id === 0 && !t.node(0)!.name) scope.rename(0, v);
     else scope.rename(id, v);
@@ -212,8 +358,8 @@ function ScopeView({ scope, say }: { scope: Scope<unknown>; say: (t: string, ton
   const onKey = (e: React.KeyboardEvent) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
     const k = e.key;
-    if (k === "ArrowUp") void go(() => scope.redo(), "Redo", "Nothing to redo");
-    else if (k === "ArrowDown") void go(() => scope.undo(), "Undo", "Nothing to undo");
+    if (k === "ArrowUp") void stepScope(scope, "redo");
+    else if (k === "ArrowDown") void stepScope(scope, "undo");
     else if (k === "ArrowLeft") void go(() => scope.switchBranch(-1), "Go to", "There is only one branch here");
     else if (k === "ArrowRight") void go(() => scope.switchBranch(1), "Go to", "There is only one branch here");
     else if (k === "Home") void go(() => scope.jump(t.root), "Go to", "");
@@ -232,8 +378,9 @@ function ScopeView({ scope, say }: { scope: Scope<unknown>; say: (t: string, ton
   return (
     <>
       <div className="flex flex-wrap items-center gap-1 border-b border-line px-2 py-1">
-        <Tool label="Undo" disabled={!scope.canUndo || busy} onClick={() => go(() => scope.undo(), "Undo", "Nothing to undo")} testid="history-undo" />
-        <Tool label="Redo" disabled={!scope.canRedo || busy} onClick={() => go(() => scope.redo(), "Redo", "Nothing to redo")} testid="history-redo" />
+        <Tool label="Undo" title={t.undoLabel ? `Undo: ${t.undoLabel}` : "Nothing to undo"} disabled={!scope.canUndo || busy} onClick={() => void stepScope(scope, "undo")} testid="history-undo" />
+        <UndoSteps scope={scope} testid="history-undo-steps" />
+        <Tool label="Redo" title={t.redoLabel ? `Redo: ${t.redoLabel}` : "Nothing to redo"} disabled={!scope.canRedo || busy} onClick={() => void stepScope(scope, "redo")} testid="history-redo" />
         <span className="mx-1 h-4 w-px bg-line" />
         <Tool label="◀ Branch" title="Go to the previous branch" disabled={!fork || busy} onClick={() => go(() => scope.switchBranch(-1), "Go to", "")} testid="history-branch-prev" />
         <Tool label="Branch ▶" title="Go to the next branch" disabled={!fork || busy} onClick={() => go(() => scope.switchBranch(1), "Go to", "")} testid="history-branch-next" />

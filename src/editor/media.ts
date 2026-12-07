@@ -57,6 +57,11 @@ export class MediaStore {
     for (const l of this.listeners) l();
   }
 
+  /** Something drawn from the store changed outside it (a track's copy is made): the timeline redraws. */
+  changed() {
+    this.bump();
+  }
+
   private loadPeaks(path: string): Promise<void> {
     let job = this.peakJobs.get(path);
     if (!job) {

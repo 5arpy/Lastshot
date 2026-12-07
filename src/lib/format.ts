@@ -1,3 +1,6 @@
+/** One MB, the way Explorer counts it: 1 KB = 1024 B (Discord's own limit is 20 MiB). Every size we show and every limit we compare uses this. */
+export const MB = 1024 * 1024;
+
 export function formatBytes(bytes: number, digits = 1): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];

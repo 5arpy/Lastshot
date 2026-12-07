@@ -33,16 +33,27 @@ export interface Layer {
   modal: boolean;
   /** Focus is inside this layer, or on the page body. */
   focusIn: () => boolean;
+  /** Drawn on screen now (a popup in a hidden tab is not). Missing: drawn. */
+  shown?: () => boolean;
 }
 
 const stack: Layer[] = [];
+/**
+ * The depth of the Esc stack shows on the page (data-layers) so the driver's G-esc can count layers
+ * without the code (guards.mjs G-esc: a layer that did not join the stack is one Esc cannot peel).
+ */
+const showDepth = () => {
+  if (typeof document !== "undefined") document.documentElement.dataset.layers = String(stack.length);
+};
 
 export function layerPush(l: Layer): void {
   stack.push(l);
+  showDepth();
 }
 export function layerPop(l: Layer): void {
   const i = stack.indexOf(l);
   if (i >= 0) stack.splice(i, 1);
+  showDepth();
 }
 /** The topmost layer that may take Esc now: one stack, so one popup closes per press. */
 export function escOwner(): Layer | undefined {
@@ -57,13 +68,20 @@ export function topModal(): Layer | undefined {
 export function layerCount(): number {
   return stack.length;
 }
+/** The open layers drawn on screen: one left open in a hidden tab must not hold the keys of the tab in front. */
+export function shownLayerCount(): number {
+  return stack.filter((l) => !l.shown || l.shown()).length;
+}
 
 /**
  * Esc in a field: only the hub search (marked data-esc-clears) that holds text clears itself first;
  * every other control (range, number, checkbox, an empty field) lets Esc close the layer.
  */
 export function escClearsField(el: { getAttribute(n: string): string | null; value?: string } | null | undefined): boolean {
-  return !!el && el.getAttribute?.("data-esc-clears") != null && !!el.value;
+  if (!el) return false;
+  // A value box (commitBox) ends itself on Esc and stops there: a layer behind it stays.
+  if (el.getAttribute?.("data-commit-box") != null) return true;
+  return el.getAttribute?.("data-esc-clears") != null && !!el.value;
 }
 
 /** The page may move focus only while its window is the active one (a hub over a game, a pop-out bar). */

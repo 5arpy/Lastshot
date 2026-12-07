@@ -6,8 +6,8 @@
  * to show.
  */
 import { useEffect, useRef, useState } from "react";
-import { useFitInWindow } from "../lib/popupDismiss";
-import { CloseX, usePopupLayer } from "./Popup";
+import FloatPop from "./FloatPop";
+import { CloseX } from "./Popup";
 import { cancelJob, clearFinished, secondsLeft, useJobs, type Job } from "../lib/jobs";
 import { etaLabel } from "../lib/eta";
 import { cn } from "../utils/cn";
@@ -33,8 +33,6 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
 
   // The popup owns Esc (from the trigger too, since the layer covers the whole wrapper), takes focus on open and gives it back.
   const panel = useRef<HTMLDivElement | null>(null);
-  usePopupLayer(() => setOpen(false), ref, open);
-  useFitInWindow(panel, open);
   useEffect(() => {
     if (open) panel.current?.focus({ preventScroll: true });
   }, [open]);
@@ -47,7 +45,8 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+      const t = e.target as Node;
+      if (!ref.current?.contains(t) && !panel.current?.contains(t)) setOpen(false);
     };
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
@@ -91,7 +90,7 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
         {running.length > 0 && <span className="font-mono tabular-nums">{p === null ? running.length : `${Math.round(p * 100)}%`}{queued.length > 0 && <span className="text-ink-4"> +{queued.length}</span>}</span>}
       </button>
       {open && (
-        <div ref={panel} tabIndex={-1} className="absolute right-0 top-9 z-[75] w-[340px] overflow-hidden rounded-xl border border-line-3 bg-surface-2 shadow-2xl outline-none" role="dialog" aria-label="Jobs">
+        <FloatPop anchor={ref} popRef={panel} layer="panel" onEsc={() => setOpen(false)} role="dialog" label="Jobs" width={340} align="right" className="overflow-hidden py-0 text-[12px]">
           <div className="flex items-center justify-between border-b border-line px-3 py-2">
             <span className="text-[12px] font-semibold text-ink">Jobs</span>
             <span className="flex items-center gap-1.5">
@@ -162,7 +161,7 @@ export default function JobsButton({ onShow }: { onShow: (job: Job) => void }) {
               </div>
             ))}
           </div>
-        </div>
+        </FloatPop>
       )}
     </div>
   );

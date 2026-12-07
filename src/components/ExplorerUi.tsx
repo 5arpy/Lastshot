@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
+import { usePopupLayer } from "./Popup";
 import { attachDismiss, openerNow, useFitInWindow } from "../lib/popupDismiss";
 import { cn } from "../utils/cn";
+import { Portal } from "../lib/layers";
 
 /** Small pieces of the Clips explorer's chrome: icons and the drop-down menu. */
 
@@ -47,6 +49,10 @@ export type DropItem = { title?: string; label: string; key?: string; run: (ev?:
 export function DropMenu({ x, y, items, onClose, width = 224, label }: { x: number; y: number; items: DropItem[]; onClose: (refocus: boolean) => void; width?: number; label?: string }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const opener = useRef<Element | null>(openerNow());
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  // On the Esc stack as ONE layer (two registrations counted it twice: G-esc stack 0 -> 2): one Esc closes it, focus goes back to the opener with no ring (T33).
+  usePopupLayer(() => closeRef.current(false), ref, true, { capture: true });
   useEffect(() => attachDismiss({ close: () => onClose(false), opener: opener.current }), [onClose]);
   useFitInWindow(ref, true);
   useEffect(() => {
@@ -66,14 +72,15 @@ export function DropMenu({ x, y, items, onClose, width = 224, label }: { x: numb
     e.stopPropagation();
   };
   return (
-    <div
+    <Portal>
+<div
       ref={ref}
       role="menu"
       aria-label={label}
       onMouseDown={(e) => e.stopPropagation()}
       onKeyDown={onKey}
       style={{ left: x, top: y, width }}
-      className="fixed z-50 max-h-[80vh] overflow-y-auto rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl"
+      className="fixed z-[1000] max-h-[80vh] overflow-y-auto rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl"
     >
       {items.map((m, i) =>
         m === "-" ? (
@@ -101,5 +108,25 @@ export function DropMenu({ x, y, items, onClose, width = 224, label }: { x: numb
         ),
       )}
     </div>
+</Portal>
+  );
+}
+
+/** Filter | Find, the one switch beside every file box: filter this list in place, or find files below its folders (Ctrl+F in the box flips it). */
+export function FilterFindSwitch({ find, onFlip, findTip, filterTip, className }: { find: boolean; onFlip: () => void; findTip: string; filterTip: string; className?: string }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={find}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={onFlip}
+      title={find ? `${findTip}. Click or Ctrl+F to only filter this list` : `${filterTip}. Click or Ctrl+F to find files too`}
+      data-testid="search-mode"
+      className={cn("flex h-5 shrink-0 overflow-hidden rounded border border-line text-[10.5px] font-medium", className)}
+    >
+      <span className={cn("px-1.5 leading-[18px]", !find ? "bg-accent/20 text-accent-fg" : "text-ink-4")}>Filter</span>
+      <span className={cn("px-1.5 leading-[18px]", find ? "bg-accent/20 text-accent-fg" : "text-ink-4")}>Find</span>
+    </button>
   );
 }

@@ -4,6 +4,7 @@
  * re-render on every frame.
  */
 import { useEffect, useReducer, useRef } from "react";
+import SpeedButton from "./SpeedButton";
 import { cn } from "../utils/cn";
 import { clock } from "../lib/timefmt";
 import type { AnimVideo } from "./anim";
@@ -39,15 +40,26 @@ export function useAnimState(a: AnimVideo | null): void {
 
 export default function AnimBar({
   anim,
+  wheelSign = -1,
   floating,
   speed,
+  onSpeed,
+  onSpeedReset,
+  speedTyping,
+  onSpeedTyping,
   onSpeedMenu,
   keyTip,
 }: {
+  onSpeed: (s: number) => void;
+  onSpeedReset: () => void;
+  speedTyping: boolean;
+  onSpeedTyping: (on: boolean) => void;
   anim: AnimVideo;
+  /** -1: wheel up goes forward (the viewer setting); 1: down goes forward. */
+  wheelSign?: number;
   floating: boolean;
   speed: number;
-  onSpeedMenu: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onSpeedMenu: (e: { currentTarget: HTMLElement }) => void;
   /** The key of a viewer control, for its tooltip. */
   keyTip: (label: string, scope: string, id: string) => string;
 }) {
@@ -66,13 +78,30 @@ export default function AnimBar({
     const el = e.currentTarget;
     el.setPointerCapture(e.pointerId);
     anim.pause();
+    const start = anim.currentTime;
     anim.currentTime = at(e.clientX);
-    const mv = (ev: PointerEvent) => (anim.currentTime = at(ev.clientX));
+    // Shift = fine (a tenth of the speed, from where you pressed it); Esc puts the frame back.
+    let ax = e.clientX;
+    let at0 = anim.currentTime;
+    let wasFine = false;
+    const mv = (ev: PointerEvent) => {
+      if (ev.shiftKey && !wasFine) { ax = ev.clientX; at0 = anim.currentTime; }
+      wasFine = ev.shiftKey;
+      const w = Math.max(1, bar.current?.getBoundingClientRect().width ?? 1);
+      anim.currentTime = ev.shiftKey ? Math.max(0, Math.min(dur, at0 + ((ev.clientX - ax) / w) * dur * 0.1)) : at(ev.clientX);
+    };
+    const key = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      anim.currentTime = start;
+      up();
+    };
     const up = () => {
+      window.removeEventListener("keydown", key, true);
       el.removeEventListener("pointermove", mv);
       el.removeEventListener("pointerup", up);
       el.removeEventListener("pointercancel", up);
     };
+    window.addEventListener("keydown", key, true);
     el.addEventListener("pointermove", mv);
     el.addEventListener("pointerup", up);
     el.addEventListener("pointercancel", up);
@@ -98,7 +127,7 @@ export default function AnimBar({
         onPointerDown={down}
         onWheel={(e) => {
           e.preventDefault();
-          anim.step(e.deltaY > 0 ? 1 : -1);
+          anim.step((e.deltaY > 0 ? 1 : -1) * wheelSign);
         }}
         role="slider"
         tabIndex={0}
@@ -125,9 +154,17 @@ export default function AnimBar({
       <span className={cn("ml-1 shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums", floating ? "text-white/60" : "text-ink-4")} title="Frame number / frames" data-testid="viewer-anim-frame">
         {anim.frame + 1}/{anim.frames}
       </span>
-      <button type="button" className={cn("flex h-7 w-12 shrink-0 items-center justify-center rounded-md font-mono text-[11.5px] hover:bg-white/10", speed !== 1 ? "text-accent-fg" : tone)} onClick={onSpeedMenu} title={keyTip("Speed (J slower, L faster)", "viewer", "faster")} data-testid="viewer-anim-speed">
-        {speed}×
-      </button>
+      <SpeedButton
+        speed={speed}
+        onSpeed={onSpeed}
+        onReset={onSpeedReset}
+        typing={speedTyping}
+        onTyping={onSpeedTyping}
+        onMenu={onSpeedMenu}
+        className={cn("flex h-7 w-12 shrink-0 items-center justify-center rounded-md font-mono text-[11.5px] hover:bg-white/10", speed !== 1 ? "text-accent-fg" : tone)}
+        title={keyTip("Speed. Click: the list. Drag sideways to change it (Shift: fine). Double-click: normal. J slower, L faster", "viewer", "faster")}
+        testid="viewer-anim-speed"
+      />
       <button
         type="button"
         className={cn(iconBtn, "h-7 w-7", anim.loop ? "text-accent-fg" : tone)}

@@ -34,7 +34,14 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 /// Connections served at once (the player keeps a few, Chrome caps 6 per host).
 const MAX_CONN: usize = 48;
 /// One response carries at most this much; the player asks again for more.
-const MAX_RESPONSE: u64 = 32 << 20;
+/// Small on purpose: WebView2 keeps 6 sockets per host, and a paused player in
+/// a hidden tab stops reading its response. A response bigger than what the
+/// network service buffers then holds its socket for as long as the tab
+/// lives, and after six such tabs a newly opened file waits forever at
+/// readyState 0 (seen with 14 tabs: 6 sockets Established, the new clip never
+/// loaded). 1 MB is read to its end, so the socket goes back to the pool; on
+/// loopback the extra requests cost well under a millisecond each.
+const MAX_RESPONSE: u64 = 1 << 20;
 const CHUNK: usize = 256 << 10;
 
 fn secret() -> String {
@@ -184,11 +191,37 @@ pub fn content_type(p: &Path) -> &'static str {
     }
 }
 
-/// What is served for a file: its bytes, with `sidx` boxes put in when it is
-/// a fragmented MP4 without an index.
+/// What is served for a file: its bytes, with one range replaced when it is a
+/// fragmented MP4 without an index: its small `moov` by one that lists every
+/// sample (`defrag.rs`: WebView2 then seeks it exactly, like a regular MP4), or,
+/// when that cannot be built, `sidx` boxes put in before the first `moof`.
 struct Layout {
     len: u64,
-    insert: Option<(u64, Arc<Vec<u8>>)>,
+    /// (where, how many bytes of the file it replaces, what is served there)
+    insert: Option<(u64, u64, Arc<Vec<u8>>)>,
+    /// Box types served as `free` (file positions, sorted; after the replaced range).
+    frees: Arc<Vec<u64>>,
+}
+
+/// The rebuilt `moov` of the fragmented files opened lately (by path, size and change time).
+fn rebuilt(p: &Path, ix: &FragIndex) -> Option<Arc<crate::media::container::defrag::Rebuilt>> {
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
+    type Hit = Option<Arc<crate::media::container::defrag::Rebuilt>>;
+    static C: OnceLock<std::sync::Mutex<Vec<(Key, Hit)>>> = OnceLock::new();
+    let meta = std::fs::metadata(p).ok()?;
+    let key: Key = (p.to_path_buf(), meta.len(), meta.modified().ok());
+    let c = C.get_or_init(Default::default);
+    if let Some(hit) = c.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return hit.1.clone();
+    }
+    let v = crate::media::container::defrag::rebuild(p, ix).ok().flatten().map(Arc::new);
+    let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(k, _)| k.0 != key.0);
+    g.push((key, v.clone()));
+    if g.len() > 8 {
+        g.remove(0);
+    }
+    v
 }
 
 impl Layout {
@@ -207,16 +240,34 @@ impl Layout {
                 }
             }
             if set.iter().any(|x| x == p) {
-                return Layout { len: real_len, insert: None };
+                return Layout { len: real_len, insert: None, frees: Arc::default() };
             }
         }
         let ix: Option<Arc<FragIndex>> = fragindex::cached(p);
         match ix {
             Some(ix) if ix.len == real_len => {
+                if let Some(r) = rebuilt(p, &ix) {
+                    let moov = Arc::new(r.moov.clone());
+                    return Layout { len: real_len - r.old_len + moov.len() as u64, insert: Some((r.pos, r.old_len, moov)), frees: Arc::new(r.frees.clone()) };
+                }
                 let boxes = Arc::new(ix.sidx_boxes());
-                Layout { len: real_len + boxes.len() as u64, insert: Some((ix.first_moof, boxes)) }
+                Layout { len: real_len + boxes.len() as u64, insert: Some((ix.first_moof, 0, boxes)), frees: Arc::default() }
             }
-            _ => Layout { len: real_len, insert: None },
+            _ => Layout { len: real_len, insert: None, frees: Arc::default() },
+        }
+    }
+
+    /// Box types inside `chunk` (read from file position `src`) that are served as `free`.
+    fn rename(&self, src: u64, chunk: &mut [u8]) {
+        let end = src + chunk.len() as u64;
+        let from = self.frees.partition_point(|&p| p + 4 <= src);
+        for &p in self.frees[from..].iter().take_while(|&&p| p < end) {
+            for (k, c) in b"free".iter().enumerate() {
+                let at = p + k as u64;
+                if at >= src && at < end {
+                    chunk[(at - src) as usize] = *c;
+                }
+            }
         }
     }
 
@@ -224,21 +275,22 @@ impl Layout {
     fn copy(&self, f: &mut std::fs::File, mut a: u64, b: u64, out: &mut impl Write) -> std::io::Result<()> {
         let mut buf = vec![0u8; CHUNK];
         while a < b {
-            if let Some((at, boxes)) = &self.insert {
-                let (at, n) = (*at, boxes.len() as u64);
+            if let Some((at, gone, boxes)) = &self.insert {
+                let (at, gone, n) = (*at, *gone, boxes.len() as u64);
                 if a >= at && a < at + n {
                     let e = b.min(at + n);
                     out.write_all(&boxes[(a - at) as usize..(e - at) as usize])?;
                     a = e;
                     continue;
                 }
-                let (src, lim) = if a < at { (a, at.min(b)) } else { (a - n, b) };
+                let (src, lim) = if a < at { (a, at.min(b)) } else { (a - n + gone, b) };
                 let want = ((lim - a) as usize).min(CHUNK);
                 f.seek(SeekFrom::Start(src))?;
                 let got = f.read(&mut buf[..want])?;
                 if got == 0 {
                     return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
+                self.rename(src, &mut buf[..got]);
                 out.write_all(&buf[..got])?;
                 a += got as u64;
             } else {
@@ -389,6 +441,14 @@ mod tests {
     }
 
     #[test]
+    fn a_response_is_small_enough_to_free_its_socket() {
+        // See MAX_RESPONSE: bigger answers pin WebView2's 6 sockets per host
+        // in hidden paused tabs, and the next clip never loads.
+        assert!(MAX_RESPONSE <= 1 << 20);
+        assert!(MAX_RESPONSE >= CHUNK as u64);
+    }
+
+    #[test]
     fn paths_decode() {
         assert_eq!(pct_decode("C%3A%5CUsers%5Ca%20b%2Ffile.mp4").as_deref(), Some("C:\\Users\\a b/file.mp4"));
         assert_eq!(pct_decode("%E2%80%9Cq%E2%80%9D").as_deref(), Some("\u{201C}q\u{201D}"));
@@ -407,14 +467,26 @@ mod tests {
         std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
         let real = std::fs::read(&p).unwrap();
         let lay = Layout::of(&p, real.len() as u64);
-        let (at, boxes) = lay.insert.clone().expect("a sidx is put in");
-        assert_eq!(lay.len, real.len() as u64 + boxes.len() as u64);
+        let (at, gone, boxes) = lay.insert.clone().expect("a moov is put in");
+        assert_eq!(lay.len, real.len() as u64 - gone + boxes.len() as u64);
+        assert_eq!(&boxes[4..8], b"moov", "the full moov replaces the small one");
+        // Then one mdat to the end of what is served: the player stops reading boxes there (it walked every fragment).
+        let mlen = u32::from_be_bytes(boxes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(boxes.len(), mlen + 16);
+        assert_eq!(&boxes[mlen..mlen + 8], &[0, 0, 0, 1, b'm', b'd', b'a', b't']);
+        assert_eq!(u64::from_be_bytes(boxes[mlen + 8..mlen + 16].try_into().unwrap()), lay.len - (at + mlen as u64), "the mdat ends where the file ends");
         let mut f = std::fs::File::open(&p).unwrap();
         let mut all = Vec::new();
         lay.copy(&mut f, 0, lay.len, &mut all).unwrap();
         assert_eq!(&all[..at as usize], &real[..at as usize]);
         assert_eq!(&all[at as usize..at as usize + boxes.len()], &boxes[..]);
-        assert_eq!(&all[at as usize + boxes.len()..], &real[at as usize..]);
+        // The rest is the file's bytes, with every moof served as a free box (FFmpeg never reads them).
+        let rest = &all[at as usize + boxes.len()..];
+        let orig = &real[(at + gone) as usize..];
+        assert_eq!(rest.len(), orig.len());
+        let changed = rest.iter().zip(orig.iter()).filter(|(x, y)| x != y).count();
+        assert!(changed >= 3 * 4 && changed % 4 == 0, "the moofs are served as free: {changed} bytes changed");
+        assert!(!rest.windows(4).any(|w| w == b"moof"), "no moof is left in what is served");
         // Any piece reads the same as the whole (ranges across the inserted part).
         for (a, b) in [(0u64, 10u64), (at - 3, at + 5), (at + 2, at + boxes.len() as u64 + 7), (lay.len - 9, lay.len)] {
             let mut part = Vec::new();
@@ -426,6 +498,20 @@ mod tests {
         std::fs::write(&q, &all).unwrap();
         let info = crate::media::container::mp4::read(&q).unwrap();
         assert_eq!(info.video().unwrap().samples.len(), 90);
+        // A regular MP4 now (no mvex), and every sample is the same bytes at the same time as in the fragments.
+        let orig = crate::media::container::mp4::read(&p).unwrap();
+        for (k, (x, y)) in info.tracks.iter().zip(orig.tracks.iter()).enumerate() {
+            assert_eq!(x.samples.len(), y.samples.len(), "track {k}");
+            for (i, (a, b)) in x.samples.iter().zip(y.samples.iter()).enumerate() {
+                assert_eq!((a.dts, a.cts, a.duration, a.key, a.size), (b.dts, b.cts, b.duration, b.key, b.size), "track {k} sample {i}");
+                assert_eq!(&all[a.offset as usize..a.offset as usize + a.size as usize], &real[b.offset as usize..b.offset as usize + b.size as usize], "track {k} sample {i} bytes");
+            }
+        }
+        // FFmpeg (the player's demuxer) reads every packet of it cleanly, where FFmpeg is installed.
+        if let Some(pr) = crate::media::container::testdata::probe(&q) {
+            assert_eq!(pr.packets("h264"), Some(90), "{}", pr.stderr);
+            assert!(pr.stderr.trim().is_empty(), "{}", pr.stderr);
+        }
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&q);
     }

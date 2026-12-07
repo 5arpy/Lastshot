@@ -50,7 +50,7 @@ describe("live view cost", () => {
   });
   it("says what a rate costs", () => {
     expect(bytesPerSecond(1000, 500, 30)).toBe(60_000_000);
-    expect(costNote(1000, 500, 30)).toContain("60 MB/s");
+    expect(costNote(1000, 500, 30)).toContain("57 MB/s");
     expect(costNote(100, 100, 5)).toContain("0.2 MB/s");
     expect(costNote(100, 100, 5)).toContain("still");
   });

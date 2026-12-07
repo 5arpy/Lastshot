@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import * as X from "../lib/explorer";
 import { FILTERS, activeFilters, filterValue, setFilter, type FilterKey } from "../lib/fileSearch";
 import type { IndexStatus } from "../lib/files";
 import { attachDismiss } from "../lib/popupDismiss";
 import { cn } from "../utils/cn";
 import FloatPop from "./FloatPop";
+import { useMenuKeys } from "../lib/menuKeys";
 import { CloseX } from "./Popup";
 
 /**
@@ -26,8 +27,12 @@ interface Props {
   scope: X.SearchScope;
   onScope: (s: X.SearchScope) => void;
   inFolder: boolean;
+  /** The folder above this one, while Backspace on the empty box may still step up to it (once), then on to all clips and this PC. */
+  parent?: { name: string; go: () => void } | null;
   placeLabel: string;
   searching: boolean;
+  /** Stops a running search (Esc while it runs); what was found stays. */
+  onStop?: () => void;
   side: boolean;
   compact: boolean;
   inputRef: RefObject<HTMLInputElement | null>;
@@ -83,12 +88,19 @@ export default function ExplorerSearch(p: Props) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const filters = activeFilters(p.query);
   const q = p.query.trim();
-  const showBox = !p.compact || open || !!p.query;
+  // What the query asks for, as chips (a plain word is not one): click removes that part. Filter | Find: filter this list, or find in the folder and below.
+  const parts = useMemo(() => X.describeQuery(q).chips.filter((c) => !q.toLowerCase().split(/\s+/).includes(c.label.toLowerCase())), [q]);
+  const find = p.scope !== "here";
+  const flip = () => p.onScope(find ? "here" : "below");
+  // In the viewer side panel the box is an icon until it is wanted, then it takes a row of its own under the path (it never covers the breadcrumb or leaves the panel).
+  const showBox = !(p.compact || p.side) || open || !!p.query || focused;
 
   useEffect(() => {
     if (!menu) return;
     return attachDismiss({ close: () => setMenu(null), inside: (t) => !!menuRef.current?.contains(t as Node) });
   }, [menu]);
+  // The scope menu: arrows, Home and End walk its rows (T11 keys), Esc is the popup layer.
+  const menuKeys = useMenuKeys(menuRef, () => setMenu(null));
   useEffect(() => setHi(-1), [p.query, focused]);
   useEffect(() => {
     if (!p.focusTick) return;
@@ -119,7 +131,7 @@ export default function ExplorerSearch(p: Props) {
   const recentShown = focused && !q && !menu && recent.length > 0;
   const helpShown = focused && !q && !menu;
 
-  const placeholder = p.scope === "pc" ? "Search this PC" : p.scope === "library" ? "Search all clips" : p.scope === "below" ? `Search ${p.placeLabel} and below` : `Filter ${p.placeLabel}`;
+  const placeholder = p.scope === "pc" ? "Search this PC" : p.scope === "library" ? "Search all clips" : p.scope === "below" ? `Search ${p.placeLabel}` : `Filter ${p.placeLabel}`;
   const indexNote =
     p.scope === "pc" && p.index
       ? p.index.state === "building" || p.index.state === "loading"
@@ -132,7 +144,7 @@ export default function ExplorerSearch(p: Props) {
       : null;
 
   return (
-    <div className={cn("relative flex items-center", p.side ? "shrink-0" : p.compact ? "shrink-0" : "min-w-[9rem] shrink basis-48 min-[1280px]:basis-72")} data-testid="explorer-search">
+    <div className={cn("relative flex items-center", p.side ? (showBox ? "order-last mt-1 basis-full" : "w-[30px] shrink-0") : p.compact ? "shrink-0" : cn("shrink basis-64 min-[1280px]:basis-80", p.query ? "min-w-[22rem]" : "min-w-[12rem]"))} data-testid="explorer-search">
       {!showBox ? (
         <button
           type="button"
@@ -152,10 +164,10 @@ export default function ExplorerSearch(p: Props) {
         <div
           ref={boxRef}
           className={cn(
-            "flex h-[30px] w-full items-center gap-1 rounded-lg border bg-surface-2 pl-2 pr-0.5 transition-colors",
+            "@container flex h-[30px] items-center gap-1 rounded-lg border bg-surface-2 pl-2 pr-0.5 transition-colors",
             focused ? "border-accent bg-surface ring-2 ring-accent/25" : q ? "border-accent/60" : "border-line hover:border-line-3",
-            p.compact && "w-48 max-w-[45vw]",
-            p.side && "w-28 focus-within:w-48",
+            !p.side && (p.compact ? (focused || q ? "w-64 max-w-[45vw]" : "w-48 max-w-[45vw]") : "w-full"),
+            p.side && "w-full",
           )}
         >
           <svg viewBox="0 0 24 24" className={cn("h-3.5 w-3.5 shrink-0", q ? "text-accent-fg" : "text-ink-3")} fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
@@ -172,6 +184,27 @@ export default function ExplorerSearch(p: Props) {
               remember();
             }}
             onKeyDown={(e) => {
+              if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f" && p.inFolder && (p.scope === "here" || p.scope === "below")) {
+                e.preventDefault();
+                e.stopPropagation();
+                flip();
+                return;
+              }
+              // Backspace on an empty box (a fresh press, not the one that emptied it) widens the search one step: this folder, below, all clips, this PC.
+              if (e.key === "Backspace" && !e.repeat && !p.query && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+                if (p.scope === "below" && p.parent) {
+                  e.preventDefault();
+                  p.parent.go();
+                  return;
+                }
+                const i = X.SCOPES.indexOf(p.scope);
+                const next = X.SCOPES.slice(i + 1).find((x) => !scopes.find((y) => y.s === x)?.off);
+                if (next) {
+                  e.preventDefault();
+                  p.onScope(next);
+                }
+                return;
+              }
               if (e.altKey && /^[1-4]$/.test(e.key)) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -191,8 +224,11 @@ export default function ExplorerSearch(p: Props) {
               if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
+                // While a search runs, Esc stops it (like a browser's); the next Esc clears and hands the keys to the list.
+                if (p.searching && p.onStop) return p.onStop();
+                // Esc clears and hands the keys to the list in one press (the app-wide rule for boxes); an empty box just goes to the list.
                 if (p.query) p.onQuery("");
-                else p.onFocusList();
+                p.onFocusList();
               } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && q && p.onNewTab) {
                 e.preventDefault();
                 remember();
@@ -205,10 +241,11 @@ export default function ExplorerSearch(p: Props) {
             }}
             placeholder={placeholder}
             title={p.tip}
+            data-widen={p.scope === "below" && p.parent ? p.parent.name : undefined}
             aria-label={`Search: ${X.SCOPE_LABEL[p.scope]}`}
             spellCheck={false}
             data-testid="search-input"
-            className="h-full min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-4"
+            className="h-full min-w-[5rem] flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-4"
           />
           {p.searching && <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" title="Searching" data-testid="search-busy" />}
           {p.query && (
@@ -223,17 +260,51 @@ export default function ExplorerSearch(p: Props) {
               ✕
             </button>
           )}
+          {parts.length > 0 && !p.side && (
+            <button
+              type="button"
+              title={`${parts.map((c) => c.label).join(", ")}. Click to remove ${parts[0].label}`}
+              data-testid="search-type-chip"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => p.onQuery(parts[0].remove)}
+              className="h-5 min-w-0 max-w-[7rem] shrink truncate @max-[420px]:hidden rounded bg-accent/15 px-1.5 text-[10.5px] font-medium text-accent-fg hover:bg-accent/25"
+            >
+              {parts[0].label}{parts.length > 1 ? ` +${parts.length - 1}` : ""} ✕
+            </button>
+          )}
+          {p.inFolder && (p.scope === "here" || p.scope === "below") && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={find}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                flip();
+                p.inputRef.current?.focus();
+              }}
+              title={find ? "Find: this folder and subfolders. Click or Ctrl+F to only filter this list" : "Filter: this list only. Click or Ctrl+F to find in subfolders too"}
+              data-testid="search-mode"
+              className={cn("flex h-5 shrink-0 overflow-hidden rounded border border-line text-[10.5px] font-medium", !p.side && "@max-[236px]:hidden")}
+            >
+              <span className={cn("px-1.5 leading-[18px]", !find ? "bg-accent/20 text-accent-fg" : "text-ink-4")}>Filter</span>
+              <span className={cn("px-1.5 leading-[18px]", find ? "bg-accent/20 text-accent-fg" : "text-ink-4")}>Find</span>
+            </button>
+          )}
           {!p.side && (
             <button
               type="button"
               aria-label="Filters"
               aria-haspopup="dialog"
               aria-expanded={menu === "filters"}
-              title="Filters: kind, date, size, game"
+              title="Search options: kind, size, date, game, recent searches"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setMenu(menu === "filters" ? null : "filters")}
+              onClick={(e) => {
+                // The mouse-down keeps the field focused; the button takes focus here so the popup reads it as its opener and Esc gives it back (as Sort by and More do).
+                if (menu !== "filters") e.currentTarget.focus({ preventScroll: true });
+                setMenu(menu === "filters" ? null : "filters");
+              }}
               data-testid="search-filters"
-              className={cn("relative grid h-6 w-6 shrink-0 place-items-center rounded-md hover:bg-surface-4", filters.length ? "text-accent-fg" : "text-ink-3", menu === "filters" && "bg-surface-4")}
+              className={cn("relative grid h-6 w-6 shrink-0 place-items-center rounded-md hover:bg-surface-4 @max-[260px]:hidden", filters.length ? "text-accent-fg" : "text-ink-3", menu === "filters" && "bg-surface-4")}
             >
               <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill={filters.length ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" aria-hidden>
                 <path d="M4 5h16l-6 8v6l-4-2v-4z" />
@@ -256,7 +327,7 @@ export default function ExplorerSearch(p: Props) {
             )}
           >
             <ScopeGlyph s={p.scope} />
-            {!p.side && <span className="max-[1100px]:hidden">{X.SCOPE_SHORT[p.scope]}</span>}
+            {!p.side && !(p.inFolder && (p.scope === "here" || p.scope === "below")) && <span className="max-[1100px]:hidden">{X.SCOPE_SHORT[p.scope]}</span>}
             <svg viewBox="0 0 12 12" className="h-2.5 w-2.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden>
               <path d="m2.5 4.5 3.5 3.5 3.5-3.5" />
             </svg>
@@ -265,7 +336,7 @@ export default function ExplorerSearch(p: Props) {
       )}
 
       {menu === "scope" && (
-        <FloatPop anchor={boxRef} popRef={menuRef} role="menu" label="Where to search" testid="search-scope-menu" width={340} align="right" onMouseDown={(e) => e.stopPropagation()}>
+        <FloatPop anchor={boxRef} popRef={menuRef} onEsc={() => setMenu(null)} role="menu" label="Where to search" testid="search-scope-menu" width={340} align="right" onMouseDown={(e) => e.stopPropagation()} onKeyDown={menuKeys}>
           <div className="px-3 pb-1 pt-1 text-[10.5px] font-semibold uppercase tracking-wide text-ink-4">Search in</div>
           {scopes.map(({ s, off }, i) => (
             <button
@@ -294,9 +365,9 @@ export default function ExplorerSearch(p: Props) {
       )}
 
       {menu === "filters" && (
-        <FloatPop anchor={boxRef} popRef={menuRef} role="dialog" label="Search filters" testid="search-filters-pop" width={360} align="right" onMouseDown={(e) => e.stopPropagation()}>
+        <FloatPop anchor={boxRef} popRef={menuRef} onEsc={() => setMenu(null)} role="dialog" label="Search filters" testid="search-filters-pop" width={360} align="right" onMouseDown={(e) => e.stopPropagation()}>
           <div className="flex items-center justify-between px-3 pb-1 pt-1">
-            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-ink-4">Filters</span>
+            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-ink-4">Search options</span>
             <span className="flex items-center gap-1">
               {filters.length > 0 && (
                 <button
@@ -336,6 +407,18 @@ export default function ExplorerSearch(p: Props) {
               </div>
             );
           })}
+          {recent.length > 0 && (
+            <div className="px-3 py-1.5" data-testid="search-options-recent">
+              <div className="mb-1 text-[11px] font-medium text-ink-3">Recent searches</div>
+              <div className="flex flex-wrap gap-1">
+                {recent.slice(0, 6).map((r) => (
+                  <button key={r} type="button" title={r} onClick={() => { p.onQuery(r); setMenu(null); p.inputRef.current?.focus(); }} className="max-w-[10rem] truncate rounded-full border border-pop-line px-2 py-0.5 text-[11.5px] text-ink-2 hover:border-accent/60 hover:text-ink">
+                    {r}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="mx-3 mt-1 border-t border-pop-line/50 pb-1 pt-1.5 text-[10.5px] leading-relaxed text-ink-4">
             Or type them: <code>kind:video</code> <code>date:7d</code> <code>size:&gt;100mb</code> <code>game:valorant</code> <code>ext:png</code> <code>-word</code> <code>"a phrase"</code> <code>*.mp4</code>
           </div>

@@ -15,6 +15,15 @@ describe("replayAsk", () => {
     expect(patchRestartsEngine({ captureCursor: false }, cur)).toBe(true);
     expect(patchRestartsEngine({ bufferSeconds: 60 }, cur)).toBe(false);
   });
+  it("a frame rate, quality or Light recording change restarts the engine at once (what the chip says is what is recorded)", () => {
+    const cur = { targetFps: 60, performanceMode: true, bitrateKbps: 12000, codec: "h264" };
+    // 144 under the 60 fps cap records the same: nothing restarts.
+    expect(patchRestartsEngine({ targetFps: 144 }, cur)).toBe(false);
+    expect(patchRestartsEngine({ targetFps: 144, performanceMode: false }, cur)).toBe(true);
+    expect(patchRestartsEngine({ targetFps: 30 }, cur)).toBe(true);
+    expect(patchRestartsEngine({ bitrateKbps: 25000 }, cur)).toBe(true);
+    expect(patchRestartsEngine({ hotkeySave: "Alt+X" }, cur)).toBe(false);
+  });
   it("asks on quit only when something would be lost", () => {
     expect(quitQuestion(null, 5)).toBeNull();
     expect(quitQuestion(null, 260)?.canSave).toBe(true);

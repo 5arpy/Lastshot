@@ -1,3 +1,4 @@
+import { isTextField } from "../lib/keyFocus";
 import { noteAltUsed } from "../lib/gestures";
 import { type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EPS, type Item, type Marker, type Timeline, type Track, end, newId, srcSpan, timelineEnd, withLinked } from "./model";
@@ -5,6 +6,8 @@ import { type EditOpts, type Move, type PlaceMode, itemsInBox, moveItems, patchM
 import { nearest, snapPoints, snapSpan } from "./snap";
 import { type TlView, autoScrollSpeed, edgeNear, edgePx, endRoom, rulerLabel, tickStep, timeToX, viewOfSpan, xToTime, zoomAt } from "./view";
 import { clockMs } from "../lib/timefmt";
+import { tipCutInside } from "../lib/cutTips";
+import { Portal } from "../lib/layers";
 
 /**
  * Timeline engine: the view. Generic over the item type, so the audio editor
@@ -292,7 +295,7 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
   // Z held (like a zoom tool): the wheel zooms.
   const zHeld = useRef(false);
   useEffect(() => {
-    const typing = (t: EventTarget | null) => !!(t as HTMLElement | null)?.closest?.("input,textarea,select,[contenteditable=true]");
+    const typing = (t: EventTarget | null) => isTextField(t);
     const down = (e: KeyboardEvent) => {
       if ((e.key === "z" || e.key === "Z") && !e.ctrlKey && !e.metaKey && !e.altKey && !typing(e.target)) zHeld.current = true;
     };
@@ -955,6 +958,7 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
                     <div
                       key={it.id}
                       data-item={it.id}
+                      onPointerEnter={(e) => tipCutInside(e.currentTarget)}
                       className={`absolute top-[3px] overflow-hidden ${p.itemClass(it, sel)} ${it.disabled ? "opacity-40" : ""}`}
                       style={{ left: ca, width: g.w - 1, height: g.h }}
                     >
@@ -1027,9 +1031,11 @@ export default function TimelineView<I extends Item>(p: TimelineViewProps<I>) {
       </div>
 
       {tip && (
-        <div className="pointer-events-none fixed z-50 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] text-white" style={{ left: tip.x + 12, top: tip.y - 26 }}>
+        <Portal>
+<div className="pointer-events-none fixed z-[1100] rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] text-white" style={{ left: tip.x + 12, top: tip.y - 26 }}>
           {tip.text}
         </div>
+</Portal>
       )}
     </div>
   );

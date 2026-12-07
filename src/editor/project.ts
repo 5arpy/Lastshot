@@ -30,6 +30,19 @@ export interface AudioFx {
   gate?: number | null;
   /** At another speed the pitch changes with it (a chipmunk voice); off = the pitch is kept. */
   pitch?: boolean;
+  /**
+   * Which of the file's sound tracks play, each at its level (unset: the file's own sound, a
+   * Lastshot clip's mix). A clip without its voice chat keeps its game and mic here.
+   */
+  tracks?: TrackPick[];
+}
+
+/** One sound track of an item's file: `n` counts the file's sound tracks from 0 (a Lastshot clip: 0 the mix, then its parts); `pick` is the copy the preview plays. */
+export interface TrackPick {
+  n: number;
+  pick: number;
+  /** 0..2, 1 = as recorded. */
+  vol: number;
 }
 
 export const DEFAULT_FX: AudioFx = { volume: 1, fadeIn: 0, fadeOut: 0, pan: 0 };
@@ -299,6 +312,8 @@ export function effectiveAudio(tl: EdTimeline, it: EdItem, normGain = 1): AudioF
   if (!audible(tl, it.track)) return null;
   const fx = { ...DEFAULT_FX, ...it.audio };
   if (fx.muted || fx.volume <= 0) return null;
+  // Every sound track of the file turned off: nothing plays.
+  if (fx.tracks && !fx.tracks.some((t) => t.vol > 0)) return null;
   const tr = tl.tracks.find((t) => t.id === it.track);
   return {
     ...fx,
@@ -336,7 +351,7 @@ export function clipToRange<T extends Item>(items: T[], r: Range): T[] {
 
 const plainAudio = (it: EdItem) => {
   const a = { ...DEFAULT_FX, ...it.audio };
-  return !a.muted && a.volume === 1 && !a.fadeIn && !a.fadeOut && !a.pan && !a.normalize && !a.gate && !(a.eq && a.eq.some((x) => x !== 0));
+  return !a.muted && !a.tracks && a.volume === 1 && !a.fadeIn && !a.fadeOut && !a.pan && !a.normalize && !a.gate && !(a.eq && a.eq.some((x) => x !== 0));
 };
 
 const plainPicture = (it: EdItem) => {
@@ -393,7 +408,7 @@ export function exportPlan(p: EdProject): Plan {
     }
     if (v.hasAudio && !plainAudio(v)) {
       const a = { ...DEFAULT_FX, ...v.audio };
-      return render(a.muted ? "the sound is muted" : a.fadeIn || a.fadeOut ? "the sound fades" : a.volume !== 1 || a.normalize ? "the volume changed" : "the sound has effects");
+      return render(a.muted ? "the sound is muted" : a.tracks ? "a sound track is off or turned down" : a.fadeIn || a.fadeOut ? "the sound fades" : a.volume !== 1 || a.normalize ? "the volume changed" : "the sound has effects");
     }
     // A copy keeps the file's sound: render when it was detached (or may have been).
     if (!v.hasAudio && v.srcAudio !== false) return render("the sound was detached");
@@ -478,6 +493,8 @@ export interface RenderAudio {
   /** Clip speed; the pitch is kept unless `pitch`. */
   rate?: number;
   pitch?: boolean;
+  /** The file's sound tracks that play (unset: the first, a Lastshot clip's mix). */
+  tracks?: { n: number; vol: number }[];
 }
 
 export interface RenderBackground {
@@ -539,6 +556,7 @@ export function audioJob(p: EdProject, items: EdItem[], norm: (it: EdItem) => nu
       eq: fx.eq ?? [0, 0, 0],
       gate: fx.gate ?? null,
       ...(rate !== 1 ? { rate, pitch: !!fx.pitch } : {}),
+      ...(fx.tracks ? { tracks: fx.tracks.map((t) => ({ n: t.n, vol: t.vol })) } : {}),
     });
   }
   return out;

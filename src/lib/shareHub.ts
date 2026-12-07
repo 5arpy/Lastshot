@@ -20,8 +20,14 @@ export interface ShareHub {
   edit: (path: string, intent: EditorIntent, range?: SharePart) => void;
   toast: (tone: "ok" | "info" | "err", title: string, body?: string) => void;
   settingsMb: () => number;
+  /** Send the clip (or its part) to the Discord channel at `channel` in Settings; -1 opens Settings. */
+  discord: (clip: ClipMetadata, range: SharePart | undefined, limitMb: number, channel: number) => void;
+  /** The names of the Discord channels set up in Settings. */
+  channels: () => string[];
   /** Saves the clip as separate clips cut at these moments (seconds). */
   parts: (clip: ClipMetadata, cuts: number[]) => void;
+  /** Sends a file that is ready (an editor export) to the Discord channel at `channel`; -1 or a channel no longer there opens Settings and sends nothing. */
+  sendFile: (path: string, channel: number, title: string) => void;
 }
 
 let impl: ShareHub | null = null;
@@ -33,7 +39,10 @@ const hub: ShareHub = {
   edit: (p, i, r) => impl?.edit(p, i, r),
   toast: (t, a, b) => impl?.toast(t, a, b),
   settingsMb: () => impl?.settingsMb() ?? 10,
+  discord: (c, r, mb, ch) => impl?.discord(c, r, mb, ch),
+  channels: () => impl?.channels() ?? [],
   parts: (c, cuts) => impl?.parts(c, cuts),
+  sendFile: (p, ch, t) => impl?.sendFile(p, ch, t),
 };
 
 /** App sets how the verbs run (every render, with the latest handlers); null takes it away (on unmount). */
@@ -67,8 +76,8 @@ export function useClipShare(clip: ClipMetadata | null | undefined): { input: (m
     if (!clip) return null;
     const s = subjectOfClip(clip);
     return {
-      input: (mb: number) => shareInput(s, mb, null, isTauri()),
-      ops: shareOps(s, null, { copy: () => hub.copy(clip), shrink: (mb) => hub.shrink(clip, undefined, mb), edit: (i) => hub.edit(clip.path, i), toast: hub.toast, native: isTauri() }),
+      input: (mb: number) => shareInput(s, mb, null, isTauri(), hub.channels()),
+      ops: shareOps(s, null, { copy: () => hub.copy(clip), shrink: (mb) => hub.shrink(clip, undefined, mb), discord: (mb, ch) => hub.discord(clip, undefined, mb, ch), edit: (i) => hub.edit(clip.path, i), toast: hub.toast, native: isTauri() }),
       settingsMb: hub.settingsMb(),
     };
   }, [clip]);
@@ -76,6 +85,12 @@ export function useClipShare(clip: ClipMetadata | null | undefined): { input: (m
 
 /** The size limit from Settings (the default of the Share menu's limit chips). */
 export const shareSettingsMb = () => hub.settingsMb();
+/** The names of the Discord channels set up in Settings. */
+export const shareChannels = () => hub.channels();
+/** Sends a clip (or its part) to the Discord channel at `channel` in Settings. */
+export const shareToDiscord = (clip: ClipMetadata, range: SharePart | undefined, limitMb: number, channel: number) => hub.discord(clip, range, limitMb, channel);
+/** Sends a file that is ready (an editor export) to the Discord channel at `channel`; -1 opens Settings. */
+export const shareSendFile = (path: string, channel: number, title: string) => hub.sendFile(path, channel, title);
 
 /**
  * The share and compare verbs of the clip registry (make-vertical, make-gif,
@@ -88,7 +103,7 @@ export function shareVerbHandlers(find: (path: string) => ClipMetadata | undefin
     const c = find(path);
     if (!c) return hub.toast("info", "Only for clips Lastshot saved", "Open the file in the editor to make a short or a GIF from it.");
     const s = subjectOfClip(c);
-    run(c, shareOps(s, null, { copy: () => hub.copy(c), shrink: (mb) => hub.shrink(c, undefined, mb), edit: (i) => hub.edit(c.path, i), toast: hub.toast, native: isTauri() }));
+    run(c, shareOps(s, null, { copy: () => hub.copy(c), shrink: (mb) => hub.shrink(c, undefined, mb), discord: (mb, ch) => hub.discord(c, undefined, mb, ch), edit: (i) => hub.edit(c.path, i), toast: hub.toast, native: isTauri() }));
   };
   return {
     "make-vertical": (s) => withClip(s.paths[0], (_c, o) => o.vertical?.(hub.settingsMb())),

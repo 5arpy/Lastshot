@@ -3,7 +3,8 @@
  * a stored value that is not on the list) shows a typed number field next to
  * the list. Simple first, any value possible.
  */
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { useStepUndo } from "./stepUndo";
 import NumberField from "./NumberField";
 
 export interface PresetOrCustomProps {
@@ -63,9 +64,16 @@ export default function PresetOrCustom({
   const [custom, setCustom] = useState(false);
   const pick = presetPick(value, presets, custom);
   const label = rest["aria-label"];
+  const sel = useRef<HTMLSelectElement | null>(null);
+  const live = useRef(onChange);
+  live.current = onChange;
+  // In a Settings row a pick is one named step, with "Undo change" on its right-click (card T13, T17).
+  const pickUndo = useStepUndo<number>({ kind: "pick", name: label ?? "Preset", root: sel, apply: (v) => live.current(v), show: (v) => presets.find((p) => p.value === v)?.label ?? String(v) });
   return (
     <span className={wide ? "flex w-full min-w-0 items-center gap-1.5" : "inline-flex min-w-0 items-center gap-1.5"}>
       <select
+        ref={sel}
+        onContextMenu={pickUndo.onContextMenu}
         value={pick}
         disabled={disabled}
         aria-label={label}
@@ -73,7 +81,7 @@ export default function PresetOrCustom({
         onChange={(e) => {
           if (e.target.value === CUSTOM) return setCustom(true);
           setCustom(false);
-          onChange(Number(e.target.value));
+          pickUndo.around(value, Number(e.target.value), () => onChange(Number(e.target.value)));
         }}
         className={className}
       >
@@ -108,6 +116,7 @@ export default function PresetOrCustom({
           {unit && <span className="text-ink-3">{unit}</span>}
         </span>
       )}
+      {pickUndo.menu}
     </span>
   );
 }

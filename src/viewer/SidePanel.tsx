@@ -33,8 +33,12 @@ export interface SidePanelProps {
   /** The Folder tab's content (absent: the panel is the playlist only). */
   folder: ReactNode | null;
   folderLabel: string;
+  /** The folder on show is not the one the file on show is in: its order is not the one Next uses (card playlist C13). */
+  folderElsewhere?: boolean;
   playlist: ReactNode;
   count: number;
+  /** Shuffle is on: the subtitles say the list plays shuffled. */
+  shuffle?: boolean;
   /** The playlist is the user's own (not just the folder in its order): only then is it a tab of its own. */
   custom: boolean;
   /** Play the folder again (drops the user's own list; undoable in the list). */
@@ -132,9 +136,10 @@ export default function SidePanel(p: SidePanelProps) {
     <div
       className={cn(
         "relative flex min-h-0 shrink-0 flex-col bg-surface text-ink",
+        // The width handle has a strip of its own (6 px, inside the border): it never lies over the list or its scrollbar.
         right
-          ? "order-last border-l border-line"
-          : "order-first border-r border-line",
+          ? "order-last border-l border-line pl-[6px]"
+          : "order-first border-r border-line pr-[6px]",
         p.overlay &&
           cn(
             "absolute inset-y-0 z-30 shadow-2xl",
@@ -164,8 +169,9 @@ export default function SidePanel(p: SidePanelProps) {
         tabIndex={0}
         title="Drag to resize · double-click: default width"
         className={cn(
-          "absolute inset-y-0 z-20 w-[7px] cursor-col-resize outline-none hover:bg-accent/30 focus-visible:bg-accent/40",
-          right ? "-left-1" : "-right-1",
+          "absolute inset-y-0 z-20 w-[6px] cursor-col-resize outline-none hover:bg-accent/30 focus-visible:bg-accent/40",
+          // Wholly outside the panel: it never lies over the list (a few px of the first column used to be the handle).
+          right ? "-left-[6px]" : "-right-[6px]",
         )}
         onPointerDown={edgeDown}
         onDoubleClick={() => modulePrefs.setSide({ width: SIDE_DEFAULT })}
@@ -183,7 +189,7 @@ export default function SidePanel(p: SidePanelProps) {
               <path d="M2 4.5A1 1 0 013 3.5h3l1.3 1.3H13a1 1 0 011 1V12a1 1 0 01-1 1H3a1 1 0 01-1-1z" />
             </svg>
             <span className="truncate font-semibold text-ink">{p.folderLabel || "Folder"}</span>
-            <span className="shrink-0 text-[11px] text-ink-4">plays in this order</span>
+            <span className="shrink-0 text-[11px] text-ink-4" title={p.folderElsewhere ? "You are browsing another folder. Next and Previous stay in the folder of the clip on show." : undefined}>{p.folderElsewhere ? "browsing" :p.shuffle ? "Lastshot plays these shuffled" : "plays in this order"}</span>
           </div>
         )}
         {tabs &&
@@ -215,7 +221,7 @@ export default function SidePanel(p: SidePanelProps) {
             </svg>
             <span>Playlist</span>
           </>,
-          p.folder ? "Playlist: your own list, what plays next. ⋯ › Play the folder again goes back." : "What plays next",
+          p.folder ? "Playlist: your own list, what plays next. ⋯ › Back to the folder's order goes back." : "What plays next",
         )}
         <span className="flex-1" />
         <button
@@ -243,8 +249,8 @@ export default function SidePanel(p: SidePanelProps) {
           type="button"
           className={btn}
           onClick={p.onClose}
-          title={p.tip("Close the side panel", "playlist")}
-          aria-label="Close the side panel"
+          title={p.tip("Close the playlist", "playlist")}
+          aria-label="Close the playlist"
           data-testid="viewer-side-close"
         >
           <svg
@@ -269,14 +275,7 @@ export default function SidePanel(p: SidePanelProps) {
             {p.folder}
           </div>
         )}
-        {tabs && tab === "queue" && p.onFolderOrder && (
-          <div className="flex shrink-0 items-center gap-2 border-b border-line bg-surface-2/60 px-2.5 py-1.5 text-[11.5px] text-ink-3" data-testid="viewer-side-own-list">
-            <span className="min-w-0 flex-1 truncate">Your own order, not the folder's</span>
-            <button type="button" className="shrink-0 rounded px-1.5 py-0.5 font-medium text-accent-fg hover:bg-surface-3" onClick={p.onFolderOrder} title="Drop this list and play the folder in its order again (Ctrl+Z in the list brings it back)">
-              Play the folder again
-            </button>
-          </div>
-        )}
+        {/* Your own order and "Back to the folder's order" are said on the playlist's count row (one row less for the list). */}
         <div
           className={cn(
             "flex min-h-0 flex-1 flex-col",
@@ -294,7 +293,7 @@ export default function SidePanel(p: SidePanelProps) {
             ...(p.folder && !p.custom && p.onMakeList
               ? [{ label: "Make a playlist of my own from this folder", run: p.onMakeList }, "-" as const]
               : []),
-            ...(p.folder && p.custom && p.onFolderOrder ? [{ label: "Play the folder again (drop my list)", run: p.onFolderOrder }, "-" as const] : []),
+            ...(p.folder && p.custom && p.onFolderOrder ? [{ label: "Back to the folder's order", run: p.onFolderOrder }, "-" as const] : []),
             {
               label: `Dock on the right${right ? "  ✓" : ""}`,
               run: () => modulePrefs.setSide({ dock: "right" }),

@@ -6,6 +6,22 @@ import { keyHint } from "../lib/shortcuts";
 import { APP_SCOPE } from "../lib/appKeys";
 import NumberField from "./NumberField";
 import { Row, Toggle } from "./ui";
+import { recordStore } from "../lib/history/ops";
+
+/** The steps say each row by its name on screen (card T15). */
+const LABEL: Record<keyof HistorySettings, string> = {
+  mode: "Keep every branch (history tree)",
+  depth: "Steps kept",
+  keep: "Keep history after a restart",
+  groupMs: "Group quick steps",
+  whenStale: "A step that no longer fits",
+  memoryMb: "Memory per history",
+  keepKb: "Saved size per history",
+};
+const WORDS: Partial<Record<keyof HistorySettings, Record<string, string>>> = {
+  mode: { tree: "On", linear: "Off" },
+  whenStale: { skip: "Skip it and say why", stop: "Stop and say why" },
+};
 
 const field = "w-20 rounded border border-line bg-app px-2 py-1 text-right font-mono text-[12px] text-ink outline-none focus:border-accent";
 
@@ -13,7 +29,11 @@ const field = "w-20 rounded border border-line bg-app px-2 py-1 text-right font-
 export default function HistorySettingsRows() {
   const s = useSyncExternalStore(onHistorySettings, getHistorySettings, getHistorySettings);
   const D = DEFAULT_HISTORY_SETTINGS;
-  const set = (p: Partial<HistorySettings>) => setHistorySettings(p);
+  // Every row is one named step of the Settings history (card T14), replayed through the history settings store from any tab and after a restart (T18).
+  const set = (p: Partial<HistorySettings>) => {
+    const k = Object.keys(p)[0] as keyof HistorySettings;
+    recordStore("history", `Undo & history: ${LABEL[k].charAt(0).toLowerCase()}${LABEL[k].slice(1)}`, s as unknown as Record<string, unknown>, p, (q) => void setHistorySettings(q as Partial<HistorySettings>), WORDS[k]);
+  };
   const used = savedUsage();
   const key = keyHint(APP_SCOPE, "history-panel");
   const dot = (k: keyof HistorySettings) => ({ changed: s[k] !== D[k], onReset: () => set({ [k]: D[k] } as Partial<HistorySettings>) });

@@ -5,9 +5,12 @@ let answer = true;
 vi.mock("../lib/confirm", () => ({ confirmAsk: async (o: { title: string; body: string }) => (asks.push(o), answer) }));
 vi.mock("../lib/bridge", () => ({
   lastshot: { settingsDefaults: async () => ({ streamerMode: false, uiScale: 1, outputDir: "C:/default", profiles: [], profileMap: {}, notifyInfo: true }) },
+  currentWindowLabel: () => "main",
 }));
 
+import { undoneLabel } from "../lib/settingNames";
 import { restoreDefaults } from "./AppTools";
+import { appScope, settingsApply } from "../lib/history/ops";
 import { modulePrefs } from "../fileview/prefs";
 import type { AppSettings } from "../lib/types";
 
@@ -35,8 +38,14 @@ describe("Restore defaults (the Settings header)", () => {
     const applied: Record<string, unknown>[] = [];
     const r = await restoreDefaults(now, async (p) => (applied.push(p as Record<string, unknown>), true));
     if (r.status !== "done") throw new Error("not done");
+    // One step "Restore defaults" in the Settings history (card T16); its Undo is that step, applied through the settings.
+    expect(appScope().tree.cur.label).toBe("Restore defaults");
+    settingsApply.patch = async (p) => void applied.push(p);
     expect(await r.undo()).toBe(true);
+    settingsApply.patch = undefined;
+    expect(appScope().canRedo).toBe(true);
     expect(applied[1]).toEqual({ streamerMode: true, uiScale: 1.5, notifyInfo: false });
+    expect(undoneLabel("Restore defaults")).toBe("Restore defaults (3 settings)");
   });
   it("cancelling changes nothing", async () => {
     answer = false;

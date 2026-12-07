@@ -8,16 +8,21 @@
  */
 
 import { simEngine } from "./simEngine";
+import { simRecordSettings, simSourcesView, simStreamLevels, simTracksNow } from "./simRecord";
 import { fileRoute } from "./fileKinds";
 import type { DeleteReport } from "./permDelete";
 import { endDragOut, noteDragOut } from "./dragOut";
 import type { DrawBarCmd, DrawBarState } from "../present/DrawToolbar";
 import { recordShared } from "./shareLog";
+import { isDiscordWebhook } from "./discordWebhook";
 import type {
   RecentShot,
   LibraryDelta,
   LibrarySnapshot,
   AppSettings,
+  SourcesView,
+  StreamLevel,
+  TrackPreview,
   AudioDevice,
   CaptureProfile,
   ClipMetadata,
@@ -33,6 +38,9 @@ import type {
   ProfileMapEntry,
   ShrinkProgress,
   ShrinkResult,
+  QuickEditArgs,
+  QuickEditDone,
+  CutKeys,
   ExportSegment,
   CropRect,
   PresentInfo,
@@ -267,6 +275,7 @@ export const CHANNELS = {
   hotkey: "lastshot://hotkey",
   bufferState: "lastshot://buffer-state",
   shrinkProgress: "lastshot://shrink-progress",
+  discordSendProgress: "lastshot://discord-send-progress",
   snipDone: "lastshot://snip-done",
   recording: "lastshot://recording",
   barMode: "lastshot://bar-mode",
@@ -436,16 +445,27 @@ export const DEFAULT_SETTINGS: AppSettings = {
   discordShowGame: true,
   discordShowButton: true,
   discordShowIdle: false,
+  discordSecondCard: false,
+  discordAwayMinutes: 10,
+  discordAwayMode: "hide",
+  discordGames: [],
+  discordNotGames: [],
+  discordLearned: [],
   gameVolume: 100,
   micVolume: 100,
   micDeviceId: null,
+  micDeviceIds: [],
+  recordOwnSound: false,
+  separateTracks: true,
+  shareTracks: false,
   cleanVoice: false,
   adaptiveEco: false,
   ecoBatteryThresholdPct: 30,
   ecoRamFreeGbs: 4,
   checkUpdatesOnStartup: false,
   updateTrack: "auto",
-  shareSizeMb: 10,
+  shareSizeMb: 20,
+  discordChannels: [],
   hotkeySnip: "Ctrl+Alt+S",
   snipSaveToFolder: true,
   snipScope: "auto",
@@ -496,6 +516,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   snipDelaySecs: 5,
   recordingDir: "",
   streamerMode: false,
+  wheelPolicy: "volume",
   shortcuts: {},
   uiScale: 1,
   tabUnloadMinutes: 0,
@@ -1087,7 +1108,7 @@ export const lastshot = {
     return {
       path: path.replace(/\.mp4$/i, `_${Math.round(mb)}MB.mp4`),
       file_name: `clip_${Math.round(mb)}MB.mp4`,
-      size_bytes: Math.round(mb * 0.9 * 1_000_000),
+      size_bytes: Math.round(mb * 0.9 * 1024 * 1024),
       duration_seconds: 30,
       width: 1280,
       height: 720,
@@ -1154,6 +1175,32 @@ export const lastshot = {
       elapsed_ms: 1500,
       attempts: 1,
     };
+  },
+
+  // ---------------------------------------------------- the viewer's quick edit
+  /**
+   * Saves the kept parts of a clip (src-tauri/src/quick_edit.rs): lossless
+   * from each part's key frame unless `exact` (or a crop, speed or volume
+   * change) asks for an encode. `dest`: "clips" (a new clip), "replace" (over
+   * the clip, with `undo`), "share" (fits the share size, copied), "send"
+   * (fits, not copied). Progress: onQuickEditProgress under `key`; stop with
+   * cancelShrink(key).
+   */
+  async quickEditSave(args: QuickEditArgs): Promise<QuickEditDone> {
+    const r = await invoke<QuickEditDone>("quick_edit_save", { args });
+    if (args.dest === "share") recordShared([args.path]);
+    return r;
+  },
+  /** Puts the original of an overwrite back; returns the clip's path. */
+  async quickEditUndo(token: string): Promise<string> {
+    return invoke<string>("quick_edit_undo", { token });
+  },
+  /** Where a lossless cut can start (the key frames), the length, and whether the clip can be cut losslessly. */
+  async cutKeyframes(path: string): Promise<CutKeys> {
+    return invoke<CutKeys>("cut_keyframes", { path });
+  },
+  onQuickEditProgress(handler: Handler<{ key: string; progress: number; pass: number }>) {
+    return listen<{ key: string; progress: number; pass: number }>("lastshot://editor-export", handler);
   },
 
   // ---------------------------------------------------- screen recording
@@ -1353,6 +1400,21 @@ export const lastshot = {
     if (isTauri()) return invoke<{ gameDb: number; micDb: number; clipDb?: number; limitDb?: number }>("get_audio_levels");
     return { gameDb: -100, micDb: -100, clipDb: -100, limitDb: 0 };
   },
+  /** What clips can record now: the outputs (with levels), the apps with sound, the mics, whether per-app sound works, a running sound router. Read-only. */
+  async recordSourcesView(): Promise<SourcesView> {
+    if (isTauri()) return invoke<SourcesView>("record_sources_view");
+    return simSourcesView();
+  },
+  /** Each stream the clip records now, with its level (empty while nothing runs). */
+  async recordStreamLevels(): Promise<StreamLevel[]> {
+    if (isTauri()) return invoke<StreamLevel[]>("record_stream_levels");
+    return simStreamLevels(simEngine.isRunning());
+  },
+  /** The tracks a clip saved now would have ("Mix" first, then each kind of sound heard lately). */
+  async recordTracksNow(): Promise<TrackPreview> {
+    if (isTauri()) return invoke<TrackPreview>("record_tracks_now");
+    return simTracksNow(simEngine.isRunning());
+  },
 
   // --------------------------------------------------------------- editor
   /** What a file is (video/audio, length, size); also lets the window play it. */
@@ -1378,6 +1440,11 @@ export const lastshot = {
   async fileMediaInfo(path: string): Promise<FileMediaInfo> {
     if (isTauri()) return invoke<FileMediaInfo>("viewer_media_info", { path });
     return { container: "", duration: 0, tracks: [], chapters: [] };
+  },
+  /** The n-th sound track alone (no picture, no re-encode) in the temp folder: the viewer plays it beside the video to mute, solo or mix a clip's tracks. */
+  async soundTrackFile(path: string, pick: number): Promise<string> {
+    if (isTauri()) return invoke<string>("sound_track_file", { path, pick });
+    throw new Error("Playing the tracks one by one works in the installed app.");
   },
   /** A temp copy of the video with only the n-th sound track (no re-encode): the audio-track switch. */
   async audioVariant(path: string, pick: number): Promise<string> {
@@ -1470,6 +1537,16 @@ export const lastshot = {
     if (isTauri()) return invoke<string | null>("take_pending_open");
     return null;
   },
+  /** From a window that has no keyboard (the hub over a game): bring the main window forward and open `address` there (lastshot://settings/...). */
+  async gotoMain(address: string): Promise<void> {
+    if (!isTauri()) return;
+    await invoke("show_main_window");
+    const t = (window as unknown as { __TAURI__?: { event?: { emit?: (e: string, p: unknown) => Promise<void> } } }).__TAURI__;
+    await t?.event?.emit?.("lastshot://goto", address);
+  },
+  onGoto(handler: Handler<string>) {
+    return listen<string>("lastshot://goto", handler);
+  },
   onOpenFile(handler: Handler<string>) {
     return listen<string>(CHANNELS.openFile, handler);
   },
@@ -1519,6 +1596,39 @@ export const lastshot = {
 
   onShrinkProgress(handler: Handler<ShrinkProgress>) {
     return listen<ShrinkProgress>(CHANNELS.shrinkProgress, handler);
+  },
+
+  // ------------------------------------------------------------ Discord channels (webhooks)
+  /** Asks Discord about a webhook URL: its name and where it posts. Rejects with plain words. */
+  async checkDiscordWebhook(url: string): Promise<{ name: string; channelId: string; guildId: string }> {
+    if (isTauri()) return invoke<{ name: string; channelId: string; guildId: string }>("discord_webhook_check", { url });
+    // Browser preview: pretend, after a short wait, so the Settings flow is testable.
+    await new Promise((r) => setTimeout(r, 300));
+    const bad = isDiscordWebhook(url);
+    if (bad) throw new Error(bad);
+    return { name: "clips", channelId: "1", guildId: "1" };
+  },
+  /** Posts the file at `path` to the webhook's channel. Progress arrives on onDiscordSendProgress under `key`. */
+  /** Stops an upload to Discord (between two chunks; the send then fails with "Cancelled"). */
+  async cancelDiscordSend(key: string): Promise<void> {
+    if (isTauri()) await invoke("discord_webhook_cancel", { key }).catch(() => undefined);
+  },
+  async sendToDiscord(url: string, path: string, key: string): Promise<{ messageUrl?: string }> {
+    if (isTauri()) {
+      const r = await invoke<{ messageUrl?: string | null }>("discord_webhook_send", { url, path, key });
+      return r?.messageUrl ? { messageUrl: r.messageUrl } : {};
+    }
+    const bad = isDiscordWebhook(url);
+    if (bad) throw new Error(bad);
+    const total = 8_000_000;
+    for (let i = 1; i <= 10; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      emitLocal(CHANNELS.discordSendProgress, { key, sent: Math.round((total * i) / 10), total });
+    }
+    return {};
+  },
+  onDiscordSendProgress(handler: Handler<{ key: string; sent: number; total: number }>) {
+    return listen<{ key: string; sent: number; total: number }>(CHANNELS.discordSendProgress, handler);
   },
 
   // ------------------------------------------------------------ snipping
@@ -1953,6 +2063,7 @@ export const lastshot = {
   async updateSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
     if (isTauri()) return invoke<AppSettings>("update_settings", { patch });
     browserSettings = { ...browserSettings, ...patch };
+    simRecordSettings(patch);
     if (patch.bufferSeconds) simEngine.setBufferSeconds(patch.bufferSeconds);
     return browserSettings;
   },
@@ -1972,6 +2083,12 @@ export const lastshot = {
   async getDiscordStatus(): Promise<DiscordStatus> {
     if (isTauri()) return invoke<DiscordStatus>("get_discord_status");
     return { enabled: true, connected: false, details: "Clipping Roblox", state: "Instant replay on" };
+  },
+
+  /** Sends the card to Discord again now (after Discord turned it down, or was started late). Resolves to the status it leaves. */
+  async retryDiscord(): Promise<DiscordStatus | null> {
+    if (isTauri()) return invoke<DiscordStatus | null>("retry_discord");
+    return null;
   },
 
   async getProfiles(): Promise<CaptureProfile[]> {

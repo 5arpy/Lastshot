@@ -25,9 +25,16 @@ import { saveCanvasAs } from "../lib/snipSave";
 import { errSentence } from "../lib/errors";
 import { cn } from "../utils/cn";
 import { frames, inApp, onFlush, popOutCanvas, type Frame } from "./frames";
+import { getScope, releaseScope, setFocusScope } from "../lib/history/scope";
+import { stepScope, useScopeVersion } from "../lib/history/panel";
+import { UndoSteps } from "../components/UndoSteps";
+import { TOAST_EVENT } from "../lib/errorFixes";
 import { clampFps, costNote, DEFAULT_FPS, displaySize, FPS_CHOICES, layerView, measuredFps, parseMessage, type LiveRegion, type LiveViewState } from "./live";
 
 /** The drawing tools. Text takes the keyboard while it is chosen (a frame has none otherwise). */
+/** What a new drawing is called in the history ("Undone: Draw a box"). */
+const DRAW_WORD: Partial<Record<Shape["kind"], string>> = { rect: "Draw a box", ellipse: "Draw an ellipse", line: "Draw a line", arrow: "Draw an arrow", pen: "Draw", highlight: "Highlight", text: "Add text", step: "Add a number step" };
+
 const LIVE_TOOLS: { id: Tool; label: string; d: string }[] = [
   { id: "select", label: "Select and move", d: "M3 2l9 5-4 1.5L6.5 13z" },
   { id: "pen", label: "Pen", d: "M3 13c2-1 3-5 5-6s3 2 5 0" },
@@ -70,7 +77,7 @@ function simulate(c: HTMLCanvasElement, w: number, h: number, t: number) {
 
 type Gesture = { kind: "pan"; x: number; y: number; v: View } | { kind: "zoom"; y: number; at: { x: number; y: number }; v: View };
 
-export default function LiveBody({ frame, say }: { frame: Frame; say: (m: string) => void }) {
+export default function LiveBody({ frame, say }: { frame: Frame; say: (m: string, action?: { label: string; run: () => void }) => void }) {
   const saved = useMemo(() => (frame.view ?? {}) as LiveViewState, []); // eslint-disable-line react-hooks/exhaustive-deps
   const region: LiveRegion = saved.region ?? { x: frame.x, y: frame.y, w: frame.w, h: frame.h };
   const id = frame.id;
@@ -91,7 +98,6 @@ export default function LiveBody({ frame, say }: { frame: Frame; say: (m: string
   const [style, setStyle] = useState<Style>({ ...DEFAULT_STYLE, width: 4, shadow: false });
   const [picked, setPicked] = useState<string[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
-  const undoStack = useRef<Shape[][]>([]);
   const shapesRef = useRef(shapes);
   shapesRef.current = shapes;
   const [view, setView] = useState<{ v: View; st: Size } | null>(null);
@@ -306,27 +312,52 @@ export default function LiveBody({ frame, say }: { frame: Frame; say: (m: string
   // ------------------------------------------------------------ drawings
   /** The drawings before the move or resize in progress (one undo step per gesture). */
   const base = useRef<Shape[] | null>(null);
+  // One history for the window (card T16): every drawing change is a named step of this frame's scope, the one
+  // Ctrl+Z, Ctrl+Y and the strip's Undo step. The frame is its own window: the main window's history never sees it (R11).
+  // Looked up on every render (a map read), so a scope released by a remount is made again (as Viewer does).
+  const hist = getScope<Shape[]>(`live:${id}`, { title: "Drawings", kind: "state", group: "Pop-out", rootState: shapesRef.current });
+  useScopeVersion(hist);
+  useEffect(() => {
+    setFocusScope(hist.id);
+    return hist.attach((st) => {
+      base.current = null;
+      setShapes(st);
+      save({ shapes: st });
+      setPicked((p) => p.filter((x) => st.some((y) => y.id === x)));
+    });
+  }, [hist, save]);
+  useEffect(
+    () => () => {
+      setFocusScope(null);
+      releaseScope(`live:${id}`);
+    },
+    [id],
+  );
+  // A history note ("Undone: Draw a box", "Nothing to undo here") shows in the frame's own line: this window has no toasts.
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ title?: string; action?: { label: string; run: () => void } }>).detail;
+      if (d?.title) say(d.title, d.action);
+    };
+    window.addEventListener(TOAST_EVENT, on);
+    return () => window.removeEventListener(TOAST_EVENT, on);
+  }, [say]);
   const commit = useCallback(
-    (next: Shape[]) => {
-      undoStack.current = [...undoStack.current.slice(-49), base.current ?? shapesRef.current];
+    (next: Shape[], label: string) => {
+      const before = base.current ?? shapesRef.current;
       base.current = null;
       setShapes(next);
       save({ shapes: next });
+      if (before !== next) hist.record(before, next, label, { noGroup: true });
     },
-    [save],
+    [save, hist],
   );
-  const undo = () => {
-    const prev = undoStack.current.pop();
-    if (!prev) return;
-    setShapes(prev);
-    save({ shapes: prev });
-    setPicked([]);
-  };
+  const undo = () => void stepScope(hist, "undo");
   const clear = () => {
     if (!shapes.length) return;
-    commit([]);
+    commit([], "Clear the drawings");
     setPicked([]);
-    say("Drawings cleared (Undo brings them back)");
+    say("Drawings cleared (Undo or Ctrl+Z brings them back)");
   };
 
   // The text tool needs the keyboard; nothing else in a frame does.
@@ -464,6 +495,7 @@ export default function LiveBody({ frame, say }: { frame: Frame; say: (m: string
         bar="none"
         leftDragPans={false}
         keys={false}
+        undo={false}
         exportKeys={false}
         follow="scale"
         settings={DEFAULT_SETTINGS}
@@ -479,7 +511,7 @@ export default function LiveBody({ frame, say }: { frame: Frame; say: (m: string
         }}
         onStatus={say}
       />
-      <canvas ref={ink} className="pointer-events-none absolute inset-0 h-full w-full" data-testid="live-ink" />
+      <canvas ref={ink} className="pointer-events-none absolute inset-0 h-full w-full" data-testid="live-ink" data-live-shapes={shapes.length} />
       {draw && view && (
         <div className="absolute inset-0" data-testid="live-draw-layer" onWheel={onWheel}>
           <AnnotationLayer
@@ -491,17 +523,17 @@ export default function LiveBody({ frame, say }: { frame: Frame; say: (m: string
             style={style}
             selected={picked}
             onSelect={setPicked}
-            onChange={(changed, done) => {
+            onChange={(changed, done, label) => {
               const by = new Map(changed.map((x) => [x.id, x]));
               const next = shapesRef.current.map((x) => by.get(x.id) ?? x);
-              if (done) return commit(next);
+              if (done) return commit(next, label || "Move");
               base.current ??= shapesRef.current;
               setShapes(next);
             }}
-            onCreate={(s) => commit([...shapesRef.current, s])}
+            onCreate={(s) => commit([...shapesRef.current, s], DRAW_WORD[s.kind] ?? "Draw")}
             onDelete={(ids) => {
               const gone = new Set(ids);
-              commit(shapesRef.current.filter((x) => !gone.has(x.id)));
+              commit(shapesRef.current.filter((x) => !gone.has(x.id)), gone.size > 1 ? `Delete ${gone.size} drawings` : "Delete a drawing");
               setPicked([]);
             }}
             editing={editing}
@@ -559,9 +591,10 @@ export default function LiveBody({ frame, say }: { frame: Frame; say: (m: string
                 />
               ))}
             </span>
-            <button type="button" className={tb} title="Undo the last drawing change" disabled={!undoStack.current.length} onClick={undo} data-testid="live-undo">
+            <button type="button" className={tb} title={hist.canUndo ? `Undo: ${hist.tree.cur.name ?? hist.tree.cur.label}` : "Nothing to undo"} aria-label="Undo the last drawing change" disabled={!hist.canUndo} onClick={undo} data-testid="live-undo">
               <Ico d="M5 3L2 6l3 3M2 6h7.5a4 4 0 0 1 0 8H7" />
             </button>
+            <UndoSteps scope={hist} testid="live-undo-steps" className={cn(tb, "min-w-0 w-4 px-0 text-[10px]")} />
             <button type="button" className={tb} title="Clear the drawings" disabled={!shapes.length} onClick={clear} data-testid="live-clear">
               <Ico d="M4 4l8 8M12 4l-8 8" />
             </button>

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { trackLookFromHeader } from "./subTrackLook";
-import { docksHidden, isSilent, mediaShown, muteToggled, playlistShown } from "./toggleState";
+import { dockAsked, docksHidden, isSilent, mediaShown, muteToggled, playlistShown } from "./toggleState";
 
 const none = { zen: false, clean: false, fullscreen: false, peekDocks: false };
 
@@ -34,6 +34,40 @@ describe("a lit button is what is on screen (viewer toggle state)", () => {
   });
 });
 
+/** The peek-hide case (NOTES regression, 2026-12-05): playlist on, Clean view, P (peek), P (hide), leave the mode: back lit. */
+describe("a peek hidden again inside a mode keeps the person's own \"on\"", () => {
+  // A small model of ClipViewer: the wish flag, the mode, the peek and the step-aside, driven by dockAsked.
+  const run = (onBefore: boolean, steps: ("P" | "leave")[]) => {
+    let wish = onBefore, peek = false, aside = false, inMode = true;
+    const shown = () => wish && !aside && (!inMode || peek);
+    for (const k of steps) {
+      if (k === "leave") { inMode = false; peek = false; aside = false; continue; }
+      const s = dockAsked({ shown: shown(), hidden: inMode && !peek, zen: false, inMode, onBeforeMode: onBefore });
+      if (s.peek) peek = true;
+      aside = s.stepAside;
+      if (s.open !== null) wish = s.open;
+    }
+    return shown();
+  };
+  it("on before the mode: P, P, leave -> shown (lit)", () => expect(run(true, ["P", "P", "leave"])).toBe(true));
+  it("on before the mode: P, P -> hidden while the mode lasts; a third P shows it again", () => {
+    expect(run(true, ["P", "P"])).toBe(false);
+    expect(run(true, ["P", "P", "P"])).toBe(true);
+  });
+  it("off before the mode: P opens it, P closes it, leaving keeps it closed", () => expect(run(false, ["P", "P", "leave"])).toBe(false));
+  it("off before the mode: P opens it and leaving keeps it", () => expect(run(false, ["P", "leave"])).toBe(true));
+  it("Ctrl+H: asking ends hide-everything and shows; outside a mode it flips", () => {
+    expect(dockAsked({ shown: false, hidden: true, zen: true, inMode: false, onBeforeMode: true })).toEqual({ endZen: true, peek: false, open: true, stepAside: false });
+    expect(dockAsked({ shown: true, hidden: false, zen: false, inMode: false, onBeforeMode: true })).toEqual({ endZen: false, peek: false, open: false, stepAside: false });
+  });
+  it("ClipViewer routes the P key, the button, Ctrl+I and both panels' close through askDock, and the toast goes on hide", () => {
+    const clip = readFileSync(new URL("./ClipViewer.tsx", import.meta.url), "utf8");
+    expect(clip).not.toContain("onClose={() => setPanel(false)}");
+    expect(clip).not.toContain("onClose={() => setMediaPanel(false)}");
+    expect(clip).toContain("else if (listLit) dropKeptMsg();");
+  });
+});
+
 /** The guard for the class: no lit look, aria-pressed or menu tick may read a "wish" flag that a mode can leave true while nothing is drawn. */
 describe("no pressed look reads a wish flag (source guard)", () => {
   const read = (f: string) => readFileSync(new URL(f, import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -48,8 +82,8 @@ describe("no pressed look reads a wish flag (source guard)", () => {
       expect(clip).not.toMatch(new RegExp(`\bon: ${esc},`));
       expect(clip).not.toMatch(new RegExp(`\{${esc} && "bg-`));
     }
-    expect(clip).toContain("aria-pressed={playlistOn}");
-    expect(clip).toContain("on: playlistOn,");
+    expect(clip).toContain("aria-pressed={listLit}");
+    expect(clip).toContain("on: listLit,");
     expect(clip).toContain("on: mediaOn,");
     // The draw conditions read the same flags as the buttons.
     expect(clip).toContain("{playlistOn && (\n        <SidePanel");

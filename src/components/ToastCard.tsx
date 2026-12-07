@@ -35,6 +35,10 @@ export interface Toast {
   count?: number;
   /** More buttons after the main one (quieter). */
   more?: { label: string; run: () => void }[];
+  /** A list-edit toast that batches (toasts.ts batchEdits): its group, how many it counts and the steps its Undo takes back. */
+  group?: string;
+  n?: number;
+  steps?: (() => void)[];
 }
 
 export const TONE_STYLES: Record<ToastTone, string> = {
@@ -58,10 +62,10 @@ export default function ToastCard({ toast, onClose }: { toast: Toast; onClose: (
   const [held, setHeld] = useState(false);
   const [copyLabel, copy] = useCopyDetails();
   const left = useRef(toastMs({ tone: t.tone, action }));
-  const seen = useRef(t.count);
+  const seen = useRef(t.count ?? t.n);
   // The same toast again: the full time again.
-  if (seen.current !== t.count) {
-    seen.current = t.count;
+  if (seen.current !== (t.count ?? t.n)) {
+    seen.current = t.count ?? t.n;
     left.current = toastMs({ tone: t.tone, action });
   }
   const closeRef = useRef(onClose);
@@ -74,7 +78,7 @@ export default function ToastCard({ toast, onClose }: { toast: Toast; onClose: (
       window.clearTimeout(h);
       if (left.current !== null) left.current = Math.max(1500, left.current - (Date.now() - start));
     };
-  }, [held, t.id, t.count]);
+  }, [held, t.id, t.count, t.n]);
   return (
     <div
       data-testid="toast"

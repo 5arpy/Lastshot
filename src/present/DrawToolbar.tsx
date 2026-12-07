@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import ColorField from "../components/ColorField";
 import { CloseX } from "../components/Popup";
+import NumberField from "../components/NumberField";
 import { TOOLS } from "../annotate/StyleControls";
 import { PALETTE } from "../annotate/shapes";
 import { clockTime } from "../components/ControlBar";
@@ -245,16 +247,9 @@ export default function DrawToolbar({ s, act, grip, low = false }: Props) {
                   style={{ background: c }}
                 />
               ))}
-              <label className="relative mx-px h-6 w-6 shrink-0 cursor-pointer overflow-hidden rounded-full border-2 border-dashed border-white/30" title="Any colour">
-                <input
-                  type="color"
-                  aria-label="Custom colour"
-                  value={/^#[0-9a-f]{6}$/i.test(s.color) ? s.color : "#ffffff"}
-                  onChange={(e) => act({ t: "colour", c: e.target.value })}
-                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                />
-                <span className="pointer-events-none grid h-full place-items-center text-[10px] text-white/60">+</span>
-              </label>
+              <ColorField onDark aria-label="Custom colour" value={/^#[0-9a-f]{6}$/i.test(s.color) ? s.color : "#ffffff"} onChange={(c) => act({ t: "colour", c })} className="mx-px h-6 w-6 shrink-0 rounded-full border-2 border-dashed border-white/30">
+                <span className="grid h-full place-items-center text-[10px] text-white/60">+</span>
+              </ColorField>
             </div>
           )}
         </div>
@@ -282,20 +277,9 @@ export default function DrawToolbar({ s, act, grip, low = false }: Props) {
                   <span className="rounded-full bg-white" style={{ width: Math.min(18, 2 + w / 1.5), height: Math.min(18, 2 + w / 1.5) }} />
                 </button>
               ))}
-              <input
-                type="number"
-                min={1}
-                max={200}
-                title="Any width (px)"
-                defaultValue={s.width}
-                key={s.width}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Enter") act({ t: "width", w: Number((e.target as HTMLInputElement).value) || s.width });
-                }}
-                onBlur={(e) => Number(e.target.value) !== s.width && act({ t: "width", w: Number(e.target.value) || s.width })}
-                className="h-7 w-14 rounded-md border border-white/15 bg-black/30 px-1.5 text-[12px] text-white outline-none"
-              />
+              <span onKeyDown={(e) => e.stopPropagation()}>
+                <NumberField value={s.width} min={1} max={200} step={1} digits={0} unit="px" defaultValue={DRAW_BAR_START.width} aria-label="Pen width in px" title="Any width: type it, or drag the number" onChange={(v) => v !== s.width && act({ t: "width", w: Math.round(v) })} className="h-7 w-14 rounded-md border border-white/15 bg-black/30 px-1.5 text-[12px] text-white outline-none" />
+              </span>
             </div>
           )}
         </div>
@@ -329,6 +313,8 @@ export default function DrawToolbar({ s, act, grip, low = false }: Props) {
               : `${tip("Use the mouse: the drawing stays, clicks go to the apps under it", "Use the mouse (click-through)")}. ${keyOf("Keep the drawing, the mouse is back") || "Enter"}: the same. ${keyOf("Cancel what you just drew (the mouse is back)") || "Esc"}: throw away what you just drew, the mouse is back`
           }
           aria-pressed={s.mouse}
+          // The drawing is an open tool layer (card T25): Enter keeps it and Esc cancels what was just drawn; both give the mouse back.
+          data-layer-keys={s.mouse ? undefined : "Enter Escape"}
           onClick={() => act({ t: "mouse", on: !s.mouse })}
           data-testid="draw-mouse"
         >
@@ -429,21 +415,9 @@ export default function DrawToolbar({ s, act, grip, low = false }: Props) {
                       {sec ? `${sec} s` : "Never"}
                     </button>
                   ))}
-                  <input
-                    type="number"
-                    min={0}
-                    max={600}
-                    step={0.5}
-                    title="Any number of seconds (0 = never)"
-                    defaultValue={FADE_CHOICES.includes(s.fade) ? "" : s.fade}
-                    placeholder="s"
-                    onKeyDown={(e) => {
-                      e.stopPropagation();
-                      if (e.key === "Enter") act({ t: "fade", s: clampFade((e.target as HTMLInputElement).value) });
-                    }}
-                    onBlur={(e) => e.target.value !== "" && act({ t: "fade", s: clampFade(e.target.value) })}
-                    className="h-7 w-14 rounded-md border border-white/15 bg-black/30 px-1.5 text-white outline-none"
-                  />
+                  <span onKeyDown={(e) => e.stopPropagation()}>
+                    <NumberField value={s.fade} min={0} max={600} step={0.5} digits={1} unit="s" defaultValue={0} aria-label="Ink fades after, in seconds (0 = never)" title="Any number of seconds (0 = never)" onChange={(v) => v !== s.fade && act({ t: "fade", s: clampFade(String(v)) })} className="h-7 w-14 rounded-md border border-white/15 bg-black/30 px-1.5 text-white outline-none" />
+                  </span>
                 </div>
               </div>
               <button

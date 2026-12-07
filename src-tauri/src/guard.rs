@@ -497,7 +497,7 @@ pub fn cause_line(r: Res, s: &Sample, top: Option<&(String, u64)>, reserve: u64)
             Some(b) => format!(
                 "Video memory is {:.0}% full, held by the game and other apps; Lastshot uses {:.0} MB of it (its replay is in normal memory).",
                 s.vram_pct.unwrap_or(0.0),
-                b as f64 / 1e6
+                b as f64 / 1_048_576.0
             ),
             None => format!(
                 "Video memory is {:.0}% full, held by the game and other apps (Lastshot's replay is in normal memory, not video memory).",
@@ -1260,7 +1260,7 @@ mod tests {
 
     #[test]
     fn the_video_memory_line_says_what_lastshot_holds() {
-        let l = cause_line(Res::Vram, &Sample { vram_pct: Some(96.0), own_vram: Some(180_000_000), ..s(50.0) }, None, GB);
+        let l = cause_line(Res::Vram, &Sample { vram_pct: Some(96.0), own_vram: Some(188_743_680), ..s(50.0) }, None, GB);
         assert!(l.contains("96%") && l.contains("Lastshot uses 180 MB"), "{l}");
         let l = cause_line(Res::Vram, &Sample { vram_pct: Some(96.0), ..s(50.0) }, None, GB);
         assert!(l.contains("not video memory"), "{l}");

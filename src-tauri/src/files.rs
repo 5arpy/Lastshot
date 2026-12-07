@@ -210,6 +210,9 @@ pub fn address_arg(args: &[String]) -> Option<String> {
 /// to the editor's queue through the page (it loads it), which asks for it
 /// once it is ready when the window was not up yet.
 pub fn request_open(app: &AppHandle, path: String) {
+    // The viewer plays what the user opened, also as the first thing after a fresh start (a restored tab waits).
+    OPENED.lock().push(path.clone());
+    let _ = app.emit("lastshot://opened", path.clone());
     if path.to_ascii_lowercase().ends_with(".lsproj") {
         *PENDING_OPEN.lock() = Some(path.clone());
         let _ = app.emit(EVT_OPEN_FILE, path.clone());
@@ -242,6 +245,11 @@ static OUTSIDE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::n
 /// Files that arrive together are one window (the viewer steps through the
 /// folder); the same file twice focuses the window it is already in.
 pub fn request_open_outside(app: &AppHandle, path: String) {
+    // Opened by the user (command line, Explorer, a second start): the viewer plays it, restored tabs wait.
+    if !OPENED.lock().contains(&path) {
+        OPENED.lock().push(path.clone());
+        let _ = app.emit("lastshot://opened", path.clone());
+    }
     let own_window = app.try_state::<crate::commands::AppState>().map(|s| s.settings.read().open_outside_in != "tab").unwrap_or(true);
     if !own_window || !is_viewable(&path) {
         return request_open(app, path);
@@ -279,6 +287,13 @@ pub fn request_open_outside(app: &AppHandle, path: String) {
             }
         });
     });
+}
+
+/// Files the user opened in this run (command line, a second start): the viewer plays them, restored tabs wait.
+static OPENED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+#[tauri::command]
+pub fn opened_files() -> Vec<String> {
+    OPENED.lock().clone()
 }
 
 /// The page asks once it is ready (an event sent before that is lost).

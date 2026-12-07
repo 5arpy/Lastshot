@@ -233,7 +233,9 @@ pub fn shape_of(text: &str) -> Shape {
                 continue;
             }
         }
-        if s.preview.chars().count() < 140 && !t.starts_with('#') {
+        // A picture line or a rule is not text for the list's preview (the welcome note starts with a banner).
+        let picture_or_rule = (t.starts_with("![") && t.ends_with(')')) || (t.len() >= 3 && t.chars().all(|c| c == '-' || c == '*' || c == '_' || c == ' '));
+        if s.preview.chars().count() < 140 && !t.starts_with('#') && !picture_or_rule {
             let plain = t.trim_start_matches(['-', '*', '>', ' ']).trim_start_matches("[ ]").trim_start_matches("[x]").trim().replace("**", "").replace("**", "").replace('`', "");
             if !plain.is_empty() {
                 if !s.preview.is_empty() {
@@ -412,9 +414,10 @@ pub fn search(root: &Path, query: &str, limit: usize) -> Vec<Hit> {
             continue;
         }
         let mut score = 1;
-        for x in &words {
+        for (i, x) in words.iter().enumerate() {
             if name_low.contains(x) {
-                score += 100;
+                // A name match counts 100; the words asked first count a little more, so a tie between two names never depends on the file times.
+                score += 100 + (words.len() - i) as u32;
             }
             score += (low.matches(x.as_str()).count() as u32).min(50);
         }

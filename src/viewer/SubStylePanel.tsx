@@ -1,7 +1,8 @@
 /** The subtitle style panel: presets, font, colour, edge, background, position. A small panel over the picture: drag its title to move it, the arrow collapses it. */
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
+import ColorField from "../components/ColorField";
 import NumberField from "../components/NumberField";
-import { CloseX } from "../components/Popup";
+import { CloseX, usePopupLayer } from "../components/Popup";
 import { cn } from "../utils/cn";
 import { DEFAULT_SUB_STYLE, SUB_COLORS, SUB_FONTS, SUB_PRESETS, applyPreset, type SubEdge, type SubStyle } from "./subStyle";
 
@@ -37,7 +38,7 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function Color({ value, onChange, label }: { value: string; onChange: (c: string) => void; label: string }) {
-  return <input type="color" aria-label={label} title={label} value={value} onChange={(e) => onChange(e.target.value)} className="h-6 w-8 cursor-pointer rounded border border-white/20 bg-transparent p-0" />;
+  return <ColorField onDark aria-label={label} value={value} onChange={onChange} className="h-6 w-8 shrink-0 rounded border border-white/20" />;
 }
 
 function Num({ label, value, min, max, step = 1, unit, onChange, def }: { label: string; value: number; min: number; max: number; step?: number; unit?: string; onChange: (n: number) => void; def?: number }) {
@@ -64,16 +65,8 @@ export default function SubStylePanel(p: SubStylePanelProps) {
   });
   const ref = useRef<HTMLDivElement | null>(null);
   const drag = useRef<{ px: number; py: number; o: { x: number; y: number } } | null>(null);
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      const t = e.target as HTMLElement | null;
-      if (t && ref.current?.contains(t) && (t.tagName === "INPUT" && (t as HTMLInputElement).type === "text")) return;
-      p.onClose();
-    };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, [p.onClose]);
+  // Esc closes it from the stack (one layer per press; a box in it keeps its own Esc first): card T8, T12.
+  usePopupLayer(p.onClose, ref, true, { anywhere: true, restore: false });
   const saveOff = (o: { x: number; y: number }) => {
     try {
       localStorage.setItem(POS_KEY, JSON.stringify(o));

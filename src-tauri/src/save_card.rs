@@ -20,17 +20,43 @@
 //!   the same kind in a row are counted ("3 clips saved");
 //! - inside the screen's work area, so never under the taskbar.
 //!
-//! **Over a full-screen game** (the hard rule: never knock a game out of
-//! independent flip, which a window drawn over it can do; and over true
-//! exclusive full screen Windows composes nothing of ours at all):
-//! - "auto" (default): a windowed game gets the card; a full-screen game's
-//!   own screen is left alone and the card goes to **another screen** free of
-//!   full-screen apps. With one screen: the chime, a dot on the tray icon,
-//!   the in-game keys (open / delete the last save), and every save is held
-//!   for one "Saved while you played" notification once the game lets go.
-//! - "always": the card over borderless games too (the user's own choice:
-//!   it can cost the game independent flip while it shows).
+//! **Over a full-screen game** (user, 2026-12-04: "DIDNT I CLEARLY SAY
+//! BEFORE TO HAVE A SMALL LOW OPACITY NOTIF EVEN IN FULLSCREEN GAMES IN
+//! BOTTOM RIGHT WHEN CLIPPING"; the 2026-12-02 default sent it to the other
+//! screen instead, and he saw it there):
+//! - "auto" (default; "always" is the same, the old name): the card goes on
+//!   **the game's own screen** (the screen of the window in front), in the
+//!   picked corner, over windowed and borderless full-screen games alike.
+//!   True exclusive full screen composes nothing of ours (Windows shows no
+//!   window over it, and drawing into the game would need a hook or an
+//!   injected DLL, which Lastshot never uses): there the card goes to a free
+//!   other screen, else the chime, the tray dot and "Saved while you played".
+//!   Any other full-screen case is checked after drawing (`confirm_seen`):
+//!   a card not seen is held for the summary too.
+//! - "elsewhere": never over a full-screen game (the 2026-12-02 rule: the
+//!   other screen, else the chime and the summary).
 //! - "off": no card (the chime, the summary and failures stay).
+//!
+//! **What the card costs the game (latency is the top rule).** A borderless
+//! flip-model game normally runs in independent flip (its frames go straight
+//! to the screen, no DWM copy). Any window of another process over it means
+//! DWM has something to compose on that screen. Windows then does one of
+//! two things:
+//! - GPUs with multiplane overlay (MPO: Intel Gen 9+, AMD RDNA, NVIDIA RTX on
+//!   current drivers, unless MPO was turned off) put the game's swap chain
+//!   on its own hardware plane and blend our small layered window above it
+//!   in the display engine: PresentMon reports "Hardware Composed:
+//!   Independent Flip", with the same latency as independent flip;
+//! - without a free plane the game drops to "Composed: Flip" while the card
+//!   is on screen (about one refresh of added latency, no tearing), and goes
+//!   back to independent flip within a frame or two after it.
+//! So the card is kept as cheap as possible for that case: small (300 x 52
+//! at 100 %), click-through (WS_EX_TRANSPARENT, HTTRANSPARENT), never
+//! activated (WS_EX_NOACTIVATE, SW_SHOWNOACTIVATE, MA_NOACTIVATE: the game
+//! keeps the focus and every key), a tool window (no taskbar, no Alt+Tab),
+//! topmost, and **destroyed** when it has faded (an invisible window left up
+//! would keep the game composed). About 2.5 s in all with the default time.
+//! "Never over a full-screen game" is the choice for a GPU without MPO.
 //!
 //! A failure is never silent: its own lower sound (even with the chime off),
 //! the red card where it can be seen (even with the card off), and a Windows
@@ -234,15 +260,20 @@ pub enum Where {
     Nowhere,
 }
 
-/// The setting's choice: `front` is the screen the user is on and whether
-/// a full-screen app covers it; `free_other` a screen with no full-screen
-/// app on it, if there is one.
-pub fn decide(mode: &str, front: (i32, i32, i32, i32), front_covered: bool, free_other: Option<(i32, i32, i32, i32)>) -> Where {
+/// The setting's choice: `front` is the screen the user is on (the game's),
+/// whether a full-screen app covers it and whether that app holds it in
+/// exclusive full screen; `free_other` a screen with no full-screen app on
+/// it, if there is one.
+pub fn decide(mode: &str, front: (i32, i32, i32, i32), front_covered: bool, front_exclusive: bool, free_other: Option<(i32, i32, i32, i32)>) -> Where {
     match mode {
         "off" => Where::Nowhere,
-        "always" => Where::On(front),
-        _ if !front_covered => Where::On(front),
-        _ => free_other.map_or(Where::Nowhere, Where::On),
+        // Never over a full-screen game: the other screen, else nowhere.
+        "elsewhere" if front_covered => free_other.map_or(Where::Nowhere, Where::On),
+        "elsewhere" => Where::On(front),
+        // Automatic (and the old "always"): on the game's own screen.
+        // Exclusive full screen shows no window: the other screen instead.
+        _ if front_covered && front_exclusive => free_other.map_or(Where::Nowhere, Where::On),
+        _ => Where::On(front),
     }
 }
 
@@ -469,11 +500,11 @@ pub fn notify(app: &AppHandle, ev: Event, kind: Kind, title: &str, detail: &str,
                 }
                 return Told { chimed, card: false };
             }
-            // "Always" over a full-screen game: is it really seen there?
-            if mode == "always" && ev.made_file() {
+            // Over a full-screen game: is it really seen there?
+            if mode != "elsewhere" && ev.made_file() {
                 confirm_seen(app, format!("{title}: {detail}"), path.map(str::to_string));
             }
-            if ev == Event::Failure && mode == "always" && seen_over_game() == Some(false) {
+            if ev == Event::Failure && mode != "elsewhere" && seen_over_game() == Some(false) {
                 crate::toast::show(app, &title, &detail);
             }
             Told { chimed, card: true }
@@ -583,7 +614,7 @@ pub fn preview(app: &AppHandle, corner: Option<String>, size: Option<String>, op
 /// The news after its first sentence (shared by both versions).
 macro_rules! news_rest {
     () => {
-        "It is smaller and a bit see-through, with no timing numbers. It shows over games in a window and on a free second screen. Over a full-screen game on your only screen it stays away (Over full-screen games too is off until it is checked on real games, because it can add latency): you hear the save sound, the tray icon gets a dot, and one note lists the saves when you leave the game. Keys to open or delete the last save without leaving the game, the corner, opacity and which saves show a card: Settings › Instant replay › When a clip is saved."
+        "It is small and see-through, with no timing numbers, and it shows on your game's own screen, over full-screen games too (never taking the focus). Exclusive full screen shows no window: there you hear the save sound, the tray icon gets a dot, and one note lists the saves when you leave the game. Keys to open or delete the last save without leaving the game, the corner, opacity and which saves show a card: Settings › Instant replay › When a clip is saved."
     };
 }
 
@@ -629,12 +660,18 @@ pub fn announce_once(app: &AppHandle) -> bool {
 /// The screen the card goes on now, by the setting (see `decide`).
 fn target(mode: &str) -> Option<(i32, i32, i32, i32)> {
     let front = front_screen();
-    let covered = mode != "always" && crate::countdown_overlay::game_covers(front);
+    let covered = crate::countdown_overlay::game_covers(front);
+    let exclusive = covered && crate::frames::front().is_some_and(|f| matches!(f.kind, Some(crate::frames::FullKind::Exclusive)));
     let free_other = if covered { other_screens(front).into_iter().find(|s| !crate::countdown_overlay::game_covers(*s)) } else { None };
-    match decide(mode, front, covered, free_other) {
-        Where::On(s) => Some(s),
+    match decide(mode, front, covered, exclusive, free_other) {
+        Where::On(s) => {
+            if covered && s == front {
+                log::info!("[lastshot] save card over the full-screen game on its own screen ({mode})");
+            }
+            Some(s)
+        }
         Where::Nowhere => {
-            log::info!("[lastshot] save card not drawn ({mode}, a full-screen app covers the screen: {covered})");
+            log::info!("[lastshot] save card not drawn ({mode}, a full-screen app covers the screen: {covered}, exclusive: {exclusive})");
             None
         }
     }
@@ -683,18 +720,18 @@ fn draw(app: &AppHandle, ev: Event, kind: Kind, title: &str, detail: &str, scree
 /// The card's strength at full show (from the opacity setting).
 static OPACITY: AtomicU8 = AtomicU8::new(204);
 
-/// Over a full-screen game in "Always": whether the card was really seen
+/// Over a full-screen game: whether the card was really seen
 /// (None: no game covers the screen, nothing to ask).
 fn seen_over_game() -> Option<bool> {
     let front = front_screen();
     crate::countdown_overlay::game_covers(front).then(|| crate::screen_probe::check(front).seen.visible())
 }
 
-/// "Always" drew the card over a full-screen game: whether it can be seen
+/// The card was drawn over a full-screen game: whether it can be seen
 /// there is asked of the screen itself (`screen_probe`, the hub's ground
 /// truth: a 12 px marker looked for in the screen's own picture). True
 /// exclusive full screen composes nothing of ours, so a card not seen is
-/// held for "Saved while you played" like in Automatic. Off the save's
+/// held for "Saved while you played". Off the save's
 /// thread; only when a full-screen game covers the screen.
 fn confirm_seen(app: &AppHandle, line: String, path: Option<String>) {
     let front = front_screen();
@@ -988,25 +1025,18 @@ pub fn play(tone: Tone) {
     if std::env::var("LASTSHOT_TEST_INSTANCE").as_deref() == Ok("1") {
         return;
     }
-    #[cfg(windows)]
-    {
-        use std::sync::OnceLock;
-        use windows::core::PCWSTR;
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-        static OK: OnceLock<Vec<u8>> = OnceLock::new();
-        static BAD: OnceLock<Vec<u8>> = OnceLock::new();
-        static GONE: OnceLock<Vec<u8>> = OnceLock::new();
-        let wav = match tone {
-            Tone::Saved => OK.get_or_init(crate::startup::chime_wav),
-            Tone::Failed => BAD.get_or_init(error_wav),
-            Tone::Removed => GONE.get_or_init(removed_wav),
-        };
-        unsafe {
-            let _ = PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = tone;
+    // On Lastshot's output at Lastshot's volume, in a hidden session (still
+    // one "Lastshot" in the mixers); never through PlaySound's system session.
+    use std::sync::OnceLock;
+    static OK: OnceLock<Vec<u8>> = OnceLock::new();
+    static BAD: OnceLock<Vec<u8>> = OnceLock::new();
+    static GONE: OnceLock<Vec<u8>> = OnceLock::new();
+    let wav = match tone {
+        Tone::Saved => OK.get_or_init(crate::startup::chime_wav),
+        Tone::Failed => BAD.get_or_init(error_wav),
+        Tone::Removed => GONE.get_or_init(removed_wav),
+    };
+    crate::audio_self::chime(wav);
 }
 
 // ------------------------------------------------------------- the window
@@ -1318,15 +1348,21 @@ mod tests {
     }
 
     #[test]
-    fn a_full_screen_game_keeps_its_screen_and_the_card_goes_to_a_free_one() {
+    fn the_card_shows_on_the_games_own_screen_even_in_full_screen() {
         let game = (0, 0, 1920, 1080);
         let side = (1920, 0, 3840, 1080);
-        assert_eq!(decide("auto", game, false, None), Where::On(game), "the desktop or a windowed game: on the screen the user is on");
-        assert_eq!(decide("auto", game, true, Some(side)), Where::On(side), "a full-screen game: the other screen");
-        assert_eq!(decide("auto", game, true, None), Where::Nowhere, "one screen with a full-screen game: sound, tray dot and the summary");
-        assert_eq!(decide("always", game, true, Some(side)), Where::On(game), "always: over the game too");
-        assert_eq!(decide("off", game, false, Some(side)), Where::Nowhere);
-        assert_eq!(decide("nonsense", game, true, None), Where::Nowhere, "an unknown mode is auto");
+        assert_eq!(decide("auto", game, false, false, None), Where::On(game), "the desktop or a windowed game: on the screen the user is on");
+        // The user, 2026-12-04: "A SMALL LOW OPACITY NOTIF EVEN IN FULLSCREEN GAMES IN BOTTOM RIGHT".
+        assert_eq!(decide("auto", game, true, false, Some(side)), Where::On(game), "a borderless full-screen game: on the game's screen, not the other one");
+        assert_eq!(decide("auto", game, true, false, None), Where::On(game), "one screen with a borderless game: over it");
+        assert_eq!(decide("always", game, true, false, Some(side)), Where::On(game), "the old name is the same");
+        assert_eq!(decide("auto", game, true, true, Some(side)), Where::On(side), "exclusive full screen shows no window: the free screen");
+        assert_eq!(decide("auto", game, true, true, None), Where::Nowhere, "exclusive on the only screen: sound, tray dot and the summary");
+        assert_eq!(decide("elsewhere", game, true, false, Some(side)), Where::On(side), "never over a full-screen game: the other screen");
+        assert_eq!(decide("elsewhere", game, true, false, None), Where::Nowhere);
+        assert_eq!(decide("elsewhere", game, false, false, Some(side)), Where::On(game), "no full-screen game: where the user is");
+        assert_eq!(decide("off", game, false, false, Some(side)), Where::Nowhere);
+        assert_eq!(decide("nonsense", game, true, false, None), Where::On(game), "an unknown mode is auto");
     }
 
     #[test]
@@ -1414,7 +1450,7 @@ mod tests {
         let (plain, none) = news(1);
         assert!(plain.starts_with("New: the card") && none.is_none());
         for t in [&moved, &plain] {
-            assert!(t.contains("off until it is checked") && t.contains("latency"), "says why nothing shows over a full-screen game: {t}");
+            assert!(t.contains("over full-screen games too") && t.contains("Exclusive full screen shows no window"), "says it shows over the game, and where it cannot: {t}");
         }
     }
 

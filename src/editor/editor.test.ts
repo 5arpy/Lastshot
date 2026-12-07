@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type EdItem, type EdProject, DEFAULT_FX, effectiveAudio, exportRange, exportRoute, mainTrack, newProject, outputSize, tracksOf } from "./project";
+import { type EdItem, type EdProject, DEFAULT_FX, audioJob, effectiveAudio, exportPlan, exportRange, exportRoute, mainTrack, newProject, outputSize, tracksOf } from "./project";
 import { editorKeymap, findShortcut, keyName, normKeys, runShortcut, snipKeymap, type EditorActions, type Shortcut, type SnipActions } from "./keys";
 import { migrate } from "./store";
 import { placement, placedBox } from "./compose";
@@ -50,6 +50,25 @@ describe("export routes", () => {
     const o = tracksOf(p.tl, "overlay")[0];
     p.tl.items.push({ id: "s", track: o.id, kind: "shape", name: "t", start: 0, duration: 1, srcIn: 0 } as EdItem);
     expect(exportRoute(p).kind).toBe("render");
+  });
+});
+
+describe("a clip's sound tracks", () => {
+  const noDiscord = { ...DEFAULT_FX, tracks: [{ n: 1, pick: 1, vol: 1 }, { n: 3, pick: 3, vol: 0.5 }] };
+  it("a clip without its voice chat is rendered with the tracks that are on, each at its level", () => {
+    const p = project([{ audio: noDiscord }]);
+    expect(exportPlan(p)).toMatchObject({ route: { kind: "render" }, why: "a sound track is off or turned down" });
+    expect(audioJob(p, p.tl.items, () => 1, null)[0].tracks).toEqual([{ n: 1, vol: 1 }, { n: 3, vol: 0.5 }]);
+  });
+  it("as the file plays (the mix) stays a lossless copy that keeps every track", () => {
+    const p = project([{ audio: { ...DEFAULT_FX } }]);
+    expect(exportRoute(p).kind).toBe("copy");
+    expect(audioJob(p, p.tl.items, () => 1, null)[0].tracks).toBeUndefined();
+  });
+  it("every track off is silent", () => {
+    const p = project([{ audio: { ...DEFAULT_FX, tracks: [] } }]);
+    expect(effectiveAudio(p.tl, p.tl.items[0])).toBeNull();
+    expect(audioJob(p, p.tl.items, () => 1, null)).toEqual([]);
   });
 });
 

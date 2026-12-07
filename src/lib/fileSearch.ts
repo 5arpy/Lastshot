@@ -6,7 +6,7 @@
  *
  * Ranking mirrors `Query::score` in src-tauri/src/fs_search.rs.
  */
-import { KIND_EXTS, parseQuery, type SearchQuery } from "./explorer";
+import { KIND_EXTS, type SearchQuery } from "./explorer";
 
 const DAY = 86_400_000;
 const MEDIA = new Set(["mp4", "mkv", "mov", "webm", "avi", "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp3", "wav", "flac", "ogg", "m4a", "lsproj"]);
@@ -90,42 +90,8 @@ export function splitMarks(text: string, q: SearchQuery | null): { t: string; hi
   return out;
 }
 
-/**
- * The query as Rust takes it: `date:`, `size:` and `kind:` words become the
- * exact `mt>:` / `mt<:` / `sz>:` / `sz<:` / `ext:` words (Rust does not know
- * the local day or the kind lists). Everything else is passed as typed.
- */
-export function diskQuery(input: string, now = Date.now()): string {
-  const toks: string[] = [];
-  let cur = "";
-  let quoted = false;
-  for (const c of input) {
-    if (c === '"') {
-      quoted = !quoted;
-      cur += c;
-    } else if (/\s/.test(c) && !quoted) {
-      if (cur) toks.push(cur);
-      cur = "";
-    } else cur += c;
-  }
-  if (cur) toks.push(cur);
-  const out: string[] = [];
-  for (const t of toks) {
-    const l = t.toLowerCase();
-    if (/^(date|modified|dm|size):/.test(l)) {
-      const q = parseQuery(l, now);
-      if (q.after !== undefined) out.push(`mt>:${q.after}`);
-      if (q.before !== undefined) out.push(`mt<:${q.before}`);
-      if (q.minSize !== undefined) out.push(`sz>:${q.minSize}`);
-      if (q.maxSize !== undefined) out.push(`sz<:${q.maxSize}`);
-    } else if (/^(is|kind):/.test(l)) {
-      const q = parseQuery(l, now);
-      if (q.kind !== "any") out.push(`is:${q.kind}`);
-      if (q.exts.length) out.push(`ext:${q.exts.join(",")}`);
-    } else out.push(t);
-  }
-  return out.join(" ");
-}
+/** The query as Rust takes it (date words resolved on the local clock): see ./searchQuery. */
+export { diskQuery, rustQuery } from "./searchQuery";
 
 // ------------------------------------------------------------ filter words
 
@@ -189,7 +155,7 @@ export function worthPcSearch(q: SearchQuery): boolean {
   // A glob's letters: its pattern without the anchors, wildcards and escapes.
   const globLetters = (g: RegExp) => [...g.source.replace(/^\^|\$$/g, "").replace(/\.\*|\./g, "").replace(/\\/g, "")].length;
   const typed = q.words.reduce((n, w) => n + [...w].length, 0) + q.globs.reduce((n, g) => n + globLetters(g), 0);
-  return typed >= 2 || q.exts.length > 0 || q.minSize !== undefined || q.maxSize !== undefined || q.after !== undefined || q.before !== undefined;
+  return (q.typed ?? typed) >= 2 || typed >= 2 || q.exts.length > 0 || !!q.under || q.kind === "folder" || q.minSize !== undefined || q.maxSize !== undefined || q.after !== undefined || q.before !== undefined;
 }
 
 /** The query's words without its filters (for "searching for …" text). */
@@ -197,7 +163,7 @@ export function worthPcSearch(q: SearchQuery): boolean {
 export function plainWords(query: string): string {
   return query
     .split(/\s+/)
-    .filter((t) => t && !Object.values(KEY_RE).some((r) => r.test(t)) && !/^(ext|type):/i.test(t))
+    .filter((t) => t && !Object.values(KEY_RE).some((r) => r.test(t)) && !/^(ext|type):/i.test(t) && !/^\*?\.[a-z0-9]{1,8}$/i.test(t))
     .join(" ");
 }
 /** Every filter in force, for chips under the box. */
@@ -291,7 +257,9 @@ export function foldPieces(w: readonly number[], avail: number, ell: number): { 
   const n = w.length;
   const all = w.map((_, i) => i);
   if (n <= 1 || w.reduce((a, b) => a + b, 0) <= avail) return { keep: all, ellipsisAt: -1 };
-  // The drive and the folder you are in are always shown, however narrow (the folder gives way last by cutting its name).
+  // The drive and the folder you are in are shown; when both and the "…" do not fit (a narrow side panel) the drive
+  // folds into the "…" menu and the folder stays (it gives way last by cutting its name).
+  if (w[n - 1] + w[0] + ell > avail) return { keep: [n - 1], ellipsisAt: n - 1 };
   const keep = new Set([n - 1, 0]);
   let used = w[n - 1] + w[0] + ell;
   for (let i = n - 2; i >= 1; i--) {

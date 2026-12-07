@@ -5,7 +5,7 @@
  * absent; the desktop app never reaches it.
  */
 
-import type { AppView, DevicePick, Endpoint, GuardSettings, GuardView, PendingQuestion, Policy, RuleStatus } from "./devices";
+import type { AppView, AutoChange, DevicePick, Endpoint, GuardSettings, GuardView, PendingQuestion, Policy, RuleStatus } from "./devices";
 import { cycleList, levelText, nextInList, resolveTarget, stepVolume } from "./soundKeys";
 
 const render: Endpoint[] = [
@@ -57,7 +57,7 @@ const apps: AppView[] = [
 const outputs: Record<string, DevicePick | null> = { "discord.exe": { id: "r-speakers", name: "Speakers (Realtek Audio)" } };
 
 function app(exe: string, volume: number, playing: boolean, pids: number[] = [1000]): AppView {
-  return { exe, pids, playing, recording: false, volume, mute: false, peak: playing ? 0.3 : 0, outputNow: defaultOut, inputNow: null, output: null, input: null, pref: null, solo: false };
+  return { exe, pids, playing, recording: false, volume, mute: false, peak: playing ? 0.3 : 0, outputNow: defaultOut, outputsNow: [defaultOut], inputNow: null, output: null, input: null, pref: null, solo: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -78,9 +78,50 @@ const playsNow: Record<string, string> = {};
 let ruleLines: RuleStatus[] = [];
 let notice: string[] = [];
 let flashId = 100;
+/** The guard's automatic changes ("Changed by Lastshot"), newest first; the "auto" scenario fills them. */
+let changes: AutoChange[] = [];
 function applyScenario() {
   const sc = scenario();
   if (!sc) return;
+  if (sc === "auto") {
+    // What the guard did by itself: moved the default output, muted an app, changed a volume, moved an app.
+    defaultOut = "r-speakers";
+    const discord = apps.find((a) => a.exe === "discord.exe");
+    if (discord) discord.mute = true;
+    const spotify = apps.find((a) => a.exe === "spotify.exe");
+    if (spotify) spotify.volume = 0.9;
+    const t = Date.now();
+    changes = [
+      { id: 4, time: t - 20_000, text: "Fixed: Windows moved chrome.exe to Speakers (Realtek Audio)", undo: { kind: "appDevice", exe: "chrome.exe", pid: 1000, render: true, id: null, name: "Headphones (Arctis Nova 7)" }, undone: false, quiet: false },
+      { id: 3, time: t - 30_000, text: "spotify.exe volume 30 % -> 90 % (its remembered volume)", undo: { kind: "volume", exe: "spotify.exe", pid: 1000, volume: 0.3, mute: null }, undone: false, quiet: false },
+      { id: 2, time: t - 40_000, text: "Muted discord.exe while you recorded", undo: { kind: "unmute", exe: "discord.exe", pid: 1000 }, undone: false, quiet: false },
+      { id: 1, time: t - 50_000, text: "Fixed: Windows switched your output to Speakers (Realtek Audio)", undo: { kind: "default", flow: 0, roles: [0, 1, 2], id: "r-arctis", name: "Headphones (Arctis Nova 7)" }, undone: false, quiet: false },
+    ];
+    return;
+  }
+  // What clips record (src/lib/simRecord.ts uses the same PCs): Voicemeeter with VB3 the Windows
+  // default, Valorant on VB3, Discord on VB1 by its own Output Device, Spotify sent to VB1 by a rule,
+  // Voicemeeter playing them on the headphones. "refused": the same PC on a Windows without per-app sound.
+  if (sc === "voicemeeter" || sc === "refused") {
+    defaultOut = "r-vb3";
+    render.splice(render.findIndex((e) => e.id === "r-vm"), 1);
+    apps.splice(0, apps.length, app("VALORANT-Win64-Shipping.exe", 0.8, true), app("Discord.exe", 0.55, true, [6001, 6002]), app("Spotify.exe", 0.3, true), app("chrome.exe", 1, false), app("voicemeeter8x64.exe", 1, true));
+    delete outputs["discord.exe"];
+    outputs["Spotify.exe"] = { id: "r-vb1", name: "VB1 (VB-Audio Voicemeeter VAIO)" };
+    playsNow["Discord.exe"] = "r-vb1";
+    playsNow["voicemeeter8x64.exe"] = "r-arctis";
+    return;
+  }
+  // A laptop: one built-in speaker and the mic array.
+  if (sc === "laptop") {
+    render.splice(0, render.length, { id: "r-laptop", name: "Speakers (Realtek(R) Audio)", flow: "render", isDefault: true });
+    capture.splice(0, capture.length, { id: "c-array", name: "Microphone Array (Intel® Smart Sound)", flow: "capture", isDefault: true });
+    defaultOut = "r-laptop";
+    defaultIn = "c-array";
+    apps.splice(0, apps.length, app("chrome.exe", 1, true), app("Discord.exe", 0.55, false));
+    delete outputs["discord.exe"];
+    return;
+  }
   // Apps named by their owner, not by the shared runtime they run on.
   apps.splice(0, apps.length, app("Spotify.exe", 1, true, [4100, 4101, 4102, 4103]), app("Teams.exe", 0.7, false, [5200, 5201, 5202]), app("discord.exe", 0.55, true, [6001, 6002]), app("spotify.exe", 0.3, true, [7001]));
   outputs["Spotify.exe"] = { id: "r-vb1", name: "VB1 (VB-Audio Voicemeeter VAIO)" };
@@ -114,6 +155,9 @@ function applyScenario() {
   if (sc === "both") pending = [q(7, app1), ...conflictQ()];
   // The app really plays on VB3 while these questions are open: the box in the list must say so too.
   if (["question", "flash-old", "all", "both", "conflict"].includes(sc)) playsNow["Spotify.exe"] = "r-vb3";
+  // A rule that points at an output that is unplugged now.
+  if (sc === "gone") outputs["Teams.exe"] = { id: "r-vb9", name: "VB9 (VB-Audio Voicemeeter VAIO)" };
+  if (sc === "lag") playsNow["discord.exe"] = "r-vb3";
   if (sc === "error" || sc === "all") outputs["Teams.exe"] = { id: "r-vb1", name: "VB1 (VB-Audio Voicemeeter VAIO)" };
   if (sc === "error") ruleLines = [{ exe: "Spotify.exe", state: "ok", text: "Spotify plays on VB1 (VB-Audio Voicemeeter VAIO)" }, { exe: "Teams.exe", state: "failed", text: ERROR_TEXT }];
   if (sc === "notice") notice = ["msedgewebview2"];
@@ -145,7 +189,7 @@ function view(): GuardView {
     micMuted,
     appOutputs: Object.entries(outputs).filter(([, d]) => d).map(([exe, d]) => ({ exe, deviceId: d!.id, deviceName: d!.name })),
     error: null,
-    changes: [],
+    changes: changes.map((c) => ({ ...c })),
     routing: { available: true, reason: null, windowsBuild: 26100 },
     solo: null,
     latestAuto: null,
@@ -170,7 +214,13 @@ export const simGuard = {
     return view();
   },
   apps: async () =>
-    apps.map((a) => ({ ...a, outputNow: failedNow(a.exe) ? defaultOut : playsNow[a.exe] ?? outputs[a.exe]?.id ?? defaultOut, output: outputs[a.exe] ?? null, pref: settings.apps.find((p) => p.exe === a.exe) ?? null })),
+    apps.map((a) => {
+      const route = outputs[a.exe]?.id ?? defaultOut;
+      const now = failedNow(a.exe) ? defaultOut : playsNow[a.exe] ?? outputs[a.exe]?.id ?? defaultOut;
+      const two = scenario() === "own-pick" && a.exe === "discord.exe" ? [route, "r-vb3"] : a.exe === "brave.exe" && scenario() === "routes" ? ["r-vb1", "r-vb3"] : [now];
+      const own = two.length > 1 && two.includes(route) ? two.filter((x) => x !== route) : [];
+      return { ...a, outputNow: now, outputsNow: two, output: outputs[a.exe] ?? null, routed: outputs[a.exe]?.id ?? null, ownPicks: own, pref: settings.apps.find((p) => p.exe === a.exe) ?? null };
+    }),
   setAppVolume: async (exe: string, volume: number | null, mute: boolean | null) => {
     const a = apps.find((x) => x.exe === exe);
     if (a) {
@@ -180,6 +230,29 @@ export const simGuard = {
     return 1;
   },
   setAppOptions: async (_exe: string, _policy: Policy | null) => view(),
+  /** Puts one automatic change back, once (like the real guard: it has no redo). */
+  undo: async (id: number): Promise<GuardView> => {
+    const c = changes.find((x) => x.id === id);
+    if (!c || !c.undo) throw new Error("That change is not in the list any more");
+    if (c.undone) throw new Error("It is already undone");
+    const u = c.undo;
+    if (u.kind === "default") {
+      if (u.flow === 0) defaultOut = u.id;
+      else defaultIn = u.id;
+    } else if (u.kind === "appDevice") {
+      const d = render.find((e) => e.id === u.id);
+      outputs[u.exe] = d ? { id: d.id, name: d.name } : null;
+    } else {
+      const a = apps.find((x) => x.exe.toLowerCase() === u.exe.toLowerCase());
+      if (a && u.kind === "unmute") a.mute = false;
+      if (a && u.kind === "volume") {
+        if (u.volume !== null) a.volume = u.volume;
+        if (u.mute !== null) a.mute = u.mute;
+      }
+    }
+    c.undone = true;
+    return view();
+  },
   setAppInput: async () => undefined,
   solo: async () => undefined,
   master: async (render: boolean, volume?: number, mute?: boolean): Promise<[number, boolean]> => {

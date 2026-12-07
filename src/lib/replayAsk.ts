@@ -1,3 +1,6 @@
+import type { AppSettings } from "./types";
+import { engineChanged } from "./replayTruth";
+
 /** Replay in memory that is worth a question before it is thrown away (seconds). */
 export const REPLAY_WORTH_ASKING_S = 10;
 
@@ -11,13 +14,18 @@ export function replayLength(seconds: number): string {
   return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
 }
 
-/** True when this settings patch changes what is captured, so the engine restarts (the replay keeps its history). */
+/**
+ * True when this settings patch changes what is captured or how it is encoded (the source, the frame rate after Light
+ * recording's cap, quality, codec, Light recording, the monitor, sound quality), so a running engine restarts at once
+ * and keeps its history (commands.rs update_settings). What PC sound and the mics record, and the length, apply live.
+ */
 export function patchRestartsEngine(
   patch: Record<string, unknown>,
   cur: Record<string, unknown>,
 ): boolean {
-  return ["captureSource", "appAudio", "captureCursor", "displayMethod"].some(
-    (k) => k in patch && JSON.stringify(patch[k]) !== JSON.stringify(cur[k]),
+  return (
+    ["captureSource", "captureCursor", "displayMethod"].some((k) => k in patch && JSON.stringify(patch[k]) !== JSON.stringify(cur[k])) ||
+    engineChanged(patch as Partial<AppSettings>, cur as Partial<AppSettings>)
   );
 }
 

@@ -1,3 +1,4 @@
+import { isTextField } from "../lib/keyFocus";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CloseX } from "../components/Popup";
 import AnnotationLayer from "../annotate/AnnotationLayer";
@@ -505,7 +506,7 @@ export default function PresentWindow() {
     const onKey = (e: KeyboardEvent) => {
       if (editingRef.current || sheet) return; // typing in a text, or the key list is open
       const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+      if (isTextField(t)) return;
       const hit = matchKey("draw", drawList, e);
       if (!hit) return;
       e.preventDefault();

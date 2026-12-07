@@ -2,17 +2,13 @@ import { useEffect, useState } from "react";
 import { lastshot } from "../lib/bridge";
 import type { AppAudio } from "../lib/types";
 
-/** Short text for an AppAudio choice ("Everything", "Only Roblox"...). */
-export function appAudioLabel(v: AppAudio | undefined): string {
-  if (!v || v.kind === "all") return "Everything";
-  const name = v.exe.replace(/\.exe$/i, "");
-  return v.kind === "only" ? `Only ${name}` : `Everything except ${name}`;
-}
+/** Short text for an AppAudio choice: one place, lib/recordSources. */
+export { appAudioLabel } from "../lib/recordSources";
 
 /**
- * Whose sound "PC sound" records: everything, only one app (the game), or
- * everything except one app (a voice chat). `windowExe` is the app being
- * recorded, offered first for "Only".
+ * The old one-line picker (one app only). Settings uses RecordSources now
+ * (outputs or apps, one or several); kept for the compact places that may
+ * still want a single select.
  */
 export default function AppAudioPicker({
   value,
@@ -41,23 +37,23 @@ export default function AppAudioPicker({
       .catch(() => setApps([]));
 
   useEffect(() => {
-    if (cur.kind !== "all") void refresh();
+    if (cur.kind === "only" || cur.kind === "except") void refresh();
     // Only when the mode changes; the list is refreshed on focus too.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cur.kind]);
 
-  const exe = cur.kind === "all" ? "" : cur.exe;
+  const exe = cur.kind === "only" || cur.kind === "except" ? cur.exe : "";
   const options = exe && !apps.some((a) => a.toLowerCase() === exe.toLowerCase()) ? [exe, ...apps] : apps;
 
   const pickMode = (kind: AppAudio["kind"]) => {
-    if (kind === "all") return onChange({ kind: "all" });
+    if (kind === "all" || kind === "defaultOutput") return onChange({ kind });
     const guess =
       exe ||
       (kind === "only" ? windowExe : apps.find((a) => /discord/i.test(a))) ||
       windowExe ||
       apps[0] ||
       "";
-    onChange({ kind, exe: guess });
+    onChange({ kind: kind === "only" ? "only" : "except", exe: guess });
     if (!apps.length) void refresh();
   };
 
@@ -71,11 +67,12 @@ export default function AppAudioPicker({
         onChange={(e) => pickMode(e.target.value as AppAudio["kind"])}
         className={sel}
       >
-        <option value="all">Everything</option>
+        <option value="all">Every output (all apps, wherever they play)</option>
+        <option value="defaultOutput">Windows default output only</option>
         <option value="only">Only one app</option>
         <option value="except">Everything except one app</option>
       </select>
-      {cur.kind !== "all" && (
+      {(cur.kind === "only" || cur.kind === "except") && (
         <select
           aria-label="App"
           value={exe}

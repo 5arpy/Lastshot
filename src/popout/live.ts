@@ -79,7 +79,7 @@ export const bytesPerSecond = (w: number, h: number, fps: number): number => w *
 
 /** What the frame rate costs, in plain words (shown next to the choice). */
 export function costNote(w: number, h: number, fps: number): string {
-  const mb = bytesPerSecond(w, h, fps) / 1_000_000;
+  const mb = bytesPerSecond(w, h, fps) / 1048576;
   const n = mb >= 10 ? Math.round(mb) : Math.round(mb * 10) / 10;
   return `Up to ${n} MB/s of picture while the picture changes; nothing while it is still, frozen, hidden or minimised`;
 }

@@ -54,8 +54,8 @@ export interface ExportArgs {
   crop?: { x: number; y: number; w: number; h: number } | null;
   project?: RenderJob;
   targetMb?: number | null;
-  /** clips: a new clip in Clips; share: the temp share folder + clipboard; file: exactly `file`. */
-  dest: "clips" | "share" | "file";
+  /** clips: a new clip in Clips; share: the temp share folder + clipboard; send: the temp share folder only (sent on by the caller); file: exactly `file`. */
+  dest: "clips" | "share" | "send" | "file";
   file?: string;
   name?: string;
 }

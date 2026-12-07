@@ -1,5 +1,5 @@
 /** Small building blocks for the viewer's floating bars (dark, over pictures). */
-import { CloseX } from "../components/Popup";
+import { CloseX, usePopupLayer } from "../components/Popup";
 import { useEffect, useRef, type ReactNode } from "react";
 import { cn } from "../utils/cn";
 import { holdStep } from "./frameStep";
@@ -63,6 +63,12 @@ export function Icon({ d, fill }: { d: string; fill?: boolean }) {
 
 export const Sep = () => <span className="mx-0.5 h-5 w-px shrink-0 bg-white/15" />;
 
+/** Where the viewer's side panel starts (the free area ends there), or nothing when it is closed. */
+const sideLeft = (): number | undefined => {
+  const r = typeof document === "undefined" ? null : document.querySelector("[data-fv-side]")?.getBoundingClientRect();
+  return r && r.width > 0 ? r.left : undefined;
+};
+
 /**
  * A panel that opens under a bar button and closes on outside clicks / Esc. A second click on
  * the button that opened it only closes it (app-wide rule, lib/popupDismiss), and it is kept
@@ -75,19 +81,10 @@ export function Pop({ open, onClose, children, className }: { open: boolean; onC
   useEffect(() => {
     if (!open) return;
     const off = attachDismiss({ close: () => closeRef.current(), inside: (t) => !!ref.current?.contains(t as Node), onResize: false });
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        closeRef.current();
-      }
-    };
-    window.addEventListener("keydown", key, true);
-    return () => {
-      off();
-      window.removeEventListener("keydown", key, true);
-    };
+    return off;
   }, [open]);
-  useFitInWindow(ref, open);
+  usePopupLayer(onClose, ref, open, { capture: true, anywhere: true });
+  useFitInWindow(ref, open, [], sideLeft);
   if (!open) return null;
   return (
     <div
@@ -120,7 +117,17 @@ export function Slider({
   loudness,
   curve,
   wheelOver,
+  scale,
+  unit,
+  parse,
+  digits,
 }: {
+  /** Shown units per stored unit (a brightness stored as 1.2 shows 120 %: scale 100, unit "%"). Typed text, the type box and copy use the shown unit. */
+  scale?: number;
+  unit?: string;
+  digits?: number;
+  /** Own typed forms ("L 30"); returns the stored value. */
+  parse?: (text: string) => number | null | undefined;
   curve?: number;
   wheelOver?: boolean;
   /** Double-click and the right-click "Reset" put the slider back here (nothing happens when absent: no value is made up). */
@@ -140,16 +147,18 @@ export function Slider({
   return (
     <div className="flex items-center gap-2 py-0.5" title={title}>
       <span className="w-[74px] shrink-0 text-white/65">{label}</span>
-      <ValueSlider onDark value={value} min={min} max={max} step={step} defaultValue={reset} format={fmt} loudness={loudness} curve={curve} wheelOver={wheelOver} onChange={onChange} aria-label={label} title={title} className="min-w-0 flex-1" />
+      <ValueSlider onDark value={value} min={min} max={max} step={step} defaultValue={reset} format={fmt} loudness={loudness} curve={curve} wheelOver={wheelOver} scale={scale} unit={unit} digits={digits} parse={parse} onChange={onChange} aria-label={label} title={title} className="min-w-0 flex-1" />
     </div>
   );
 }
 
-export function Chip({ on, onClick, children, title, compact }: { on?: boolean; onClick: () => void; children: ReactNode; title?: string; compact?: boolean }) {
+export function Chip({ on, onClick, children, title, compact, "data-testid": testid }: { on?: boolean; onClick: () => void; children: ReactNode; title?: string; compact?: boolean; "data-testid"?: string }) {
   return (
     <button
       type="button"
       title={title}
+      data-testid={testid}
+      aria-pressed={on === undefined ? undefined : on}
       onClick={onClick}
       className={cn(
         "shrink-0 whitespace-nowrap rounded py-0.5 transition-colors",

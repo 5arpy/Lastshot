@@ -1,3 +1,6 @@
+import { isTextField } from "../lib/keyFocus";
+import NumberField from "./NumberField";
+import ColorField from "./ColorField";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CloseX } from "./Popup";
 import { attachDismiss, fitInWindow } from "../lib/popupDismiss";
@@ -416,6 +419,8 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   const ctxRef = useRef(ctx);
   ctxRef.current = ctx;
   const [pop, setPop] = useState<null | "style" | "colour" | "tools" | "more" | "size" | "pickmore">(() => (readPref("styleOpen", "0") === "1" ? "style" : null));
+  const popRef = useRef(pop);
+  popRef.current = pop;
   // Menus close on an outside press and stay inside the screen (popupDismiss: the second click on the opener only closes).
   // "pointerdown": the layer cancels its own pointerdowns, which suppresses the mousedown after them.
   useEffect(() => {
@@ -538,8 +543,9 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   const say = useCallback((m: string) => setNotice(m), []);
   // The typed delay in the More menu: any 1-60 s, remembered as the delay key's seconds too.
   const [delayDraft, setDelayDraft] = useState<number | null>(null);
+  const delayRef = useRef<number | null>(null);
   const goDelay = () => {
-    const s = Math.max(1, Math.min(60, delayDraft || appSettings?.snipDelaySecs || 5));
+    const s = Math.max(1, Math.min(60, delayRef.current || delayDraft || appSettings?.snipDelaySecs || 5));
     void lastshot
       .updateSettings({ snipDelaySecs: s })
       .then((n) => (settingsCache = n))
@@ -947,6 +953,8 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
     if (addLang) return setAddLang(null);
     if (dragRef.current) return setDrag(null);
     if (ctxRef.current) return setCtx(null);
+    // A menu is the top layer: Esc closes it and nothing else (card T8/T27: one Esc peels one layer; a More menu in the pick phase let Esc end the whole snip).
+    if (popRef.current && popRef.current !== "style") return setPop(null);
     if (selRef.current) {
       hist.current.record({ shapes: shapesRef.current, area: selRef.current }, { shapes: [], area: null }, "Drop the area", { noGroup: true });
       setSel(null);
@@ -1463,7 +1471,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
   useEffect(() => {
     if (!sel || mode !== "shot" || editing) return;
     const onPaste = (e: ClipboardEvent) => {
-      if ((e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+      if (isTextField(e.target)) return;
       // Objects copied here, in another snip or in the picture editor.
       const objs = storedFor(e.clipboardData?.getData("text"));
       if (objs && selRef.current) {
@@ -1643,6 +1651,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       if (editing || sheet) return; // typing in a text, or the key list is open
       // Tab: the hub, and back. While it is open the snip's keys rest; Esc closes everything.
       if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !busy) {
+        if (isTextField(e.target)) return; // a box in the hub keeps its Tab
         e.preventDefault();
         e.stopPropagation();
         if (hubRef.current) setHub(false);
@@ -1653,6 +1662,8 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
         if (e.key === "Escape" && !e.altKey && !e.shiftKey) {
           // The hub search holding text clears first (its own handler); every other control lets Esc close a layer.
           if (escClearsField(e.target as HTMLInputElement | null)) return;
+          // A question on top (Restore defaults asks one) is the top layer: Esc answers it, the hub stays.
+          if (document.querySelector('[data-kind="dialog"]')) return;
           e.preventDefault();
           e.stopPropagation();
           // One layer back: an open popover in a widget first, then the hub.
@@ -1683,7 +1694,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
       }
       if (busy && e.key !== "Escape") return;
       const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+      if (isTextField(t)) return;
       // Q: the bar collapses to a tiny button and back; Shift+Q locks it (it can cover exactly what you need).
       if (e.code === "KeyQ" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat) {
         e.preventDefault();
@@ -2469,7 +2480,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                       type="button"
                       title="More ways to pick: ruler, freeform, Pin live, scrolling screenshot"
                       disabled={!!busy}
-                      onClick={() => setPop(pop === "pickmore" ? null : "pickmore")}
+                      aria-haspopup="menu" aria-expanded={pop === "pickmore"} onClick={() => setPop(pop === "pickmore" ? null : "pickmore")}
                       className={cn(barBtn, cur && "bg-white/15 text-white", pop === "pickmore" && "bg-white/15")}
                       data-testid="snip-pick-more"
                     >
@@ -2477,9 +2488,9 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                       <span className="text-[9px]">▾</span>
                     </button>
                     {pop === "pickmore" && (
-                      <div data-pop="" className={cn("absolute left-0 z-30 w-[300px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl", below ? "top-full mt-1" : "bottom-full mb-1")} data-testid="snip-pick-more-menu">
+                      <div data-pop="" role="menu" aria-label="More ways to pick" className={cn("absolute left-0 z-30 w-[300px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl", below ? "top-full mt-1" : "bottom-full mb-1")} data-testid="snip-pick-more-menu">
                         {entries.map((e) => (
-                          <button key={e.id} type="button" disabled={e.off} title={e.tip} className={cn(menuItem, pick === e.id && "bg-white/10")} onClick={() => (setPop(null), e.act())} data-testid={e.id === "ruler" ? "snip-ruler-mode" : e.id === "free" ? "snip-free-mode" : e.id === "live" ? "snip-live-mode" : "snip-scroll-mode"}>
+                          <button role="menuitem" key={e.id} type="button" disabled={e.off} title={e.tip} className={cn(menuItem, pick === e.id && "bg-white/10")} onClick={() => (setPop(null), e.act())} data-testid={e.id === "ruler" ? "snip-ruler-mode" : e.id === "free" ? "snip-free-mode" : e.id === "live" ? "snip-live-mode" : "snip-scroll-mode"}>
                             <svg viewBox="0 0 16 16" className="h-3.5 w-3.5 shrink-0 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                               <path d={e.path} />
                             </svg>
@@ -2649,12 +2660,12 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
           )}
           {!sel && (
             <div className="relative">
-              <button type="button" title="More: last area, delay, magnifier, keys" onClick={() => setPop(pop === "more" ? null : "more")} className={cn(barBtn, pop === "more" && "bg-white/15")} data-testid="snip-pick-more">
+              <button type="button" title="More: last area, delay, magnifier, keys" aria-haspopup="menu" aria-expanded={pop === "more"} onClick={() => setPop(pop === "more" ? null : "more")} className={cn(barBtn, pop === "more" && "bg-white/15")} data-testid="snip-pick-more">
                 ⋯
               </button>
               {pop === "more" && (
-                <div data-pop="" className="absolute right-0 top-full z-30 mt-1 w-[250px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl" data-testid="snip-pick-menu">
-                  <button type="button" className={menuItem} onClick={() => (setPop(null), void selectLast())}>
+                <div data-pop="" role="menu" aria-label="More" className="absolute right-0 top-full z-30 mt-1 w-[250px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl" data-testid="snip-pick-menu">
+                  <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), void selectLast())}>
                     {check(false)}The last area again{menuKey(keyText("The last area again"))}
                   </button>
                   {([[3, "Screenshot in 3 seconds", keyText("Screenshot in 3 seconds")], [5, "Screenshot in 5 seconds", keyText("Screenshot in 5 seconds")], [10, "Screenshot in 10 seconds", keyText("Screenshot in 10 seconds")]] as const).map(([s, delayLabel, delayKey]) => (
@@ -2672,30 +2683,34 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   <div className="flex items-center gap-1 px-2 py-1.5 text-[12px] text-white/70" title="Any number of seconds, 1 to 60. Remembered: Settings › Screenshots › Delayed screenshot uses it for its key too.">
                     <span className="w-3" />
                     <span className="mr-auto">{mode === "rec" ? "Record in" : "Screenshot in"}</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={60}
-                      value={delayDraft ?? appSettings?.snipDelaySecs ?? 5}
-                      onChange={(e) => setDelayDraft(e.target.value === "" ? 0 : Math.max(0, Math.min(60, Math.round(Number(e.target.value)) || 0)))}
-                      onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), goDelay())}
-                      className="w-12 rounded border border-white/15 bg-black/30 px-1 py-0.5 text-center text-[12px] text-white outline-none focus:border-white/40"
-                      aria-label="Seconds before the screenshot (1 to 60)"
-                      data-testid="snip-delay-custom"
-                    />
+                    <span onKeyDown={(e) => (e.stopPropagation(), e.key === "Enter" && goDelay())}>
+                      <NumberField
+                        value={delayDraft ?? appSettings?.snipDelaySecs ?? 5}
+                        min={1}
+                        max={60}
+                        step={1}
+                        digits={0}
+                        unit="s"
+                        defaultValue={5}
+                        onChange={(v) => ((delayRef.current = v), setDelayDraft(v))}
+                        className="w-12 rounded border border-white/15 bg-black/30 px-1 py-0.5 text-center text-[12px] text-white outline-none focus:border-white/40"
+                        aria-label="Seconds before the screenshot (1 to 60)"
+                        testid="snip-delay-custom"
+                      />
+                    </span>
                     <span className="text-white/50">s</span>
                     <button type="button" className="rounded bg-white/15 px-2 py-0.5 text-[11px] text-white hover:bg-white/25" disabled={!isTauri()} onClick={goDelay} data-testid="snip-delay-go">
                       Go
                     </button>
                   </div>
                   <div className="my-1 h-px bg-white/10" />
-                  <button type="button" className={menuItem} onClick={() => setMag(!mag)}>
+                  <button role="menuitem" type="button" className={menuItem} onClick={() => setMag(!mag)}>
                     {check(mag)}Magnifier{menuKey(keyText("Magnifier on / off"))}
                   </button>
-                  <button type="button" className={menuItem} onClick={() => setCross(!cross)}>
+                  <button role="menuitem" type="button" className={menuItem} onClick={() => setCross(!cross)}>
                     {check(cross)}Crosshair lines{menuKey(keyText("Crosshair lines on / off"))}
                   </button>
-                  <button type="button" className={menuItem} title="Draw the mouse pointer, where it was when you pressed the key, into the screenshot. Remembered." onClick={togglePointer} data-testid="snip-pointer-toggle">
+                  <button role="menuitem" type="button" className={menuItem} title="Draw the mouse pointer, where it was when you pressed the key, into the screenshot. Remembered." onClick={togglePointer} data-testid="snip-pointer-toggle">
                     {check(withPointer)}Include the pointer{menuKey(keyText("Include the pointer on / off"))}
                   </button>
                   <div className="flex items-center gap-1 px-2 py-1.5 text-[12px] text-white/70" title="How dark everything outside the box is">
@@ -2710,6 +2725,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   <div className="px-2 pb-1 pt-0.5 pl-7 text-[10.5px] leading-snug text-white/40">While dragging: Shift keeps a square, Ctrl makes 16:9, Ctrl+Shift makes 4:3, Alt draws from the centre.</div>
                   <button
                     type="button"
+                    role="menuitem"
                     className={menuItem}
                     title="Draw Lastshot's own bars, frames and overlays into screenshots and recordings (for tutorials). Off by default."
                     onClick={() =>
@@ -2722,10 +2738,10 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   >
                     {check(!!appSettings?.showUiInCaptures)}Show Lastshot's bars in captures
                   </button>
-                  <button type="button" className={menuItem} onClick={() => setHints(!hints)}>
+                  <button role="menuitem" type="button" className={menuItem} onClick={() => setHints(!hints)}>
                     {check(hints)}Key hints at the bottom{menuKey(keyText("Key hints on / off"))}
                   </button>
-                  <button type="button" className={menuItem} onClick={() => (setPop(null), toggleSheet("keys"))}>
+                  <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), toggleSheet("keys"))}>
                     {check(false)}All keys{menuKey(sheetKey)}
                   </button>
                 </div>
@@ -3117,7 +3133,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
               <div className="relative">
                 <button
                   type="button"
-                  title="Colour (also changes the selected objects)"
+                  title="Colour (also changes the selected objects)" aria-haspopup="true" aria-expanded={pop === "colour"}
                   onClick={() => setPop(pop === "colour" ? null : "colour")}
                   className={cn("grid h-8 w-8 place-items-center rounded-lg hover:bg-white/10", pop === "colour" && "bg-white/10")}
                   data-testid="snip-colour-btn"
@@ -3140,16 +3156,16 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                         style={{ background: c }}
                       />
                     ))}
-                    <input
-                      type="color"
-                      value={/^#[0-9a-f]{6}$/i.test(style.color) ? style.color : "#ff4d4f"}
-                      title="Any colour"
+                    <ColorField
+                      onDark
                       aria-label="Any colour"
-                      onChange={(e) => {
-                        setStyle({ color: e.target.value });
-                        editPicked((x) => ({ ...x, color: e.target.value }), "Colour");
+                      value={/^#[0-9a-f]{6}$/i.test(style.color) ? style.color : "#ff4d4f"}
+                      defaultValue="#ff4d4f"
+                      onChange={(c) => {
+                        setStyle({ color: c });
+                        editPicked((x) => ({ ...x, color: c }), "Colour");
                       }}
-                      className="h-6 w-7 cursor-pointer rounded bg-transparent"
+                      className="h-6 w-7 rounded"
                     />
                     <HexField
                       value={style.color}
@@ -3204,7 +3220,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
               <div className="relative">
                 <button
                   type="button"
-                  title="More: copy text, Pin live, scrolling, view tools, all keys"
+                  title="More: copy text, Pin live, scrolling, view tools, all keys" aria-haspopup="menu" aria-expanded={pop === "more"}
                   onClick={() => setPop(pop === "more" ? null : "more")}
                   className={cn("grid h-8 w-8 place-items-center rounded-lg text-white/80 hover:bg-white/10", pop === "more" && "bg-white/15")}
                   data-testid="snip-more"
@@ -3212,11 +3228,11 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                   ⋯
                 </button>
                 {pop === "more" && (
-                  <div data-pop="" className="absolute right-0 top-full z-30 mt-1 w-[270px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl" data-testid="snip-more-menu">
+                  <div data-pop="" role="menu" aria-label="More" className="absolute right-0 top-full z-30 mt-1 w-[270px] rounded-lg border border-white/10 bg-[#1c1e25] p-1 shadow-2xl" data-testid="snip-more-menu">
                     {MORE_TOOLS.map((id) => {
                       const t = TOOLS.find((x) => x.id === id)!;
                       return (
-                        <button key={id} type="button" className={cn(menuItem, tool === id && "bg-white/10")} onClick={() => (setTool(id), setPop(null))} data-testid={`snip-more-tool-${id}`}>
+                        <button role="menuitem" key={id} type="button" className={cn(menuItem, tool === id && "bg-white/10")} onClick={() => (setTool(id), setPop(null))} data-testid={`snip-more-tool-${id}`}>
                           <svg viewBox="0 0 16 16" className="h-4 w-4 shrink-0 fill-none stroke-current" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                             <path d={t.icon} />
                           </svg>
@@ -3226,79 +3242,79 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
                       );
                     })}
                     <div className="my-1 h-px bg-white/10" />
-                    <button type="button" className={menuItem} disabled={!hist.current.tree.redoLabel} onClick={() => (setPop(null), redo())}>
+                    <button role="menuitem" type="button" className={menuItem} disabled={!hist.current.tree.redoLabel} onClick={() => (setPop(null), redo())}>
                       {check(false)}Redo{menuKey(keyText("Redo"))}
                     </button>
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), historyPanel.open("tab", hist.current.id))} data-testid="snip-history">
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), historyPanel.open("tab", hist.current.id))} data-testid="snip-history">
                       {check(false)}History tree: every step and branch
                     </button>
-                    <button type="button" className={menuItem} disabled={!shapes.length} onClick={() => (setPop(null), actions.selectAll())}>
+                    <button role="menuitem" type="button" className={menuItem} disabled={!shapes.length} onClick={() => (setPop(null), actions.selectAll())}>
                       {check(false)}Select all objects{menuKey(keyText("Select all objects"))}
                     </button>
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), actions.copyKeep())} data-testid="snip-copy-keep">
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), actions.copyKeep())} data-testid="snip-copy-keep">
                       {check(false)}Copy, keep the screenshot open{menuKey(keyText("Copy and keep open"))}
                     </button>
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), actions.saveAs())} data-testid="snip-save-as-item">
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), actions.saveAs())} data-testid="snip-save-as-item">
                       {check(false)}Save as… (pick the folder and format){menuKey(keyText("Save as"))}
                     </button>
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), actions.print())} data-testid="snip-print-item">
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), actions.print())} data-testid="snip-print-item">
                       {check(false)}Print…{menuKey(keyText("Print"))}
                     </button>
                     <div className="my-1 h-px bg-white/10" />
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), void copyText(sel))} data-testid="snip-copy-text">
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), void copyText(sel))} data-testid="snip-copy-text">
                       {check(false)}Copy the text in it{menuKey(keyText("Copy the text in it"))}
                     </button>
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), void copyText(sel, true))} data-testid="snip-copy-table">
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), void copyText(sel, true))} data-testid="snip-copy-table">
                       {check(false)}Copy the text as a table{menuKey(keyText("Copy the text as a table"))}
                     </button>
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), void hidePrivate())} data-testid="snip-hide-private">
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), void hidePrivate())} data-testid="snip-hide-private">
                       {check(false)}Hide e-mails, phone and card numbers{menuKey(keyText("Hide e-mails, phone and card numbers"))}
                     </button>
                     {isTauri() && !noFocus && !layered.current && (
                       <>
                         <div className="my-1 h-px bg-white/10" />
-                        <button type="button" className={menuItem} onClick={() => (setPop(null), sel && void startScroll(sel, false))} data-testid="snip-scroll">
+                        <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), sel && void startScroll(sel, false))} data-testid="snip-scroll">
                           {check(false)}Scrolling screenshot: Lastshot scrolls it{menuKey(keyText("Scrolling screenshot of this area"))}
                         </button>
-                        <button type="button" className={menuItem} onClick={() => (setPop(null), sel && void startScroll(sel, true))} data-testid="snip-scroll-manual">
+                        <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), sel && void startScroll(sel, true))} data-testid="snip-scroll-manual">
                           {check(false)}Scrolling screenshot: I scroll it myself{menuKey(keyText("Scrolling screenshot: I scroll it myself"))}
                         </button>
                       </>
                     )}
                     <div className="my-1 h-px bg-white/10" />
                     {isTauri() && (
-                      <button type="button" className={menuItem} onClick={() => (setPop(null), void popOut())}>
+                      <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), void popOut())}>
                         {check(false)}Pin to screen: on top of other apps{menuKey(keyText("Pin to screen"))}
                       </button>
                     )}
                     {isTauri() && (
-                      <button type="button" className={menuItem} onClick={() => (setPop(null), void popOutLiveArea())} data-testid="snip-pop-live">
+                      <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), void popOutLiveArea())} data-testid="snip-pop-live">
                         {check(false)}Pin live: mirror this area in a frame{menuKey(keyText("Pin live: mirror this area"))}
                       </button>
                     )}
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), void finish(true, true))}>
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), void finish(true, true))}>
                       {check(false)}Open in the editor{menuKey(keyText("Open in the editor"))}
                     </button>
                     {isTauri() && (
                       <>
-                        <button type="button" className={menuItem} onClick={() => (setPop(null), void toNote())} data-testid="snip-to-note">
+                        <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), void toNote())} data-testid="snip-to-note">
                           {check(false)}Add to today's note
                         </button>
                         {recentNotes.map((n) => (
-                          <button key={n.id} type="button" className={menuItem} onClick={() => (setPop(null), void toNote(n.id))}>
+                          <button role="menuitem" key={n.id} type="button" className={menuItem} onClick={() => (setPop(null), void toNote(n.id))}>
                             {check(false)}Add to the note "{n.name}"
                           </button>
                         ))}
                       </>
                     )}
                     <div className="my-1 h-px bg-white/10" />
-                    <button type="button" className={menuItem} onClick={() => setViewTools(!viewTools)} data-testid="snip-view-tools">
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => setViewTools(!viewTools)} data-testid="snip-view-tools">
                       {check(viewTools)}Zoom and view tools (turn, mirror, picker, measure)
                     </button>
-                    <button type="button" className={menuItem} onClick={() => (setPop(null), toggleSheet("keys"))}>
+                    <button role="menuitem" type="button" className={menuItem} onClick={() => (setPop(null), toggleSheet("keys"))}>
                       {check(false)}All keys{menuKey(sheetKey)}
                     </button>
-                    <button type="button" className={menuItem} onClick={cancel}>
+                    <button role="menuitem" type="button" className={menuItem} onClick={cancel}>
                       {check(false)}Cancel{menuKey("Esc")}
                     </button>
                   </div>
@@ -3592,7 +3608,7 @@ export default function SnipOverlay({ seq = 0 }: { seq?: number } = {}) {
           <div className="absolute z-[90]" style={{ left: work.x, top: work.y, width: work.w, height: work.h, transform: "translateZ(0)" }} data-testid="snip-sheet">
             <ShortcutsOverlay
               mode={sheet}
-              context="snip"
+              context={hub ? "hub" : "snip"}
               onClose={() => setSheet(null)}
               onEdit={() => {
                 void openPage("lastshot://settings/shortcuts");
@@ -3670,41 +3686,11 @@ function HexField({ value, onApply }: { value: string; onApply: (hex: string) =>
 
 /** Typed width and height for the area, plus common sizes. */
 function SizePop({ sel, origin, onSize, onPos, onClose }: { sel: Rect; origin: [number, number]; onSize: (w: number, h: number) => void; onPos: (x: number, y: number) => void; onClose: () => void }) {
-  const [w, setW] = useState(String(sel.w));
-  const [h, setH] = useState(String(sel.h));
-  // Position in desktop pixels (the corner of the area), like the numbers a screenshot tool reports.
-  const [px, setPx] = useState(String(sel.x + origin[0]));
-  const [py, setPy] = useState(String(sel.y + origin[1]));
-  useEffect(() => {
-    setW(String(sel.w));
-    setH(String(sel.h));
-    setPx(String(sel.x + origin[0]));
-    setPy(String(sel.y + origin[1]));
-  }, [sel.w, sel.h, sel.x, sel.y, origin]);
-  const apply = () => {
-    const W = Number(w);
-    const H = Number(h);
-    if (W > 0 && H > 0 && (W !== sel.w || H !== sel.h)) onSize(W, H);
-  };
-  const applyPos = () => {
-    const X = Number(px);
-    const Y = Number(py);
-    if (Number.isFinite(X) && Number.isFinite(Y) && px !== "" && py !== "" && px !== "-" && py !== "-" && (X !== sel.x + origin[0] || Y !== sel.y + origin[1])) onPos(X, Y);
-  };
-  const field = (v: string, set: (s: string) => void, label: string, signed = false, commit: () => void = apply) => (
-    <input
-      value={v}
-      onChange={(e) => set(e.target.value.replace(signed ? /[^\d-]/g : /[^\d]/g, ""))}
-      onKeyDown={(e) => {
-        e.stopPropagation();
-        if (e.key === "Enter") commit();
-        if (e.key === "Escape") onClose();
-      }}
-      onBlur={commit}
-      aria-label={label}
-      inputMode="numeric"
-      className="w-16 rounded border border-white/15 bg-black/40 px-1.5 py-1 text-right font-mono text-[12px] text-white focus:border-white/40 focus:outline-none"
-    />
+  // The shared number field: typed ("1920/2"), arrows (Ctrl 10), drag the number; position in desktop pixels (the corner of the area), like the numbers a screenshot tool reports.
+  const field = (v: number, label: string, min: number, max: number, on: (n: number) => void) => (
+    <span onKeyDown={(e) => (e.stopPropagation(), e.key === "Escape" && onClose())}>
+      <NumberField value={v} min={min} max={max} step={1} digits={0} unit="px" onChange={(n) => on(Math.round(n))} aria-label={label} className="w-16 rounded border border-white/15 bg-black/40 px-1.5 py-1 text-right font-mono text-[12px] text-white focus:border-white/40 focus:outline-none" />
+    </span>
   );
   return (
     <div data-pop="" className="absolute left-0 top-full z-30 mt-1 w-[230px] rounded-lg border border-white/10 bg-[#1c1e25] p-2 font-sans text-[12px] text-white shadow-2xl" data-testid="snip-size-pop">
@@ -3712,15 +3698,15 @@ function SizePop({ sel, origin, onSize, onPos, onClose }: { sel: Rect; origin: [
         <CloseX onClick={onClose} className="h-5 w-5 text-white/70" />
       </div>
       <div className="flex items-center gap-1.5">
-        {field(w, setW, "Width")}
+        {field(sel.w, "Width", 1, 16384, (n) => n !== sel.w && onSize(n, sel.h))}
         <span className="text-white/50">×</span>
-        {field(h, setH, "Height")}
+        {field(sel.h, "Height", 1, 16384, (n) => n !== sel.h && onSize(sel.w, n))}
         <span className="text-[11px] text-white/50">px</span>
       </div>
       <div className="mt-1.5 flex items-center gap-1.5" title="Where its top-left corner is on the desktop">
-        {field(px, setPx, "Left (x)", true, applyPos)}
+        {field(sel.x + origin[0], "Left (x)", -32768, 32768, (n) => onPos(n, sel.y + origin[1]))}
         <span className="text-white/50">,</span>
-        {field(py, setPy, "Top (y)", true, applyPos)}
+        {field(sel.y + origin[1], "Top (y)", -32768, 32768, (n) => onPos(sel.x + origin[0], n))}
         <span className="text-[11px] text-white/50">at</span>
       </div>
       <div className="mt-2 flex flex-wrap gap-1">

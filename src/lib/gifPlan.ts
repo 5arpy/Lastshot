@@ -7,6 +7,8 @@
  * heavy side (busy game footage); the encoder measures the real file and the
  * dialog steps down once if it is still over the limit.
  */
+import { MB } from "./format";
+
 export const GIF_WIDTHS = [320, 480, 640, 800] as const;
 export const GIF_FPS = [10, 15, 20, 24] as const;
 /** Longest GIF the dialog makes (a GIF over this is a video; use Export). */
@@ -88,6 +90,6 @@ export function stepDown(spec: GifSpec): GifSpec | null {
 
 /** "480×270 · 15 fps · 60 frames · about 8 MB". */
 export function gifLine(p: GifPlan): string {
-  const mb = p.bytes / 1e6;
+  const mb = p.bytes / MB;
   return `${p.width}×${p.height} · ${p.fps} fps · ${p.frames} frames · about ${mb >= 10 ? Math.round(mb) : mb.toFixed(1).replace(/\.0$/, "")} MB`;
 }

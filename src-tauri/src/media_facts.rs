@@ -463,6 +463,13 @@ pub fn facts_of(path: &str) -> Facts {
     match e.as_str() {
         "mp4" | "m4v" | "mov" | "m4a" | "3gp" => {
             let _ = read_mp4(&mut file, len, &mut f);
+            // A fragmented MP4 (a recording cut off, a streaming download): its moov has no length; the fragments'
+            // headers have it (read once and kept, the player uses the same table). The list showed no length.
+            if f.length.is_none() {
+                if let Some(s) = crate::media::container::fragindex::cached(p).and_then(|ix| ix.video_seconds()).filter(|s| *s > 0.0) {
+                    f.length = Some(s);
+                }
+            }
         }
         "mkv" | "webm" | "mka" => parse_mkv(&head(&mut file, 512 * 1024), &mut f),
         "wav" => parse_wav(&head(&mut file, 64 * 1024), len, &mut f),
@@ -598,6 +605,20 @@ pub fn facts_within(paths: Vec<String>, limit: std::time::Duration) -> Vec<Facts
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fragmented_mp4_has_its_length() {
+        use crate::media::container::mp4::tests::{tmp, write_av};
+        use crate::media::container::mp4::Mode;
+        let p = tmp("facts-frag-length.mp4");
+        let mut w = write_av(&p, Mode::Hybrid, 3, true);
+        w.flush().unwrap();
+        drop(w);
+        let f = facts_of(&p.display().to_string());
+        let _ = std::fs::remove_file(&p);
+        let l = f.length.expect("a length");
+        assert!((l - 3.0).abs() < 0.2, "length {l}");
+    }
 
     fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();

@@ -200,7 +200,7 @@ pub fn live_phases(app: &tauri::AppHandle) -> Vec<LivePhase> {
 
 /// The live This PC search: phases in order, one result cap for all, one
 /// `done` at the very end; `cancel` stops it within a folder.
-pub fn live_search(phases: &[LivePhase], q: &Query, limit: usize, cancel: &AtomicBool, emit: &(dyn Fn(Vec<FsEntry>, u64, bool) + Sync)) {
+pub fn live_search(phases: &[LivePhase], q: &Query, limit: usize, cancel: &AtomicBool, stats: &std::sync::Arc<crate::fs_search::Stats>, emit: &(dyn Fn(Vec<FsEntry>, u64, bool) + Sync)) {
     let found = AtomicUsize::new(0);
     let base = AtomicU64::new(0);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 4);
@@ -210,7 +210,7 @@ pub fn live_search(phases: &[LivePhase], q: &Query, limit: usize, cancel: &Atomi
             break;
         }
         let b0 = base.load(Ordering::Relaxed);
-        let opts = Opts { limit: left, hidden: false, threads, pc: true, skip: ph.skip.clone() };
+        let opts = Opts { limit: left, hidden: false, threads, pc: true, skip: ph.skip.clone(), stats: stats.clone() };
         walk(&ph.roots, q, &opts, cancel, &|items, scanned, done| {
             if done {
                 base.store(b0 + scanned, Ordering::Relaxed);

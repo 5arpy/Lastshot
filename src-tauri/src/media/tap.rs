@@ -502,7 +502,7 @@ mod tests {
             pts_hns: 0,
             duration_hns: 1,
             keyframe: true,
-            generation: 1,
+            generation: 1, atrack: 0,
         }
     }
 

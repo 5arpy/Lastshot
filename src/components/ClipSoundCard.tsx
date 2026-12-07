@@ -1,3 +1,7 @@
+import type { AppAudio } from "../lib/types";
+import { appAudioLabel, normalizeAppAudio } from "../lib/recordSources";
+import { useStreamLevels } from "./MicSources";
+import { Mini } from "./RecordSources";
 import { useEffect, useState } from "react";
 import { lastshot } from "../lib/bridge";
 import { clipSound, type Tone } from "../lib/clipSound";
@@ -64,14 +68,25 @@ export default function ClipSoundCard({
   stats,
   gameVolume,
   micVolume,
+  appAudio,
+  onAppAudio,
 }: {
   stats: EngineStats;
   gameVolume: number;
   micVolume: number;
+  /** What PC sound records (undefined: PC sound off). */
+  appAudio?: AppAudio;
+  onAppAudio?: (v: AppAudio) => void;
 }) {
   const lines = clipSound(stats, gameVolume, micVolume);
   const running = !!lines;
   const lv = useSoundLevels(running);
+  const streams = useStreamLevels(running);
+  const elsewhere = stats.audio_sources?.pc.elsewhere ?? null;
+  const mode = normalizeAppAudio(appAudio);
+  // Whole outputs are recorded (chosen, the default one, or every-output on a Windows that can't split apps).
+  const outputKeys = (stats.audio_sources?.sources ?? []).filter((s) => s.key.startsWith("d:")).map((s) => s.key.slice(2));
+  const byOutput = mode.kind === "outputs" || mode.kind === "defaultOutput" || (mode.kind !== "apps" && mode.kind !== "allExcept" && outputKeys.length > 0);
   if (!lines) {
     return (
       <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[11px] text-ink-3" data-testid="clip-sound">
@@ -91,10 +106,59 @@ export default function ClipSoundCard({
               <span className="text-ink">{l.label}</span>
               <span className="text-ink-3"> · {l.text}</span>
               {l.note && <span className={cn("block", l.tone === "err" ? "text-danger" : "text-warn")}>{l.note}</span>}
+              {l.label === "PC sound" && l.note && (elsewhere || /isn't recorded/.test(l.note)) && onAppAudio && (
+                <span className="mt-1 flex flex-wrap gap-1.5">
+                  {elsewhere?.deviceId && byOutput && (
+                    <button
+                      type="button"
+                      data-testid="record-output-too"
+                      onClick={() => {
+                        const base = mode.kind === "outputs" ? mode.ids : outputKeys;
+                        onAppAudio({ kind: "outputs", ids: [...new Set([...base, elsewhere.deviceId])] });
+                      }}
+                      className="rounded border border-line bg-surface px-2 py-0.5 font-semibold text-ink-2 hover:text-ink"
+                    >
+                      Record {elsewhere.device} too
+                    </button>
+                  )}
+                  {mode.kind !== "all" && (
+                    <button type="button" data-testid="record-every-output" onClick={() => onAppAudio({ kind: "all" })} className="rounded border border-line bg-surface px-2 py-0.5 font-semibold text-ink-2 hover:text-ink">
+                      Record every output
+                    </button>
+                  )}
+                </span>
+              )}
             </span>
           </li>
         ))}
       </ul>
+      {appAudio && (
+        <div className="flex items-center gap-2 text-[11px] text-ink-3" data-testid="records-what">
+          <span>PC sound records: <span className="text-ink-2">{stats.audio_sources?.pc.device || appAudioLabel(appAudio)}</span></span>
+          <button
+            type="button"
+            className="rounded border border-line bg-surface px-2 py-0.5 font-semibold text-ink-3 hover:text-ink"
+            onClick={() => {
+              const el = document.querySelector<HTMLInputElement>('[data-testid="record-sources"] input[type="radio"]:checked');
+              el?.scrollIntoView({ block: "center" });
+              el?.focus();
+            }}
+          >
+            Change
+          </button>
+        </div>
+      )}
+      {streams.length > 1 && (
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-ink-3" data-testid="recorded-streams" title="Each stream the clip records now, with its level">
+          <span className="text-ink-4">Recording now:</span>
+          {streams.map((s) => (
+            <span key={s.key} className="inline-flex items-center gap-1">
+              {s.label}
+              <Mini db={s.db} className="w-10" />
+            </span>
+          ))}
+        </div>
+      )}
       {anyOn && (
         <div className="space-y-1 pt-1">
           {lines[0].tone !== "off" && <MeterBar label="PC sound" db={lv.gameDb} id="meter-game" />}

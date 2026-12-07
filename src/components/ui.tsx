@@ -1,6 +1,15 @@
-import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { appScope } from "../lib/history/ops";
 import { cn } from "../utils/cn";
+import { rememberSettingName } from "../lib/settingNames";
 import { categoryText, categoryTitle, matchesAll } from "../lib/settingsSearch";
+import { useStepUndo } from "./stepUndo";
+import { usePopupLayer } from "./Popup";
+
+/** An inline fold (Advanced, More) is a layer on the Esc stack while it is open: one Esc closes it, the focus goes back to its button (card T38). `root` holds the fold and its button. */
+export function useFoldEsc(open: boolean, close: () => void, root: React.RefObject<HTMLElement | null>) {
+  usePopupLayer(close, root, open);
+}
 
 /** Settings search: the words typed, and whether the section's own title or
  *  description matched (then all its rows show). */
@@ -42,6 +51,8 @@ export const SettingsDefaults = createContext<{ changed: (keys: string[]) => num
 
 /** The row's default, said in words: a Choice inside the row marks the option that is the default. */
 const RowDefault = createContext<string | undefined>(undefined);
+/** The row's label: a switch in a row with no name of its own is named by it (card T3: every Settings switch has its row's name). */
+const RowLabel = createContext<string | undefined>(undefined);
 
 /** A row's hint: a long plain-text one shows two lines and "More" (the whole text stays in the page, so search still finds it). */
 function Hint({ children }: { children: ReactNode }) {
@@ -138,12 +149,15 @@ export function Row({
   changed,
   onReset,
   defaultText,
+  settingKey,
 }: {
   /** The value differs from its default: a dot and a reset arrow show. */
   changed?: boolean;
   onReset?: () => void;
   /** The default, said in words ("On", "12 Mbit/s"): shown on the reset arrow. */
   defaultText?: string;
+  /** The settings field this row edits: its label names it in undo toasts and the history. */
+  settingKey?: string;
   label: string;
   hint?: ReactNode;
   children?: ReactNode;
@@ -153,6 +167,7 @@ export function Row({
   // While searching, a row shows when all the words are in it (its label,
   // hint and control texts) or its section matched by name.
   const { words, sectionHit, context, where, sec, cat, catId } = useContext(SettingsSearch);
+  if (settingKey) rememberSettingName(settingKey, label);
   const ref = useRef<HTMLDivElement | null>(null);
   const [miss, setMiss] = useState(false);
   useLayoutEffect(() => {
@@ -171,7 +186,7 @@ export function Row({
   const searching = words.length > 0;
   const top = (
     <>
-      <div className="min-w-0 pr-2" data-row-text>
+      <div className="min-w-[11rem] flex-1 pr-2" data-row-text>
         {searching && where && (
           <div className="mb-0.5 text-[11px] text-ink-4" data-row-where>
             {where}
@@ -197,8 +212,10 @@ export function Row({
         </div>
         {hint && <Hint>{hint}</Hint>}
       </div>
-      <div className="shrink-0" data-row-control>
-        <RowDefault.Provider value={defaultText}>{children}</RowDefault.Provider>
+      <div className="ml-auto max-w-full shrink-0" data-row-control>
+        <RowLabel.Provider value={label}>
+          <RowDefault.Provider value={defaultText}>{children}</RowDefault.Provider>
+        </RowLabel.Provider>
       </div>
     </>
   );
@@ -213,7 +230,7 @@ export function Row({
       </div>
     );
   return (
-    <div ref={ref} data-setting-row data-kind="setting" data-changed={changed ? "" : undefined} data-row={rowSlug(label)} {...ctxAttrs} className={cn("group/row flex items-start justify-between gap-4 border-b border-line py-3.5 last:border-0", miss && "hidden")}>
+    <div ref={ref} data-setting-row data-kind="setting" data-changed={changed ? "" : undefined} data-row={rowSlug(label)} {...ctxAttrs} className={cn("group/row flex flex-wrap items-start justify-between gap-x-4 gap-y-2 border-b border-line py-3.5 last:border-0", miss && "hidden")}>
       {top}
     </div>
   );
@@ -239,13 +256,22 @@ export function SearchBlock({ children, className, always }: { children: ReactNo
 }
 
 export function Toggle({ on, onClick, label }: { on: boolean; onClick: () => void; label?: string }) {
+  const rowLabel = useContext(RowLabel);
+  const btn = useRef<HTMLButtonElement | null>(null);
+  const live = useRef({ on, onClick });
+  live.current = { on, onClick };
+  // In a Settings row a switch is one named step, with "Undo change" on its right-click (card T13, T17).
+  const step = useStepUndo<boolean>({ kind: "switch", name: label ?? rowLabel ?? "", root: btn, apply: (v) => live.current.on !== v && live.current.onClick(), show: (v) => (v ? "On" : "Off") });
   return (
+    <>
     <button
+      ref={btn}
       type="button"
       role="switch"
       aria-checked={on}
-      aria-label={label}
-      onClick={onClick}
+      aria-label={label ?? rowLabel}
+      onContextMenu={step.onContextMenu}
+      onClick={() => step.around(on, !on, onClick)}
       className={cn(
         "group relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out",
         on ? "bg-accent hover:bg-accent-hover" : "bg-ink-5 hover:bg-ink-4",
@@ -259,6 +285,8 @@ export function Toggle({ on, onClick, label }: { on: boolean; onClick: () => voi
         )}
       />
     </button>
+    {step.menu}
+    </>
   );
 }
 
@@ -319,6 +347,15 @@ export function Section({
   const defs = useContext(SettingsDefaults);
   const changedN = resetKeys && defs ? defs.changed(resetKeys) : 0;
   const [sure, setSure] = useState(false);
+  // Esc or Cancel on the question puts the focus back on "Reset this section" (the question replaced it).
+  const resetOpener = useRef<HTMLButtonElement | null>(null);
+  const focusOpener = useRef(false);
+  useEffect(() => {
+    if (!sure && focusOpener.current) {
+      focusOpener.current = false;
+      resetOpener.current?.focus();
+    }
+  }, [sure]);
   // After a reset the old values wait for about 10 s, so Undo brings them back.
   // It is kept outside the component, so leaving the page (or the Settings tab) and coming back
   // within those seconds still offers it.
@@ -327,12 +364,30 @@ export function Section({
     keepUndo(id, u);
     setUndoState(u);
   };
+  // Ctrl+Z, the toolbar or the history already undid this reset (the step waits as the next Redo): the note's own Undo would do it twice, so it goes (card T16, slice C's filed row).
+  const redoNow = useSyncExternalStore(appScope().subscribe, () => appScope().tree.redoLabel ?? "");
+  const resetUndone = !!undo && /^Reset /.test(redoNow) && redoNow.toLowerCase().includes(title.toLowerCase());
+  useEffect(() => {
+    if (resetUndone) setUndo(null);
+  }, [resetUndone]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!undo) return;
     const left = Math.max(0, (sectionUndo.get(id)?.until ?? 0) - Date.now());
     const t = window.setTimeout(() => setUndoState(null), left);
     return () => window.clearTimeout(t);
   }, [undo]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Esc closes the "Reset N settings here?" question (and only that: it is handled first, in the capture phase).
+  useEffect(() => {
+    if (!sure) return;
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      focusOpener.current = true;
+      setSure(false);
+    };
+    window.addEventListener("keydown", esc, true);
+    return () => window.removeEventListener("keydown", esc, true);
+  }, [sure]);
   const { words } = useContext(SettingsSearch);
   const page = useContext(SettingsPage);
   const reveal = useContext(SettingsReveal);
@@ -363,7 +418,7 @@ export function Section({
           {description && <p className="mt-0.5 text-[12px] text-ink-3">{description}</p>}
         </div>
         {(changedN > 0 || undo) && resetKeys && (
-          <span className="flex shrink-0 items-center gap-1 text-[11px]" data-keep-flat>
+          <span className="flex w-[15.5rem] shrink-0 items-center justify-end gap-1 text-[11px]" data-keep-flat>
             {undo ? (
               <>
                 <span className="text-ink-3" aria-live="polite">
@@ -399,13 +454,17 @@ export function Section({
                 >
                   Reset
                 </button>
-                <button type="button" className="rounded px-1.5 py-0.5 text-ink-3 hover:text-ink" onClick={() => setSure(false)}>
+                <button type="button" className="rounded px-1.5 py-0.5 text-ink-3 hover:text-ink" onClick={() => {
+                    focusOpener.current = true;
+                    setSure(false);
+                  }}>
                   Cancel
                 </button>
               </>
             ) : (
               <button
                 type="button"
+                ref={resetOpener}
                 className="rounded px-1.5 py-0.5 text-ink-3 hover:text-ink"
                 onClick={() => setSure(true)}
                 title="Put every setting in this section back to its default (keys, folders and devices stay)"
@@ -416,6 +475,8 @@ export function Section({
             )}
           </span>
         )}
+        {/* The same room whether the reset bar shows or not, so a switch that makes it appear (or the question that opens in it) never re-wraps the title: nothing under it moves. */}
+        {!(changedN > 0 || undo) && resetKeys && <span className="w-[15.5rem] shrink-0" aria-hidden="true" />}
         {advanced && (
           <AdvancedButton
             open={open}
@@ -448,9 +509,15 @@ export function AdvancedButton({
   onClick: () => void;
   label?: string;
 }) {
+  // Standalone use (RecordingSettings): the fold's root is the card around the button.
+  const root = useRef<HTMLElement | null>(null);
+  useFoldEsc(open, onClick, root);
   return (
     <button
       type="button"
+      ref={(el) => {
+        root.current = el ? ((el.closest("[data-settings-section],section,[data-setting-row]") as HTMLElement | null) ?? el.parentElement) : null;
+      }}
       onClick={onClick}
       aria-expanded={open}
       className={cn(

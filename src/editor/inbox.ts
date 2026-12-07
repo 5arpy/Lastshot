@@ -25,6 +25,8 @@ export interface EditorRequest {
   flushMs?: number;
   /** A part to keep (the viewer's in-out), seconds into the clip. */
   range?: { start: number; end: number };
+  /** The kept parts of a quick edit with holes (seconds into the clip, in order): they go onto the timeline back to back. */
+  parts?: [number, number][];
   intent?: EditorIntent;
   /** A transparent picture of the marks made in the snip, laid over the picture as its own object ("Marks"). */
   marks?: string;
@@ -54,7 +56,7 @@ const BIN_MAX_AGE = 24 * 3600_000;
 const fresh = (r: EditorRequest) => Date.now() - r.at < (r.mode === "bin" ? BIN_MAX_AGE : MAX_AGE);
 
 /** Queues a request and wakes every window's editor. */
-export function postToEditor(paths: string[], opts: { mode?: EditorMode; flushMs?: number; range?: { start: number; end: number }; intent?: EditorIntent; marks?: string } = {}): void {
+export function postToEditor(paths: string[], opts: { mode?: EditorMode; flushMs?: number; range?: { start: number; end: number }; parts?: [number, number][]; intent?: EditorIntent; marks?: string } = {}): void {
   if (!paths.length) return;
   const req: EditorRequest = { id: `${Date.now().toString(36)}-${(seq += 1)}-${Math.random().toString(36).slice(2, 6)}`, paths, ...opts, at: Date.now() };
   try {

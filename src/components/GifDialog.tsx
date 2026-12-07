@@ -8,7 +8,7 @@ import { GifStopped, makeGif } from "../lib/gifExport";
 import { GIF_FPS, GIF_MAX_SECONDS, GIF_WIDTHS, fitGif, gifLine, planGif } from "../lib/gifPlan";
 import { JobCancelled, runJob } from "../lib/jobs";
 import type { GifAsk } from "../lib/shareUi";
-import { mbText } from "../lib/share";
+import { MB, mbText } from "../lib/share";
 import { cn } from "../utils/cn";
 
 type Toast = (tone: "ok" | "warn" | "err" | "info", title: string, body?: string, action?: { label: string; run: () => void }, more?: { label: string; run: () => void }[], file?: string) => void;
@@ -35,14 +35,14 @@ export default function GifDialog({ ask, onClose, onToast }: { ask: GifAsk; onCl
   const video = useRef<HTMLVideoElement | null>(null);
 
   const len = Math.max(0.2, Math.min(seconds, ask.duration - start));
-  const auto = useMemo(() => fitGif({ seconds: len, srcW: ask.width || 1920, srcH: ask.height || 1080 }, limit * 1e6), [len, ask.width, ask.height, limit]);
+  const auto = useMemo(() => fitGif({ seconds: len, srcW: ask.width || 1920, srcH: ask.height || 1080 }, limit * MB), [len, ask.width, ask.height, limit]);
   const spec = useMemo(() => {
     const w = width === "auto" ? (fit ? auto.spec.width : 480) : width;
     const f = fps === "auto" ? (fit ? auto.spec.fps : 15) : fps;
     return { seconds: len, srcW: ask.width || 1920, srcH: ask.height || 1080, width: w, fps: f };
   }, [width, fps, fit, auto, len, ask.width, ask.height]);
   const plan = planGif(spec);
-  const tooBig = fit && plan.bytes > limit * 1e6;
+  const tooBig = fit && plan.bytes > limit * MB;
 
   // The preview loops the part.
   useEffect(() => {
@@ -66,7 +66,7 @@ export default function GifDialog({ ask, onClose, onToast }: { ask: GifAsk; onCl
     try {
       const res = await runJob({ label: "Making a GIF", detail: ask.title, cancel: () => void (stop.current = true) }, async (j) => {
         const r = await makeGif(
-          { url: assetUrl(ask.path), start, seconds: len, srcW: ask.width || 1920, srcH: ask.height || 1080, width: spec.width, fps: spec.fps, maxBytes: fit ? limit * 1e6 : 0 },
+          { url: assetUrl(ask.path), start, seconds: len, srcW: ask.width || 1920, srcH: ask.height || 1080, width: spec.width, fps: spec.fps, maxBytes: fit ? limit * MB : 0 },
           {
             stopped: () => stop.current || j.cancelled,
             progress: (p, note) => {
@@ -102,9 +102,9 @@ export default function GifDialog({ ask, onClose, onToast }: { ask: GifAsk; onCl
           <div className="text-[11px] text-ink-3">Part</div>
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-3">
             from
-            <NumberField value={Math.round(start * 10) / 10} min={0} max={Math.max(0, ask.duration - 0.5)} step={0.5} digits={1} onChange={setStart} aria-label="Start, seconds" testid="gif-start" className={FIELD} />
+            <NumberField value={Math.round(start * 10) / 10} min={0} max={Math.max(0, ask.duration - 0.5)} step={0.5} digits={1} onChange={setStart} aria-label="Start, seconds" defaultValue={0} testid="gif-start" className={FIELD} />
             s, for
-            <NumberField value={Math.round(seconds * 10) / 10} min={0.5} max={GIF_MAX_SECONDS} step={0.5} digits={1} onChange={setSeconds} aria-label="Length, seconds" testid="gif-seconds" className={FIELD} />
+            <NumberField value={Math.round(seconds * 10) / 10} min={0.5} max={GIF_MAX_SECONDS} step={0.5} digits={1} onChange={setSeconds} aria-label="Length, seconds" defaultValue={Math.min(GIF_MAX_SECONDS, ask.seconds)} testid="gif-seconds" className={FIELD} />
             s<span className="text-ink-4">of {ask.duration.toFixed(1)} s</span>
           </div>
           <div className="text-[11px] text-ink-3">Size</div>
@@ -112,7 +112,7 @@ export default function GifDialog({ ask, onClose, onToast }: { ask: GifAsk; onCl
             <Seg value={fit ? "fit" : "free"} onChange={(v) => setFit(v === "fit")} options={[{ v: "fit", label: "Fit under…", title: "The widest, smoothest GIF that stays under the size" }, { v: "free", label: "No limit" }]} />
             {fit && (
               <label className="flex items-center gap-1 text-[11px] text-ink-3">
-                <NumberField value={limit} min={1} max={2000} step={1} digits={0} onChange={setLimit} aria-label="Largest file size in MB" testid="gif-limit" className={FIELD} />
+                <NumberField value={limit} min={1} max={2000} step={1} digits={0} onChange={setLimit} aria-label="Largest file size in MB" defaultValue={ask.limitMb} testid="gif-limit" className={FIELD} />
                 MB
               </label>
             )}

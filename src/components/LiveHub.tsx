@@ -1,3 +1,4 @@
+import { isTextField } from "../lib/keyFocus";
 import { useEffect, useRef, useState } from "react";
 import SnipHub, { type LiveHub as Live } from "./SnipHub";
 import { isTauri, lastshot } from "../lib/bridge";
@@ -68,7 +69,9 @@ export default function LiveHub({ seq, keys, replay, onExpand }: { seq: number; 
           else void lastshot.snipCancel().catch(() => undefined);
         } else if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.shiftKey) {
           const t = e.target as HTMLElement | null;
-          if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+          if (isTextField(t)) return;
+          // With the hub Settings open, Tab is the browser's own (next control): a Tab after Enter in a box must not take the screenshot and close Settings.
+          if (document.querySelector("[data-testid=hub-settings]")) return;
           e.preventDefault();
           onExpandRef.current("shot");
         }
@@ -136,7 +139,7 @@ export default function LiveHub({ seq, keys, replay, onExpand }: { seq: number; 
   };
   const close = () => void lastshot.snipLive("close").catch(() => void lastshot.snipCancel().catch(() => undefined));
   return (
-    <div className="live-hub fixed inset-0 select-none" data-testid="live-hub">
+    <div className="live-hub fixed inset-0 select-none" data-testid="live-hub" data-no-keys={focus ? undefined : ""}>
       <style>{LIVE_CSS}</style>
       <SnipHub
         live={live}

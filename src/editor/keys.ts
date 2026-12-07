@@ -15,6 +15,7 @@
  * Entries with `mouse: true` (group "Mouse") list the timeline's mouse
  * gestures for the cheat sheet; they never run from the keyboard.
  */
+import { isTextField } from "../lib/keyFocus";
 
 export interface Shortcut {
   /** Stable id, "<scope>.<action>" (aliases add ".2", ".3"…). */
@@ -739,12 +740,7 @@ export function normKeys(keys: string): string {
   return [...mods, k].join("+");
 }
 
-export function isTyping(t: EventTarget | null): boolean {
-  const el = t as HTMLElement | null;
-  if (!el) return false;
-  const tag = el.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
-}
+export const isTyping = isTextField;
 
 /** The first shortcut that takes this key press now (none while typing). */
 export function findShortcut(list: Shortcut[], e: KeyboardEvent): Shortcut | null {

@@ -323,13 +323,13 @@ pub fn share_route(clip_bytes: u64, clip_secs: f64, start: f64, end: Option<f64>
 
 /// "10 MB", "8.5 MB", "500 KB": a size limit in plain words.
 pub fn mb_text(bytes: u64) -> String {
-    let mb = bytes as f64 / 1_000_000.0;
+    let mb = bytes as f64 / 1_048_576.0;
     if mb >= 10.0 {
         format!("{mb:.0} MB")
     } else if mb >= 1.0 {
         format!("{} MB", format!("{mb:.1}").trim_end_matches(".0"))
     } else {
-        format!("{:.0} KB", bytes as f64 / 1000.0)
+        format!("{:.0} KB", bytes as f64 / 1024.0)
     }
 }
 
@@ -488,7 +488,7 @@ fn output_name(dir: &Path, source: &Path, target_bytes: u64) -> PathBuf {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "clip".into());
-    let mb = (target_bytes as f64 / 1_000_000.0).round().max(1.0) as u64;
+    let mb = (target_bytes as f64 / 1_048_576.0).round().max(1.0) as u64;
     let mut candidate = dir.join(format!("{stem}_{mb}MB.mp4"));
     let mut n = 2;
     while candidate.exists() {
@@ -913,7 +913,7 @@ mod imp {
         audio: Option<u32>,
     }
 
-    unsafe fn find_streams(reader: &IMFSourceReader) -> RResult<Streams> {
+    unsafe fn find_streams(path: &Path, reader: &IMFSourceReader) -> RResult<Streams> {
         let mut video = None;
         let mut audio = None;
         for i in 0..16 {
@@ -924,6 +924,10 @@ mod imp {
             } else if major == MFMediaType_Audio && audio.is_none() {
                 audio = Some(i);
             }
+        }
+        // Sound: the file's first track (a clip's mix, what Discord should get), not Windows' first stream.
+        if audio.is_some() {
+            audio = crate::media::mftracks::first_sound(path, reader).or(audio);
         }
         Ok(Streams {
             video: video.ok_or_else(|| other("no video stream"))?,
@@ -1232,7 +1236,7 @@ mod imp {
         }
         let src = wide(path);
         let reader = MFCreateSourceReaderFromURL(PCWSTR(src.as_ptr()), &ra).map_err(err)?;
-        let streams = find_streams(&reader)?;
+        let streams = find_streams(path, &reader)?;
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).map_err(err)?;
         reader.SetStreamSelection(streams.video, true).map_err(err)?;
 
@@ -1859,10 +1863,10 @@ mod tests {
 
     #[test]
     fn size_limits_read_plainly() {
-        assert_eq!(mb_text(10_000_000), "10 MB");
-        assert_eq!(mb_text(8_500_000), "8.5 MB");
-        assert_eq!(mb_text(1_000_000), "1 MB");
-        assert_eq!(mb_text(400_000), "400 KB");
+        assert_eq!(mb_text(10 * 1_048_576), "10 MB");
+        assert_eq!(mb_text(8_912_896), "8.5 MB");
+        assert_eq!(mb_text(1_048_576), "1 MB");
+        assert_eq!(mb_text(409_600), "400 KB");
     }
 
     #[test]
@@ -2041,7 +2045,7 @@ mod tests {
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(10.0);
-        let target_bytes = (target * 1_000_000.0) as u64;
+        let target_bytes = (target * 1_048_576.0) as u64;
         let dest = output_path(&out_dir, &src, target_bytes);
         let mut last = 0.0;
         let r = shrink_to_size(&src, &dest, target_bytes, 0.0, None, &mut |p| last = p).unwrap();

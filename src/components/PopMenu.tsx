@@ -3,6 +3,7 @@ import { usePopupLayer } from "./Popup";
 import { useMenuKeys } from "../lib/menuKeys";
 import { attachDismiss, openerNow, useFitInWindow } from "../lib/popupDismiss";
 import { cn } from "../utils/cn";
+import { Portal, Z } from "../lib/layers";
 
 type Leaf = {
   label: string;
@@ -23,7 +24,10 @@ export type PopMenuItem = Leaf | Branch | "-";
 const ROW = "flex w-full items-center justify-between gap-3 px-3 py-[3px] text-left outline-none hover:bg-surface-3 focus:bg-surface-3 disabled:opacity-35";
 const ITEM = '[role="menuitem"]:not(:disabled),[role="menuitemcheckbox"]:not(:disabled)';
 
-function Row({ m, close }: { m: Leaf; close: () => void }) {
+/** A list where some rows have a tick keeps one column for it: the rows without a tick are indented by the same width (C7). */
+const hasTick = (list: PopMenuItem[]) => list.some((m) => m !== "-" && !m.sub && (m as Leaf).check !== undefined);
+
+function Row({ m, close, tick }: { m: Leaf; close: () => void; tick?: boolean }) {
   return (
     <button
       type="button"
@@ -38,7 +42,7 @@ function Row({ m, close }: { m: Leaf; close: () => void }) {
       className={cn(ROW, m.danger ? "text-danger" : "text-ink")}
     >
       <span className="truncate">
-        {m.check !== undefined && <span className="inline-block w-4">{m.check ? "✓" : ""}</span>}
+        {m.check !== undefined ? <span className="inline-block w-4">{m.check ? "✓" : ""}</span> : tick ? <span className="inline-block w-4" aria-hidden="true" /> : null}
         {m.label}
       </span>
       {m.key && <span className="shrink-0 font-mono text-[10px] text-ink-3">{m.key}</span>}
@@ -96,6 +100,7 @@ export default function PopMenu({ at, items, onClose, label, above, openFirst }:
     if (el && hasSub) setScroll(el.scrollHeight > window.innerHeight - 12);
   }, [hasSub, items.length]);
   return (
+<Portal>
     <div
       ref={ref}
       role="menu"
@@ -109,7 +114,7 @@ export default function PopMenu({ at, items, onClose, label, above, openFirst }:
         menuKeys(e);
       }}
       style={above !== undefined ? { left: at.x, bottom: window.innerHeight - above, maxHeight: above - 8 } : { left: at.x, top: at.y, maxHeight: window.innerHeight - 12 }}
-      className={cn("fixed z-[80] w-64 rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl", (!hasSub || scroll) && "overflow-y-auto")}
+      className={cn("fixed w-max min-w-[16rem] max-w-[min(28rem,calc(100vw-16px))] rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl", Z.popup, (!hasSub || scroll) && "overflow-y-auto")}
     >
       {items.map((m, i) =>
         m === "-" ? (
@@ -118,11 +123,12 @@ export default function PopMenu({ at, items, onClose, label, above, openFirst }:
           <SubRow key={i} k={i} m={m} open={open === i} setOpen={setOpen} later={later} cancel={cancel} close={onClose} />
         ) : (
           <div key={i} onMouseEnter={() => openRef.current !== null && later(260, () => setOpen(null))}>
-            <Row m={m} close={onClose} />
+            <Row m={m} close={onClose} tick={hasTick(items)} />
           </div>
         ),
       )}
     </div>
+    </Portal>
   );
 }
 
@@ -180,7 +186,7 @@ function SubRow({ k, m, open, setOpen, later, cancel, close }: { k: number; m: B
           style={{ top: -5 + place.dy, ...(place.left ? { right: "calc(100% - 2px)" } : { left: "calc(100% - 2px)" }), maxHeight: place.maxH ?? undefined }}
           className={cn("absolute z-10 w-72 rounded-lg border border-line-3 bg-surface-2 py-1 shadow-xl", place.maxH && "overflow-y-auto")}
         >
-          {m.sub.map((s, j) => (s === "-" ? <div key={j} className="my-1 h-px bg-line" /> : s.sub ? null : <Row key={j} m={s} close={close} />))}
+          {(() => { const ticks = hasTick(m.sub); return m.sub.map((s, j) => (s === "-" ? <div key={j} className="my-1 h-px bg-line" /> : s.sub ? null : <Row key={j} m={s} close={close} tick={ticks} />)); })()}
         </div>
       )}
     </div>

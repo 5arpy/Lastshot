@@ -60,7 +60,7 @@ export default function HomeLauncher({
   const more = MODULES.filter((m) => !added.includes(m.id));
 
   return (
-    <section data-testid="home-launcher" aria-label="Go to">
+    <nav data-testid="home-launcher" aria-label="Go to">
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
         {pages.map((p) => (
           <button
@@ -135,6 +135,6 @@ ${OPEN_HINT}`} data-open={f.path} data-open-name={f.name} onClick={() => onProje
           </button>
         </span>
       </div>
-    </section>
+    </nav>
   );
 }

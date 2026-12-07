@@ -6,6 +6,16 @@
 //! front, minimised or closed), the card says "Opens when you leave the
 //! game", and it then opens by itself.
 //!
+//! **What the user asked for with a click opens at once** (user, 2026-12-04:
+//! "why if i click tray icon of lastshot it gives notif on 2nd monitor that
+//! it will open when game closes???? WHAT IS THAT STUPID THING?"). A click on
+//! the tray icon, an item of its menu or a Windows notification's button is
+//! the user's own act, made with the mouse outside the game: `open_asked`
+//! opens it now. Lastshot's window then goes to a screen no full-screen game
+//! holds when there is one; with one screen it opens there anyway (the user
+//! asked). Only what can be pressed **inside** a game without leaving it
+//! (the in-game keys: open the last save) still waits through `open`.
+//!
 //! Guard: `no_game_path_opens_anything_directly` (every key, tray and
 //! notification path goes through here).
 
@@ -71,6 +81,24 @@ pub fn open(app: &AppHandle, what: Open) -> bool {
     crate::save_card::waiting_open(app, &name);
     watch(app);
     false
+}
+
+/// The user asked for it with a click (the tray icon, its menu, a
+/// notification's button): opens now, even with a full-screen game in front.
+/// An open still waiting for the game is dropped (the newest ask wins).
+pub fn open_asked(app: &AppHandle, what: Open) {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if blocked() {
+        log::info!("[open] asked with a click over a full-screen app: {} opens now", what.words());
+    }
+    match what {
+        Open::Main => crate::startup::show_main_asked(app),
+        Open::Saved(ref p) if crate::tray_recent::is_video(p) && p.is_file() => {
+            crate::files::request_open(app, p.display().to_string());
+            crate::startup::show_main_asked(app);
+        }
+        other => open_now(app, &other),
+    }
 }
 
 /// Whether an open waits for the game now.
@@ -203,7 +231,6 @@ mod tests {
             ("logs.rs", 1, "Open log folder, in Lastshot's window"),
             ("assoc.rs", 1, "Default apps, a button in Lastshot's window"),
             ("hotkeys.rs", 2, "a save's raise (behind safe_to_raise) and the Print Screen page, a command from Settings"),
-            ("lib.rs", 2, "a second launch of the exe and Quit (the user is out of the game)"),
             ("cli.rs", 1, "a second launch with --show"),
             ("shell.rs", 4, "moving windows and tabs between Lastshot's own windows"),
             ("recording.rs", 1, "the bar's own button (a command; show_main refuses over a game)"),

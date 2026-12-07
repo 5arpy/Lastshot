@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { Portal } from "../lib/layers";
 import { usePopupLayer } from "./Popup";
+import NumberField from "./NumberField";
 import { useMenuKeys } from "../lib/menuKeys";
 import { attachDismiss, openerNow, useFitInWindow } from "../lib/popupDismiss";
 import { LIMIT_CHOICES, type ShareId, type ShareInput, type ShareRow, loadLimit, saveLimit, shareRows } from "../lib/share";
 import { cn } from "../utils/cn";
 
 /** What each row does; a host leaves out the verbs it cannot do (the row then says why). */
-export type ShareOps = Partial<Record<ShareId, (limitMb: number) => void>>;
+/** `channel` is the Discord channel of a Send row (its index in Settings, -1 = none set up). */
+export type ShareOps = Partial<Record<ShareId, (limitMb: number, channel?: number) => void>>;
 
 /**
  * The one Share menu: Copy, Shrink for Discord (with the size and frame it
@@ -59,7 +61,7 @@ export default function ShareMenu({
       onContextMenu={(e) => e.preventDefault()}
       onKeyDown={keys}
       style={{ left: at.x, top: at.y, maxHeight: window.innerHeight - 12 }}
-      className="fixed z-[80] w-[330px] overflow-y-auto rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl"
+      className="fixed z-[1000] w-[330px] overflow-y-auto rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl"
     >
       <div className="flex flex-wrap items-center gap-1 px-3 pb-1.5 pt-1" role="group" aria-label="Size limit">
         <span className="mr-1 text-[10.5px] text-ink-3">Limit</span>
@@ -77,27 +79,9 @@ export default function ShareMenu({
           </button>
         ))}
         {custom ? (
-          <input
-            autoFocus
-            type="number"
-            min={1}
-            max={2000}
-            defaultValue={limit}
-            aria-label="Largest file size in MB"
-            data-testid="share-limit-custom"
-            className="w-16 rounded border border-line bg-surface px-1 py-0.5 text-right font-mono text-[10.5px] text-ink focus:border-accent focus:outline-none"
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                pick(Number((e.target as HTMLInputElement).value));
-                setCustom(false);
-              }
-              e.stopPropagation();
-            }}
-            onBlur={(e) => {
-              pick(Number(e.target.value));
-              setCustom(false);
-            }}
-          />
+          <span onKeyDownCapture={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); } }} onKeyDown={(e) => e.stopPropagation()}>
+            <NumberField autoFocus value={limit} min={1} max={2000} step={1} digits={1} unit=" MB" defaultValue={settingsMb} aria-label="Largest file size in MB" testid="share-limit-custom" title="Any size: 25, 1.5 GB, 50*2" onChange={(v) => pick(Math.round(v * 10) / 10)} className="w-16 rounded border border-line bg-surface px-1 py-0.5 text-right font-mono text-[10.5px] text-ink focus:border-accent focus:outline-none" />
+          </span>
         ) : (
           <button type="button" onClick={() => setCustom(true)} className="rounded-md border border-line px-1.5 py-0.5 text-[10.5px] text-ink-3 hover:text-ink" title="Type your own limit">
             …
@@ -107,12 +91,12 @@ export default function ShareMenu({
       <div className="my-0.5 h-px bg-line" />
       {rows.map((r, i) => (
         <Row
-          key={r.id}
+          key={`${r.id}${r.channel ?? ""}`}
           row={r}
-          sep={i === 2}
+          sep={i === 2 || (r.id === "discord" && rows[i - 1]?.id !== "discord")}
           run={() => {
             onClose();
-            ops[r.id]?.(limit);
+            ops[r.id]?.(limit, r.channel);
           }}
           missing={!ops[r.id]}
         />
@@ -194,7 +178,11 @@ export function ShareButton({
         {children ?? label}
       </button>
       {/* In the body: a card that fades its buttons out must not fade the menu with them. */}
-      {at && createPortal(<ShareMenu at={at} input={input} ops={ops} settingsMb={settingsMb} onClose={() => setAt(null)} />, document.body)}
+      {at && (
+        <Portal>
+          <ShareMenu at={at} input={input} ops={ops} settingsMb={settingsMb} onClose={() => setAt(null)} />
+        </Portal>
+      )}
     </>
   );
 }

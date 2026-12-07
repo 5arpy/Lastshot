@@ -9,6 +9,7 @@
  * menu, `[[` links a note. One undo stack for the whole note lives in the
  * page; this component only reports changes.
  */
+import { isTextField } from "../lib/keyFocus";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { keyHint } from "../lib/shortcuts";
@@ -24,6 +25,7 @@ import { notesApi, type NoteInfo } from "./api";
 import { useHost } from "./host";
 import { popMenu } from "./menu";
 import { ClipPicker } from "./pickers";
+import { Portal } from "../lib/layers";
 
 export interface Sel {
   block: number;
@@ -65,6 +67,9 @@ interface Props {
 
 // ------------------------------------------------------------ small helpers
 
+/** Blocks drawn at once when a note opens, then per slice after (a 5 MB note never holds the window). */
+const FIRST_BLOCKS = 150;
+const MORE_BLOCKS = 300;
 const BLANK_SPLIT = /\n[ \t]*\n+/;
 const BLANK_LINE = /\n[ \t]*\n/;
 const lineStart = (t: string, i: number) => t.lastIndexOf("\n", i - 1) + 1;
@@ -740,7 +745,41 @@ const NoteEditor = forwardRef<EditorHandle, Props>(function NoteEditor(props, ha
   }, [noteId]);
 
   const blocks = doc.blocks.length ? doc.blocks : [{ kind: "text" as const, raw: "", gap: 0 }];
-  const blockMenu = (e: React.MouseEvent, i: number) => {
+  // A big note never holds the window: the first blocks show at once, the
+  // rest join a slice per task (the window stays answerable between slices).
+  const [mounted, setMounted] = useState(FIRST_BLOCKS);
+  useEffect(() => setMounted(FIRST_BLOCKS), [noteId]);
+  useEffect(() => {
+    if (mounted >= blocks.length) return;
+    const id = window.setTimeout(() => setMounted((n) => n + MORE_BLOCKS), 0);
+    return () => window.clearTimeout(id);
+  }, [mounted, blocks.length]);
+  const upTo = Math.max(mounted, (edit?.block ?? -1) + 1);
+  // One pair of callbacks per block index for the whole life of the editor: a drawn block
+  // (RenderBlock is memo) is not drawn again when another block changes or more blocks join.
+  const rowLive = useRef({ toggleLine: (_i: number, _l: number) => undefined as void, go: (_i: number, _c: number) => undefined as void, readOnly: false });
+  rowLive.current = { toggleLine, go, readOnly: !!readOnly };
+  const rowCache = useRef(new Map<number, { toggle: (line: number) => void; edit: (caret: number) => void }>());
+  const rowCalls = (i: number) => {
+    let c = rowCache.current.get(i);
+    if (!c) {
+      c = { toggle: (line) => rowLive.current.toggleLine(i, line), edit: (caret) => void (!rowLive.current.readOnly && rowLive.current.go(i, caret)) };
+      rowCache.current.set(i, c);
+    }
+    return c;
+  };
+  // The note's "# Title" line is the page title already: hidden when it leads (a banner picture may come first).
+  const titleAt = useMemo(() => {
+    const want = props.titleName ? `# ${props.titleName}`.toLowerCase() : "";
+    if (!want) return -1;
+    for (let i = 0; i < Math.min(blocks.length, 3); i++) {
+      const r = blocks[i].raw.trim();
+      if (blocks[i].kind === "text" && r.toLowerCase() === want) return i;
+      if (!(blocks[i].kind === "text" && /^!\[[^\]]*\]\([^)]*\)$/.test(r))) return -1;
+    }
+    return -1;
+  }, [blocks, props.titleName]);
+  const blockMenu =(e: React.MouseEvent, i: number) => {
     e.preventDefault();
     e.stopPropagation();
     const b = blocks[i];
@@ -764,13 +803,14 @@ const NoteEditor = forwardRef<EditorHandle, Props>(function NoteEditor(props, ha
       onDrop={(e) => void onDrop(e)}
       onKeyDown={(e) => {
         const mod = e.ctrlKey || e.metaKey;
-        if (mod && !e.shiftKey && (e.key === "z" || e.key === "Z") && !(e.target as HTMLElement).closest("input,textarea")) (e.preventDefault(), onUndo());
-        if (mod && (e.key === "y" || e.key === "Y") && !(e.target as HTMLElement).closest("input,textarea")) (e.preventDefault(), onRedo());
+        if (mod && !e.shiftKey && (e.key === "z" || e.key === "Z") && !isTextField(e.target)) (e.preventDefault(), onUndo());
+        if (mod && (e.key === "y" || e.key === "Y") && !isTextField(e.target)) (e.preventDefault(), onRedo());
       }}
     >
-      {blocks.map((b, i) => {
+      {upTo < blocks.length && <div className="sr-only" aria-live="polite">Showing the first {upTo} of {blocks.length} blocks…</div>}
+      {blocks.slice(0, upTo).map((b, i) => {
         const editing = edit?.block === i && b.kind === "text" && !readOnly;
-        if (i === 0 && !editing && b.kind === "text" && props.titleName && b.raw.trim().toLowerCase() === `# ${props.titleName}`.toLowerCase()) return null;
+        if (i === titleAt && !editing) return null;
         return (
           <div key={i} data-bi={i} className="group/block relative" style={{ marginBottom: b.gap > 1 ? `${Math.min(b.gap, 4) * 0.5}rem` : "0.35rem" }}>
             {!readOnly && (
@@ -798,7 +838,7 @@ const NoteEditor = forwardRef<EditorHandle, Props>(function NoteEditor(props, ha
                     onBlurOut={() => {
                       window.setTimeout(() => {
                         const a = document.activeElement as HTMLElement | null;
-                        if (a && rootRef.current?.contains(a) && (a.tagName === "TEXTAREA" || a.closest("[data-note-suggest]"))) return;
+                        if (a && rootRef.current?.contains(a) && (isTextField(a) || a.closest("[data-note-suggest]"))) return;
                         leaveEmpty();
                         setSug(null);
                         setEdit((cur) => (cur && cur.block === i ? null : cur));
@@ -812,7 +852,7 @@ const NoteEditor = forwardRef<EditorHandle, Props>(function NoteEditor(props, ha
               ) : b.raw === "" ? (
                 <div className="min-h-[1.6em] cursor-text" onClick={() => !readOnly && go(i, 0)} aria-hidden="true" />
               ) : (
-                <RenderBlock raw={b.raw} ctx={ctx} onToggle={(line) => toggleLine(i, line)} onEdit={(c) => !readOnly && go(i, c)} />
+                <RenderBlock raw={b.raw} ctx={ctx} onToggle={rowCalls(i).toggle} onEdit={rowCalls(i).edit} />
               )
             ) : (
               <div onContextMenu={(e) => blockMenu(e, i)}>
@@ -849,11 +889,12 @@ const NoteEditor = forwardRef<EditorHandle, Props>(function NoteEditor(props, ha
         <div className="min-h-[30vh] cursor-text" onClick={focusEnd} aria-hidden="true" />
       )}
       {sug && (
-        <div
+        <Portal>
+<div
           data-note-suggest
           role="listbox"
           aria-label={sug.kind === "slash" ? "Insert a block" : "Link a note"}
-          className="fixed z-50 max-h-[260px] w-[260px] overflow-y-auto rounded-lg border border-pop-line bg-pop py-1 text-[12.5px] shadow-xl"
+          className="fixed z-[1000] max-h-[260px] w-[260px] overflow-y-auto rounded-lg border border-pop-line bg-pop py-1 text-[12.5px] shadow-xl"
           style={{ left: Math.min(sug.x, window.innerWidth - 270), top: Math.min(sug.y, window.innerHeight - 270) }}
           onMouseDown={(e) => e.preventDefault()}
         >
@@ -868,6 +909,7 @@ const NoteEditor = forwardRef<EditorHandle, Props>(function NoteEditor(props, ha
             ))
           )}
         </div>
+</Portal>
       )}
       {clipPick && (
         <ClipPicker

@@ -70,8 +70,16 @@ function go(v: HTMLMediaElement, s: State): void {
       window.setTimeout(finish, 80); // a paused, hidden or tiny video may not report a frame
     } else finish();
   };
-  // Never stuck: a seek that is dropped or never answered lets the next one through.
-  const guard = window.setTimeout(finish, 1500);
+  // Never stuck: a seek that is dropped or never answered lets the next one through. A seek still running (the first
+  // seek into a cold 700 MB file can take seconds) is waited for, up to 10 s: letting go early made its late frame
+  // land after the next step had been counted from it, which looked like a jump.
+  const t0 = Date.now();
+  let guard = 0;
+  const check = () => {
+    if (v.seeking && v.isConnected && Date.now() - t0 < 10000) guard = window.setTimeout(check, 500);
+    else finish();
+  };
+  guard = window.setTimeout(check, 1500);
   v.addEventListener("seeked", onSeeked);
   v.currentTime = t;
 }

@@ -10,7 +10,7 @@ describe("search filters", () => {
     const q = parseQuery("beach kind:video size:>100mb date:7d game:valorant", NOW);
     expect(q.words).toEqual(["beach"]);
     expect(q.exts).toContain("mkv");
-    expect(q.minSize).toBe(100 * 1024 * 1024);
+    expect(q.minSize).toBe(100 * 1024 * 1024 + 1); // ">" is strictly over, like Explorer
     expect(q.after).toBe(new Date(2026, 10, 25).getTime());
     expect(q.games).toEqual(["valorant"]);
     expect(entryMatches(q, "beach.mkv", false, { size: 200 << 20, modified: NOW - DAY, game: "Valorant" })).toBe(true);
@@ -28,14 +28,13 @@ describe("search filters", () => {
     const m = parseQuery("date:2026-11", NOW);
     expect([m.after, m.before]).toEqual([new Date(2026, 10, 1).getTime(), new Date(2026, 11, 1).getTime()]);
   });
-  it("Rust gets exact numbers and extension lists", () => {
+  it("Rust gets the query as typed, with date words resolved to ms", () => {
     const d = diskQuery('"red skin" kind:picture date:today size:>1gb -draft', NOW);
-    expect(d).toContain('"red skin"');
-    expect(d).toContain(`mt>:${new Date(2026, 11, 1).getTime()}`);
-    expect(d).toContain(`sz>:${1024 ** 3}`);
-    expect(d).toMatch(/ext:png,jpg/);
-    expect(d).toContain("-draft");
-    expect(diskQuery("kind:folder x")).toBe("is:folder x");
+    expect(d).toBe(`"red skin" kind:picture mt:${new Date(2026, 11, 1).getTime()}..${new Date(2026, 11, 2).getTime()} size:>1gb -draft`);
+    expect(diskQuery("kind:folder x")).toBe("kind:folder x");
+    expect(diskQuery(".mp3 .wav song")).toBe(".mp3 .wav song");
+    expect(diskQuery("-dc:last week x", NOW)).toMatch(/^-ct:\d+\.\.\d+ x$/);
+    expect(diskQuery("date:nonsense x", NOW)).toBe("x");
   });
   it("the Filters menu writes plain words", () => {
     let t = setFilter("beach ", "kind", "video");
@@ -81,7 +80,7 @@ describe("address bar", () => {
     expect(displayPath("\\\\?\\UNC\\nas\\x")).toBe("\\\\nas\\x");
     expect(addressPieces("D:/Clips/ünï 文件").map((p) => p.label)).toEqual(["D:", "Clips", "ünï 文件"]);
   });
-  it("folds the middle, never the drive or the folder you are in", () => {
+  it("folds the middle, never the folder you are in", () => {
     const w = [40, 60, 60, 60, 60, 80];
     expect(foldPieces(w, 1000, 28)).toEqual({ keep: [0, 1, 2, 3, 4, 5], ellipsisAt: -1 });
     const f = foldPieces(w, 260, 28);
@@ -89,8 +88,8 @@ describe("address bar", () => {
     expect(f.keep).toContain(5);
     expect(f.keep).toEqual([0, 4, 5]);
     expect(f.ellipsisAt).toBe(4);
-    // Too narrow even for both: the drive and the folder still show, with the "…" between.
-    expect(foldPieces(w, 90, 28)).toEqual({ keep: [0, 5], ellipsisAt: 5 });
+    // Too narrow for both: only the folder stays; the drive folds into the "…" menu before it.
+    expect(foldPieces(w, 90, 28)).toEqual({ keep: [5], ellipsisAt: 5 });
   });
   it("typed places, shell names and variables", () => {
     expect(placeOfText("lastshot://clips/recent")).toEqual({ kind: "recent" });

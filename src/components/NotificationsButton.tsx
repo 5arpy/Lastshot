@@ -8,8 +8,8 @@
  */
 import { VIEWABLE } from "../viewer/viewable";
 import { useEffect, useRef, useState } from "react";
-import { useFitInWindow } from "../lib/popupDismiss";
-import { CloseX, usePopupLayer } from "./Popup";
+import FloatPop from "./FloatPop";
+import { CloseX } from "./Popup";
 import { detailsFor, useCopyDetails, withPath } from "./ErrorCard";
 import { clearNotices, markNoticesRead, unreadErrors, useNotices, withCount, type Notice } from "../lib/notices";
 import { lastshot } from "../lib/bridge";
@@ -66,8 +66,6 @@ export default function NotificationsButton({ onOpenFile }: { onOpenFile: (path:
   const ref = useRef<HTMLDivElement | null>(null);
   const panel = useRef<HTMLDivElement | null>(null);
   const unread = unreadErrors(list);
-  usePopupLayer(() => setOpen(false), ref, open);
-  useFitInWindow(panel, open);
   useEffect(() => {
     if (open) {
       panel.current?.focus({ preventScroll: true });
@@ -82,7 +80,8 @@ export default function NotificationsButton({ onOpenFile }: { onOpenFile: (path:
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+      const t = e.target as Node;
+      if (!ref.current?.contains(t) && !panel.current?.contains(t)) setOpen(false);
     };
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
@@ -110,7 +109,7 @@ export default function NotificationsButton({ onOpenFile }: { onOpenFile: (path:
         )}
       </button>
       {open && (
-        <div ref={panel} tabIndex={-1} className="absolute right-0 top-9 z-[75] w-[340px] overflow-hidden rounded-xl border border-line-3 bg-surface-2 shadow-2xl outline-none" role="dialog" aria-label="Notifications">
+        <FloatPop anchor={ref} popRef={panel} layer="panel" onEsc={() => setOpen(false)} role="dialog" label="Notifications" width={340} align="right" className="overflow-hidden py-0 text-[12px]">
           <div className="flex items-center justify-between border-b border-line px-3 py-2">
             <span className="text-[12px] font-semibold text-ink">Notifications</span>
             <span className="flex items-center gap-1.5">
@@ -128,7 +127,7 @@ export default function NotificationsButton({ onOpenFile }: { onOpenFile: (path:
               <Row key={n.id} n={n} onOpen={(p) => { onOpenFile(p); setOpen(false); }} />
             ))}
           </ul>
-        </div>
+        </FloatPop>
       )}
     </div>
   );

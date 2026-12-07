@@ -4,6 +4,23 @@ All notable changes to **Lastshot** (and, before 1.7.1, to **ClipFlow**, which L
 
 ## [Unreleased]
 
+## [2.0.0-beta.5] - 2026-12-07
+
+- Replay: the low-memory squeeze (down to 30 s) follows the "Shorter replay on low battery or low memory" switch; off keeps the full length.
+- Player keys: Space, comma and period reach the player after a replay opens from the capture hub (WebView2 gets the keyboard focus when Lastshot comes to the front); a popup, dialog or menu left open in a hidden tab no longer holds them; clicking a control no longer stops them.
+- Home: popups, menus and dialogs open on top of every panel; adding one module (+ Audio) changes only that module.
+- Replay settings: one truth for fps, quality and length, applied at once; Home says when the replay runs lower or shorter than set.
+- Player quick edit (E): I/O cuts, removed middle parts, turn and crop, lossless save where possible, save part or overwrite with Undo; copy and share carry the cut. Sound: up to 800 % behind a -1 dBFS limiter, EQ with footstep presets, Tame boom.
+- Record sources: every output, chosen outputs, apps or mics, apart from where Lastshot plays.
+- Capture hub: fits every size and 150 %, live replay state with a switch, keys as in Settings, captions on recent captures.
+- Search shows that it is searching (count, end states, Stop) in Files, the address bar, the media bin and the playlist.
+- Big and fragmented videos: exact seeks and steps, first frame in about 0.1 s; many tabs no longer starve each other.
+- Welcome note freeze fixed; a hung tab shows a card instead of freezing the window; two failed starts open Home.
+- Audio: apps listed only under the outputs they play on; the ask-and-mute loop is gone.
+- Editor: Space plays after a click on a bin card (Ctrl+Space picks).
+- Discord: the card Lastshot shows alone (no game, "Also show Lastshot when no game runs") no longer says "Clipping with Lastshot" under the name Lastshot: it says "Replay on, ready to clip" or "Recording" (and "Paused"). Sound playing from another app (a video or music in a normal window) now counts as being at the PC, so you are not shown as away. Lastshot shows alone (no game, "Also show Lastshot when no game runs") no longer says "Clipping with Lastshot" under the name Lastshot: it says "Replay on, ready to clip" or "Recording" (and "Paused"). Sound playing from another app (a video or music in a normal window) now counts as being at the PC, so you are not shown as away.
+- Discord status shows only while you play a game: "Playing <your game>" with "Clipping with Lastshot" (or "Recording with Lastshot") and the time under it, with the game's own icon (from Discord's list of games) and the Lastshot icon in its corner, and the member list says "Playing <your game>"; with no game running nothing is shown. It stays while you alt-tab out of the game and goes the moment the game quits. If Discord ever turns the status down, Settings says why.
+
 ## [2.0.0-beta.4] - 2026-12-02
 
 > The free build leaves out Studio (layers, webcam, preview), the Voicemeeter remote, the Audio guard's history, snapshots and auto-duck, and the opt-in This PC file index: they are in Lastshot Plus and Pro. Where an entry below names one of them, it is about those builds.

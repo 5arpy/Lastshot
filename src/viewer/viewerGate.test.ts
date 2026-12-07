@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { afterDeleteStep, keysElsewhere } from "./viewerGate";
+import { afterDeleteStep, keysElsewhere, setLastKeyForTest, SIDE_KEY_OWNERS } from "./viewerGate";
+import { layerPop, layerPush } from "../lib/focusTrap";
 import { dispatchKey, registerShortcuts } from "../lib/shortcuts";
 
 /** A stand-in for `document`: what is focused and whether a dialog is open. */
-function fakeDoc(o: { inSide?: boolean; dialog?: boolean }) {
-  const active = { closest: (sel: string) => (sel === "[data-fv-side]" && o.inSide ? {} : null) };
+function fakeDoc(o: { menu?: boolean; inSide?: boolean; dialog?: boolean; owner?: boolean; button?: boolean; hidden?: boolean }) {
+  const active = {
+    closest: (sel: string) => (sel === "[data-fv-side]" ? (o.inSide ? {} : null) : sel === SIDE_KEY_OWNERS ? (o.owner ? {} : null) : sel.startsWith("button") && o.button ? {} : null),
+    getClientRects: () => ({ length: o.hidden ? 0 : 1 }),
+  };
   return {
     activeElement: active as unknown as Element,
-    querySelector: ((sel: string) => (o.dialog && sel.includes("aria-modal") ? ({} as Element) : null)) as Document["querySelector"],
+    querySelector: ((sel: string) => (o.dialog && sel.includes("aria-modal") || (o.menu && sel === '[role="menu"]') ? ({} as Element) : null)) as Document["querySelector"],
   };
 }
 
@@ -32,8 +36,27 @@ function key(k: string) {
 }
 
 describe("viewer keys while the side panel or a dialog has them", () => {
-  it("wait while focus is in the side panel", () => {
-    expect(keysElsewhere(fakeDoc({ inSide: true }))).toBe(true);
+  it("wait while focus is in a side panel part that owns its keys (the Folder tab, a text box, a menu, the width handle)", () => {
+    expect(keysElsewhere(fakeDoc({ inSide: true, owner: true }))).toBe(true);
+  });
+  it("act at once from a side panel button after a click, a menu's button after it closed, the Playlist tab's list (T22, F43)", () => {
+    setLastKeyForTest("k");
+    expect(keysElsewhere(fakeDoc({ inSide: true, button: true }))).toBe(false);
+    setLastKeyForTest(" ", false);
+    expect(keysElsewhere(fakeDoc({ inSide: true, button: true }))).toBe(false);
+  });
+  it("leave Enter to a control reached with Tab, in the panel and on the bar; Space still plays", () => {
+    setLastKeyForTest("Enter", true);
+    expect(keysElsewhere(fakeDoc({ inSide: true, button: true }))).toBe(true);
+    expect(keysElsewhere(fakeDoc({ button: true }))).toBe(true);
+    setLastKeyForTest(" ", true);
+    expect(keysElsewhere(fakeDoc({ button: true }))).toBe(false);
+    setLastKeyForTest("ArrowRight", true);
+    expect(keysElsewhere(fakeDoc({ button: true }))).toBe(false);
+    setLastKeyForTest("");
+  });
+  it("act when focus was left on a panel no longer drawn (clean view, full screen, Everything hidden)", () => {
+    expect(keysElsewhere(fakeDoc({ inSide: true, owner: true, hidden: true }))).toBe(false);
   });
   it("work again once the panel is gone (closed by its X, or the window turned narrow): focus is back on the page", () => {
     expect(keysElsewhere(fakeDoc({ inSide: false }))).toBe(false);
@@ -67,5 +90,30 @@ describe("after the file on show is deleted", () => {
   it("a viewer tab of its own closes", () => {
     expect(afterDeleteStep({ next: null, afterDelete: "next", hasBack: false })).toBe("close");
     expect(afterDeleteStep({ next: "b.mp4", afterDelete: "close", hasBack: false })).toBe("close");
+  });
+});
+
+describe("keysElsewhere: an open menu or app layer holds the panel keys", () => {
+  it("a role=menu open anywhere (focus elsewhere) makes the keys wait", () => {
+    expect(keysElsewhere(fakeDoc({ menu: true }), { key: "i", ctrlKey: true })).toBe(true);
+    expect(keysElsewhere(fakeDoc({}), { key: "i", ctrlKey: true })).toBe(false);
+  });
+  it("an app layer on the Esc stack makes the keys wait until it pops", () => {
+    const l = { modal: false, focusIn: () => false };
+    layerPush(l);
+    expect(keysElsewhere(fakeDoc({}), { key: "i", ctrlKey: true })).toBe(true);
+    layerPop(l);
+    expect(keysElsewhere(fakeDoc({}), { key: "i", ctrlKey: true })).toBe(false);
+  });
+  it("a popup, dialog or menu left open in a hidden tab does not hold the viewer's keys (user 2026-12-07: Space , . dead)", () => {
+    const hidden = { modal: false, focusIn: () => false, shown: () => false };
+    layerPush(hidden);
+    expect(keysElsewhere(fakeDoc({}), { key: " " })).toBe(false);
+    layerPop(hidden);
+    const off = { getClientRects: () => ({ length: 0 }) } as unknown as Element;
+    const doc = { ...fakeDoc({}), querySelectorAll: () => [off] } as unknown as Document;
+    expect(keysElsewhere(doc, { key: "," })).toBe(false);
+    const on = { getClientRects: () => ({ length: 1 }) } as unknown as Element;
+    expect(keysElsewhere({ ...fakeDoc({}), querySelectorAll: () => [on] } as unknown as Document, { key: "," })).toBe(true);
   });
 });

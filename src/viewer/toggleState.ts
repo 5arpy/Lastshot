@@ -21,6 +21,21 @@ export function mediaShown(mediaPanel: boolean, hidden: boolean, isPicture: bool
   return mediaPanel && !hidden && !isPicture;
 }
 
+/**
+ * What asking for a dock does (P / Ctrl+I, its button, its menu row, the panel's own close).
+ * - The docks are hidden by a mode: the dock shows (Ctrl+H ends; Clean view / full screen peek until the mode ends).
+ * - Hiding a dock a mode's peek shows: a dock that was on before the mode only steps aside for the rest of the mode,
+ *   so leaving the mode brings it back lit (the person's own "on" survives a peek); one first opened in the mode closes.
+ * - Otherwise it flips.
+ */
+export type DockAsk = { shown: boolean; hidden: boolean; zen: boolean; inMode: boolean; onBeforeMode: boolean };
+export type DockStep = { endZen: boolean; peek: boolean; open: boolean | null; stepAside: boolean };
+export function dockAsked(a: DockAsk): DockStep {
+  if (a.hidden) return { endZen: a.zen, peek: a.inMode, open: true, stepAside: false };
+  if (a.shown && a.inMode && a.onBeforeMode) return { endZen: false, peek: false, open: null, stepAside: true };
+  return { endZen: false, peek: false, open: !a.shown, stepAside: false };
+}
+
 /** What is heard: muted, or the level at 0. The mute button, its tooltip and aria-pressed read this. */
 export function isSilent(vol: { muted: boolean; v: number }): boolean {
   return vol.muted || vol.v === 0;

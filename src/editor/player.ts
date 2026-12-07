@@ -7,11 +7,26 @@ import { scrubIdle, scrubSeek } from "../lib/scrub";
  * The clock is the master; a playing video only nudges it (so picture and
  * sound stay together without drifting). Time listeners are called every
  * frame without React re-rendering the editor.
+ *
+ * A clip set to play only some of its sound tracks (without its Discord) plays each chosen
+ * track from its own copy (the track alone, made once in the temp folder) beside its element,
+ * through the same gain, EQ and pan, while the element's own sound is closed; until the copies
+ * can play, the element's own sound is heard.
  */
 import { end, rateOf } from "../timeline/model";
 import { endRoom } from "../timeline/view";
-import { type EdItem, type EdProject, effectiveAudio, kindOf, pictureTracks, preroll } from "./project";
+import { type EdItem, type EdProject, type TrackPick, effectiveAudio, kindOf, pictureTracks, preroll } from "./project";
 import { media } from "./media";
+import { lastshot } from "../lib/bridge";
+
+/** One sound track's copy playing beside an item's element. */
+interface Copy {
+  pick: number;
+  el: HTMLAudioElement | null;
+  src: MediaElementAudioSourceNode | null;
+  g: GainNode | null;
+  failed?: boolean;
+}
 
 interface Entry {
   el: HTMLVideoElement | HTMLAudioElement;
@@ -21,6 +36,9 @@ interface Entry {
   pan: StereoPannerNode | null;
   eq: BiquadFilterNode[];
   source: MediaElementAudioSourceNode | null;
+  /** The element's own sound (closed while its chosen tracks play from copies). */
+  own: GainNode | null;
+  copies: Map<number, Copy>;
   lastUse: number;
 }
 
@@ -43,7 +61,17 @@ export class Player {
   onEnded: (() => void) | null = null;
   scrubAudio = false;
 
-  constructor(private urlOf: (path: string) => string) {}
+  constructor(
+    private urlOf: (path: string) => string,
+    private trackFile: (path: string, pick: number) => Promise<string> = (p, k) => lastshot.soundTrackFile(p, k),
+  ) {}
+
+  /** For the proof harness: each item's track copies, where they are and how loud (read only). */
+  copiesNow(): { item: string; pick: number; t: number; paused: boolean; ready: number; gain: number | null; own: number | null; at: number }[] {
+    const out = [];
+    for (const [id, e] of this.pool) for (const c of e.copies.values()) out.push({ item: id, pick: c.pick, t: c.el?.currentTime ?? -1, paused: c.el?.paused ?? true, ready: c.el?.readyState ?? 0, gain: c.g?.gain.value ?? null, own: e.own?.gain.value ?? null, at: e.el.currentTime });
+    return out;
+  }
 
   subscribe(fn: (t: number, playing: boolean) => void): () => void {
     this.listeners.add(fn);
@@ -199,7 +227,7 @@ export class Player {
       if (el instanceof HTMLVideoElement && "requestVideoFrameCallback" in el) el.requestVideoFrameCallback(() => this.onFrame?.());
       window.setTimeout(() => this.onFrame?.(), 120);
     });
-    const e: Entry = { el, path: it.path, item: it, gain: null, pan: null, eq: [], source: null, lastUse: performance.now() };
+    const e: Entry = { el, path: it.path, item: it, gain: null, pan: null, eq: [], source: null, own: null, copies: new Map(), lastUse: performance.now() };
     this.wire(e);
     return e;
   }
@@ -211,6 +239,7 @@ export class Player {
     if (!ctx || !this.master) return;
     try {
       e.source = ctx.createMediaElementSource(e.el);
+      e.own = ctx.createGain();
       e.gain = ctx.createGain();
       const low = ctx.createBiquadFilter();
       low.type = "lowshelf";
@@ -224,7 +253,7 @@ export class Player {
       high.frequency.value = 5000;
       e.eq = [low, mid, high];
       e.pan = ctx.createStereoPanner();
-      e.source.connect(e.gain).connect(low).connect(mid).connect(high).connect(e.pan).connect(this.master);
+      e.source.connect(e.own).connect(e.gain).connect(low).connect(mid).connect(high).connect(e.pan).connect(this.master);
     } catch {
       // Without Web Audio the element plays straight (volume up to 100 %).
       e.source = null;
@@ -239,6 +268,85 @@ export class Player {
       e.el.load();
     } catch {
       /* already gone */
+    }
+    for (const c of e.copies.values()) this.dropCopy(c);
+    e.copies.clear();
+  }
+
+  private dropCopy(c: Copy) {
+    try {
+      c.el?.pause();
+      c.src?.disconnect();
+      c.el?.removeAttribute("src");
+      c.el?.load();
+    } catch {
+      /* already gone */
+    }
+  }
+
+  /** Makes the copies `picks` need and sets who is heard: the element's own sound, or the copies. */
+  private tracks(e: Entry, picks: TrackPick[] | undefined) {
+    const ctx = this.ctx;
+    if (picks && ctx && e.gain) {
+      for (const p of picks) {
+        if (e.copies.has(p.pick)) continue;
+        const c: Copy = { pick: p.pick, el: null, src: null, g: null };
+        e.copies.set(p.pick, c);
+        this.trackFile(e.path, p.pick)
+          .then((file) => {
+            if (e.copies.get(p.pick) !== c || !e.gain || this.ctx !== ctx) return;
+            const el = new Audio();
+            el.crossOrigin = "anonymous";
+            el.preload = "auto";
+            el.src = this.urlOf(file);
+            c.el = el;
+            try {
+              c.src = ctx.createMediaElementSource(el);
+              c.g = ctx.createGain();
+              c.g.gain.value = 0;
+              c.src.connect(c.g).connect(e.gain);
+            } catch {
+              c.failed = true;
+            }
+            el.addEventListener("canplay", () => this.sync(false), { once: true });
+          })
+          .catch(() => {
+            c.failed = true;
+          });
+      }
+    }
+    const ready = !!picks && picks.every((p) => {
+      const c = e.copies.get(p.pick);
+      return !!c?.el && !!c.g && !c.failed && c.el.readyState >= 2;
+    });
+    const ownOn = !picks || !ready;
+    if (e.own) e.own.gain.value = ownOn ? 1 : 0;
+    for (const c of e.copies.values()) {
+      const p = picks?.find((x) => x.pick === c.pick);
+      if (c.g) c.g.gain.value = ownOn || !p ? 0 : Math.max(0, Math.min(2, p.vol));
+    }
+  }
+
+  /** The copies follow their element: playing beside it (in step), or paused at it. */
+  private follow(e: Entry, playing: boolean) {
+    const el = e.el;
+    for (const c of e.copies.values()) {
+      const a = c.el;
+      if (!a || a.readyState < 1) continue;
+      if (!playing || el.paused) {
+        if (!a.paused) a.pause();
+        if (Math.abs(a.currentTime - el.currentTime) > 0.02) a.currentTime = el.currentTime;
+        continue;
+      }
+      if (Math.abs(a.playbackRate - el.playbackRate) > 0.001) a.playbackRate = el.playbackRate;
+      a.preservesPitch = el.preservesPitch;
+      a.muted = el.muted;
+      if (a.paused) {
+        a.currentTime = el.currentTime;
+        void a.play().catch(() => undefined);
+      } else if (Math.abs(a.currentTime - el.currentTime) > 0.04) {
+        a.currentTime = el.currentTime;
+      }
     }
   }
 
@@ -293,6 +401,7 @@ export class Player {
         if (fx.fadeIn > 0 && off < fx.fadeIn) g *= Math.max(0, off / fx.fadeIn);
         if (fx.fadeOut > 0 && it.duration - off < fx.fadeOut) g *= Math.max(0, (it.duration - off) / fx.fadeOut);
       }
+      this.tracks(e, fx?.tracks);
       if (e.gain) {
         e.gain.gain.value = g;
         if (e.pan) e.pan.pan.value = fx?.pan ?? 0;
@@ -307,6 +416,7 @@ export class Player {
         if (!el.paused) el.pause();
         const first = at(it.start - lead);
         if (Math.abs(el.currentTime - first) > 0.05 && el.readyState >= 1) el.currentTime = first;
+        this.follow(e, false);
         continue;
       }
       const forward = this.playing && this.rate > 0 && r > 0 && t >= it.start;
@@ -329,11 +439,13 @@ export class Player {
         const tol = hard ? 1 / 240 : 1 / 60;
         if (Math.abs(el.currentTime - want) > tol && el.readyState >= 1) scrubSeek(el, want);
       }
+      this.follow(e, forward);
     }
     // Let go of elements nobody needs; keep a few spare for scrubbing back.
     const idle = [...this.pool.entries()].filter(([id]) => !wanted.has(id)).sort((a, b) => b[1].lastUse - a[1].lastUse);
     idle.forEach(([id, e], k) => {
       if (!e.el.paused) e.el.pause();
+      for (const c of e.copies.values()) if (c.el && !c.el.paused) c.el.pause();
       if (k >= 4) {
         this.drop(e);
         this.pool.delete(id);

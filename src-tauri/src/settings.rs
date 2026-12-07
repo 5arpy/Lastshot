@@ -286,9 +286,11 @@ pub struct Settings {
     #[serde(default)]
     pub autosave_on_game_exit: bool,
     /// The save card (a small card in a corner of a screen, left out of
-    /// captures): "auto" (never over a full-screen game: another free screen,
-    /// else the chime and a "While you played" summary), "always" (over
-    /// borderless and windowed games too) or "off".
+    /// captures): "auto" (on the game's own screen, over windowed and
+    /// borderless full-screen games too; exclusive full screen: a free other
+    /// screen, else the chime and a "While you played" summary; "always" is
+    /// its old name), "elsewhere" (never over a full-screen game: another
+    /// free screen, else the chime and the summary) or "off".
     #[serde(default = "default_save_card")]
     pub save_card: String,
     /// The save card's size: "small", "normal" or "large".
@@ -354,12 +356,52 @@ pub struct Settings {
     /// Name the game in the Discord status.
     #[serde(default = "default_true")]
     pub discord_show_game: bool,
+    /// Exes (lower case, e.g. "mygame.exe") the user marked as games: the
+    /// Discord status treats them like well-known games, in front or behind.
+    #[serde(default)]
+    pub discord_games: Vec<String>,
+    /// Exes the user marked as not a game (a full-screen app taken for one).
+    #[serde(default)]
+    pub discord_not_games: Vec<String>,
+    /// Exes Lastshot learned as games by how they played (the cursor kept hidden
+    /// in play); found from then on like the user's own games.
+    #[serde(default)]
+    pub discord_learned: Vec<String>,
+    /// The learning rule's version the list was made with (old lists are cleared).
+    #[serde(default)]
+    pub discord_learned_v: u32,
     /// A "Get Lastshot" button on the Discord status.
     #[serde(default = "default_true")]
     pub discord_show_button: bool,
-    /// Also show a status while nothing is being captured.
+    /// Also show a status while nothing is being captured (the idle opt-in,
+    /// default off; an old profile keeps its value; T30).
     #[serde(default)]
     pub discord_show_idle: bool,
+    /// Also show Lastshot's own card when the game shows its own (a second
+    /// card, seen in the full profile; default off; T31, `game_detect::card_policy`).
+    #[serde(default)]
+    pub discord_second_card: bool,
+    /// Per game (T67, T76, U6, U7): Lastshot on its card (Automatic / Always /
+    /// Never), its own line, its own name.
+    /// Cleaned by `GameCard::clean_all` (exe lower case, ".exe", at most 64).
+    #[serde(default)]
+    pub discord_game_cards: Vec<GameCard>,
+    /// The card says "Away" after this many minutes without keyboard, mouse
+    /// or controller input (T69, U6); 0 = off (the default). Never while recording.
+    #[serde(default)]
+    pub discord_away_minutes: u32,
+    /// What the card does while the user is away: Hide (nothing, the default)
+    /// or Away (the second line says Away). Keep and Automatic count as Hide here.
+    #[serde(default = "default_away_mode")]
+    pub discord_away_mode: AwayMode,
+    /// The away rule's version: 0 = a profile from before it was on by default
+    /// (migrated once: 10 minutes and Hide, or the minutes the user set, with Away).
+    #[serde(default)]
+    pub discord_away_v: u32,
+    /// Lastshot's notifications wait while Discord streams the screen (Go
+    /// Live) and show as one when it ends (T71, U6). Default on.
+    #[serde(default = "default_true")]
+    pub discord_hide_toasts_streaming: bool,
     /// System (game) audio volume in the mix, 0-100. Applies live.
     #[serde(default = "default_100")]
     pub game_volume: u32,
@@ -369,6 +411,24 @@ pub struct Settings {
     /// Specific microphone device ID, or None to use system default.
     #[serde(default)]
     pub mic_device_id: Option<String>,
+    /// Several microphones at once (ids; "default" = Windows' default). Empty
+    /// = the one `mic_device_id` (old profiles). Applies live.
+    #[serde(default)]
+    pub mic_device_ids: Vec<String>,
+    /// Lastshot's own sound (the viewer, previews) goes into clips too. Off
+    /// by default. Applies live.
+    #[serde(default)]
+    pub record_own_sound: bool,
+    /// "Separate tracks in clips": after the mix (track 1, what every player
+    /// plays), each kind of sound heard gets its own track: the game, voice
+    /// chat, other apps, the mic. On by default (it costs only the tracks
+    /// that had sound). Applies live.
+    #[serde(default = "default_true")]
+    pub separate_tracks: bool,
+    /// "Keep the tracks when sharing": off (the default), a shared clip carries the mix
+    /// only (smaller, what Discord plays); on, every track goes with it.
+    #[serde(default)]
+    pub share_tracks: bool,
     /// "Clean up my voice": low cut, noise gate, compressor and limiter on
     /// the microphone. Applies live.
     #[serde(default)]
@@ -395,10 +455,14 @@ pub struct Settings {
     /// run a beta), "stable" or "beta" (both tracks).
     #[serde(default = "default_update_track")]
     pub update_track: String,
-    /// "Shrink & copy" size limit in MB (Discord's free cap is 10 MB). Kept as
-    /// a setting so a platform change needs no app update.
+    /// "Shrink & copy" size limit in MB as Explorer counts it, 1 KB = 1024 B (Discord's free cap is 20 MiB,
+    /// its developer docs). Kept as a setting so a platform change needs no app update.
     #[serde(default = "default_share_mb")]
     pub share_size_mb: f32,
+    /// Discord channels a clip can be sent to straight from the Share menu
+    /// (webhook links; at most 20).
+    #[serde(default)]
+    pub discord_channels: Vec<DiscordChannel>,
     /// Hotkey that opens the snipping overlay.
     #[serde(default = "default_snip_hotkey")]
     pub hotkey_snip: String,
@@ -596,6 +660,10 @@ pub struct Settings {
     /// Hides folder paths in the window (for streaming / screen sharing).
     #[serde(default)]
     pub streamer_mode: bool,
+    /// What the mouse wheel does over a knob, slider or number: "volume" (only the volume, the
+    /// default), "all" (every value under the pointer) or "never" (only with focus or Alt).
+    #[serde(default = "default_wheel_policy")]
+    pub wheel_policy: String,
     /// Audio tab: apps sent to their own output device, set again whenever
     /// the app starts.
     #[serde(default)]
@@ -607,6 +675,10 @@ pub struct Settings {
     /// Show the one-time "those rules were moved aside" notice.
     #[serde(default)]
     pub app_outputs_notice: bool,
+    /// Lastshot's own sound: volume, mute (= its sessions in Windows' mixer)
+    /// and output ("" = Windows' default). See `audio_self`.
+    #[serde(default)]
+    pub lastshot_sound: crate::audio_self::LastshotSound,
     /// Where each popped-out tab's window was last (logical pixels).
     /// Read once to seed `shell` from older settings; no longer written.
     #[serde(default, skip_serializing)]
@@ -644,6 +716,10 @@ pub struct WindowPlace {
     pub height: f64,
 }
 
+fn default_wheel_policy() -> String {
+    "volume".into()
+}
+
 fn default_delay_secs() -> u32 {
     5
 }
@@ -653,7 +729,100 @@ fn default_update_track() -> String {
 }
 
 fn default_share_mb() -> f32 {
-    10.0
+    20.0
+}
+
+/// A Discord channel the Share menu can send to: its webhook link holds a
+/// secret token, so it stays in the settings file only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiscordChannel {
+    pub name: String,
+    pub url: String,
+}
+
+/// "Lastshot on this game's card" (T76, F35, U7): Automatic follows the
+/// verdict (ours unless the game shows its own card with its own art);
+/// Always sends ours even over the game's own card; Never sends nothing for
+/// it, and the game still counts as the one you play (F36: no other game
+/// running behind it is pulled onto the card).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CardMode {
+    #[default]
+    Automatic,
+    Always,
+    Never,
+}
+
+/// What the card does while the user is away (no input for the away minutes).
+/// Per game, Automatic follows the global choice; Keep shows the game as if
+/// the user were there (a game that is played by watching, a stream).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AwayMode {
+    #[default]
+    Automatic,
+    Keep,
+    Away,
+    Hide,
+}
+
+impl AwayMode {
+    fn is_automatic(&self) -> bool {
+        *self == AwayMode::Automatic
+    }
+}
+
+fn default_away_mode() -> AwayMode {
+    AwayMode::Hide
+}
+
+/// One game's own card settings (T67, T76): `exe` as in the games lists; an
+/// empty `line` or `name` keeps the default ("Clipping with Lastshot", the
+/// game's real name).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GameCard {
+    pub exe: String,
+    /// Lastshot on this game's card: Automatic, Always or Never (T76).
+    pub card: CardMode,
+    /// Old profiles' "hide" (T67): read only, it becomes `card: never`.
+    #[serde(skip_serializing)]
+    pub hide: bool,
+    /// Its own line under the name, instead of "Clipping with Lastshot".
+    pub line: String,
+    /// Its own name on the card, instead of the detected one.
+    pub name: String,
+    /// While the user is away: Automatic = the global choice, Keep, Away or Hide.
+    #[serde(skip_serializing_if = "AwayMode::is_automatic")]
+    pub away: AwayMode,
+}
+
+/// Discord draws at most 128 characters on a line; a card line keeps 2 (its
+/// rule): longer is cut at a character, never in a letter.
+pub const GAME_CARD_TEXT_MAX: usize = 128;
+
+impl GameCard {
+    /// One game per exe (the last wins), exe as the lists keep it, text
+    /// trimmed and cut, rows that change nothing dropped, at most 64.
+    pub fn clean_all(v: Vec<GameCard>) -> Vec<GameCard> {
+        let cut = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(GAME_CARD_TEXT_MAX).collect::<String>();
+        let mut out: Vec<GameCard> = Vec::new();
+        for g in v {
+            let Some(exe) = crate::game_detect::exe_list(vec![g.exe]).pop() else { continue };
+            // An old "hide" is Never (T76); a mode set by the new row wins.
+            let card = if g.hide && g.card == CardMode::Automatic { CardMode::Never } else { g.card };
+            let g = GameCard { exe, card, hide: false, line: cut(&g.line), name: cut(&g.name), away: g.away };
+            out.retain(|o| o.exe != g.exe);
+            if g.card != CardMode::Automatic || !g.line.is_empty() || !g.name.is_empty() || g.away != AwayMode::Automatic {
+                out.push(g);
+            }
+        }
+        let skip = out.len().saturating_sub(64);
+        out.drain(..skip);
+        out
+    }
 }
 
 fn default_audio_kbps() -> u32 {
@@ -902,9 +1071,23 @@ impl Default for Settings {
             discord_show_game: true,
             discord_show_button: true,
             discord_show_idle: false,
+            discord_second_card: false,
+            discord_game_cards: Vec::new(),
+            discord_away_minutes: 10,
+            discord_away_mode: AwayMode::Hide,
+            discord_away_v: 1,
+            discord_hide_toasts_streaming: true,
+            discord_games: Vec::new(),
+            discord_not_games: Vec::new(),
+            discord_learned: Vec::new(),
+            discord_learned_v: 2,
             game_volume: 100,
             mic_volume: 100,
             mic_device_id: None,
+            mic_device_ids: Vec::new(),
+            record_own_sound: false,
+            separate_tracks: true,
+            share_tracks: false,
             clean_voice: false,
             adaptive_eco: false,
             eco_battery_threshold_pct: 30,
@@ -912,6 +1095,7 @@ impl Default for Settings {
             check_updates_on_startup: false,
             update_track: default_update_track(),
             share_size_mb: default_share_mb(),
+            discord_channels: Vec::new(),
             hotkey_snip: default_snip_hotkey(),
             snip_save_to_folder: true,
             snip_scope: default_snip_scope(),
@@ -973,9 +1157,11 @@ impl Default for Settings {
             record_if_exists: "number".into(),
             disk_reserve_mb: 1024,
             streamer_mode: false,
+            wheel_policy: "volume".into(),
             app_outputs: Vec::new(),
             app_outputs_retired: Vec::new(),
             app_outputs_notice: false,
+            lastshot_sound: Default::default(),
             popout_places: Vec::new(),
             shell: crate::shell::ShellLayout::first_run(),
             shortcuts: Default::default(),
@@ -1091,6 +1277,10 @@ impl Settings {
             game_volume: self.game_volume.clamp(0, 100),
             mic_volume: self.mic_volume.clamp(0, 100),
             mic_device_id: self.mic_device_id.clone(),
+            mic_device_ids: self.mic_device_ids.clone(),
+            own_sound: self.record_own_sound,
+            separate_tracks: self.separate_tracks,
+            share_tracks: self.share_tracks,
             output_dir: PathBuf::from(&self.output_dir),
             output_subfolder: None,
             clip_app: None,
@@ -1126,6 +1316,31 @@ impl Settings {
             cfg.max_height = 0;
             cfg.performance_mode = false;
         }
+    }
+
+    /// What the running engine was started with no longer matches these
+    /// settings: frame rate, quality, codec, Light recording, monitor or sound
+    /// quality changed (compared after the Light recording caps, so 144 fps
+    /// picked under a 60 fps cap changes nothing). A running replay restarts
+    /// with them at once and keeps what it holds, so what Home and Settings say
+    /// is what the next clip gets (user, 2026-12-07: "I set 144 fps ... and I
+    /// get 60 fps"). The length, the sources and the store have their own live
+    /// paths and are not counted here.
+    pub fn engine_changed(&self, other: &Settings) -> bool {
+        let (a, b) = (self.to_recorder_config(), other.to_recorder_config());
+        a.target_fps != b.target_fps
+            || a.bitrate_kbps != b.bitrate_kbps
+            || a.codec != b.codec
+            || a.monitor_index != b.monitor_index
+            || a.performance_mode != b.performance_mode
+            || a.max_height != b.max_height
+            || a.rate_control != b.rate_control
+            || a.cqp_level != b.cqp_level
+            || a.keyframe_seconds != b.keyframe_seconds
+            || a.encoder_preset != b.encoder_preset
+            || a.encoder_backend != b.encoder_backend
+            || a.audio_kbps != b.audio_kbps
+            || a.audio_mono != b.audio_mono
     }
 
     /// What a new screen recording is told (format, limits, disk reserve).
@@ -1367,6 +1582,25 @@ pub fn settings_defaults() -> Settings {
 mod tests {
     use super::*;
 
+    /// T30, T29, T31: an old settings.json keeps its idle opt-in and its lists; a file without
+    /// it shows nothing without a game; an old "discordGameIcon": "exe" loads (the value is gone);
+    /// the second card is off unless the file turns it on.
+    #[test]
+    fn old_show_idle_profile_loads() {
+        let old = r#"{"discordPresence":true,"discordShowIdle":true,"discordGames":["mygame.exe"],"discordLearned":["aimingpro.exe"],"discordLearnedV":2,"discordNotGames":["blender.exe"],"discordGameIcon":"exe"}"#;
+        let s: Settings = serde_json::from_str(old).expect("an old profile loads");
+        assert!(s.discord_show_idle, "an old profile keeps its idle opt-in");
+        assert_eq!(s.discord_games, vec!["mygame.exe".to_string()]);
+        assert_eq!(s.discord_learned, vec!["aimingpro.exe".to_string()]);
+        assert_eq!(s.discord_not_games, vec!["blender.exe".to_string()]);
+        assert!(!s.discord_second_card);
+        assert!(!serde_json::to_string(&s).unwrap().contains("GameIcon"), "the gone exe value is not written back");
+        let fresh: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!fresh.discord_show_idle && !fresh.discord_second_card, "absent: nothing without a game, no second card");
+        let on: Settings = serde_json::from_str(r#"{"discordSecondCard":true}"#).unwrap();
+        assert!(on.discord_second_card);
+    }
+
     #[test]
     fn a_small_pc_starts_light_and_a_big_one_does_not_change() {
         const GB: u64 = 1024 * 1024 * 1024;
@@ -1569,6 +1803,22 @@ mod tests {
         assert_eq!(cfg.target_fps, 144);
         assert_eq!(cfg.max_height, 0);
         assert!(!cfg.performance_mode);
+    }
+
+    #[test]
+    fn engine_changed_counts_what_the_engine_really_runs() {
+        let a = Settings { performance_mode: true, target_fps: 60, ..Settings::default() };
+        // 144 under the 60 fps cap: the engine runs 60 either way, no restart.
+        let capped = Settings { target_fps: 144, ..a.clone() };
+        assert!(!a.engine_changed(&capped));
+        // The cap off: 144 is real now, the replay restarts with it.
+        let free = Settings { performance_mode: false, ..capped.clone() };
+        assert!(a.engine_changed(&free));
+        assert!(a.engine_changed(&Settings { bitrate_kbps: a.bitrate_kbps + 1000, ..a.clone() }));
+        assert!(a.engine_changed(&Settings { monitor_index: a.monitor_index + 1, ..a.clone() }));
+        // The length changes live (set_buffer_seconds), a hotkey not at all.
+        assert!(!a.engine_changed(&Settings { buffer_seconds: 300, ..a.clone() }));
+        assert!(!a.engine_changed(&Settings { hotkey_save: "Alt+X".into(), ..a.clone() }));
     }
 }
 

@@ -4,8 +4,10 @@
  * Every edit can be undone (Clear, Remove, Sort...), the last list is kept
  * for the next start, and in shuffle "previous" goes back through what played.
  */
+import { useTabActive } from "../lib/tabActive";
+import { LIST_STEPPED } from "../lib/toasts";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { getScope, releaseScope } from "../lib/history/scope";
+import { getScope, releaseScope, setFocusScope } from "../lib/history/scope";
 import { useScopeVersion } from "../lib/history/panel";
 import { fs as files } from "../lib/files";
 import { lastshot } from "../lib/bridge";
@@ -58,7 +60,8 @@ export async function expandThings(things: { path: string; dir?: boolean }[], on
   for (const t of things) {
     // A path with a known file ending is a file, whatever the caller guessed (a playlist or subtitle added from the side list).
     const knownFile = PLAYLIST_FILE.test(t.path) || SUBTITLE_FILE.test(t.path) || isViewable(t.path);
-    if (t.dir && !knownFile) {
+    // dir unknown (a pasted path, the Q key): try it as a folder; one that cannot be read counts as skipped below.
+    if (t.dir !== false && !knownFile) {
       const before = media.length + subs.length + skipped;
       await walkDir(t.path, 0);
       if (media.length + subs.length + skipped === before) skipped++; // not a readable folder (a pasted odd file name)
@@ -97,17 +100,29 @@ export function readLastList(): string[] {
   }
 }
 
+/** Asks the list panel (when it is on screen) to select and scroll to a row. */
+export const REVEAL_ROW = "lastshot:playlist-reveal";
+function revealRow(path: string) {
+  window.dispatchEvent(new CustomEvent(REVEAL_ROW, { detail: { path } }));
+}
+type WideToast = (tone: "ok" | "info" | "warn" | "err", title: string, body?: string, action?: { label: string; run: () => void }) => void;
+
 export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
   const [queue, setQueueRaw] = useState<string[] | null>(null);
   const [shuffleOn, setShuffleOn] = useState(false);
   const [repeatAll, setRepeatAll] = useState(false);
   const [stopAfter, setStopAfter] = useState(false);
   const [missing, setMissingSet] = useState<ReadonlySet<string>>(new Set());
+  /** Why a struck-out row could not play (the row says it on hover). */
+  const [missingWhy, setMissingWhy] = useState<ReadonlyMap<string, string>>(new Map());
   // The list's history is a tree like every other (it was a 20-step stack whose Undo ran inside a state updater).
   const sid = useId();
   const scopeId = `playlist:${sid}`;
   const hist = getScope<string[] | null>(scopeId, { title: "Playlist", kind: "state", group: "Viewer", rootState: null });
   useScopeVersion(hist);
+  const tabOn = useTabActive();
+  const tabOnRef = useRef(tabOn);
+  tabOnRef.current = tabOn;
   useEffect(() => () => releaseScope(scopeId), [scopeId]);
   const raw = queue ?? base;
   const items = useStable(raw.length ? raw : path ? [path] : []);
@@ -121,7 +136,12 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
   /** Every change of the list goes through here: no repeats, undoable, remembered. */
   const setQueue = useCallback((next: string[] | null, label = "Change the list") => {
     const clean = next === null ? null : uniq(next);
+    // A change that changes nothing is not a step (Ctrl+Z would otherwise do nothing visible).
+    const was = queueRef.current;
+    if (clean === was || (clean && was && clean.length === was.length && clean.every((x, i) => x === was[i]))) return;
     hist.record(queueRef.current, clean, label, { noGroup: true });
+    // Ctrl+Z goes to the list while the list is what changed (a video tab has no scope of its own); a tab in the background never takes the key.
+    if (tabOnRef.current) setFocusScope(scopeId);
     queueRef.current = clean;
     setQueueRaw(clean);
     if (clean && clean.length > 1) {
@@ -131,12 +151,13 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
         /* a convenience */
       }
     }
-  }, [hist]);
+  }, [hist, scopeId]);
   useEffect(
     () =>
       hist.attach((st) => {
         queueRef.current = st;
         setQueueRaw(st);
+        window.dispatchEvent(new Event(LIST_STEPPED));
       }),
     [hist],
   );
@@ -220,12 +241,41 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
       if (!paths.length) return;
       allow(paths);
       const before = itemsRef.current.length;
-      edit((l) => addPaths(l, paths, at));
+      const had = paths.filter((x) => itemsRef.current.includes(x));
+      const next = addPaths(itemsRef.current, paths, at);
+      const fresh = next.length - before;
+      // "Add it again": a list holds a file once, so again means "at the end of the list".
+      const again = {
+        label: "Add it again",
+        run: () => {
+          const cur = itemsRef.current;
+          const rest = cur.filter((x) => !had.includes(x));
+          setQueue([...rest, ...had], "Add again at the end");
+          revealRow(had[0]);
+        },
+      };
+      const also = (n: number) => (n > 1 ? `${baseName(had[0])} and ${n - 1} more were` : `${baseName(had[0])} was`);
+      if (fresh === 0) {
+        // Nothing to add: no list of your own is made, the row that is already there is shown and the clip on show plays on.
+        if (play) onPath(paths[0]);
+        else {
+          (onToast as unknown as WideToast)("info", `Already in the list: ${baseName(had[0])}${had.length > 1 ? ` (and ${had.length - 1} more)` : ""}`, undefined, again);
+          revealRow(had[0]);
+        }
+        return before;
+      }
+      setQueue(next);
       if (play) onPath(paths[0]);
-      else say(paths.length === 1 ? `Added ${baseName(paths[0])}` : `Added ${paths.length} files`);
+      else {
+        const added = paths.filter((x) => !had.includes(x));
+        if (had.length) {
+          (onToast as unknown as WideToast)("info", `Added ${added.length === 1 ? baseName(added[0]) : `${added.length} files`} \u00B7 ${also(had.length)} already in the list`, undefined, again);
+          revealRow(had[0]);
+        } else (onToast as unknown as WideToast)("info", fresh === 1 ? `Added ${baseName(added[0])}` : `Added ${fresh} files`, undefined, { label: "Undo", run: () => void hist.undo() });
+      }
       return before;
     },
-    [edit, onPath, say],
+    [setQueue, onPath, say, onToast, hist],
   );
 
   const replaceWith = (paths: string[]) => {
@@ -286,7 +336,11 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
     toggleStopAfter: () => setStopAfter((s) => !s),
     clearStopAfter: () => setStopAfter(false),
     missing,
-    markMissing: (p: string) => setMissingSet((s) => (s.has(p) ? s : new Set(s).add(p))),
+    missingWhy,
+    markMissing: (p: string, why?: string) => {
+      setMissingSet((s) => (s.has(p) ? s : new Set(s).add(p)));
+      if (why) setMissingWhy((m) => (m.get(p) === why ? m : new Map(m).set(p, why)));
+    },
     neighbourOf,
     markBack,
     expand,
@@ -295,6 +349,8 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
     replaceWith,
     /** The dropped files play right after the current one, in the order given. */
     playNextMany: (paths: string[]) => {
+      // The clip on show cannot play next after itself: a double-click on its row says nothing of "Plays next".
+      paths = paths.filter((p) => p !== pathRef.current);
       if (!paths.length) return;
       allow(paths);
       let l = itemsRef.current;
@@ -322,21 +378,56 @@ export function useQueue({ path, base, onPath, say, onToast }: QueueArgs) {
       say(by === "reverse" ? "The list is reversed" : `Sorted by ${by === "name" ? "name" : by === "folder" ? "folder" : "type"}`);
     },
     move: (from: number, to: number) => edit((l) => moveItem(l, from, to)),
-    remove: (i: number) => edit((l) => removeAt(l, i)),
+    remove: (i: number) => {
+      const gone = itemsRef.current[i];
+      // A list always holds the file on show (items falls back to it): say so instead of a "Removed" that removed nothing.
+      if (gone && itemsRef.current.length === 1 && gone === pathRef.current) {
+        (onToast as unknown as WideToast)("info", "It stays in the list", "The list holds the file on show. Open another file, or add some.");
+        return;
+      }
+      edit((l) => removeAt(l, i));
+      if (gone) (onToast as unknown as WideToast)("info", `Removed ${baseName(gone)}`, "The file stays on disk.", { label: "Undo", run: () => void hist.undo() });
+    },
     removePath: (p: string) => {
       if (queueRef.current === null) return;
       setQueue(queueRef.current.filter((x) => x !== p));
     },
     playNext: (p: string) => edit((l) => playNext(l, pathRef.current, p)),
     /** Everything that stays: the playing item only. Undo brings the list back. */
-    clear: () => setQueue(pathRef.current ? [pathRef.current] : []),
+    clear: () => {
+      const n = itemsRef.current.filter((x) => x !== pathRef.current).length;
+      setQueue(pathRef.current ? [pathRef.current] : [], "Clear the list");
+      if (n > 0) (onToast as unknown as WideToast)("info", `Cleared ${n} item${n === 1 ? "" : "s"}; the one on show stays`, undefined, { label: "Undo", run: () => void hist.undo() });
+    },
     /** The folder as it is now becomes the user's own list (reorder, add, save as M3U). */
     freeze: () => setQueue([...itemsRef.current]),
-    reset: () => setQueue(null),
+    reset: () => {
+      if (queueRef.current === null) return;
+      setQueue(null, "Back to the folder's order");
+      // What the button does is undone by Undo (the step just made), and the toast names the shuffle state beside it.
+      (onToast as unknown as WideToast)("info", "Back to the folder's order", shuffleOn ? "Shuffle is still on." : undefined, { label: "Undo", run: () => void hist.undo() });
+    },
+    /** Takes several rows off in one step (Delete after Ctrl+A); the files stay on disk. */
+    removeMany: (gone: string[]) => {
+      const set = new Set(gone);
+      const left = itemsRef.current.filter((x) => !set.has(x));
+      if (left.length === itemsRef.current.length) return;
+      // The list is never empty while a file is on show: if everything goes, the one on show stays, and the count says so.
+      const kept = left.length === 0 && !!pathRef.current && set.has(pathRef.current);
+      const n = kept ? gone.length - 1 : gone.length;
+      setQueue(left, n === 1 ? "Remove from the list" : `Remove ${n} files`);
+      if (n === 0) return;
+      (onToast as unknown as WideToast)("info", n === 1 ? `Removed ${baseName(kept ? gone.find((x) => x !== pathRef.current)! : gone[0])}` : `Removed ${n} files`, kept ? "The one on show stays. The files stay on disk." : "The files stay on disk.", { label: "Undo", run: () => void hist.undo() });
+    },
     canUndo: hist.canUndo,
     canRedo: hist.canRedo,
     scopeId,
-    undo: () => void hist.undo(),
+    undo: () => {
+      const had = queueRef.current !== null;
+      void hist.undo();
+      // Undo of the own list's first step leaves the list: say so like the link does, with Redo.
+      if (had && queueRef.current === null) (onToast as unknown as WideToast)("info", "Back to the folder's order", shuffleOn ? "Shuffle is still on." : undefined, { label: "Redo", run: () => void hist.redo() });
+    },
     redo: () => void hist.redo(),
     /** The list from the last session, when there is one. */
     restoreLast: () => {

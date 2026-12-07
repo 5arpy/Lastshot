@@ -130,10 +130,25 @@ pub fn show_main(app: &AppHandle) {
         log::info!("[focus] the main window is not opened: a full-screen app is in front ({})", k.name());
         return;
     }
+    present_main(app, false);
+}
+
+/// The user asked for the window with a click (the tray icon, its menu, a
+/// notification): it opens now, where it was, even with a full-screen game in
+/// front (user, 2026-12-04: it must never jump to the other monitor).
+pub fn show_main_asked(app: &AppHandle) {
+    present_main(app, true);
+}
+
+fn present_main(app: &AppHandle, asked: bool) {
     CLOSE_WHEN_IDLE.store(false, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("main") {
         crate::webmem::set_low(&w, false);
-        crate::shell::bring_to_front(&w);
+        if asked && !test_offscreen() {
+            crate::shell::bring_to_front_asked(&w);
+        } else {
+            crate::shell::bring_to_front(&w);
+        }
         return;
     }
     // One window, however many calls arrive while it is being made (a tray
@@ -144,7 +159,11 @@ pub fn show_main(app: &AppHandle) {
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(w) = ensure_main(&h, true) {
-            crate::shell::bring_to_front(&w);
+            if asked && !test_offscreen() {
+                crate::shell::bring_to_front_asked(&w);
+            } else {
+                crate::shell::bring_to_front(&w);
+            }
         }
         MAKING_MAIN.store(false, Ordering::SeqCst);
     });
@@ -718,16 +737,9 @@ pub fn play_save_sound(app: &AppHandle) {
     if !on {
         return;
     }
-    #[cfg(windows)]
-    {
-        use windows::core::PCWSTR;
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
-        static WAV: OnceLock<Vec<u8>> = OnceLock::new();
-        let wav = WAV.get_or_init(chime_wav);
-        unsafe {
-            let _ = PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-        }
-    }
+    // On Lastshot's output at Lastshot's volume (hidden session).
+    static WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    crate::audio_self::chime(WAV.get_or_init(chime_wav));
 }
 
 #[cfg(test)]

@@ -65,6 +65,84 @@ export function dragValue(start: number, px: number, travel: number, o: { min: n
   return v;
 }
 
+// ------------------------------------------------------------ the stop at 100 %
+
+/**
+ * A loudness control that can go above unity (a volume with a boost, a track
+ * gain up to 200 %) has a detent at unity: a drag, the wheel and the keys stop
+ * there, and passing takes a deliberate push. Louder than where you set it is
+ * never one slip away.
+ */
+export function autoDetent(loud: Loudness | undefined, min: number, max: number): number | undefined {
+  if (!loud) return undefined;
+  const u = loud === "percent" ? 100 : 1;
+  return min < u && max > u ? u : undefined;
+}
+/** How far (pixels) a drag has to go on past the stop before the value moves again. */
+export const DETENT_PX = 24;
+/** A drag mapped through the stop at norm `nd`: inside `w` of it the value sits on it; beyond, the travel continues from its edge, so the value never jumps. */
+export function detentMap(nRaw: number, nd: number, w: number): number {
+  if (Math.abs(nRaw - nd) <= w) return nd;
+  return nRaw > nd ? nRaw - w : nRaw + w;
+}
+/** The raw position a value sits at, so that mapping it gives the value back (the grab does not move it). */
+export function detentStart(n: number, nd: number, w: number): number {
+  if (Math.abs(n - nd) < 1e-9) return nd;
+  return n > nd ? n + w : n - w;
+}
+/** `dragValue` with the stop: Shift (fine) goes through it, the other modes stop on it. */
+export function dragDetent(start: number, px: number, travel: number, o: { min: number; max: number; step: number; curve?: number; fineStep?: number; detent: number }, mods: DragMods = {}): number {
+  if (mods.shift || !(travel > 0)) return dragValue(start, px, travel, o, mods);
+  const { min, max, step, curve = 1, detent } = o;
+  const nd = toNorm(detent, min, max, curve);
+  const w = DETENT_PX / travel;
+  const nRaw = detentStart(toNorm(start, min, max, curve), nd, w) + px / travel;
+  const n = detentMap(nRaw, nd, w);
+  if (n === nd) return detent;
+  return snap(fromNorm(n, min, max, curve), min, max, mods.ctrl ? step * 10 : step);
+}
+/** A click on a slider's track never jumps louder than the stop (or than it already is). */
+export function clickTarget(cur: number, target: number, detent: number | undefined): number {
+  if (detent === undefined || target <= cur || target <= detent) return target;
+  return Math.max(cur, detent);
+}
+/** A wheel notch through the stop: lands on it, and from it going louder needs a second notch within `ARM_MS`. */
+export const ARM_MS = 1400;
+export function wheelThroughDetent(v0: number, v1: number, detent: number | undefined, st: { armedUntil: number }, now: number): { value: number; blocked: boolean } {
+  if (detent === undefined || v1 === v0) return { value: v1, blocked: false };
+  if (v1 > v0) {
+    if (v0 < detent && v1 > detent) return { value: detent, blocked: false };
+    if (v0 === detent) {
+      if (now < st.armedUntil) {
+        st.armedUntil = 0;
+        return { value: v1, blocked: false };
+      }
+      st.armedUntil = now + ARM_MS;
+      return { value: v0, blocked: true };
+    }
+    return { value: v1, blocked: false };
+  }
+  if (v0 > detent && v1 < detent) return { value: detent, blocked: false };
+  return { value: v1, blocked: false };
+}
+/** A key through the stop: a jump (Page, Ctrl, End) from below stops on it. */
+export function keyThroughDetent(v0: number, v1: number, detent: number | undefined, key: string): number {
+  if (detent === undefined) return v1;
+  if (v0 < detent && (v1 > detent || (key === "End" && v1 > detent))) return detent;
+  if (v0 > detent && v1 < detent && key !== "Home") return detent;
+  return v1;
+}
+/** 0 = normal, 1 = above the stop (amber), 2 = far above (3 times the stop, about +9.5 dB: red). */
+export function heat(v: number, detent: number | undefined): 0 | 1 | 2 {
+  if (detent === undefined || v <= detent) return 0;
+  return v >= detent * 3 ? 2 : 1;
+}
+/** Wheel pixels one step takes: a mouse notch (100) is one step, a touchpad's small deltas add up. */
+export const WHEEL_PX = 80;
+export function wheelPixels(deltaY: number, deltaMode: number): number {
+  return deltaMode === 1 ? deltaY * 33 : deltaMode === 2 ? deltaY * 400 : deltaY;
+}
+
 /** The key step: Shift fine (a tenth, never below `fine`), Ctrl and Page keys coarse (ten steps). */
 export function keyStep(step: number, mods: DragMods, page = false, fine?: number): number {
   if (page || mods.ctrl) return step * 10;
@@ -122,9 +200,9 @@ export function scrubValue(start: number, dpx: number, o: { min: number; max: nu
 
 /** Unit families: every unit relative to the family's base. */
 const FAMILIES: Record<string, Record<string, number>> = {
-  time: { ms: 0.001, s: 1, sec: 1, m: 60, min: 60, h: 3600 },
+  time: { ms: 0.001, s: 1, sec: 1, second: 1, seconds: 1, secs: 1, m: 60, min: 60, mins: 60, minute: 60, minutes: 60, h: 3600, hour: 3600, hours: 3600, day: 86400, days: 86400 },
   data: { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4 },
-  rate: { bps: 0.001, kbps: 1, mbps: 1000, k: 1, m: 1000 },
+  rate: { bps: 0.001, kbps: 1, mbps: 1000, k: 1, m: 1000, "kbit/s": 1, kbit: 1, "mbit/s": 1000, mbit: 1000, "mb/s": 1000 },
   freq: { hz: 1, khz: 1000 },
 };
 const famOf = (u: string): string | null => {
@@ -141,8 +219,8 @@ function unitFactor(typed: string, unit: string): number | null {
   const ft = famOf(t);
   const fu = famOf(u);
   if (ft && fu && ft === fu) return FAMILIES[ft][t] / FAMILIES[fu][u];
-  // "5 s" typed into a control that shows nothing, "12 mbit": read the number only.
-  if (!fu) return 1;
+  // A control that shows no known unit takes a number with any KNOWN unit word ("5 s"), never a stray word ("20jj").
+  if (!fu) return ft ? 1 : null;
   return null;
 }
 
@@ -328,7 +406,24 @@ const readAll = (s: Store | null): Record<string, number> => {
 /** The default the user set for control `id` ("Set as default" in its menu), or undefined. */
 export function savedDefault(id: string | undefined, s: Store | null = store()): number | undefined {
   if (!id) return undefined;
-  const v = readAll(s)[id];
+  const all = readAll(s);
+  let v = all[id];
+  // One-time migration: a default saved before ids carried their range sits under the bare id. It moves to
+  // the new id (never over one that exists) and keeps its value.
+  const at = id.lastIndexOf("@");
+  if (v === undefined && at > 0) {
+    const old = all[id.slice(0, at)];
+    if (typeof old === "number" && Number.isFinite(old)) {
+      v = old;
+      delete all[id.slice(0, at)];
+      all[id] = old;
+      try {
+        s?.setItem(KEY, JSON.stringify(all));
+      } catch {
+        /* blocked */
+      }
+    }
+  }
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 /** Sets (or, with undefined, clears) the user's default for control `id`. */
@@ -377,3 +472,205 @@ export function arcPath(cx: number, cy: number, r: number, a0: number, a1: numbe
 /** The knob sweeps 270 degrees, from -135 (min) to +135 (max). */
 export const KNOB_SWEEP = 135;
 export const knobAngle = (n: number): number => -KNOB_SWEEP + n * 2 * KNOB_SWEEP;
+
+// ------------------------------------------------- display scale, typing, wheel policy
+
+/** Where a control's typed text can go: inline in its own number (a readout) or in a box that floats at the control. */
+export function needsFloatingType(kind: "slider" | "knob", vertical: boolean | undefined, readout: "side" | "below" | "none" | undefined): boolean {
+  if (kind === "slider") return !!vertical || readout === "none";
+  return readout === "none";
+}
+
+/**
+ * A control stores one number and shows another: `scale` is shown per stored
+ * (a brightness stored as 1.2 shows 120 %: scale 100; a fade stored as 2000 ms
+ * shows 2 s: scale 0.001). Typed text is in the SHOWN unit.
+ */
+export const toShown = (v: number, scale = 1): number => +(v * scale).toPrecision(12);
+export const fromShown = (s: number, scale = 1): number => +(s / scale).toPrecision(12);
+
+/**
+ * Typed text to the STORED value: loudness first ("-6 dB"), then the control's
+ * own parser (for example "L 30" on a balance), then numbers with units in the
+ * shown unit, then divided by the scale. null when it is nothing we understand.
+ */
+export function parseTyped(text: string, o: { unit?: string; scale?: number; loud?: Loudness; parse?: (t: string) => number | null | undefined }): number | null {
+  const own = o.parse?.(text);
+  if (own !== undefined && own !== null) return own;
+  if (own === null) return null;
+  const v = parseValue(text.replace(/−/g, "-"), o.unit ?? "", o.loud);
+  if (v === null) return null;
+  // A loudness result is already in stored units (parseLoud); plain numbers are in shown units.
+  if (o.loud && parseLoud(text, o.loud) !== undefined) return v;
+  return fromShown(v, o.scale ?? 1);
+}
+
+/** What to say when the typed text was not understood or was cut to the range. */
+export const TYPE_HINT = "Type a number like 50 or -6 dB";
+export function limitNote(typedShown: number, minShown: number, maxShown: number, unit: string, digits = 2): string | null {
+  if (typedShown >= minShown && typedShown <= maxShown) return null;
+  const u = unit.trim();
+  const j = (n: number) => `${+n.toFixed(digits)}`;
+  return `Limited to ${j(minShown)}-${j(maxShown)}${u ? ` ${u}` : ""}`;
+}
+
+/** "Mouse wheel over a value": the volume alone (default), every value under the pointer, or never without focus. */
+export type WheelPolicy = "volume" | "all" | "never";
+export const WHEEL_KEY = "lastshot.wheelPolicy";
+export function wheelPolicy(s: Store | null = store()): WheelPolicy {
+  try {
+    const v = s?.getItem(WHEEL_KEY);
+    return v === "all" || v === "never" ? v : "volume";
+  } catch {
+    return "volume";
+  }
+}
+export function setWheelPolicy(p: WheelPolicy, s: Store | null = store()): void {
+  try {
+    s?.setItem(WHEEL_KEY, p);
+  } catch {
+    /* blocked */
+  }
+}
+/** Whether the wheel may move a control now. `alone` is a control that is alone on its bar (the volume). Focus or Alt always work. */
+export function wheelMoves(policy: WheelPolicy, o: { focused: boolean; alt: boolean; alone?: boolean }): boolean {
+  if (o.focused || o.alt) return true;
+  if (policy === "all") return true;
+  if (policy === "never") return false;
+  return !!o.alone;
+}
+
+/** The one tooltip every control carries (A8): the same gestures in the same order, only those that work. */
+export function gestureHint(o: { hasDefault: boolean; hasOff?: boolean; wheel?: boolean; detent?: boolean }): string {
+  const parts = ["Drag", "Shift: fine", "Ctrl: coarse"];
+  if (o.hasDefault) parts.push(o.hasOff ? "Double-click: reset or off" : "Double-click: reset");
+  parts.push("Click the number or Enter: type");
+  if (o.wheel) parts.push("Wheel");
+  if (o.detent) parts.push("Stops at 100%: push on to go louder");
+  parts.push("Right-click: more");
+  return parts.join(". ") + ".";
+}
+
+/** The tooltip of a number field: the same gestures, the same order. */
+export function fieldHint(hasDefault: boolean): string {
+  return `Type a value, or drag the number. Shift: fine. Ctrl: coarse. Arrows step.${hasDefault ? " Double-click: reset." : ""} Right-click: more.`;
+}
+
+// ------------------------------------------------ carried with the settings (A24, C6)
+
+/** What the value controls remember: the user's own defaults ("Set as my default") and the wheel setting. Goes into Export, comes back with Import, is cleared by Restore defaults. */
+export interface ControlPrefs {
+  defaults: Record<string, number>;
+  /** The viewer volume's look (knob or slider). */
+  volumeStyle?: VolumeStyle;
+}
+export function controlPrefs(s: Store | null = store()): ControlPrefs {
+  return { defaults: readAll(s), volumeStyle: volumeStyle(s) };
+}
+const WHEEL_MIGRATED = "lastshot.wheelInFile";
+/**
+ * The wheel choice is a real setting now (settings file). On the first load it
+ * adopts what an older version kept in the page's storage: returns the policy to
+ * save into the file when the file still has the default and the page had another.
+ */
+export function reconcileWheel(fromFile: WheelPolicy | undefined, s: Store | null = store()): WheelPolicy | null {
+  if (!s) return null;
+  let done: string | null = null;
+  try {
+    done = s.getItem(WHEEL_MIGRATED);
+  } catch {
+    /* blocked */
+  }
+  const file: WheelPolicy = fromFile === "all" || fromFile === "never" ? fromFile : "volume";
+  if (done) {
+    setWheelPolicy(file, s);
+    return null;
+  }
+  const local = wheelPolicy(s);
+  try {
+    s.setItem(WHEEL_MIGRATED, "1");
+  } catch {
+    /* blocked */
+  }
+  if (file === "volume" && local !== "volume") return local;
+  setWheelPolicy(file, s);
+  return null;
+}
+/** Keeps the page copy of the setting in step with the file (never before the first load has been reconciled). */
+export function mirrorWheel(fromFile: WheelPolicy | undefined, s: Store | null = store()): void {
+  try {
+    if (!s?.getItem(WHEEL_MIGRATED)) return;
+  } catch {
+    return;
+  }
+  const file: WheelPolicy = fromFile === "all" || fromFile === "never" ? fromFile : "volume";
+  if (wheelPolicy(s) !== file) setWheelPolicy(file, s);
+}
+/** Takes prefs from an export file (anything else is ignored); wheel "volume" and no defaults are the built-in state. */
+export function applyControlPrefs(raw: unknown, s: Store | null = store()): void {
+  if (!s || !raw || typeof raw !== "object") return;
+  const o = raw as Partial<ControlPrefs>;
+  const defaults: Record<string, number> = {};
+  if (o.defaults && typeof o.defaults === "object") for (const [k, v] of Object.entries(o.defaults)) if (typeof v === "number" && Number.isFinite(v)) defaults[k] = v;
+  try {
+    s.setItem(KEY, JSON.stringify(defaults));
+  } catch {
+    /* blocked */
+  }
+  if (o.volumeStyle === "knob" || o.volumeStyle === "slider") setVolumeStyle(o.volumeStyle, s);
+}
+export const controlPrefsChanged = (s: Store | null = store()): boolean => {
+  const c = controlPrefs(s);
+  return Object.keys(c.defaults).length > 0 || c.volumeStyle !== "knob";
+};
+export const resetControlPrefs = (s: Store | null = store()): void => applyControlPrefs({ defaults: {}, volumeStyle: "knob" }, s);
+
+/** One arrow, wheel notch or Page key on a number field: Shift is fine, Ctrl and the Page keys are ten steps. The same rule as `keyValue` on a slider (A7). */
+export function fieldNudge(v: number, dir: 1 | -1, o: { min: number; max: number; step: number; fineStep?: number }, mods: DragMods & { page?: boolean } = {}): number {
+  const size = keyStep(o.step, mods, !!mods.page, o.fineStep);
+  // Fine steps keep their own grid; a coarse jump lands on the field's normal grid (5 + 10 steps is 15, not 20).
+  const grid = mods.ctrl || mods.page ? o.step : size;
+  const n = Math.round((v + dir * size) / grid) * grid;
+  return clamp(+n.toFixed(6), o.min, o.max);
+}
+
+/** A stable id for "Set as my default" from the control's name, so every control offers it (an explicit `id` wins). */
+export function controlId(id: string | undefined, label: string | undefined, min?: number, max?: number): string | undefined {
+  // The scale is part of the id: a default saved on a 0..1 control is never read by a 0..100 one.
+  const scale = min !== undefined && max !== undefined ? `@${min}..${max}` : "";
+  if (id) return id + scale;
+  // A label that carries a number (a live "(+0.0 dB)") changes with the value: no auto id, an explicit one is needed.
+  if (/[0-9]/.test(label ?? "")) return undefined;
+  const slug = (label ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return slug ? `c:${slug}${scale}` : undefined;
+}
+
+/** The viewer bar's volume: a knob (the default, one look with the audio module) or the long slider. A per-viewer preference. */
+export type VolumeStyle = "knob" | "slider";
+const VOLSTYLE = "lastshot.viewerVolumeStyle";
+export function volumeStyle(s: Store | null = store()): VolumeStyle {
+  try {
+    return s?.getItem(VOLSTYLE) === "slider" ? "slider" : "knob";
+  } catch {
+    return "knob";
+  }
+}
+export function setVolumeStyle(v: VolumeStyle, s: Store | null = store()): void {
+  try {
+    s?.setItem(VOLSTYLE, v);
+    if (typeof window !== "undefined") window.dispatchEvent(new Event("lastshot-volstyle"));
+  } catch {
+    /* blocked */
+  }
+}
+
+/** `scrubValue` with the stop at `detent` (a loudness field's 100 %): the scrub rests on it for DETENT_PX, Shift (fine) goes through. */
+export function scrubDetent(start: number, dpx: number, o: { min: number; max: number; step: number; fineStep?: number }, mods: DragMods, detent: number | undefined): number {
+  if (detent === undefined || mods.shift) return scrubValue(start, dpx, o, mods);
+  const unit = mods.ctrl ? o.step * 10 : o.step;
+  const ndPx = ((detent - start) / unit) * SCRUB_PX;
+  const raw = detentStart(0, ndPx, DETENT_PX) + dpx;
+  const out = detentMap(raw, ndPx, DETENT_PX);
+  if (out === ndPx) return clamp(detent, o.min, o.max);
+  return snap(start + Math.trunc(out / SCRUB_PX) * unit, o.min, o.max, unit);
+}

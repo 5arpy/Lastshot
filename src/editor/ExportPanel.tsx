@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Dialog } from "../components/Popup";
 import NumberField from "../components/NumberField";
-import { formatBytes } from "../lib/format";
+import { MB, formatBytes } from "../lib/format";
 import { cn } from "../utils/cn";
 import type { EdProject } from "./project";
 import { outputFps, outputSize } from "./project";
@@ -71,7 +71,7 @@ export default function ExportPanel({
   const edit = outputSize(p);
   const d = decide(p, s);
   const preset = list.find((x) => x.id === s.preset);
-  const bytes = d.kind === "copy" ? (s.targetMb ? Math.min(sourceBytes || Infinity, s.targetMb * 1e6) : sourceBytes) : estimateBytes(seconds, d.size.w, d.size.h, d.fps, s, sound);
+  const bytes = d.kind === "copy" ? (s.targetMb ? Math.min(sourceBytes || Infinity, s.targetMb * MB) : sourceBytes) : estimateBytes(seconds, d.size.w, d.size.h, d.fps, s, sound);
   const warn = warnings({ seconds, size: d.size, edit, preset, targetMb: s.targetMb });
   const wideToTall = d.size.h > d.size.w && edit.w > edit.h;
   const editFps = outputFps(p);
@@ -169,7 +169,7 @@ export default function ExportPanel({
                   step={1}
                   digits={0}
                   onChange={(v) => set({ targetMb: v })}
-                  aria-label="Largest file size in MB"
+                  aria-label="Largest file size in MB" title="Default 20 MB (the free Discord limit)" defaultValue={20} unit=" MB"
                   testid="export-target-mb"
                   className="w-16 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
                 />
@@ -204,7 +204,7 @@ export default function ExportPanel({
                   data-testid="endcard-text"
                   className="w-44 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-[11px] text-ink focus:border-accent focus:outline-none"
                 />
-                <NumberField value={card.seconds} min={0.5} max={6} step={0.5} digits={1} onChange={(v) => setCard({ ...card, seconds: v })} aria-label="End card seconds" testid="endcard-seconds" className="w-14 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none" />
+                <NumberField value={card.seconds} min={0.5} max={6} step={0.5} digits={1} onChange={(v) => setCard({ ...card, seconds: v })} aria-label="End card seconds" defaultValue={2} unit="s" testid="endcard-seconds" className="w-14 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none" />
                 s
               </>
             )}

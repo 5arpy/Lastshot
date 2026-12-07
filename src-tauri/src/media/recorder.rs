@@ -413,6 +413,16 @@ pub struct RecorderConfig {
     /// Whose sound the PC-sound track records.
     #[serde(default)]
     pub app_audio: crate::media::procaudio::AppAudio,
+    /// Several microphones (empty = `mic_device_id`).
+    pub mic_device_ids: Vec<String>,
+    /// Lastshot's own sound goes into clips too.
+    pub own_sound: bool,
+    /// Each kind of sound on its own track after the mix.
+    #[serde(default = "cursor_default")]
+    pub separate_tracks: bool,
+    /// Shared clips keep every track (off: the mix only).
+    #[serde(default)]
+    pub share_tracks: bool,
     /// Draw the mouse pointer into the video.
     #[serde(default = "cursor_default")]
     pub capture_cursor: bool,
@@ -508,6 +518,10 @@ impl Default for RecorderConfig {
             clip_app: None,
             source: CaptureSource::Display,
             app_audio: Default::default(),
+            mic_device_ids: Vec::new(),
+            own_sound: false,
+            separate_tracks: true,
+            share_tracks: false,
             capture_cursor: true,
             display_method: DisplayMethod::Auto,
             rate_control: RateControl::Vbr,
@@ -536,7 +550,7 @@ pub enum EngineState {
 
 fn no_sources() -> crate::media::audio::AudioHealth {
     use crate::media::audio::{AudioHealth, SourceHealth};
-    AudioHealth { pc: SourceHealth::OFF, mic: SourceHealth::OFF }
+    AudioHealth { pc: SourceHealth::OFF, mic: SourceHealth::OFF, sources: Vec::new() }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -752,6 +766,9 @@ pub struct EncodedPacket {
     /// spans a lock screen or a game's mode switch. The muxer never emits
     /// packets from two different generations in one file.
     pub generation: u32,
+    /// Sound only: which track (0 = the mix every player plays; 1.. = one
+    /// kind of sound on its own, `audio::Part`). Always 0 for video.
+    pub atrack: u8,
 }
 
 impl EncodedPacket {
@@ -1125,11 +1142,14 @@ impl RollingRingBuffer {
 
     /// Packets of `generation` newer than the given timestamps, oldest first.
     /// Used by screen recording to stream the ring to disk as it fills.
+    /// `audio_after` holds one timestamp per sound track (index = `atrack`):
+    /// each track is read on from its own newest packet, since the mix and
+    /// the separate tracks reach the ring one after the other.
     pub fn packets_after(
         &self,
         generation: u32,
         video_after: i64,
-        audio_after: i64,
+        audio_after: &[i64],
     ) -> (Vec<EncodedPacket>, Vec<EncodedPacket>) {
         let video = self
             .video
@@ -1140,7 +1160,7 @@ impl RollingRingBuffer {
         let audio = self
             .audio
             .iter()
-            .filter(|p| p.generation == generation && p.pts_hns > audio_after)
+            .filter(|p| p.generation == generation && audio_after.get(p.atrack as usize).is_some_and(|a| p.pts_hns > *a))
             .cloned()
             .collect();
         (video, audio)
@@ -1680,6 +1700,23 @@ fn ring_cap_mb(buffer_seconds: u32, bitrate_kbps: u32) -> usize {
 /// is logged once each way. Returns whether a trim is due.
 fn recheck_ring_memory(shared: &SharedState, cfg: &RecorderConfig, squeeze: &mut crate::media::ring_budget::Squeeze) -> bool {
     use crate::media::ring_budget::{free_floor, min_bytes, Reading, MIN_SECONDS};
+    if !crate::media::ring_budget::shorten() {
+        // The user's switch is off: the replay keeps its full length, never squeezed and never paused for memory.
+        let lifted = {
+            let mut ring = shared.ring.lock();
+            let was = ring.squeezed();
+            ring.set_live_cap(None);
+            was
+        };
+        if lifted {
+            log::info!("[lastshot] 'Shorter replay on low memory' is off: the replay keeps its full length");
+        }
+        *squeeze = Default::default();
+        if *shared.gate_why.lock() & GATE_MEMORY != 0 {
+            shared.set_gate(GATE_MEMORY, false);
+        }
+        return false;
+    }
     let Some((avail, total)) = crate::power::memory() else { return false };
     let own = process_rss_bytes();
     let (was, held, span, ceiling, window, ring_bytes) = {
@@ -2193,7 +2230,16 @@ impl CaptureEngine {
             replay_disk_full: ring.disk_usage().is_some_and(|u| u.2),
             replay_store_note: self.store_note.lock().clone(),
             free_floor_bytes: crate::media::ring_budget::free_floor(crate::power::memory().map(|(_, t)| t).unwrap_or(0)),
-            protect: protect_words(self.shared.protect_level.load(Ordering::Relaxed) as u8, cfg.target_fps),
+            // The frame rate the capture thread runs (a graphics chip in the CPU caps it at 30 there): the guard
+            // halves that one, so its words name the same number (it said "at 30 FPS" for a 30 that stayed 30).
+            protect: protect_words(self.shared.protect_level.load(Ordering::Relaxed) as u8, {
+                let effective = *self.shared.effective_target_fps.read();
+                if effective > 0 {
+                    effective
+                } else {
+                    cfg.target_fps
+                }
+            }),
             protect_level: self.shared.protect_level.load(Ordering::Relaxed) as u8,
             replay_paused: gate & !GATE_PRIVACY != 0,
             memory_paused: gate & GATE_MEMORY != 0,
@@ -2355,7 +2401,9 @@ impl CaptureEngine {
                 Ordering::Release,
             );
             *self.mic_device.write() = cfg.mic_device_id.clone();
-            *crate::media::audio::APP_AUDIO.write() = cfg.app_audio.clone();
+            crate::media::audio::set_sources(cfg.app_audio.clone(), cfg.mic_device_ids.clone(), cfg.own_sound);
+            crate::media::audio::set_separate(cfg.separate_tracks);
+            crate::media::audio::set_share_tracks(cfg.share_tracks);
             crate::media::audio::set_format(cfg.audio_kbps, cfg.audio_mono);
             match crate::media::audio::AudioCapture::start(
                 cfg.capture_system_audio,
@@ -3648,10 +3696,29 @@ mod win {
                     let y = (self.h as i32 - size) / 2;
                     let rect = windows::Win32::Foundation::RECT { left: x, top: y, right: x + size, bottom: y + size };
                     c1.ClearView(&self.rtv, &[0.95, 0.35, 0.2, 1.0], Some(&[rect]));
+                    // The viewer's frame-step bench (`LASTSHOT_SYNTH_CODE=1`): the engine time in ms as
+                    // 24 big black/white blocks along the top, so a decoded frame says which one it is.
+                    if synth_code() {
+                        let ms = (t_hns / 10_000).max(0) as u32;
+                        let bw = (self.w / 24).max(1) as i32;
+                        let bh = (self.h / 12).max(2) as i32;
+                        for bit in 0..24 {
+                            let on = (ms >> (23 - bit)) & 1 == 1;
+                            let r = windows::Win32::Foundation::RECT { left: bit * bw, top: 0, right: (bit + 1) * bw, bottom: bh };
+                            let c = if on { [1.0, 1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] };
+                            c1.ClearView(&self.rtv, &c, Some(&[r]));
+                        }
+                    }
                 }
             }
             self.tex.clone()
         }
+    }
+
+    /// The bench's time code strip is drawn (tests only ask for it).
+    fn synth_code() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LASTSHOT_SYNTH_CODE").ok().as_deref() == Some("1"))
     }
 
     /// Size of the test picture: `LASTSHOT_SYNTH_SIZE=WxH` (odd sizes too), 1280x720 otherwise.
@@ -5932,7 +5999,7 @@ mod win {
                     pts_hns: pts,
                     duration_hns: dur,
                     keyframe: key,
-                    generation,
+                    generation, atrack: 0,
                 });
             };
             let _ = self.enc.drain(&mut push);
@@ -6156,7 +6223,7 @@ mod win {
                     pts_hns: pts,
                     duration_hns: dur,
                     keyframe: key,
-                    generation,
+                    generation, atrack: 0,
                 };
                 tap::emit(Source::Extra, &pkt);
             };
@@ -7444,7 +7511,7 @@ mod win {
                                 pts_hns: pts,
                                 duration_hns: dur,
                                 keyframe: key,
-                                generation,
+                                generation, atrack: 0,
                             };
                             crate::media::tap::emit(crate::media::tap::Source::Replay, &pkt);
                             ring.lock().push(pkt);
@@ -7816,7 +7883,7 @@ mod sim {
                         pts_hns: extra_pts,
                         duration_hns: frame_hns,
                         keyframe: key,
-                        generation,
+                        generation, atrack: 0,
                     };
                     tap::EXTRA.frames.fetch_add(1, Ordering::Relaxed);
                     tap::emit(tap::Source::Extra, &pkt);
@@ -7843,7 +7910,7 @@ mod sim {
                 pts_hns: pts,
                 duration_hns: frame_hns,
                 keyframe: key,
-                generation,
+                generation, atrack: 0,
             };
             crate::media::tap::emit(crate::media::tap::Source::Replay, &pkt);
             shared.ring.lock().push(pkt);
@@ -7902,13 +7969,26 @@ struct RecControl<'a> {
 /// Test copies (`LASTSHOT_TEST_INSTANCE=1`) record a made-up picture and sound
 /// instead of the screen and the PC's audio, so a test can never capture the
 /// user's desktop. `LASTSHOT_REAL_CAPTURE=1` turns that off for a test that
-/// records its own window.
+/// records its own window: only the exact `LASTSHOT_TEST_CAPTURE=1` (the old
+/// `LASTSHOT_REAL_CAPTURE` no longer does). This sits in the real capture
+/// start path (the recorder, snip and the audio taps all ask it); the unit
+/// tests that set only `LASTSHOT_TEST_INSTANCE` already get the made-up source.
 pub fn synthetic_source() -> bool {
-    std::env::var("LASTSHOT_TEST_INSTANCE").as_deref() == Ok("1") && std::env::var_os("LASTSHOT_REAL_CAPTURE").is_none()
+    synthetic_for(
+        std::env::var("LASTSHOT_TEST_INSTANCE").ok().as_deref(),
+        std::env::var("LASTSHOT_TEST_CAPTURE").ok().as_deref(),
+    )
+}
+
+/// The rule itself, apart from the environment: a test copy never captures
+/// the real screen unless it also says `LASTSHOT_TEST_CAPTURE=1`.
+fn synthetic_for(test_instance: Option<&str>, test_capture: Option<&str>) -> bool {
+    test_instance == Some("1") && test_capture != Some("1")
 }
 
 /// What the file writer needs to know about the engine's streams.
-fn stream_info(header: &VideoFormatHeader, with_audio: bool) -> crate::media::container::stream::StreamInfo {
+/// `parts`: the separate sound tracks after the mix, by name (empty: the mix alone).
+fn stream_info(header: &VideoFormatHeader, with_audio: bool, parts: Vec<String>) -> crate::media::container::stream::StreamInfo {
     use crate::media::container::{stream::StreamInfo, CodecId};
     StreamInfo {
         codec: match header.codec {
@@ -7927,6 +8007,7 @@ fn stream_info(header: &VideoFormatHeader, with_audio: bool) -> crate::media::co
             crate::media::audio::active_format().1,
             crate::media::audio::active_format().0 * 8,
         )),
+        parts: if with_audio { parts } else { Vec::new() },
     }
 }
 
@@ -8198,9 +8279,22 @@ fn record_part(
     use crate::media::container::stream::{describe_write_error, StreamWriter};
     let RecControl { stop, paused, pause_pts, written, info } = ctl;
     let limit_hns = (opts.max_seconds * HNS_PER_SECOND as f64) as i64;
-    let mut mux = StreamWriter::new(path, opts.format, Mode::Hybrid, stream_info(header, with_audio));
+    // Separate tracks: every kind of sound gets its track from the start (a
+    // recording's track list is fixed when it opens); the ones nothing was
+    // heard on are left out when it finishes, and the rest are named then
+    // after what was heard on them.
+    use crate::media::audio::{PARTS, PART_ROLES};
+    let parts: Vec<String> = if with_audio && crate::media::audio::separate() { PART_ROLES.iter().map(|s| s.to_string()).collect() } else { Vec::new() };
+    let with_parts = !parts.is_empty();
+    let mut mux = StreamWriter::new(path, opts.format, Mode::Hybrid, stream_info(header, with_audio, parts));
     let mut last_v = start - 1;
-    let mut last_a = start - 1;
+    // The newest sound packet taken, per track (0 = the mix).
+    let mut last_a = [start - 1; 1 + PARTS];
+    // Where each separate track's written sound ends (file time): a gap
+    // is filled with silent frames, so the track stays in step with the mix.
+    let mut part_end: [Option<i64>; PARTS] = [None; PARTS];
+    let silent = crate::media::container::codec::silent_aac(crate::media::audio::active_format().1);
+    let frame_hns = 1024 * HNS_PER_SECOND / crate::media::audio::SAMPLE_RATE as i64;
     let mut segs: Vec<RecSegment> = Vec::new();
     let mut need_key = true;
     let mut end_raw = start; // end of the last written video frame
@@ -8228,16 +8322,16 @@ fn record_part(
         let (video, audio, gen_changed) = if Arc::ptr_eq(video_ring, ring) {
             let r = ring.lock();
             let changed = r.newest_video().is_some_and(|(g, _)| g != generation);
-            let (v, a) = r.packets_after(generation, last_v, last_a);
+            let (v, a) = r.packets_after(generation, last_v, &last_a);
             (v, a, changed)
         } else {
             let (v, changed) = {
                 let r = video_ring.lock();
-                (r.packets_after(generation, last_v, i64::MAX).0, r.newest_video().is_some_and(|(g, _)| g != generation))
+                (r.packets_after(generation, last_v, &[]).0, r.newest_video().is_some_and(|(g, _)| g != generation))
             };
             let r = ring.lock();
             let changed = changed || r.newest_video().is_some_and(|(g, _)| g != generation);
-            (v, r.packets_after(generation, i64::MAX, last_a).1, changed)
+            (v, r.packets_after(generation, i64::MAX, &last_a).1, changed)
         };
         let is_paused = paused.load(Ordering::Relaxed);
         // Frames up to the press are kept when pausing.
@@ -8298,16 +8392,37 @@ fn record_part(
             // On the last pass, the sound ends with the picture.
             let open_end = if stopping || limit_hit || split_resume.is_some() { end_raw } else { end_raw + 2 * HNS_PER_SECOND };
             for p in &audio {
-                last_a = p.pts_hns;
-                if !with_audio {
+                let track = p.atrack as usize;
+                if let Some(l) = last_a.get_mut(track) {
+                    *l = p.pts_hns;
+                }
+                if !with_audio || track > 0 && !with_parts {
                     continue;
                 }
                 // Only audio that belongs to a written stretch of video.
                 let seg = segs
                     .iter()
                     .find(|s| p.pts_hns >= s.start && s.end.map_or(p.pts_hns < open_end, |e| p.pts_hns < e));
-                if let Some(seg) = seg {
-                    wrote_audio |= mux.write_audio(&p.data, p.pts_hns - seg.offset, p.duration_hns)?;
+                let Some(seg) = seg else { continue };
+                let at = p.pts_hns - seg.offset;
+                if track == 0 {
+                    wrote_audio |= mux.write_audio(&p.data, at, p.duration_hns)?;
+                } else if let Some(end) = part_end.get_mut(track - 1) {
+                    let k = track - 1;
+                    let mut t = end.unwrap_or(0);
+                    if at + frame_hns / 2 < t {
+                        continue;
+                    }
+                    if at - t > 30 * 60 * HNS_PER_SECOND {
+                        t = at;
+                    }
+                    while at - t > frame_hns / 2 {
+                        mux.write_part(k, silent, t, frame_hns)?;
+                        t += frame_hns;
+                    }
+                    if mux.write_part(k, &p.data, at, p.duration_hns)? {
+                        *end = Some(at + p.duration_hns);
+                    }
                 }
             }
             mux.flush()
@@ -8417,6 +8532,11 @@ fn record_part(
         log::info!("[lastshot] {e}");
         *info.ended.lock() = Some(e);
     }
+    if with_parts {
+        // Each track named after what was heard on it during the recording.
+        let from = segs.first().map(|s| s.start).unwrap_or(start);
+        mux.rename_parts(&crate::media::audio::part_names(from, end_raw));
+    }
     let started = mux.started();
     match mux.finish() {
         Ok(Some(_)) => {}
@@ -8459,33 +8579,81 @@ fn fmt_duration(secs: f64) -> String {
 
 /// Writes a replay (ring packets) as a normal MP4, video and sound
 /// interleaved by time. Sound from before the first picture is left out.
-fn mux_packets_to_mp4(
+/// The mix is the first sound track; with separate tracks on, each kind of
+/// sound heard in the clip follows it, named after what was heard.
+pub(crate) fn mux_packets_to_mp4(
     path: &Path,
     header: &VideoFormatHeader,
     video: &[Held],
     audio: &[Held],
 ) -> RResult<()> {
+    use crate::media::audio::PARTS;
     use crate::media::container::mp4::Mode;
     use crate::media::container::stream::{Format, StreamWriter};
-    let mut w = StreamWriter::new(path, Format::Mp4, Mode::Plain, stream_info(header, !audio.is_empty()));
-    w.expect_samples((video.len() + audio.len()) as u64);
     let base = video.first().map(|p| p.pts_hns()).unwrap_or(0);
-    let disk_err = |e: std::io::Error| RecorderError::Other(format!("The replay's disk part could not be read back ({e}). Press Save again: what is in memory still saves."));
-    let (mut i, mut j) = (0, 0);
-    while i < video.len() || j < audio.len() {
-        let take_video = match (video.get(i), audio.get(j)) {
-            (Some(v), Some(a)) => v.pts_hns() <= a.pts_hns(),
-            (Some(_), None) => true,
-            _ => false,
+    let end = video.last().map(|p| p.pts_hns() + p.duration_hns()).unwrap_or(base);
+    let silent_len = crate::media::container::codec::SILENT_AAC_STEREO.len();
+    // A separate track goes in when something was heard on it in this clip
+    // (our silent frames are a few bytes; a real frame is hundreds).
+    let mut kept: Vec<usize> = Vec::new();
+    if crate::media::audio::separate() {
+        for k in 0..PARTS {
+            let atrack = (k + 1) as u8;
+            if audio.iter().any(|p| p.atrack() == atrack && p.len() > silent_len && p.pts_hns() >= base && p.pts_hns() < end) {
+                kept.push(k);
+            }
+        }
+        // One kind of sound alone is the mix already: no copy of it.
+        if kept.len() < 2 {
+            kept.clear();
+        }
+    }
+    let names = crate::media::audio::part_names(base, end);
+    let parts: Vec<String> = kept.iter().map(|k| names[*k].clone()).collect();
+    let has_mix = audio.iter().any(|p| p.atrack() == 0);
+    // In time order; at the same time the picture first, then the mix, then the tracks.
+    let mut order: Vec<(i64, usize, &Held)> = Vec::with_capacity(video.len() + audio.len());
+    order.extend(video.iter().map(|p| (p.pts_hns(), 0usize, p)));
+    for p in audio {
+        let slot = match p.atrack() {
+            0 => Some(1),
+            a => kept.iter().position(|k| *k + 1 == a as usize).map(|i| 2 + i),
         };
-        if take_video {
-            let p = &video[i];
-            p.with_data(|d| w.write_video(d, p.pts_hns() - base, p.duration_hns(), p.keyframe())).map_err(disk_err)??;
-            i += 1;
-        } else {
-            let p = &audio[j];
-            p.with_data(|d| w.write_audio(d, p.pts_hns() - base, p.duration_hns())).map_err(disk_err)??;
-            j += 1;
+        if let Some(s) = slot {
+            order.push((p.pts_hns(), s, p));
+        }
+    }
+    order.sort_by_key(|(t, s, _)| (*t, *s));
+    let mut w = StreamWriter::new(path, Format::Mp4, Mode::Plain, stream_info(header, has_mix, parts));
+    w.expect_samples(order.len() as u64);
+    let disk_err = |e: std::io::Error| RecorderError::Other(format!("The replay's disk part could not be read back ({e}). Press Save again: what is in memory still saves."));
+    let silent = crate::media::container::codec::silent_aac(crate::media::audio::active_format().1);
+    let frame_hns = 1024 * HNS_PER_SECOND / crate::media::audio::SAMPLE_RATE as i64;
+    let mut part_end: Vec<Option<i64>> = vec![None; kept.len()];
+    for (_, slot, p) in order {
+        let at = p.pts_hns() - base;
+        match slot {
+            0 => {
+                p.with_data(|d| w.write_video(d, at, p.duration_hns(), p.keyframe())).map_err(disk_err)??;
+            }
+            1 => {
+                p.with_data(|d| w.write_audio(d, at, p.duration_hns())).map_err(disk_err)??;
+            }
+            s => {
+                let i = s - 2;
+                // Gaps (none in a healthy ring) become silence, so the track stays in step.
+                let mut t = part_end[i].unwrap_or(0);
+                if at + frame_hns / 2 < t {
+                    continue;
+                }
+                while at - t > frame_hns / 2 && t >= 0 {
+                    w.write_part(i, silent, t, frame_hns)?;
+                    t += frame_hns;
+                }
+                if p.with_data(|d| w.write_part(i, d, at, p.duration_hns())).map_err(disk_err)?? {
+                    part_end[i] = Some(at + p.duration_hns());
+                }
+            }
         }
     }
     match w.finish()? {
@@ -8753,7 +8921,7 @@ mod capture_continuity_tests {
     }
 
     fn packet(track: TrackKind, pts: i64, key: bool, generation: u32) -> EncodedPacket {
-        EncodedPacket { track, data: Arc::from(&[0u8; 64][..]), pts_hns: pts, duration_hns: HNS_PER_SECOND / 60, keyframe: key, generation }
+        EncodedPacket { track, data: Arc::from(&[0u8; 64][..]), pts_hns: pts, duration_hns: HNS_PER_SECOND / 60, keyframe: key, generation, atrack: 0 }
     }
 
     #[test]
@@ -8832,7 +9000,7 @@ mod ring_buffer_tests {
             pts_hns,
             duration_hns: HNS_PER_SECOND / 60,
             keyframe,
-            generation: 1,
+            generation: 1, atrack: 0,
         }
     }
 
@@ -8843,7 +9011,7 @@ mod ring_buffer_tests {
             pts_hns,
             duration_hns: 1024 * HNS_PER_SECOND / 48_000,
             keyframe: true,
-            generation: 1,
+            generation: 1, atrack: 0,
         }
     }
 
@@ -9069,7 +9237,7 @@ mod ring_buffer_tests {
                 pts_hns: i as i64 * HNS_PER_SECOND / 60,
                 duration_hns: HNS_PER_SECOND / 60,
                 keyframe: i % 30 == 0,
-                generation: 1,
+                generation: 1, atrack: 0,
             });
         }
         for i in 60..120 {
@@ -9079,7 +9247,7 @@ mod ring_buffer_tests {
                 pts_hns: i as i64 * HNS_PER_SECOND / 60,
                 duration_hns: HNS_PER_SECOND / 60,
                 keyframe: i % 30 == 0,
-                generation: 2,
+                generation: 2, atrack: 0,
             });
         }
 
@@ -9266,6 +9434,18 @@ mod engine_e2e {
         ONCE.call_once(|| unsafe {
             AddVectoredExceptionHandler(1, on_exception);
         });
+    }
+
+    #[test]
+    fn test_copy_never_captures_the_real_screen_without_test_capture() {
+        assert!(synthetic_for(Some("1"), None));
+        assert!(synthetic_for(Some("1"), Some("0")));
+        assert!(synthetic_for(Some("1"), Some("")));
+        assert!(!synthetic_for(Some("1"), Some("1")));
+        // A normal run is never synthetic, whatever else is set.
+        assert!(!synthetic_for(None, None));
+        assert!(!synthetic_for(None, Some("1")));
+        assert!(!synthetic_for(Some("0"), None));
     }
 
     fn engine(cfg: RecorderConfig) -> CaptureEngine {
@@ -9689,6 +9869,133 @@ mod engine_e2e {
         std::env::remove_var("LASTSHOT_SYNTH_SIZE");
     }
 
+    /// Real media for the viewer's pre-render bench (fix/viewer-prerender): records the test picture with its
+    /// time code strip at 1920x1080 60 fps, no sound, for `LS_BENCH_SECS` (180) into `LS_BENCH_DIR`:
+    /// `long.mp4` (a finished recording, what Lastshot saves), then `frag.mp4` (the same samples as a fragmented
+    /// MP4 with no index, a crash-cut recording or a download, padded with filler NAL units to `LS_BENCH_MB`, 700)
+    /// and `frag.served.mp4` (what the media server serves: the sidx boxes in front of the first moof), plus the
+    /// whole sample table of each as `<name>.index.json` for the dev stub, and the Rust side's numbers.
+    /// `cargo test --lib viewer_bench_media -- --ignored --test-threads=1 --nocapture`
+    #[test]
+    #[ignore]
+    fn viewer_bench_media() {
+        use crate::media::container::{fragindex, mp4::Mode, mp4::Mp4Writer};
+        let Ok(out) = std::env::var("LS_BENCH_DIR") else { return };
+        let out = PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let secs: f64 = std::env::var("LS_BENCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(180.0);
+        let want_mb: u64 = std::env::var("LS_BENCH_MB").ok().and_then(|s| s.parse().ok()).unwrap_or(700);
+        std::env::set_var("LASTSHOT_SYNTH_SIZE", "1920x1080");
+        std::env::set_var("LASTSHOT_SYNTH_CODE", "1");
+        let e = engine(RecorderConfig { capture_system_audio: false, bitrate_kbps: 40_000, output_dir: out.clone(), ..cfg(60) });
+        let long = out.join("long.mp4");
+        let _ = std::fs::remove_file(&long);
+        e.start_recording(long.clone(), opts()).unwrap();
+        std::thread::sleep(Duration::from_secs_f64(secs));
+        e.stop_recording().unwrap();
+        e.stop();
+
+        let t = Instant::now();
+        let info = mp4::read(&long).unwrap();
+        let read_ms = t.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(info.layout, mp4::Layout::Regular);
+        assert!(info.tracks.iter().all(|t| t.config.is_video()), "no sound track in bench media");
+        let v = info.video().unwrap().clone();
+        let n = v.samples.len();
+        let keys = v.samples.iter().filter(|s| s.key).count();
+        let ts = v.config.timescale as f64;
+        let mut pts: Vec<i64> = v.samples.iter().map(|s| s.dts + s.cts as i64).collect();
+        pts.sort();
+        let gaps: Vec<f64> = pts.windows(2).map(|w| (w[1] - w[0]) as f64 / ts * 1e3).collect();
+        let (gmin, gmax) = gaps.iter().fold((f64::MAX, 0f64), |(a, b), &g| (a.min(g), b.max(g)));
+        let uneven = gaps.iter().filter(|g| (**g - 1000.0 / 60.0).abs() > 1.0).count();
+        println!(
+            "BENCH long.mp4: {} bytes, {n} frames, {keys} key frames, {:.2} s, moov read {read_ms:.1} ms, frame gaps {gmin:.2}..{gmax:.2} ms, {uneven} gaps off the 60 fps grid by > 1 ms",
+            std::fs::metadata(&long).unwrap().len(),
+            v.duration_seconds()
+        );
+        // The length prefix is 4 bytes (the filler NAL units below assume it).
+        assert_eq!(v.config.config.get(4).map(|b| (b & 3) + 1), Some(4), "avcC length size");
+
+        // The same samples as a fragmented MP4 with no index (never finished), padded to about `want_mb`.
+        let frag = out.join("frag.mp4");
+        let raw_total: u64 = v.samples.iter().map(|s| s.size as u64).sum();
+        let pad = ((want_mb << 20).saturating_sub(raw_total) / n.max(1) as u64).min(4 << 20) as usize;
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut src = std::fs::File::open(&long).unwrap();
+            let mut w = Mp4Writer::create(&frag, Mode::Hybrid, vec![v.config.clone()]).unwrap();
+            let mut buf = Vec::new();
+            for s in &v.samples {
+                buf.resize(s.size as usize, 0);
+                src.seek(SeekFrom::Start(s.offset)).unwrap();
+                src.read_exact(&mut buf).unwrap();
+                w.write_sample(0, s.dts, s.cts, s.key, s.duration, |d| {
+                    d.extend_from_slice(&buf);
+                    if pad > 6 {
+                        // A filler NAL unit (type 12): decoders skip it, the file gets the bytes of a busy game.
+                        d.extend_from_slice(&((pad - 4) as u32).to_be_bytes());
+                        d.push(0x0C);
+                        d.extend(std::iter::repeat(0xFF).take(pad - 6));
+                        d.push(0x80);
+                    }
+                })
+                .unwrap();
+            }
+            w.flush().unwrap();
+            // Never finished: it stays fragmented, like a recording cut off by a crash.
+            drop(w);
+        }
+        let t = Instant::now();
+        let ix = fragindex::scan(&frag).unwrap().expect("a fragment table");
+        let scan_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let part = crate::viewer_io::video_index_part(&frag, Some((secs / 2.0, secs / 2.0 + 5.0))).unwrap();
+        let part_ms = t.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "BENCH frag.mp4: {} bytes, {} fragments, {} frames, scan {scan_ms:.1} ms, 5 s part index {part_ms:.1} ms ({} samples, partial {})",
+            std::fs::metadata(&frag).unwrap().len(),
+            ix.frags.len(),
+            ix.video_samples(),
+            part.samples.len(),
+            part.partial
+        );
+        assert!(part.partial);
+        // Every frame of the part is a frame of the file, at the same time (seek/step accuracy of the partial table).
+        let all: std::collections::HashSet<i64> = pts.iter().map(|p| (*p as f64 / ts * 1e6).round() as i64).collect();
+        for s in &part.samples {
+            assert!(all.contains(&((s.0 * 1e6).round() as i64)), "a partial-table frame time not in the file: {}", s.0);
+        }
+        // What the media server serves: the sidx boxes in front of the first moof.
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let served = out.join("frag.served.mp4");
+            let mut src = std::fs::File::open(&frag).unwrap();
+            let mut dst = std::io::BufWriter::new(std::fs::File::create(&served).unwrap());
+            let mut head = vec![0u8; ix.first_moof as usize];
+            src.read_exact(&mut head).unwrap();
+            dst.write_all(&head).unwrap();
+            dst.write_all(&ix.sidx_boxes()).unwrap();
+            src.seek(SeekFrom::Start(ix.first_moof)).unwrap();
+            std::io::copy(&mut src, &mut dst).unwrap();
+        }
+        // The whole sample tables for the dev stub (it answers viewer_video_index from these).
+        for (name, p) in [("long", &long), ("frag", &frag)] {
+            let t = Instant::now();
+            let whole = if name == "frag" {
+                crate::viewer_io::video_index_part(p, Some((0.0, secs + 10.0))).unwrap()
+            } else {
+                crate::viewer_io::video_index_part(p, None).unwrap()
+            };
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let json = serde_json::to_string(&whole).unwrap();
+            println!("BENCH {name} whole index: {} samples, {ms:.1} ms, {} KB as JSON", whole.samples.len(), json.len() / 1024);
+            std::fs::write(out.join(format!("{name}.index.json")), json).unwrap();
+        }
+        std::env::remove_var("LASTSHOT_SYNTH_SIZE");
+        std::env::remove_var("LASTSHOT_SYNTH_CODE");
+    }
+
     /// The child side of the kill test: records until it is killed.
     #[test]
     #[ignore]
@@ -9919,7 +10226,7 @@ mod never_lose_tests {
                 pts_hns: t,
                 duration_hns: frame,
                 keyframe: key,
-                generation,
+                generation, atrack: 0,
             });
             t += frame;
         }
@@ -10048,7 +10355,7 @@ mod never_lose_tests {
         let frame = HNS_PER_SECOND / 30;
         for i in 0..10 {
             let (au, key) = b.frame(i, 30);
-            ring.push(EncodedPacket { track: TrackKind::Video, data: Arc::from(au.into_boxed_slice()), pts_hns: t + i as i64 * frame, duration_hns: frame, keyframe: key, generation: 5 });
+            ring.push(EncodedPacket { track: TrackKind::Video, data: Arc::from(au.into_boxed_slice()), pts_hns: t + i as i64 * frame, duration_hns: frame, keyframe: key, generation: 5, atrack: 0 });
         }
         let mut parts: Vec<_> = ring.snapshot_parts(None).into_iter().map(|(g, v, a)| (g, v, a)).collect();
         keep_long_parts(&mut parts);
@@ -10372,7 +10679,7 @@ mod record_loop_tests {
                 pts_hns: t,
                 duration_hns: frame,
                 keyframe: key,
-                generation,
+                generation, atrack: 0,
             });
             t += frame;
         }
@@ -10543,7 +10850,7 @@ mod bench {
     use crate::bench_util::bench;
 
     fn pkt(track: TrackKind, data: &Arc<[u8]>, pts: i64, dur: i64, key: bool) -> EncodedPacket {
-        EncodedPacket { track, data: data.clone(), pts_hns: pts, duration_hns: dur, keyframe: key, generation: 1 }
+        EncodedPacket { track, data: data.clone(), pts_hns: pts, duration_hns: dur, keyframe: key, generation: 1, atrack: 0 }
     }
 
     #[test]

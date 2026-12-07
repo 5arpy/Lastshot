@@ -69,7 +69,7 @@ export default function SourcePicker({
   };
   return (
     // The shared Dialog: Search takes focus on open, Tab stays inside, Esc and the x close, focus returns.
-    <Dialog label="What to record" onClose={onClose} z="z-50" className="flex max-h-[80vh] max-w-[560px] flex-col overflow-hidden rounded-xl p-0">
+    <Dialog label="What to record" onClose={onClose} className="flex max-h-[80vh] max-w-[560px] flex-col overflow-hidden rounded-xl p-0">
         <div className="flex items-center justify-between border-b border-line px-4 py-3 pr-10">
           <div>
             <div className="text-[14px] font-semibold text-ink">What to record</div>

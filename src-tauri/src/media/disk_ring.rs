@@ -136,6 +136,8 @@ pub struct DiskPacket {
     pub duration_hns: i64,
     pub keyframe: bool,
     pub generation: u32,
+    /// Sound only: the track (see `EncodedPacket::atrack`).
+    pub atrack: u8,
     seg: Arc<SegFile>,
     off: u64,
     len: u32,
@@ -183,6 +185,13 @@ impl Held {
         match self {
             Held::Mem(p) => p.generation,
             Held::Disk(p) => p.generation,
+        }
+    }
+    /// Sound only: the track (0 = the mix).
+    pub fn atrack(&self) -> u8 {
+        match self {
+            Held::Mem(p) => p.atrack,
+            Held::Disk(p) => p.atrack,
         }
     }
     pub fn len(&self) -> usize {
@@ -664,7 +673,7 @@ fn writer(inner: Arc<Mutex<Inner>>, wake: Arc<Condvar>, stop: Arc<AtomicBool>) {
             g.pending_bytes -= p.data.len().min(g.pending_bytes);
             seg.live.fetch_add(1, Ordering::Relaxed);
             g.disk_bytes += len as u64;
-            let d = DiskPacket { track: p.track, pts_hns: p.pts_hns, duration_hns: p.duration_hns, keyframe: p.keyframe, generation: p.generation, seg: Arc::clone(&seg), off: o, len };
+            let d = DiskPacket { track: p.track, pts_hns: p.pts_hns, duration_hns: p.duration_hns, keyframe: p.keyframe, generation: p.generation, atrack: p.atrack, seg: Arc::clone(&seg), off: o, len };
             match p.track {
                 TrackKind::Video => g.video.push_back(d),
                 TrackKind::Audio => g.audio.push_back(d),
@@ -713,7 +722,7 @@ mod tests {
             pts_hns: (pts_s * 10_000_000.0) as i64,
             duration_hns: 166_666,
             keyframe: key,
-            generation: 1,
+            generation: 1, atrack: 0,
         }
     }
 

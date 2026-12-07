@@ -216,7 +216,9 @@ describe("Scope (state)", () => {
     expect(s.tree.count).toBe(3);
     await s.switchBranch(-1);
     expect(shown).toBe("c");
-    expect((await s.jump(0)).ok).toBe(true);
+    const back = await s.jump(0);
+    expect(back.ok).toBe(true);
+    expect(back.moved).toBe(2); // c -> b -> a: a jump counts the steps it crosses
     expect(shown).toBe("a");
   });
 

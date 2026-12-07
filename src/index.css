@@ -228,9 +228,13 @@
     outline-offset: 1px !important;
   }
   /* The explorer window itself takes the keys; the items inside show the focus, not a ring round everything. */
+  [data-no-ring]:focus-visible,
   [data-by-mouse] :focus-visible {
     outline: none !important;
   }
+  /* A control that was only clicked shows no ring, even while it keeps a key of its own (keyFocus.ts; card T3). Tab gives the ring back. */
+  [data-by-pointer]:focus-visible,
+  [data-key-held]:focus-visible,
   .explorer-root:focus-visible,
   .explorer-root [role="listbox"]:focus-visible {
     outline: none !important;

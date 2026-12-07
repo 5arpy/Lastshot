@@ -1,4 +1,6 @@
+import { isTextField } from "./lib/keyFocus";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { mirrorWheel, reconcileWheel, setVolumeStyle, type VolumeStyle } from "./lib/valueControl";
 import pro from "lastshot-pro";
 import HomeDashboard from "./components/HomeDashboard";
 const EditorView = lazy(() => import("./editor/EditorView"));
@@ -15,13 +17,17 @@ import type { Loc as ExplorerLoc } from "./lib/explorer";
 import { samePath as pathSame } from "./lib/explorer";
 import PipelinePanel from "./components/PipelinePanel";
 import ToastCard, { type Toast, type ToastTone } from "./components/ToastCard";
-import { capToasts, mergeToast, toastWords, visibleToasts } from "./lib/toasts";
+import { batchEdits, capToasts, EDIT_GROUP, editGroup, LIST_STEPPED, mergeToast, toastRoom, toastWords, visibleToasts } from "./lib/toasts";
 import { recordNotice } from "./lib/notices";
 import { replayPill, replayStatus, replayWhy } from "./lib/replayState";
+import { fpsNow, keepQuality, limitsWord, pillFps, qualityContext, replayLimits } from "./lib/replayTruth";
+import { lengthText } from "./lib/quality";
 import NotificationsButton from "./components/NotificationsButton";
 import { layerCount } from "./lib/focusTrap";
 import { errSentence, errText, type ErrContext } from "./lib/errors";
 import { errorToast, TOAST_EVENT } from "./lib/errorFixes";
+import { isReplaying } from "./lib/history/scope";
+import { setTheme, type ThemeChoice } from "./lib/theme";
 import { UI_SCALE_STEPS } from "./lib/uiScale";
 import { Banner, CloseX } from "./components/Popup";
 import { escOwner } from "./lib/focusTrap";
@@ -37,7 +43,7 @@ import { lowSpace, lowSpaceText } from "./lib/diskWarn";
 import { DEFAULT_SETTINGS, lastshot } from "./lib/bridge";
 import { guard as audioGuard, type AutoChange } from "./lib/devices";
 import { problemKey } from "./lib/clipSound";
-import { formatBytes, formatDuration, formatRelativeTime } from "./lib/format";
+import { MB, formatBytes, formatDuration, formatRelativeTime } from "./lib/format";
 import { savedDetail, savedTitle } from "./lib/saveWords";
 import { overLimitNote, totalSizeNote } from "./lib/copyNote";
 import EtaText from "./components/EtaText";
@@ -79,7 +85,8 @@ import ShortcutsOverlay from "./components/ShortcutsOverlay";
 import PopMenu from "./components/PopMenu";
 import { EVT_OPEN_TAB, installOpenGestures, type OpenAsk, type OpenHow } from "./lib/openGesture";
 import { instanceKey, isClips, ONCE_ONLY, tabShowing, tabShowingExact } from "./lib/instanceKey";
-import { cycleTab, MAIN, myLabel, onOpenFailed, setOpenFailHandler, myWindow, shell, tabAddress, tabIcon, tabKind, tabTitle, useShellLayout, type ModuleAskReq, type TabId, type Where } from "./lib/shell";
+import { noteAsked, noteRestored } from "./viewer/startGate";
+import { cycleTab, DEFAULT_LAYOUT, MAIN, openPage, myLabel, onOpenFailed, setOpenFailHandler, myWindow, shell, tabAddress, tabIcon, tabKind, tabTitle, useShellLayout, type ModuleAskReq, type TabId, type Where } from "./lib/shell";
 import { MODULE_SETTINGS, moduleSettingsTitle } from "./lib/moduleSettings";
 import { explorerAddress, setClipsRoot, explorerPlace, HOME, PAGES, pageIcon, pageOf, pageTitle, readAddress, type PageKind } from "./lib/pages";
 import { SETTINGS_CATEGORIES } from "./lib/settingsCategories";
@@ -101,7 +108,8 @@ import { dropFailText, fs as files, readDrop, type DriveInfo, type KnownFolders 
 import { folderWord, looksLikePath, resolvePath, withTimeout, type DirItem, type ResolveCtx } from "./lib/pathResolve";
 import { arrange, commandMatches, parseCommandText, pathRows, type OmniRow } from "./lib/omnibox";
 import { loadStore as loadPins } from "./lib/pins";
-import { setPendingSearch } from "./lib/explorer";
+import { setPendingSearch, matchClip, parseQuery } from "./lib/explorer";
+import { matchDiskEntry, parseQuery as parseSearch, rustQuery } from "./lib/searchQuery";
 import { scopeName } from "./components/ShortcutsOverlay";
 import { draggedOut } from "./lib/dragOut";
 import { offerQueue } from "./viewer/handoff";
@@ -110,6 +118,8 @@ const ClipViewer = lazy(() => import("./viewer/ClipViewer"));
 import JobsButton from "./components/JobsButton";
 import { busyTabs, JobCancelled, runJob, setJobResult, shrinkEvent, useJobs } from "./lib/jobs";
 import { TabActiveContext } from "./lib/tabActive";
+import { guardInfo, heldFor, release as releaseHeld, setShowing, useHeld } from "./lib/uiGuard";
+import { TabBoundary, TabHeldCard } from "./components/TabHeldCard";
 import { useShortcuts } from "./lib/useShortcuts";
 import TextAskHost from "./components/TextAskHost";
 import { setShareImpl } from "./lib/shareHub";
@@ -122,8 +132,8 @@ const ShareHost = lazy(() => import("./components/ShareHost"));
 import DeleteAskHost from "./components/DeleteAskHost";
 import ConfirmHost from "./components/ConfirmHost";
 import HistoryPanel from "./components/HistoryPanel";
-import { branchFocus, nameFocus, onHistoryNotice, panel as historyPanel } from "./lib/history/panel";
-import { type ProfileDelete, type StarData, type TagData, appScope, filesScope, hasTagNow, recordFiles, recordSettings, settingsApply, starsNow } from "./lib/history/ops";
+import { branchFocus, isHistoryNote, nameFocus, onHistoryNotice, panel as historyPanel } from "./lib/history/panel";
+import { type ProfileDelete, type StarData, type TagData, appScope, filesScope, hasTagNow, bindPref, nameNextSettings, recordFiles, recordSettings, settingsApply, starsNow } from "./lib/history/ops";
 
 /** The Undo button on a toast for a change recorded in the Files history. */
 const undoAction = { label: "Undo", run: () => void filesScope().undo() };
@@ -140,6 +150,7 @@ import { activeShortcuts, keyHint, keyLabel, setShortcutOverrides, splitKeys, wi
 /** UI sizes Ctrl+Shift+= / Ctrl+Shift+- step through. */
 const UI_SCALES = UI_SCALE_STEPS;
 import { screenshotsDir, setStreamerMode, shownPath } from "./lib/pathDisplay";
+import { Portal } from "./lib/layers";
 
 const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "2.0.0-dev";
 const APP_COMMIT = typeof __APP_COMMIT__ === "string" ? __APP_COMMIT__ : "";
@@ -194,6 +205,7 @@ export default function App() {
   const [stats, setStats] = useState<EngineStats>(IDLE_STATS);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   setStreamerMode(settings.streamerMode);
+  mirrorWheel(settings.wheelPolicy);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   // Warm loading: the pages a click opens next are loaded while the PC is idle (warm.rs gates each one).
   useEffect(() => {
@@ -290,6 +302,25 @@ export default function App() {
     [goTab, goPage],
   );
   const goHome = useCallback(() => goKind("home", HOME), [goKind]);
+  // ---- the UI watchdog (ui_guard.rs): held tabs show a card, never load on their own
+  const heldList = useHeld();
+  const showingAddress = tabAddress(tab, layout);
+  useEffect(() => setShowing(tab, showingAddress), [tab, showingAddress]);
+  /** Two failed starts in a row: Home only, and a line that says why (main window). */
+  const [safeNote, setSafeNote] = useState(() => primary && !!guardInfo()?.safeMode);
+  const safeDone = useRef(false);
+  // The tabs the shell restored at start: their viewers wait for the user (viewer/startGate.ts).
+  useEffect(() => {
+    if (me && layout !== DEFAULT_LAYOUT) noteRestored(me.tabs.map((t) => [t, pageOf(tabAddress(t, layout)).path ?? ""] as const));
+  }, [me, layout]);
+  useEffect(() => {
+    // Only on the real layout (the first render has a stand-in whose t1 is Home).
+    if (!safeNote || safeDone.current || !me || layout === DEFAULT_LAYOUT) return;
+    safeDone.current = true;
+    const home = me.tabs.find((t) => tabKind(t, layout) === "home");
+    if (home) goTab(home);
+    else goHome();
+  }, [safeNote, me, layout, goHome, goTab]);
   /**
    * Where a page picked in this tab goes: Home, a folder or a viewer turn
    * into it, like a browser tab; the pages that exist once (Editor, Studio,
@@ -438,7 +469,7 @@ export default function App() {
   const pushToastRef = useRef<((tone: ToastTone, title: string, body?: string, action?: Toast["action"], more?: Toast["more"], file?: string) => void) | null>(null);
   const shareClipRef = useRef<((clip: ClipMetadata) => Promise<void>) | null>(null);
   const sendToEditor = useCallback(
-    (paths: string[], opts?: { mode?: "open" | "add" | "bin"; flushMs?: number; range?: { start: number; end: number }; intent?: "vertical" | "export" }) => {
+    (paths: string[], opts?: { mode?: "open" | "add" | "bin"; flushMs?: number; range?: { start: number; end: number }; parts?: [number, number][]; intent?: "vertical" | "export" }) => {
       postToEditor(paths, opts);
       // The media bin: the clip waits there; you stay where you are.
       if (opts?.mode === "bin") {
@@ -581,7 +612,8 @@ export default function App() {
   // When each shrink started, for the time-left estimate.
   const shareStart = useRef(new Map<string, number>());
   /** The first run's module picker (also "Choose…" on Home). */
-  const [picking, setPicking] = useState(false);
+  // "first": the first run sets everything it shows. "edit": Home's Choose… changes only the modules, and Esc changes nothing.
+  const [picking, setPicking] = useState<false | "first" | "edit">(false);
 
   const native = lastshot.isTauri();
   const toastId = useRef(0);
@@ -676,28 +708,76 @@ export default function App() {
     // Every notice is kept in the bell's list (SHL5), in the app's own words, whether or not its toast is ever drawn.
     const w = toastWords({ tone, title, body });
     recordNotice({ tone: w.tone as ToastTone, title: w.title, body: w.body, details: w.details, file });
-    setToasts((t) => capToasts(mergeToast(t, { id, tone, title, body, action, more, file })));
+    const nt: Toast = { id, tone, title, body, action, more, file };
+    setToasts((t) => capToasts(editGroup(nt) ? batchEdits(t, nt) : mergeToast(t, nt)));
+    return id;
   }, []);
   // The history puts a settings step back through the same path as a change from the Settings page.
   useEffect(() => {
     settingsApply.patch = (p) => patchSettingsRef.current?.(p as Partial<AppSettings>);
     settingsApply.get = () => settingsRef.current as unknown as Record<string, unknown>;
     settingsApply.set = (s) => setSettings(s as AppSettings);
+    // Kept steps of the prefs outside the settings file replay before their row is on screen (card T18).
+    const offs = [bindPref<ThemeChoice>("theme", (v) => setTheme(v)), bindPref<VolumeStyle>("volumeStyle", (v) => setVolumeStyle(v))];
+    return () => offs.forEach((o) => o());
   }, []);
   const closeToast = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
   useEffect(() => {
     if (alreadyToast.current) closeToast(alreadyToast.current);
     alreadyToast.current = 0;
   }, [tab, closeToast]);
+  // The viewer's side panel is on the right where the toasts stand: the stack moves left of it, so a toast never covers the list's last row or Add files / Add folder.
+  const [toastRight, setToastRight] = useState(16);
+  const [toastRoomN, setToastRoomN] = useState(4);
+  useEffect(() => {
+    if (!toasts.length) return;
+    const place = () => {
+      const side = [...document.querySelectorAll<HTMLElement>("[data-testid=viewer-side]")].find((e) => e.offsetParent !== null);
+      const r = side?.getBoundingClientRect();
+      // The History dock (HistoryPanel sets --history-dock) also stands at the right edge: the stack goes left of it too.
+      const dock = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--history-dock")) || 0;
+      const edge = window.innerWidth - dock;
+      const next = r && r.width > 0 && r.right > edge - 40 ? Math.round(window.innerWidth - r.left + 12) : Math.round(dock + 16);
+      setToastRight((v) => (v === next ? v : next));
+      // The viewer's error card stands up out of the way of the stack when they would meet (the card reads --toast-lift).
+      const stack = document.querySelector<HTMLElement>("[data-testid=toast-stack]");
+      const card = document.querySelector<HTMLElement>("[data-testid=viewer-missing] > *");
+      const s = stack?.getBoundingClientRect();
+      const c = card?.getBoundingClientRect();
+      const meet = !!s && !!c && c.width > 0 && c.right > s.left && c.left < s.right;
+      // Room for toasts under the card: the window above the bar, less the card at the top of its box.
+      const shownN = Math.max(1, stack?.querySelectorAll("[data-testid=toast]").length ?? 1);
+      const room = card && c && s && c.width > 0 ? toastRoom(s.bottom - ((card?.parentElement?.getBoundingClientRect().top ?? 0) + 16 + c.height + 8), s.height / shownN) : 4;
+      setToastRoomN((v) => (v === room ? v : room));
+      document.documentElement.style.setProperty("--toast-lift", meet && s ? `${Math.ceil(s.height) + 8}px` : "0px");
+    };
+    place();
+    const h = window.setInterval(place, 300);
+    window.addEventListener("resize", place);
+    return () => {
+      window.clearInterval(h);
+      window.removeEventListener("resize", place);
+      document.documentElement.style.removeProperty("--toast-lift");
+      setToastRoomN(4);
+    };
+  }, [toasts.length, tab]);
+  // A list step back or forward: the "Removed ..." / "Cleared ..." toasts are about rows that are back now.
+  useEffect(() => {
+    const on = () => setToasts((t) => t.filter((x) => x.group !== EDIT_GROUP && !(x.action?.label === "Undo" && /^Cleared /.test(x.title))));
+    window.addEventListener(LIST_STEPPED, on);
+    return () => window.removeEventListener(LIST_STEPPED, on);
+  }, []);
   // Esc closes the newest toast on screen when no dialog or popup is open and no field has the key (SH-152).
   const toastsRef = useRef<Toast[]>([]);
   toastsRef.current = toasts;
+  const roomRef = useRef(4);
+  roomRef.current = toastRoomN;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || layerCount() > 0) return;
       const el = document.activeElement as HTMLElement | null;
-      if (el && (el.isContentEditable || /^(input|textarea|select)$/i.test(el.tagName))) return;
-      const shown = visibleToasts(toastsRef.current).shown;
+      if (isTextField(el)) return;
+      const shown = visibleToasts(toastsRef.current, roomRef.current).shown;
       if (!shown.length) return;
       e.preventDefault();
       closeToast(shown[shown.length - 1].id);
@@ -720,8 +800,12 @@ export default function App() {
   // A fix button that could not open its page (errorFixes.ts) says so here.
   useEffect(() => {
     const on = (ev: Event) => {
-      const d = (ev as CustomEvent<{ tone: ToastTone; title: string; body?: string }>).detail;
-      if (d?.title) pushToast(d.tone, d.title, d.body);
+      const d = (ev as CustomEvent<{ tone: ToastTone; title: string; body?: string; action?: Toast["action"] }>).detail;
+      if (!d?.title) return;
+      // One history note at a time (card T15): a new undo/redo note replaces the earlier one, so a stale
+      // "Ctrl+Z again goes there" or an old Redo button never stays beside the step that followed it.
+      if (isHistoryNote(d.title)) setToasts((t) => t.filter((x) => !isHistoryNote(x.title)));
+      pushToast(d.tone, d.title, d.body, d.action);
     };
     window.addEventListener(TOAST_EVENT, on);
     return () => window.removeEventListener(TOAST_EVENT, on);
@@ -819,6 +903,18 @@ export default function App() {
     };
   }, [primary]);
 
+  // A window with no keyboard (the hub over a game) asks the main window to open a page (a setting to type in).
+  useEffect(() => {
+    if (!primary) return;
+    let off: (() => void) | undefined;
+    let alive = true;
+    void lastshot.onGoto((a) => void goPage(a)).then((u) => (alive ? (off = u) : u()));
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, [primary, goPage]);
+
   // Settings changed in any window reach every window.
   useEffect(() => {
     let off: (() => void) | undefined;
@@ -886,17 +982,26 @@ export default function App() {
       // React has not re-rendered yet.
       let loaded: AppSettings | null = null;
       try {
-        const [s, st, mons] = await Promise.all([
+        // The settings never wait on (or fall with) the engine's stats or the monitor list:
+        // one of those failing used to keep every setting at its default on screen.
+        const [sr, str, monr] = await Promise.allSettled([
           lastshot.getSettings(),
           lastshot.getStats(),
           lastshot.getMonitors(),
         ]);
         if (cancelled) return;
+        if (str.status === "fulfilled") setStats(str.value);
+        if (monr.status === "fulfilled") setMonitors(monr.value);
+        if (sr.status === "rejected") throw sr.reason;
+        const s = sr.value;
         loaded = s;
         setSettings(s);
+        // The wheel choice used to live in the page's storage: it moves into the settings file once.
+        const mig = reconcileWheel(s.wheelPolicy);
+        if (mig) void lastshot.updateSettings({ wheelPolicy: mig }).then((n) => setSettings(n)).catch(() => undefined);
         // The first run: nothing picked yet.
         if (primary && s.modules == null) {
-          setPicking(true);
+          setPicking("first");
           // The picker decides the start state: the hub's widgets, pins and
           // places from an older version start over too (the shell's tabs
           // already did). Preferences and work (projects, snip style) stay.
@@ -914,8 +1019,6 @@ export default function App() {
             const cut = text.indexOf(". ");
             pushToast(r.startsWith("ok:") ? "ok" : "err", cut > 0 ? text.slice(0, cut + 1) : text, cut > 0 ? text.slice(cut + 2) : undefined);
           }, () => undefined);
-        setStats(st);
-        setMonitors(mons);
       } catch {
         /* keep defaults */
       }
@@ -1129,6 +1232,8 @@ export default function App() {
     attach(Promise.resolve(lastshot.onRecording(applyBar)));
     // Videos dropped on the window, or opened with "Open with Lastshot".
     const openFile = async (path: string) => {
+      // Opened by the user (command line, a second start, Explorer, a drop): it plays even before a first click.
+      noteAsked(path);
       // Saved editor projects open in the editor.
       if (/\.lsproj$/i.test(path)) return sendToEditor([path], { mode: "open" });
       // Videos, songs and pictures open straight in the viewer (no probe
@@ -1160,6 +1265,7 @@ export default function App() {
           }
           const media = paths.filter((p) => VIEWABLE.test(p) || /\.lsproj$/i.test(p));
           const docs = paths.filter((p) => isDocRoute(p));
+          media.forEach(noteAsked);
           if (media.length) media.slice(0, 8).forEach((p, i) => (i === 0 ? void openFile(p) : void openViewer(p, { newTab: true })));
           docs.slice(0, 8).forEach((p) => openAnythingRef.current?.(p, { newTab: true }));
           if (!media.length && !docs.length && paths.length) pushToast("info", "Lastshot can't show that file", "It opens videos, songs, pictures, PDF, Markdown, text and code. Right-click a file in Files for Open with Windows app.");
@@ -1229,7 +1335,7 @@ export default function App() {
         : await lastshot.startBuffer(settings.bufferSeconds, settings.targetFps);
       setStats(next);
       pushToast(armed ? "info" : "ok", armed ? "Instant replay off" : "Instant replay on", 
-        armed ? "Nothing is being kept now." : `Press ${settings.hotkeySave} to save the last ${settings.bufferSeconds} s.`);
+        armed ? "Nothing is being kept now." : `Press ${settings.hotkeySave} to save the last ${lengthText(settings.bufferSeconds)}.`);
     } catch (e) {
       errToast(armed ? "Could not turn off Instant replay" : "Could not turn on Instant replay", e);
     } finally {
@@ -1246,12 +1352,17 @@ export default function App() {
     setPicking(false);
     const before = addedModules(settingsRef.current);
     const replay = picked.includes("replay");
-    await patchSettings({ modules: picked, autostartBuffer: replay, ...(choices ? welcomePatch(choices) : {}) });
+    // The first run (choices) sets everything it shows. Later, only what the user changed acts: adding Audio from
+    // Home must never turn replay on, set "start with Lastshot" or open Notes and Clips (user's own settings
+    // had no saved list, so the suggested ones counted as "added": 2026-12-07).
+    const first = !!choices;
+    const replayChanged = first || replay !== before.includes("replay");
+    await patchSettings({ modules: picked, ...(replayChanged ? { autostartBuffer: replay } : {}), ...(choices ? welcomePatch(choices) : {}) });
     const armedNow = replayStatus(stats).switch_on;
-    if (replay !== armedNow && (replay || before.includes("replay"))) await handleToggle();
+    if (replayChanged && replay !== armedNow && (replay || before.includes("replay"))) await handleToggle();
     if (!lastshot.isTauri()) return;
     const l = layoutRef.current;
-    for (const id of picked) {
+    for (const id of first ? picked : picked.filter((x) => !before.includes(x))) {
       const addr = moduleInfo(id)?.address;
       // A page already in a tab (or added before) gets no second tab.
       if (!addr || Object.keys(l.tabs).some((t) => tabKind(t, l) === pageOf(addr).kind)) continue;
@@ -1444,6 +1555,8 @@ export default function App() {
     async (patch: Partial<AppSettings>): Promise<boolean> => {
       const restarts = patchRestartsEngine(patch as Record<string, unknown>, settingsRef.current as unknown as Record<string, unknown>);
       const wasRunning = statsRef.current.state === "buffering";
+      // A step put back by undo or redo (a value control applies it, card T14) is not a new step: its redo stays.
+      const replay = isReplaying();
       // A restart keeps the replay's history (the part before it is saved as
       // its own clip), so nothing is asked first.
       try {
@@ -1453,13 +1566,28 @@ export default function App() {
         const prevSettings = settingsRef.current as unknown as Record<string, unknown>;
         const next = await lastshot.updateSettings(patch);
         setSettings(next);
-        recordSettings(prevSettings, next as unknown as Record<string, unknown>, Object.keys(patch), { engine: restarts });
+        if (!replay) recordSettings(prevSettings, next as unknown as Record<string, unknown>, Object.keys(patch), { engine: restarts });
         // A manual capture tweak means the deck is no longer driven by a
         // profile — drop the active-profile badge until the next apply.
         if (patch.bufferSeconds || patch.targetFps || patch.bitrateKbps || patch.codec) {
           setActiveProfileId(null);
         }
-        if (restarts && wasRunning) pushToast("info", "Instant replay restarted", "It kept what it had.");
+        // A frame rate above Light recording's cap turned the cap off (fpsPatch): said, with the way back.
+        const prev = prevSettings as unknown as AppSettings;
+        const lightOff = patch.performanceMode === false && patch.targetFps !== undefined && prev.performanceMode;
+        if ((restarts && wasRunning) || lightOff) {
+          // Said in plain words: what runs now, and what the restart means for the next save (the part before it is kept
+          // as its own clip). During a screen recording the engine waits until it stops (restart_engine_soon).
+          const what = lightOff
+            ? `Light recording for games is off, so replays and recordings run at ${next.targetFps} fps. Ctrl+Z puts it back.`
+            : next.targetFps !== prev.targetFps || next.performanceMode !== prev.performanceMode
+              ? `Now ${fpsNow(next, !!statsRef.current.integrated_gpu).fps} fps.`
+              : "The new settings run now.";
+          const title = lightOff ? `Replays at ${next.targetFps} fps now` : "Instant replay uses it now";
+          if (!(restarts && wasRunning)) pushToast("info", title, what);
+          else if (barStateRef.current?.recording) pushToast("info", "Applies when the recording stops", `${what} The recording keeps the settings it started with.`);
+          else pushToast("info", title, `${what} What the replay held stays: a save in the next ${lengthText(next.bufferSeconds)} also gives that part as a second clip.`);
+        }
         return true;
       } catch (e) {
         pushToast("err", "Could not save the settings", errText(e));
@@ -1665,7 +1793,7 @@ export default function App() {
       return;
     }
     try {
-      const dir = await open({ directory: true, multiple: false, title: "Choose where Lastshot saves clips" });
+      const dir = await open({ directory: true, multiple: false, title: "Choose where Lastshot saves clips", defaultPath: settingsRef.current.outputDir || undefined });
       if (typeof dir === "string" && dir.length > 0) {
         await patchSettings({ outputDir: dir });
         pushToast("ok", "Save folder changed", shownPath(dir));
@@ -1676,13 +1804,13 @@ export default function App() {
   }, [native, patchSettings, pushToast]);
 
   const pickFolder = useCallback(
-    async (title: string): Promise<string | null> => {
+    async (title: string, start?: string): Promise<string | null> => {
       if (!native) {
         pushToast("info", "Browser preview", "Use the installed app to pick folders.");
         return null;
       }
       try {
-        const dir = await open({ directory: true, multiple: false, title });
+        const dir = await open({ directory: true, multiple: false, title, defaultPath: start || undefined });
         return typeof dir === "string" && dir ? dir : null;
       } catch (e) {
         pushToast("err", "Could not pick a folder", errText(e));
@@ -1702,6 +1830,7 @@ export default function App() {
         directory: true,
         multiple: false,
         title: "Show the clips in this folder in Lastshot",
+        defaultPath: settingsRef.current.outputDir || undefined,
       });
       if (typeof dir !== "string" || !dir) return;
       const current = settingsRef.current.libraryFolders ?? [];
@@ -1713,6 +1842,8 @@ export default function App() {
         pushToast("info", "Already added", shownPath(dir));
         return;
       }
+      // One named Settings step: Ctrl+Z on the Settings tab stops showing it again (C5).
+      nameNextSettings(`Show ${shownPath(dir)}`, ["libraryFolders"]);
       await patchSettings({ libraryFolders: [...current, dir] });
       pushToast("ok", "Folder added", `${shownPath(dir)}\nIts clips now show up in Clips.`);
     } catch (e) {
@@ -1795,7 +1926,7 @@ export default function App() {
     async (clip: ClipMetadata) => {
       try {
         await lastshot.copyClip(clip.path);
-        // Over the share limit (Discord free: 10 MB) the paste would be refused
+        // Over the share limit (Discord free: 20 MB) the paste would be refused
         // there: one quiet line, and the smaller copy one click away.
         const over = native ? overLimitNote(clip.size_bytes, settingsRef.current.shareSizeMb) : null;
         pushToast(
@@ -1823,13 +1954,14 @@ export default function App() {
       const limitMb = limit ?? settingsRef.current.shareSizeMb;
       const whole =
         !range || (range.start <= 0.05 && range.end >= clip.duration_seconds - 0.05);
-      if (whole && clip.size_bytes <= limitMb * 1_000_000) {
+      if (whole && clip.size_bytes <= limitMb * MB) {
         await copyClip(clip);
         return;
       }
       shareStart.current.set(clip.path, Date.now());
       setShareProgress((m) => new Map(m).set(clip.path, 0));
-      pushToast(
+      // The progress toast goes when the result comes (2026-12-07: "Could not shrink" stood beside "Shrinking to 20 MB…").
+      const busy = pushToast(
         "info",
         `Shrinking to ${limitMb} MB…`,
         "Keep playing or browsing; it lands on the clipboard when done.",
@@ -1868,6 +2000,7 @@ export default function App() {
         if (e instanceof JobCancelled) pushToast("info", "Shrink cancelled");
         else pushToast("err", "Could not shrink the clip", errText(e));
       } finally {
+        closeToast(busy);
         setShareProgress((m) => {
           const n = new Map(m);
           n.delete(clip.path);
@@ -1878,6 +2011,61 @@ export default function App() {
     [copyClip, pushToast],
   );
   shareClipRef.current = (c) => shareClip(c);
+
+  /** Sends being made, `path|channel`: the same clip never goes to the same channel twice at once. */
+  const sending = useRef(new Set<string>());
+  /** Posts a file to the Discord channel at `channel` in Settings (-1 or a channel no longer there opens Settings). */
+  const sendToChannel = useCallback(
+    async (path: string, channel: number, title: string) => {
+      const ch = (settingsRef.current.discordChannels ?? [])[channel];
+      if (!ch) return void openPage("lastshot://settings/storage#discord-channels");
+      const id = `${path}|${channel}`;
+      if (sending.current.has(id)) return pushToast("info", "Already sending", `${title} is on its way to ${ch.name}.`);
+      sending.current.add(id);
+      const key = `discord-${Date.now()}-${channel}`;
+      const name = path.split(/[\\/]/).pop() ?? title;
+      try {
+        const r = await runJob({ label: `Sending to ${ch.name}`, detail: name, tab: tabRef.current, cancel: () => void lastshot.cancelDiscordSend(key) }, async (j) => {
+          const off = await lastshot.onDiscordSendProgress((p) => (p.key === key && p.total > 0 ? j.progress(p.sent / p.total) : undefined));
+          try {
+            return await lastshot.sendToDiscord(ch.url, path, key);
+          } finally {
+            if (typeof off === "function") off();
+          }
+        });
+        const url = r.messageUrl;
+        pushToast("ok", `Sent to ${ch.name}`, name, url ? { label: "Open in Discord", run: () => void window.__TAURI__?.core.invoke("plugin:opener|open_url", { url }).catch(() => undefined) } : undefined, undefined, path);
+      } catch (e) {
+        if (!(e instanceof JobCancelled) && errText(e) !== "Cancelled") pushToast("err", `Could not send to ${ch.name}`, errText(e));
+      } finally {
+        sending.current.delete(id);
+      }
+    },
+    [pushToast],
+  );
+  /** Send: the clip as it is when it fits, else a smaller copy (not put on the clipboard) is sent. */
+  const sendClip = useCallback(
+    async (clip: ClipMetadata, range: { start: number; end: number } | undefined, limitMb: number, channel: number) => {
+      if (!(settingsRef.current.discordChannels ?? [])[channel]) return void openPage("lastshot://settings/storage#discord-channels");
+      const whole = !range || (range.start <= 0.05 && range.end >= clip.duration_seconds - 0.05);
+      if (whole && clip.size_bytes > 0 && clip.size_bytes <= limitMb * MB) return sendToChannel(clip.path, channel, clip.title || clip.file_name);
+      try {
+        const r = await runJob({ label: `Shrinking to ${limitMb} MB`, detail: clip.file_name, tab: tabRef.current, cancel: () => lastshot.cancelShrink(clip.path) }, async (j) => {
+          const off = await lastshot.onShrinkProgress((e) => (e.path === clip.path ? shrinkEvent(j, e) : undefined));
+          try {
+            return await lastshot.shrinkClip(clip.path, { start: whole ? undefined : range?.start, end: whole ? undefined : range?.end, copy: false, keep: false, limitMb });
+          } finally {
+            if (typeof off === "function") off();
+          }
+        });
+        await sendToChannel(r.path, channel, clip.title || clip.file_name);
+      } catch (e) {
+        if (e instanceof JobCancelled) pushToast("info", "Shrink cancelled");
+        else pushToast("err", "Could not shrink the clip", errText(e));
+      }
+    },
+    [pushToast, sendToChannel],
+  );
   // The Share menu's verbs, for every surface of this window (clip cards, list rows, Home): one place that knows how.
   setShareImpl({
     copy: (c) => void copyClip(c),
@@ -1885,6 +2073,9 @@ export default function App() {
     edit: (path, intent, range) => sendToEditor([path], { mode: "open", intent, range }),
     toast: (tone, title, body) => pushToast(tone, title, body),
     settingsMb: () => settingsRef.current.shareSizeMb,
+    discord: (c, range, mb, ch) => void sendClip(c, range, mb, ch),
+    sendFile: (path, ch, title) => void sendToChannel(path, ch, title),
+    channels: () => (settingsRef.current.discordChannels ?? []).map((c) => c.name),
     // One new clip per part between the markers, one after the other.
     parts: (clip, cuts) => {
       const segs = partRanges(cuts, clip.duration_seconds);
@@ -1917,7 +2108,7 @@ export default function App() {
       const limitMb = settingsRef.current.shareSizeMb;
       shareStart.current.set(key, Date.now());
       setShareProgress((m) => new Map(m).set(key, 0));
-      pushToast(
+      const busy = pushToast(
         "info",
         mode === "share" ? `Shrinking to ${limitMb} MB…` : "Saving the edit…",
         mode === "share"
@@ -1970,6 +2161,7 @@ export default function App() {
         else pushToast("err", mode === "share" ? "Could not shrink the clip" : "Could not save the edit", errText(e));
         return false;
       } finally {
+        closeToast(busy);
         setShareProgress((m) => {
           const n = new Map(m);
           n.delete(key);
@@ -2032,9 +2224,15 @@ export default function App() {
 
   // ---------------------------------------------------------------- derived
   const replay = replayStatus(stats);
-  const pill = replayPill(replay);
+  // A replay that runs lower or shorter than set says so on the pill too (the resource guard, low memory, battery):
+  // never "on" in green while it records 30 fps of a 60 fps pick (2026-12-07).
+  const limits = replayLimits(stats, settings, ecoState);
+  const lowered = replay.phase === "on" ? limitsWord(limits) : null;
+  const basePill = replayPill(replay);
+  const pill = lowered ? { text: `Instant replay ${lowered}`, short: lowered === "shorter" ? "Shorter" : "Lowered", tone: "warn" as const } : basePill;
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const pq = parseQuery(query);
     // A persisted game/tag filter may point at a game or tag that no longer
     // exists (renamed exe, clips deleted) — fall back so the library never
     // looks mysteriously empty after a restart.
@@ -2048,7 +2246,7 @@ export default function App() {
         : "all";
     const list = clips.filter((c) => {
       const matchesQuery =
-        !q || c.title.toLowerCase().includes(q) || c.file_name.toLowerCase().includes(q);
+        !q || matchClip(pq, c);
       const matchesAudio = !audioOnly || c.has_audio;
       const matchesGame = activeGameFilter === "all" || c.game === activeGameFilter;
       const matchesFav = !favOnly || c.favorite;
@@ -2375,7 +2573,7 @@ export default function App() {
     if (primary) keep(popFrames.onPanel(() => setFramesOpen(true)));
     const paste = (e: ClipboardEvent) => {
       const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (isTextField(t)) return;
       const file = Array.from(e.clipboardData?.items ?? [])
         .find((i) => i.kind === "file" && isPictureType(i.type))
         ?.getAsFile();
@@ -2418,6 +2616,14 @@ export default function App() {
             await openViewer(address);
           }
           if (together && first && id) offerQueue(id, plan.media);
+          // Three or more files are one playlist: say so, and offer a tab each (the same choice for any number).
+          if (together && first && id && plan.media.length >= 3) {
+            const tabId = id;
+            pushToast("info", `${plan.media.length} files in one playlist`, undefined, {
+              label: "Open each in its own tab",
+              run: () => void shell.closeTab(tabId).then(() => openPlan({ ...plan, folders: [], docs: [], projects: [] }, onBar, true, true), (err) => pushToast("err", "Could not open them in tabs", errText(err))),
+            });
+          }
         } catch (err) {
           pushToast("err", `Could not open ${address.split("\\").pop()}`, errText(err), { label: "Try again", run: () => void openPlan({ ...plan, media: [address], folders: [], docs: [], projects: [] }, onBar, true, true) });
         }
@@ -2479,8 +2685,15 @@ export default function App() {
     };
     window.addEventListener("dragover", over);
     window.addEventListener("drop", drop);
+    // Files: several selected + Enter plays them as one playlist, in one viewer tab (the same as dropping them together).
+    const together = (ev: Event) => {
+      const paths = (ev as CustomEvent<{ paths: string[] }>).detail?.paths ?? [];
+      if (paths.length) void openPlan({ media: paths, folders: [], docs: [], projects: [], rejected: [] }, null, false, false);
+    };
+    window.addEventListener("lastshot:play-together", together);
     return () => {
       alive = false;
+      window.removeEventListener("lastshot:play-together", together);
       window.removeEventListener("dragover", over);
       window.removeEventListener("drop", drop);
       window.removeEventListener("paste", paste);
@@ -2879,30 +3092,45 @@ The folders there are listed under the address bar.`);
         const have = new Set(r.folders.map((f) => f.path.toLowerCase()));
         let cancel: (() => void) | undefined;
         let over = false;
-        const finish = () => {
+        let scanned = 0;
+        const checked = () => `${scanned.toLocaleString("en-US")} ${scanned === 1 ? "file" : "files"} checked`;
+        // One quiet line says what the search is doing: never an empty list that looks like "nothing" while it still reads.
+        const note = (label: string, hint?: string): OmniRow => ({ section: "Files", label, hint, icon: "search", soft: true, info: true, run: () => undefined });
+        const finish = (ended = false) => {
           if (over) return;
           over = true;
           window.clearTimeout(cap);
           cancel?.();
+          if (!stale()) {
+            if (hits.length === 0) {
+              push("files", [
+                note(ended ? `No file name matches “${t}” in your usual folders` : `No match yet for “${t}” in your usual folders`, checked()),
+                ...(have.size === 0 ? [{ section: "Files", label: `Search the PC for “${t}”`, hint: "Files › This PC", icon: "search", run: () => searchPc(t) } as OmniRow] : []),
+              ]);
+            } else push("files", hits.slice());
+          }
           done();
         };
-        const cap = window.setTimeout(finish, 900);
+        push("files", [note("Searching your usual folders…", "0 files checked")]);
+        const cap = window.setTimeout(() => finish(false), 900);
+        const tq = parseSearch(t);
         cancel = files.searchStream(
           roots,
-          t,
+          rustQuery(t),
           (b) => {
             if (over) return;
             if (stale()) return finish();
+            scanned = Math.max(scanned, b.scanned ?? 0);
             for (const it of b.items) {
-              if (hits.length >= 6 || have.has(it.path.toLowerCase())) continue;
+              if (hits.length >= 6 || have.has(it.path.toLowerCase()) || !matchDiskEntry(tq, { name: it.name, path: it.path, dir: it.dir, size: it.size, modified: it.modifiedMs > 0 ? it.modifiedMs : undefined, created: it.createdMs && it.createdMs > 0 ? it.createdMs : undefined })) continue;
               hits.push(
                 it.dir
                   ? { section: "Files", label: it.name, hint: it.path, icon: "folder", complete: `${it.path}\\`, run: () => openFolderFrom(it.path, false), runNewTab: () => openFolderFrom(it.path, true) }
                   : { section: "Files", label: it.name, hint: parentPath(it.path), icon: pathDeps.fileIcon(it.path), run: () => openFileFrom(it.path, false), runNewTab: () => openFileFrom(it.path, true) },
               );
             }
-            push("files", hits.slice());
-            if (b.done || hits.length >= 6) finish();
+            if (b.done || hits.length >= 6) return finish(b.done);
+            push("files", hits.length ? hits.slice() : [note("Searching your usual folders…", checked())]);
           },
           { limit: 30 },
         );
@@ -2956,7 +3184,7 @@ The folders there are listed under the address bar.`);
     }
     const all = l.windows.flatMap((w) => w.tabs);
     for (const pg of [{ kind: "home" as const, address: HOME, name: "Home", icon: "home" }, ...PAGES]) {
-      if (q && !pg.name.toLowerCase().includes(q) && !pg.address.includes(q)) continue;
+      if (q && !pg.name.toLowerCase().includes(q) && !pg.address.includes(q)) continue; // search-guard-ok: page/tab names, not files
       if (!q && pg.kind === "home") continue;
       const open = pg.kind !== "home" && pg.kind !== "explorer" && all.some((t) => tabKind(t, l) === pg.kind);
       out.push({ section: "Pages", label: pg.name, hint: open ? "Switch to tab" : "Open", icon: pg.icon, run: () => void goAddress(pg.address), runNewTab: () => void goPage(pg.address, "tab") });
@@ -2965,7 +3193,7 @@ The folders there are listed under the address bar.`);
     // A Settings section by name ("sound" -> Settings: Sound).
     if (q.length >= 2) {
       for (const c of SETTINGS_CATEGORIES) {
-        if (!c.title.toLowerCase().includes(q) && !c.id.includes(q)) continue;
+        if (!c.title.toLowerCase().includes(q) && !c.id.includes(q)) continue; // search-guard-ok: page/tab names, not files
         const address = `lastshot://settings/${c.id}`;
         out.push({ section: "Pages", label: `Settings: ${c.title}`, hint: "Open", icon: "settings", run: () => void goAddress(address), runNewTab: () => void goPage(address, "tab") });
       }
@@ -2974,12 +3202,12 @@ The folders there are listed under the address bar.`);
       const k = tabKind(t, l);
       if (k !== "viewer" && k !== "explorer") continue;
       const title = tabTitle(t, l);
-      if (title.toLowerCase().includes(q) || tabAddress(t, l).toLowerCase().includes(q)) out.push({ section: "Open tabs", label: title, hint: "Switch to tab", icon: tabIcon(t, l), run: () => goTab(t) });
+      if (title.toLowerCase().includes(q) || tabAddress(t, l).toLowerCase().includes(q)) out.push({ section: "Open tabs", label: title, hint: "Switch to tab", icon: tabIcon(t, l), run: () => goTab(t) }); // search-guard-ok: page/tab names, not files
     }
     let n = 0;
     for (const c of clips) {
       if (n >= 5) break;
-      if (!c.file_name.toLowerCase().includes(q)) continue;
+      if (!matchClip(text, c)) continue;
       n++;
       out.push({ section: "Files", label: c.file_name, hint: c.path, icon: "viewer", run: () => openInViewer(c.path), runNewTab: () => void openViewer(c.path, { newTab: true }) });
     }
@@ -3026,7 +3254,7 @@ The folders there are listed under the address bar.`);
       // a multi-line editor, where its text would be lost.
       when: () => {
         const el = document.activeElement as HTMLElement | null;
-        return !(el && (el.tagName === "TEXTAREA" || el.isContentEditable));
+        return !isTextField(el);
       },
       run: () => {
         if ((layoutRef.current.pinned ?? []).includes(tabRef.current)) return pushToast("info", "This tab is pinned", "Unpin it to close it.");
@@ -3069,7 +3297,14 @@ The folders there are listed under the address bar.`);
     { ...ak("history-name"), run: () => void nameFocus() },
   ]);
   // What the history says after a step from anywhere (the panel, a key, a menu).
-  useEffect(() => onHistoryNotice((msg, tone) => pushToastRef.current?.(tone === "warn" ? "warn" : "info", msg)), []);
+  useEffect(
+    () =>
+      onHistoryNotice((msg, tone) => {
+        if (isHistoryNote(msg)) setToasts((t) => t.filter((x) => !isHistoryNote(x.title)));
+        pushToastRef.current?.(tone === "warn" ? "warn" : "info", msg);
+      }),
+    [],
+  );
   // The user's keys (main.tsx keeps them current from the app too).
   useEffect(() => setShortcutOverrides(settings.shortcuts), [settings.shortcuts]);
 
@@ -3141,7 +3376,7 @@ The folders there are listed under the address bar.`);
               layout={layout}
               settings={settings}
               onAdd={addModule}
-              onChoose={() => setPicking(true)}
+              onChoose={() => setPicking("edit")}
               active={id === tab}
               onPage={(address) => void goPage(address, "here")}
               onOpenFile={() => void openFileInViewer()}
@@ -3446,6 +3681,7 @@ The folders there are listed under the address bar.`);
               onRendered={() => void refreshClips()}
               onClipsChanged={() => void refreshClips()}
               shareLimitMb={settings.shareSizeMb}
+              searchRoots={[settings.outputDir, ...(settings.libraryFolders ?? [])].filter(Boolean)}
               active={tab === id}
               tabId={id}
             />
@@ -3529,10 +3765,12 @@ The folders there are listed under the address bar.`);
                   stats={stats}
                   performanceMode={settings.performanceMode}
                   integratedGpu={stats.integrated_gpu || integratedGpu}
+                  // Through keepQuality, as the row above it: a picked quality stays that quality when the cap comes or goes.
                   onTogglePerformanceMode={() =>
-                    void patchSettings({ performanceMode: !settings.performanceMode })
+                    void patchSettings(
+                      keepQuality({ performanceMode: !settings.performanceMode }, settings, (s) => qualityContext(s, { monitors, stats })),
+                    )
                   }
-                  onRestartEngine={() => void restartEngine()}
                 />
               }
               profiles={
@@ -3636,7 +3874,7 @@ The folders there are listed under the address bar.`);
                   onClick={() => goHome()}
                   title={
                     (replay.phase === "on"
-                      ? `Instant replay is on: ${withKey("save", settings.hotkeySave)}`
+                      ? `Instant replay is on, keeping the last ${lengthText(stats.buffer_seconds || settings.bufferSeconds)} at ${pillFps(stats.target_fps || fpsNow(settings, !!stats.integrated_gpu).fps, limits)}. ${withKey("save", settings.hotkeySave)}${limits.filter((l) => l.id !== "cap").map((l) => `\n${l.why}`).join("")}`
                       : replay.phase === "off"
                         ? "Instant replay is off: nothing is kept. Turn it on in Home"
                         : `${pill.text}. ${replayWhy(replay) ?? ""}${replay.can_save ? ` ${withKey("save", settings.hotkeySave)} still saves what it holds.` : ""}`.trim()) +
@@ -3801,8 +4039,19 @@ The folders there are listed under the address bar.`);
 
 
 
-      {/* Main View Area */}
-      <main className="relative z-10 flex-1 overflow-hidden">
+      {/* Main View Area, and the History dock beside it (card T42: the page narrows, the panel covers nothing) */}
+      {safeNote && (
+        <div role="status" data-testid="safe-start-note" className="relative z-20 flex items-center gap-3 border-b border-amber-400/40 bg-amber-500/10 px-4 py-2 text-[12.5px] text-ink">
+          <span className="min-w-0 flex-1">
+            <b>Lastshot did not start properly twice in a row, so it opened Home only.</b> Your other tabs are kept: click one to load it.
+          </span>
+          <button type="button" onClick={() => setSafeNote(false)} className="shrink-0 rounded-md border border-line bg-surface-2 px-2.5 py-1 text-[12px] hover:border-line-3" title="Hide this line">
+            OK
+          </button>
+        </div>
+      )}
+      <div className="relative z-10 flex min-h-0 flex-1">
+      <main className="relative min-w-0 flex-1 overflow-hidden">
         {!me && !primary ? (
           /* A new window, before its tabs arrive. */
           <div className="h-full" />
@@ -3817,21 +4066,40 @@ The folders there are listed under the address bar.`);
                   hidden={id !== tab}
                   data-pane={id}
                 >
-                  <Suspense fallback={null}>{renderPane(id)}</Suspense>
+                  {(() => {
+                    const h = heldFor(heldList, id, tabAddress(id, layout));
+                    return h ? (
+                      <TabHeldCard held={h} title={tabTitle(id, layout)} onLoad={() => releaseHeld(id)} onClose={() => (releaseHeld(id), closeTab(id))} />
+                    ) : (
+                      <TabBoundary tab={id} address={tabAddress(id, layout)}>
+                        <Suspense fallback={<div className="flex h-full w-full items-center justify-center gap-2 text-[13px] text-ink-3" role="status" data-testid="pane-loading"><span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-ink-3 border-t-transparent" aria-hidden />{tabTitle(id, layout)}</div>}>{renderPane(id)}</Suspense>
+                      </TabBoundary>
+                    );
+                  })()}
                 </div>
               </TabActiveContext.Provider>
             ))
         )}
       </main>
+      <HistoryPanel place="dock" onSettings={() => openSettingsAt("history")} />
+      {/* The Pop-outs panel is docked beside the page like the History dock: the page narrows, nothing is covered. */}
+      {(framesOpen || framesSeen.current) && (framesSeen.current = true) && (
+        <Suspense fallback={null}>
+          <FramesPanel open={framesOpen} onClose={() => setFramesOpen(false)} onToast={pushToast} />
+        </Suspense>
+      )}
+      </div>
 
       {/* Toast Notifications: the one live region (the cards inside carry no role of their own). It rides up over the Viewer's bar and the editor's timeline. */}
-      <div
+      <Portal>
+<div
         role="log"
         aria-live="polite"
         aria-atomic="false"
         data-testid="toast-stack"
+        style={{ right: toasts.length ? toastRight : "calc(var(--history-dock, 0px) + 1rem)" }}
         className={cn(
-          "pointer-events-none fixed right-4 z-[60] flex w-80 flex-col gap-2 transition-[bottom] duration-200 motion-reduce:transition-none",
+          "pointer-events-none fixed z-[950] flex w-80 flex-col gap-2 transition-[bottom] duration-200 motion-reduce:transition-none",
           tabKind(tab, layout) === "editor" ? "bottom-64" : tabKind(tab, layout) === "viewer" ? "bottom-24" : "bottom-4",
         )}
       >
@@ -3853,21 +4121,17 @@ The folders there are listed under the address bar.`);
           </div>
         )}
         {primary && <UpdateNotice current={APP_VERSION} pref={settings.updateTrack ?? "auto"} />}
-        {visibleToasts(toasts).shown.map((t) => (
+        {visibleToasts(toasts, toastRoomN).shown.map((t) => (
           <ToastCard key={t.id} toast={t} onClose={closeToast} />
         ))}
-        {visibleToasts(toasts).waiting > 0 && (
+        {visibleToasts(toasts, toastRoomN).waiting > 0 && (
           <div className="pointer-events-auto self-end rounded-full border border-line-3 bg-surface-2 px-2.5 py-0.5 text-[11px] text-ink-3 shadow-lg" data-testid="toast-waiting">
-            +{visibleToasts(toasts).waiting} more waiting
+            +{visibleToasts(toasts, toastRoomN).waiting} more waiting
           </div>
         )}
       </div>
+</Portal>
 
-      {(framesOpen || framesSeen.current) && (framesSeen.current = true) && (
-        <Suspense fallback={null}>
-          <FramesPanel open={framesOpen} onClose={() => setFramesOpen(false)} onToast={pushToast} />
-        </Suspense>
-      )}
 
       {choiceAsk && (
         <ChoiceDialog
@@ -3889,7 +4153,7 @@ The folders there are listed under the address bar.`);
         <ShareHost onToast={pushToast} />
       </Suspense>
       {homeMenu.node}
-      <HistoryPanel onSettings={() => openSettingsAt("history")} />
+      <HistoryPanel place="float" onSettings={() => openSettingsAt("history")} />
       {overlay && (
         <ShortcutsOverlay
           mode={overlay}
@@ -3909,7 +4173,9 @@ The folders there are listed under the address bar.`);
 
       {/* First run: what do you want Lastshot for? */}
       {primary && moduleAsk[0] && <ModuleAsk module={moduleAsk[0].module} waiting={moduleAsk.filter((r) => r.module === moduleAsk[0].module).length} onAnswer={(a) => void answerModuleAsk(a)} />}
-      {picking && primary && <ModulePicker settings={settings} onDone={(m, c) => void applyModules(m, c)} />}
+      {picking && primary && (
+        <ModulePicker settings={settings} mode={picking} onCancel={() => setPicking(false)} onDone={(m, c) => void applyModules(m, picking === "first" ? c : undefined)} />
+      )}
     </div>
   );
 }
@@ -3962,7 +4228,7 @@ function LazyThumbnail({ clip }: { clip: ClipMetadata }) {
 /** The Share button on a Home clip card: its size badge says what the click will do, the menu has the rest. */
 function ShareButton({ clip, limitMb, progress }: { clip: ClipMetadata; limitMb: number; progress: number | undefined }) {
   const share = useClipShare(clip);
-  const fits = clip.size_bytes <= limitMb * 1_000_000;
+  const fits = clip.size_bytes <= limitMb * MB;
   if (!share) return null;
   return (
     <ShareMenuButton

@@ -45,7 +45,9 @@ const EXEMPT_DIALOG_FILES: Record<string, string> = {};
 const EXEMPT_STATUS_FILES: Record<string, string> = {
   "QuickBar.tsx": "a visually hidden live region for the bar's message line (the bar itself has its x)",
   "AppTools.tsx": "an inline result line next to a button, not a popup",
+  "DiscordChannels.tsx": "the inline error line under the webhook field (with Add anyway); it goes as soon as the link is edited, not a popup",
   "ClipViewer.tsx": "the scrub HUD shows only while the pointer drags (no pointer to reach an x)",
+  "ValueControl.tsx": "a one-line note under a knob or slider (text not understood, or cut to the range); it goes by itself and states a fact, it is not a popup",
   "App.tsx": "the toast region: its toasts and the saving card carry CloseX",
   "DevicesSection.tsx": "two inline lines that state a current fact (device list stale, routing off); hiding them would hide a true state. The guard's question cards are GuardQuestion, with Not now",
 };

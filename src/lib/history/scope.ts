@@ -265,9 +265,69 @@ export class Scope<S = unknown> {
     const before = this.tree.current;
     const n = move();
     if (!n) return { ok: false, moved: 0 };
-    if (n.state !== undefined) this.applier(n.state, n);
+    // Value steps (recordChange) carry no state: they are put back by their control, and the
+    // document's state is put on screen only when a real state step was crossed (card R1).
+    const after = this.tree.current;
+    this.tree.current = before;
+    const { up, down } = this.tree.route(after);
+    this.tree.current = after;
+    const skipped: string[] = [];
+    let reason: string | undefined;
+    const onlyValues = [...up, ...down].every((id) => this.tree.node(id)?.cmd?.kind === "value");
+    replaying++;
+    try {
+      const run = (id: number, dir: "undo" | "redo") => {
+        const v = this.tree.node(id);
+        if (v?.cmd?.kind !== "value") return;
+        const def = commandDef("value");
+        const why = def?.check?.(v.cmd.data, dir) ?? (def ? null : "unknown step");
+        if (typeof why === "string") {
+          skipped.push(v.label);
+          reason = why;
+          return;
+        }
+        void (dir === "undo" ? def!.undo(v.cmd.data) : def!.redo(v.cmd.data));
+      };
+      up.forEach((id) => run(id, "undo"));
+      down.forEach((id) => run(id, "redo"));
+      const st = this.stateAt(after);
+      if (!onlyValues && st !== undefined) this.applier(st, n);
+    } finally {
+      replaying--;
+    }
     this.emit();
-    return { ok: before !== this.tree.current, moved: 1, label: label ?? n.label };
+    return { ok: before !== this.tree.current, moved: Math.max(1, up.length + down.length), label: label ?? n.label, ...(skipped.length ? { skipped, reason } : {}) };
+  }
+  /** The state that holds at a node: its own, else the nearest step above it that has one. */
+  private stateAt(id: number): S | undefined {
+    for (let x = this.tree.node(id); x; x = x.parent !== null ? this.tree.node(x.parent) : undefined) if (x.state !== undefined) return x.state;
+    return undefined;
+  }
+  /** The last step on the way here that changed this control (mergeKey), or null: "Undo change" on a control (card T17). */
+  lastStepOf(key: string): HistNode<S> | null {
+    for (let x: HistNode<S> | undefined = this.tree.cur; x && x.parent !== null; x = this.tree.node(x.parent)) {
+      const d = x.cmd?.kind === "value" ? (x.cmd.data as { key?: string }) : null;
+      if (d?.key === key) return x;
+    }
+    return null;
+  }
+  /** Undo just that step: the control goes back to its value before it; the step stays in the tree, and a new step says so. */
+  undoStepOf(key: string): StepResult {
+    const n = this.lastStepOf(key);
+    if (!n || n.cmd?.kind !== "value") return { ok: false, moved: 0, reason: "Nothing changed yet" };
+    const def = commandDef("value");
+    const d = n.cmd.data as { from: unknown; to: unknown; label: string };
+    const why = def?.check?.(n.cmd.data, "undo");
+    if (!def || typeof why === "string") return { ok: false, moved: 0, reason: typeof why === "string" ? why : "unknown step" };
+    replaying++;
+    try {
+      void def.undo(n.cmd.data);
+    } finally {
+      replaying--;
+    }
+    this.tree.commit({ label: `Undo change: ${n.label}`, cmd: { kind: "value", data: { ...(n.cmd.data as object), from: d.to, to: d.from } }, noGroup: true, size: 64 });
+    this.emit();
+    return { ok: true, moved: 1, label: n.label };
   }
 
   private cmdTo(resolve: () => number | null): Promise<StepResult> {
@@ -429,13 +489,63 @@ export function releaseScope(id: string): void {
   listeners.forEach((f) => f());
 }
 
-/** The scope Ctrl+Z goes to: set by the tab or tool the person is in. */
+// ------------------------------------------------- where Ctrl+Z and a change go
+/** Pane (main window tab, `[data-pane]`) -> the scope its owner set while it showed. A window without panes (pop-out, snip, draw) has one scope: focusId. */
+const paneScope = new Map<string, string>();
+/** The tab a place is in: the element's own pane, else the one that shows. Null in a window without panes. */
+export function paneOf(el?: Element | null): string | null {
+  if (typeof document === "undefined") return null;
+  const own = el?.closest?.("[data-pane]") as HTMLElement | null;
+  const p = own && !own.hidden ? own : document.querySelector<HTMLElement>("[data-pane]:not([hidden])");
+  return p?.getAttribute("data-pane") ?? null;
+}
+const paneTitle = (pane: string): string => {
+  const t = document.querySelector<HTMLElement>(`[role="tab"][data-tab="${CSS.escape(pane)}"]`);
+  return (t?.getAttribute("aria-label") || t?.textContent || pane).trim().slice(0, 40) || pane;
+};
+/** The pane a scope belongs to (for "Go there"), or null. */
+export function paneOfScope(id: string): string | null {
+  if (id.startsWith("pane:")) return id.slice(5);
+  for (const [p, s] of paneScope) if (s === id) return p;
+  return null;
+}
+
+/** The scope Ctrl+Z goes to: set by the tab or tool the person is in. In the main window it is remembered per tab, so a hidden tab never takes the key (card T5). */
 export function setFocusScope(id: string | null): void {
+  const pane = paneOf();
+  if (id && pane) paneScope.set(pane, id);
+  else if (!id && pane) paneScope.delete(pane);
   if (focusId === id) return;
   focusId = id;
   listeners.forEach((f) => f());
 }
-export const focusScope = (): Scope<unknown> | undefined => (focusId ? scopes.get(focusId) : undefined);
+/** The scope of the place that shows now (undefined: none made yet). */
+export const focusScope = (): Scope<unknown> | undefined => {
+  const pane = paneOf();
+  if (pane) return scopes.get(paneScope.get(pane) ?? "") ?? scopes.get(`pane:${pane}`);
+  return focusId ? scopes.get(focusId) : undefined;
+};
+/** The scope a change at `el` (or the place that shows) goes to; a tab without one of its own gets one on first use. */
+export function scopeHere(el?: Element | null): Scope<unknown> {
+  const pane = paneOf(el);
+  if (pane) {
+    const s = scopes.get(paneScope.get(pane) ?? "");
+    if (s) return s;
+    const t = paneTitle(pane);
+    return getScope<unknown>(`pane:${pane}`, { title: t, kind: "cmd", group: t });
+  }
+  return (focusId ? scopes.get(focusId) : undefined) ?? getScope<unknown>("window", { title: "This window", kind: "cmd" });
+}
+/** The most recent step in any other scope (card I1: "Nothing to undo here" names it). */
+export function lastChangeElsewhere(here: Scope<unknown>): { scope: Scope<unknown>; label: string; time: number } | null {
+  let best: { scope: Scope<unknown>; label: string; time: number } | null = null;
+  for (const s of scopes.values()) {
+    if (s === here || !s.canUndo) continue;
+    const n = s.tree.cur;
+    if (!best || n.time > best.time) best = { scope: s, label: n.label, time: n.time };
+  }
+  return best;
+}
 export const focusScopeId = (): string | null => focusId;
 export function onScopes(f: () => void): () => void {
   listeners.add(f);
@@ -465,6 +575,7 @@ if (typeof window !== "undefined") {
 /** Test hook. */
 export function _resetHistoryForTests(): void {
   scopes.clear();
+  paneScope.clear();
   focusId = null;
 }
 

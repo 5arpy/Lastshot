@@ -14,6 +14,9 @@
  *   makes it clickable again with "Turn off click-through" in its strip.
  *   The Pinned pictures, the tray and the shortcut also turn it off.
  */
+import { isTextField } from "../lib/keyFocus";
+import { pickChoice, useOutputLists, useSinkChoices } from "../components/LastshotSoundRow";
+import { thisKind } from "../lib/sink";
 import { CloseX, StatusPill, usePopupLayer } from "../components/Popup";
 import { scrubSeek } from "../lib/scrub";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -29,6 +32,7 @@ import { useShortcuts } from "../lib/useShortcuts";
 import { fk } from "./frameKeys";
 import { keyHint } from "../lib/shortcuts";
 import NumberField from "../components/NumberField";
+import { Knob, Slider } from "../components/ValueControl";
 import { cn } from "../utils/cn";
 import {
   badgesOf,
@@ -75,6 +79,9 @@ export const STRIP_H = 30;
 /** How long the "click-through is on" hint stays (it fades at the end; an x closes it at once). */
 const HINT_MS = 3500;
 const TOOLS_KEY = "lastshot.frame.tools";
+
+/** Why a pinned picture or clip cannot take a typed value (it never takes the keyboard, so a game keeps it). */
+export const TYPE_BLOCKED = "This frame never takes the keyboard, so a game keeps it. Type exact values in Pinned pictures.";
 
 export const FI = {
   pin: "M6 2h4l-.5 4 2.5 2.5H4L6.5 6zM8 8.5V14",
@@ -124,10 +131,13 @@ export default function FrameWindow({ id }: { id: string }) {
   const [status, setStatus] = useState("");
   const [ask, setAsk] = useState<Ask | null>(null);
   const statusTimer = useRef(0);
-  const say = useCallback((msg: string) => {
+  // A history note carries its Redo / Undo button (T43): the same note the app shows, in the frame's own line.
+  const [statusAct, setStatusAct] = useState<{ label: string; run: () => void } | null>(null);
+  const say = useCallback((msg: string, action?: { label: string; run: () => void }) => {
     setStatus(msg);
+    setStatusAct(action ?? null);
     window.clearTimeout(statusTimer.current);
-    statusTimer.current = window.setTimeout(() => setStatus(""), msg.length > 60 ? 5000 : 2200);
+    statusTimer.current = window.setTimeout(() => setStatus(""), msg.length > 60 || action ? 5000 : 2200);
   }, []);
   // When the opacity was last changed here: older values echoed back by the
   // app do not move the slider back.
@@ -236,6 +246,7 @@ export default function FrameWindow({ id }: { id: string }) {
         frame={frame}
         setFrame={setFrame}
         status={status}
+        statusAct={statusAct}
         say={say}
         setAsk={setAsk}
         markOpacity={() => (opacityAt.current = Date.now())}
@@ -312,6 +323,7 @@ function FrameChrome({
   frame,
   setFrame,
   status,
+  statusAct,
   say,
   setAsk,
   markOpacity,
@@ -319,7 +331,8 @@ function FrameChrome({
   frame: Frame;
   setFrame: (f: Frame) => void;
   status: string;
-  say: (m: string) => void;
+  statusAct: { label: string; run: () => void } | null;
+  say: (m: string, action?: { label: string; run: () => void }) => void;
   setAsk: (a: Ask | null) => void;
   markOpacity: () => void;
 }) {
@@ -633,11 +646,11 @@ function FrameChrome({
   // ---------------------------------------------------------------- media (viewer + video)
   const mediaRef = useRef<MediaHandle>({ api: null, video: null, run: () => undefined });
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
-  const [vt, setVt] = useState({ t: 0, d: 0, playing: false, muted: true });
+  const [vt, setVt] = useState({ t: 0, d: 0, playing: false, muted: true, vol: 1 });
   useEffect(() => {
     if (!video) return;
     const sync = () => {
-      const s = { t: video.currentTime, d: video.duration || 0, playing: !video.paused, muted: video.muted };
+      const s = { t: video.currentTime, d: video.duration || 0, playing: !video.paused, muted: video.muted, vol: video.volume };
       setVt(s);
       if (inApp()) void frames.sendState({ id, ...s }).catch(() => undefined);
     };
@@ -658,6 +671,10 @@ function FrameChrome({
           if (video.paused) void video.play().catch(() => undefined);
           else video.pause();
         } else if (c.op === "mute") video.muted = !video.muted;
+        else if (c.op === "volume") {
+          video.volume = Math.min(1, Math.max(0, c.v));
+          if (c.v > 0) video.muted = false;
+        }
         else if (c.op === "seek") scrubSeek(video, c.t);
       })
       .then((u) => (alive ? (off = u) : u()));
@@ -740,7 +757,7 @@ function FrameChrome({
       onPointerDown={enter}
       onPointerLeave={leave}
       onContextMenu={(e) => {
-        if ((e.target as HTMLElement).closest("input, textarea, [data-frame-menu]")) return;
+        if ((isTextField(e.target) || (e.target as HTMLElement).closest("[data-frame-menu]"))) return;
         e.preventDefault();
         setMenu({ x: e.clientX, y: e.clientY });
       }}
@@ -835,8 +852,22 @@ function FrameChrome({
         )}
 
         {status && (
-          <StatusPill onClose={() => say("")} className="absolute left-1/2 top-2 z-50 max-w-[90%] -translate-x-1/2 text-center text-[11px]">
+          <StatusPill onClose={() => say("")} testid="frame-status" className="absolute bottom-10 left-1/2 z-50 max-w-[90%] -translate-x-1/2 text-center text-[11px]">
             {status}
+            {statusAct && (
+              <button
+                type="button"
+                data-testid="frame-status-action"
+                className="ml-2 rounded bg-white/15 px-1.5 py-px font-semibold hover:bg-white/25"
+                onClick={() => {
+                  const run = statusAct.run;
+                  say("");
+                  run();
+                }}
+              >
+                {statusAct.label}
+              </button>
+            )}
           </StatusPill>
         )}
 
@@ -869,7 +900,7 @@ function FrameChrome({
         // The wheel on the controls seeks a video (a picture has nothing to scroll).
         onWheel={(e) => {
           const v = document.querySelector("video");
-          if (!v || !Number.isFinite(v.duration) || (e.target as HTMLElement).closest("input, select, [role=slider]")) return;
+          if (!v || !Number.isFinite(v.duration) || (isTextField(e.target) || (e.target as HTMLElement).closest("[role=slider]"))) return;
           v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + (e.deltaY > 0 ? 1 : -1) * (e.shiftKey ? 1 : 5)));
         }}
       >
@@ -916,18 +947,22 @@ function FrameChrome({
                 <Icon d={vt.playing ? FI.pause : FI.play} />
               </button>
               {winW >= 360 && (
-                <input
-                  type="range"
+                <Slider
+                  onDark
+                  readout="none"
                   min={0}
                   max={Math.max(0.01, vt.d)}
                   step={0.01}
+                  arrowStep={1}
+                  fineStep={0.1}
+                  unit=" s"
+                  format={(t) => fmtTime(t)}
                   value={Math.min(vt.t, vt.d || 0)}
-                  onChange={(e) => {
-                    scrubSeek(video, Number(e.target.value));
-                  }}
-                  className="h-1 w-20 shrink accent-[#7d8ff0]"
+                  onChange={(t) => scrubSeek(video, t)}
+                  typeBlocked={TYPE_BLOCKED}
+                  className="w-20 shrink"
                   aria-label="Position"
-                  title="Position"
+                  title="Position. Drag; arrows 1 s (Shift 0.1 s, Ctrl 10 s)."
                 />
               )}
               {winW >= 260 && <span className="shrink-0 px-0.5 font-mono text-[10px] text-white/70">{fmtTime(vt.t)}</span>}
@@ -941,23 +976,34 @@ function FrameChrome({
               >
                 <Icon d={vt.muted ? FI.mute : FI.sound} />
               </button>
+              {winW >= 300 && (
+                <Knob
+                  size={20}
+                  onDark
+                  readout="none"
+                  min={0}
+                  max={100}
+                  step={1}
+                  unit=" %"
+                  defaultValue={100}
+                  value={vt.muted ? 0 : Math.round(vt.vol * 100)}
+                  onChange={(v) => {
+                    video.volume = v / 100;
+                    video.muted = v === 0;
+                  }}
+                  typeBlocked={TYPE_BLOCKED}
+                  aria-label="Volume"
+                  title="Volume. Drag up or down (Shift: fine), double-click: 100 %."
+                />
+              )}
             </>
           )}
           {winW >= 420 && (
-            <label className="flex shrink-0 items-center gap-1 px-1" title="Opacity of the picture (Shift + mouse wheel anywhere on the frame)">
+            <div className="flex shrink-0 items-center gap-1 px-1" title="Opacity of the picture (Shift + mouse wheel anywhere on the frame)">
               <span className="text-white/60">
                 <Icon d={FI.opacity} />
               </span>
-              <input
-                type="range"
-                min={5}
-                max={100}
-                step={1}
-                value={Math.round(frame.opacity * 100)}
-                onChange={(e) => patch({ opacity: Number(e.target.value) / 100 })}
-                className="h-1 w-16 accent-[#7d8ff0]"
-                aria-label="Opacity"
-              />
+              <Slider onDark readout="none" min={5} max={100} step={1} unit=" %" defaultValue={100} value={Math.round(frame.opacity * 100)} onChange={(v) => patch({ opacity: v / 100 })} typeBlocked={takesKeys ? undefined : TYPE_BLOCKED} className="w-16" aria-label="Opacity" id="frame-opacity" />
               {takesKeys ? (
                 // A frame that takes the keyboard: type any value (Enter sets it).
                 <>
@@ -969,6 +1015,7 @@ function FrameChrome({
                     digits={0}
                     onChange={(v) => patch({ opacity: Math.round(v) / 100 })}
                     aria-label="Opacity, percent"
+                    defaultValue={100}
                     title="Type any opacity from 5 to 100 %"
                     testid="frame-opacity"
                     className="w-7 rounded border border-transparent bg-transparent px-0.5 text-right font-mono text-[10px] text-white/80 hover:border-white/20 focus:border-white/30 focus:bg-black/40 focus:outline-none"
@@ -981,7 +1028,7 @@ function FrameChrome({
                   {Math.round(frame.opacity * 100)}%
                 </span>
               )}
-            </label>
+            </div>
           )}
           {frame.kind === "image" && winW >= 260 && (
             <Btn
@@ -1112,7 +1159,11 @@ function FrameMenu({
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState(at);
-  const [page, setPage] = useState<"main" | "view" | "look">("main");
+  const [page, setPage] = useState<"main" | "view" | "look" | "sound">("main");
+  // Where this pop-out's sound plays (Pop-outs follow Lastshot unless set).
+  const soundKind = thisKind();
+  useOutputLists();
+  const soundList = useSinkChoices(soundKind);
   // Kept inside the window (it scrolls when the window is small).
   useEffect(() => {
     const el = ref.current;
@@ -1159,7 +1210,7 @@ function FrameMenu({
   const sep = (key: string) => <div key={key} className="my-1 h-px bg-white/10" />;
   // Long lists live on their own page of the menu (a small pop-out has no
   // room for them all), with a back row on top.
-  const more = (label: string, to: "view" | "look", testid: string): ReactNode => (
+  const more = (label: string, to: "view" | "look" | "sound", testid: string): ReactNode => (
     <button
       key={label}
       type="button"
@@ -1221,7 +1272,7 @@ function FrameMenu({
             data-testid="frame-menu-back"
           >
             <span className="w-3 text-center text-[10px]">‹</span>
-            <span className="flex-1">{page === "look" ? "Look" : "View"}</span>
+            <span className="flex-1">{page === "look" ? "Look" : page === "sound" ? "Sound plays on" : "View"}</span>
           </button>
           {sep("back")}
           {page === "view" &&
@@ -1233,6 +1284,7 @@ function FrameMenu({
               sep("vt"),
               item("View tools in the strip", () => setTools(!tools), { on: tools, testid: "frame-menu-tools" }),
             ]}
+          {page === "sound" && soundList.map((c) => item(c.label, () => pickChoice(soundKind, c), { on: c.on, testid: `frame-menu-sound-${c.key}` }))}
           {page === "look" && (
             <>
               <LookRows
@@ -1256,6 +1308,7 @@ function FrameMenu({
             item(video.muted ? "Sound on" : "Mute", () => {
               video.muted = !video.muted;
             }),
+            more("Sound plays on", "sound", "frame-menu-sound"),
             sep("v"),
           ]}
           {a && (
@@ -1458,6 +1511,7 @@ function MediaBody({
       if (!v) return;
       setSource(v);
       v.muted = saved.muted ?? true;
+      v.volume = Math.min(1, Math.max(0, saved.vol ?? 1));
       v.addEventListener(
         "loadedmetadata",
         () => {
@@ -1468,7 +1522,7 @@ function MediaBody({
       );
       v.addEventListener("pause", () => save({ t: v.currentTime, playing: false }));
       v.addEventListener("play", () => save({ playing: true }));
-      v.addEventListener("volumechange", () => save({ muted: v.muted }));
+      v.addEventListener("volumechange", () => save({ muted: v.muted, vol: v.volume }));
     },
     [save, saved, handle, onVideo],
   );

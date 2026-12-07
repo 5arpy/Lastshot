@@ -8,6 +8,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { lastshot } from "../lib/bridge";
 import { Btn, Icon } from "../viewer/ui";
+import { Knob, Slider } from "../components/ValueControl";
+import { TYPE_BLOCKED } from "./FrameWindow";
 import { FI, fmtTime } from "./FrameWindow";
 import { closeFrame, frames, saveBarDetached, type BarState, type Frame, type VState } from "./frames";
 
@@ -141,43 +143,41 @@ export default function FrameBar({ id }: { id: string }) {
           <button type="button" className={btn} title={vs?.playing ? "Pause" : "Play"} onClick={() => void frames.control(id, { op: "playPause" })} data-testid="frame-bar-play">
             <Icon d={vs?.playing ? FI.pause : FI.play} />
           </button>
-          <input
-            type="range"
+          <Slider
+            onDark
+            readout="none"
             min={0}
             max={Math.max(0.01, vs?.d ?? 0)}
             step={0.01}
+            arrowStep={1}
+            fineStep={0.1}
+            unit=" s"
+            format={(t) => fmtTime(t, true)}
             value={Math.min(vs?.t ?? 0, vs?.d ?? 0)}
-            onChange={(e) => {
-              const t = Number(e.target.value);
+            onChange={(t) => {
               setVs((s) => (s ? { ...s, t } : s));
               void frames.control(id, { op: "seek", t });
             }}
-            className="h-1 min-w-10 flex-1 accent-[#7d8ff0]"
+            typeBlocked={TYPE_BLOCKED}
+            className="min-w-10 flex-1"
             aria-label="Position"
-            title="Position"
-            data-testid="frame-bar-seek"
+            title="Position. Drag; arrows 1 s (Shift 0.1 s, Ctrl 10 s)."
+            testid="frame-bar-seek"
           />
           <span className="shrink-0 px-0.5 font-mono text-[10px] text-white/70">{fmtTime(vs?.t ?? 0, !vs?.playing)}</span>
           <button type="button" className={btn} title={vs?.muted ? "Sound on" : "Mute"} onClick={() => void frames.control(id, { op: "mute" })}>
             <Icon d={vs?.muted ? FI.mute : FI.sound} />
           </button>
+          <Knob size={20} onDark readout="none" min={0} max={100} step={1} unit=" %" defaultValue={100} value={vs?.muted ? 0 : Math.round((vs?.vol ?? 1) * 100)} onChange={(v) => void frames.control(id, { op: "volume", v: v / 100 })} typeBlocked={TYPE_BLOCKED} aria-label="Volume" title="Volume. Drag up or down (Shift: fine), double-click: 100 %." />
         </>
       )}
       {!video && <span className="min-w-0 flex-1 truncate px-1 text-[11px] text-white/75">{frame.title}</span>}
-      <label className="flex shrink-0 items-center gap-1 px-1" title="Opacity of the picture">
+      <div className="flex shrink-0 items-center gap-1 px-1" title="Opacity of the picture">
         <span className="text-white/60">
           <Icon d={FI.opacity} />
         </span>
-        <input
-          type="range"
-          min={10}
-          max={100}
-          value={Math.round(frame.opacity * 100)}
-          onChange={(e) => patch({ opacity: Number(e.target.value) / 100 })}
-          className="h-1 w-14 accent-[#7d8ff0]"
-          aria-label="Opacity"
-        />
-      </label>
+        <Slider onDark readout="none" min={10} max={100} step={1} unit=" %" defaultValue={100} value={Math.round(frame.opacity * 100)} onChange={(v) => patch({ opacity: v / 100 })} typeBlocked={TYPE_BLOCKED} className="w-14" aria-label="Opacity" id="frame-opacity" />
+      </div>
       <Btn title="Click-through: clicks reach the app below the frame" on={frame.clickThrough} onClick={() => patch({ clickThrough: !frame.clickThrough })}>
         <Icon d={FI.through} />
       </Btn>

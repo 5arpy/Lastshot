@@ -43,6 +43,12 @@ describe("columns", () => {
     expect(gridTemplate(cols)).toBe("minmax(200px, 1fr) 200px 120px");
     expect(minRowWidth(cols, 12, 16)).toBe(200 + 200 + 120 + 24 + 16);
   });
+  it("a name column the user resized keeps its width instead of taking the rest (card T29)", () => {
+    const p = setWidth(DEFS, emptyColumnPrefs(), "name", 260);
+    const cols = visibleColumns(DEFS, p);
+    expect(cols[0].set).toBe(true);
+    expect(gridTemplate(cols).startsWith("260px ")).toBe(true);
+  });
   it("sorts naturally, missing values last, ties by name", () => {
     const rows: Row[] = [
       { name: "clip 10", size: 5 },

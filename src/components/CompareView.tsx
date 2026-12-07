@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "./Popup";
 import { Seg } from "../editor/ui";
+import { Slider } from "./ValueControl";
+import NumberField from "./NumberField";
+import { controlKeepsKey } from "../lib/keyFocus";
 import { assetUrl } from "../lib/bridge";
 import {
   COMPARE_SPEEDS,
@@ -174,6 +177,10 @@ export default function CompareView({ ask, onClose }: { ask: CompareAsk; onClose
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      // A focused value control (the wipe or seek slider) owns its own arrows.
+      if ((e.target as HTMLElement | null)?.closest?.('[role="slider"]') && e.key !== " ") return;
+      // A button or switch reached with Tab keeps Space and Enter (its own click), as in the viewer.
+      if (controlKeepsKey(e)) return;
       const big = e.shiftKey ? 10 : 1;
       // A held step or nudge waits for the seek in flight (a lower rate, never skipped or mixed frames); a tap always goes.
       const stepKey = (e.key === "ArrowLeft" && !e.altKey) || (e.key === "ArrowRight" && !e.altKey) || e.key === "," || e.key === "<" || e.key === "." || e.key === ">";
@@ -258,7 +265,7 @@ export default function CompareView({ ask, onClose }: { ask: CompareAsk; onClose
         {mode !== "side" && (
           <label className="flex items-center gap-2 text-[11px] text-ink-3">
             {mode === "wipe" ? "Wipe line" : "Right clip strength"}
-            <input type="range" min={0} max={1} step={0.005} value={pos} onChange={(e) => setPos(+e.target.value)} className="flex-1" aria-label={mode === "wipe" ? "Wipe position" : "Blend strength"} data-testid="compare-pos" />
+            <Slider min={0} max={1} step={0.005} fineStep={0.001} scale={100} unit="%" defaultValue={0.5} value={pos} onChange={setPos} className="flex-1" aria-label={mode === "wipe" ? "Wipe position" : "Blend strength"} testid="compare-pos" />
           </label>
         )}
 
@@ -266,20 +273,24 @@ export default function CompareView({ ask, onClose }: { ask: CompareAsk; onClose
           <button type="button" className={btn} onClick={toggle} disabled={!ready || apart} title="Play / pause both" data-testid="compare-play">{playing ? "Pause" : "Play"}</button>
           <button type="button" className={btn} onClick={() => step(-1)} disabled={!ready} title="Back one frame (Shift: 10 frames)" data-testid="compare-back">◀|</button>
           <button type="button" className={btn} onClick={() => step(1)} disabled={!ready} title="Forward one frame (Right; Shift 10)" data-testid="compare-fwd">|▶</button>
-          <input
-            type="range"
+          <Slider
+            readout="none"
             min={apart ? 0 : span.lo}
             max={apart ? dur.a : Math.max(span.lo, span.hi)}
             step={frameLen(A, B)}
+            unit=" s"
+            format={fmt}
             value={t}
             disabled={!ready}
-            onChange={(e) => seekBoth(clampMaster(+e.target.value, A, B, offset))}
+            onChange={(v) => seekBoth(clampMaster(v, A, B, offset))}
             className="flex-1"
             aria-label="Seek both clips"
-            data-testid="compare-seek"
+            title="Seek both clips. Drag; arrows step a frame (Shift finer, Ctrl 10 frames); click the time to type it."
+            testid="compare-seek"
           />
           <span className="w-28 text-right font-mono text-[11px] text-ink-3" data-testid="compare-time">{fmt(t)} / {fmt(Math.max(0, span.hi))}</span>
           <Seg value={rate} onChange={setRate} options={COMPARE_SPEEDS.map((s) => ({ v: s, label: `${s}x` }))} />
+          <NumberField value={rate} min={0.05} max={4} step={0.05} digits={2} unit="x" defaultValue={1} onChange={setRate} aria-label="Speed of both clips" testid="compare-rate" className="w-14 rounded border border-line bg-surface-2 px-1 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none" />
         </div>
 
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface-2/50 px-2 py-1.5">

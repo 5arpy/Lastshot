@@ -4,7 +4,7 @@
  * changed. Opens from the nav bar, the tray, a frame's own bar or the
  * `lastshot://frames-panel` event.
  */
-import { CloseX } from "../components/Popup";
+import { CloseX, usePopupLayer } from "../components/Popup";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import pro from "lastshot-pro";
@@ -87,6 +87,22 @@ export default function FramesPanel({
   const [recording, setRecording] = useState(false);
   const [remind, setRemind] = useState(hintAlways);
   const [notice, setNotice] = useState("");
+  // Esc closes the panel (one layer per press); not while a hotkey is being recorded (Esc cancels that first).
+  const panel = useRef<HTMLElement | null>(null);
+  usePopupLayer(onClose, panel, open && !recording);
+  // Docked beside the page: what stands fixed at the right edge (the toast stack) moves left of the panel, as it does for the History dock.
+  useEffect(() => {
+    if (!open) return;
+    const root = document.documentElement.style;
+    if (root.getPropertyValue("--history-dock")) return;
+    const set = () => root.setProperty("--history-dock", `${Math.min(400, Math.round(window.innerWidth * 0.45))}px`);
+    set();
+    window.addEventListener("resize", set);
+    return () => {
+      window.removeEventListener("resize", set);
+      root.removeProperty("--history-dock");
+    };
+  }, [open]);
   // Apps with a window, for "Show over" (refreshed when the panel opens).
   const [apps, setApps] = useState<{ exe: string; title: string }[]>([]);
   useEffect(() => {
@@ -201,10 +217,9 @@ export default function FramesPanel({
 
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-[52] flex justify-end" onPointerDown={onClose}>
-      <aside
-        onPointerDown={(e) => e.stopPropagation()}
-        className="animate-fade flex h-full w-[400px] max-w-full flex-col border-l border-line bg-app shadow-2xl"
+    <div className="relative z-10 flex h-full shrink-0 justify-end" style={{ maxWidth: "45vw" }} data-docked="true">
+      <aside ref={panel}
+        className="animate-fade flex h-full w-[400px] max-w-full flex-col border-l border-line-3 bg-app"
         aria-label="Pop-outs"
       >
         <header className="flex items-center gap-2 border-b border-line px-4 py-3">
@@ -464,7 +479,7 @@ function FrameRow({
         </div>
       )}
 
-      <label className="mt-2 flex items-center gap-2 text-[11px] text-ink-3">
+      <div className="mt-2 flex items-center gap-2 text-[11px] text-ink-3">
         <span className="w-12">Opacity</span>
         <Slider
           min={5}
@@ -486,12 +501,13 @@ function FrameRow({
           digits={0}
           onChange={(v) => setOpacity(Math.round(v), 0)}
           aria-label={`Opacity of ${f.title}, percent`}
+          defaultValue={100}
           title="Type any opacity from 5 to 100 %"
           testid="frame-row-opacity"
           className="w-9 rounded border border-transparent bg-transparent px-0.5 text-right font-mono text-[10.5px] text-ink-2 hover:border-line focus:border-line focus:bg-surface-2 focus:outline-none"
         />
         <span className="-ml-1.5 font-mono text-[10.5px] text-ink-3">%</span>
-      </label>
+      </div>
 
       <div className="mt-2 flex flex-wrap items-center gap-1">
         <button type="button" className={chip(f.onTop)} onClick={() => upd(f, { onTop: !f.onTop })} title="Always on top">

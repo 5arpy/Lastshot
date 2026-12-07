@@ -6,7 +6,7 @@ import { registerShortcuts, type Shortcut } from "./shortcuts";
  * The latest `run` / `when` closures are always used, so the list can be
  * written inline; it is registered again only when its keys or labels change.
  */
-export function useShortcuts(scope: string, list: Shortcut[], enabled = true): void {
+export function useShortcuts(scope: string, list: Shortcut[], enabled = true, top = false): void {
   const ref = useRef(list);
   ref.current = list;
   const shape = list.map((s) => `${s.id ?? s.label}\u0001${s.keys}\u0001${s.group ?? ""}\u0001${s.inText ? 1 : 0}\u0001${s.context ?? ""}\u0001${s.mouse ? 1 : 0}`).join("\u0002");
@@ -26,6 +26,6 @@ export function useShortcuts(scope: string, list: Shortcut[], enabled = true): v
         return w ? w() : true;
       },
     }));
-    return registerShortcuts(scope, wrapped);
-  }, [scope, shape, enabled]);
+    return registerShortcuts(scope, wrapped, top ? { top } : undefined);
+  }, [scope, shape, enabled, top]);
 }

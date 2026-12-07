@@ -28,6 +28,8 @@ pub mod preview;
 #[cfg(not(feature = "pro"))]
 #[path = "preview_free.rs"]
 pub mod preview;
+pub mod mixer;
+pub(crate) mod mftracks;
 pub mod procaudio;
 pub mod rebuild;
 pub mod recorder;
@@ -37,6 +39,7 @@ pub mod selfcheck;
 pub mod shrink;
 #[cfg(all(test, windows, not(feature = "headless-sim")))]
 mod shrink_verify;
+mod tracks_check;
 pub mod tap;
 pub mod voice;
 pub mod watchdog;

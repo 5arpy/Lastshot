@@ -117,6 +117,7 @@ export function describeRecycle(r: RecycleResult): { tone: "ok" | "warn" | "err"
   if (r.recycled.length && r.deleted.length) return { tone: "warn", title: `Moved ${n(r.recycled.length)} to the Recycle Bin, deleted ${n(r.deleted.length)} for good`, body: "Ctrl+Z puts back the ones in the Recycle Bin." };
   if (r.deleted.length) return { tone: "warn", title: `Deleted ${n(r.deleted.length)} permanently`, body: "This can't be undone." };
   if (r.recycled.length && r.kept.length) return { tone: "warn", title: `Moved ${n(r.recycled.length)} to the Recycle Bin`, body: `${n(r.kept.length)} kept (no Recycle Bin on that drive). Ctrl+Z puts the others back.` };
+  if (r.recycled.length === 1) return { tone: "warn", title: "Moved to the Recycle Bin", body: `${r.recycled[0].split(/[\\/]/).pop()}. Ctrl+Z puts it back.` };
   if (r.recycled.length) return { tone: "warn", title: `Moved ${n(r.recycled.length)} to the Recycle Bin`, body: "Ctrl+Z puts them back." };
   return { tone: "info", title: "Nothing was deleted" };
 }

@@ -217,6 +217,17 @@ impl GuardSettings {
         self.defaults.iter().find(|d| d.flow == flow && d.roles().contains(&role))
     }
 
+    /// Puts `pick` first in the preferred list of `flow` for these roles (the
+    /// calls role when it is `[2]`). Nothing is added when no list exists for
+    /// them: the guard has no preference there, so there is nothing to fight.
+    pub fn prefer_first(&mut self, flow: Flow, roles: &[Role], pick: &DevicePick) {
+        let comm = roles == [2];
+        if let Some(d) = self.defaults.iter_mut().find(|d| d.flow == flow && d.comm == comm) {
+            d.order.retain(|x| x.id != pick.id);
+            d.order.insert(0, pick.clone());
+        }
+    }
+
     /// The policy for a change to `device_id` or to `exe`'s routing.
     pub fn policy_for(&self, exe: Option<&str>, device_id: Option<&str>) -> Policy {
         if let Some(p) = exe.and_then(|e| self.app(e)).and_then(|a| a.policy) {
@@ -816,6 +827,21 @@ mod tests {
         g.app_mut("Discord.exe").policy = None;
         g.tidy();
         assert!(g.apps.is_empty());
+    }
+
+    #[test]
+    fn keeping_the_users_windows_pick_makes_it_the_preferred_one() {
+        let pk = |id: &str| DevicePick { id: id.into(), name: id.to_uppercase() };
+        let mut g = GuardSettings::default();
+        g.prefer_first(0, &[0, 1], &pk("tv"));
+        assert!(g.defaults.is_empty(), "no preference, nothing to fight: nothing is added");
+        g.defaults.push(PreferredDefault { flow: 0, comm: false, order: vec![pk("arctis"), pk("tv")] });
+        g.defaults.push(PreferredDefault { flow: 0, comm: true, order: vec![pk("arctis")] });
+        g.prefer_first(0, &[0, 1], &pk("tv"));
+        assert_eq!(g.defaults[0].order.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["tv", "arctis"]);
+        assert_eq!(g.defaults[1].order.len(), 1, "the calls list is untouched by an everyday pick");
+        g.prefer_first(0, &[2], &pk("tv"));
+        assert_eq!(g.defaults[1].order[0].id, "tv");
     }
 
     #[test]

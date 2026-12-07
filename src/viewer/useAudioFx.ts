@@ -8,18 +8,36 @@
  * route stays until the next file; neutral settings then pass straight through the chain).
  * Needs the element to be loaded with crossOrigin="anonymous", or the browser mutes it.
  *
- * Route: element -> level (ReplayGain and fades) -> effects -> device; the analyser listens beside it.
+ * Route: element -> gate -> sum -> level (ReplayGain and fades) -> effects -> device; the analyser
+ * listens to the sum. A clip's separate sound tracks (useSoundTracks) join at the sum, each through
+ * its own volume, so the effects, fades and visualizer apply to them too; the gate closes the
+ * element's own sound while they play.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buildFxGraph, dbToGain, isNeutral, readFx, sanitizeFx, writeFx, type AudioFx, type FxGraph } from "./audioFx";
+
+interface Extra {
+  src: MediaElementAudioSourceNode;
+  gain: GainNode;
+  meter: AnalyserNode;
+}
 
 interface Wired {
   el: HTMLMediaElement;
   ctx: AudioContext;
   graph: FxGraph;
   src: MediaElementAudioSourceNode;
+  gate: GainNode;
+  sum: GainNode;
   lvl: GainNode;
   an: AnalyserNode | null;
+  extras: Map<HTMLMediaElement, Extra>;
+}
+
+/** A sound joined to the route: its volume, and a meter that reads it before the volume. */
+export interface FxInput {
+  gain: GainNode;
+  meter: AnalyserNode;
 }
 
 export interface FxOpts {
@@ -60,7 +78,14 @@ export function useAudioFx(video: HTMLVideoElement | null, opts: FxOpts = {}) {
     try {
       w.graph.dispose();
       w.an?.disconnect();
+      for (const x of w.extras.values()) {
+        x.src.disconnect();
+        x.meter.disconnect();
+        x.gain.disconnect();
+      }
       w.lvl.disconnect();
+      w.sum.disconnect();
+      w.gate.disconnect();
       w.src.disconnect();
       void w.ctx.close();
     } catch {
@@ -79,11 +104,15 @@ export function useAudioFx(video: HTMLVideoElement | null, opts: FxOpts = {}) {
       try {
         const ctx = new AudioContext({ latencyHint: "interactive" });
         const src = ctx.createMediaElementSource(video);
+        const gate = ctx.createGain();
+        const sum = ctx.createGain();
         const lvl = ctx.createGain();
         lvl.gain.value = base();
-        src.connect(lvl);
+        src.connect(gate);
+        gate.connect(sum);
+        sum.connect(lvl);
         const graph = buildFxGraph(ctx, lvl, ctx.destination, fx);
-        wired.current = { el: video, ctx, graph, src, lvl, an: null };
+        wired.current = { el: video, ctx, graph, src, gate, sum, lvl, an: null, extras: new Map() };
         setVer((v) => v + 1);
       } catch {
         return; // no Web Audio: the file keeps playing plainly
@@ -96,7 +125,7 @@ export function useAudioFx(video: HTMLVideoElement | null, opts: FxOpts = {}) {
         const an = w.ctx.createAnalyser();
         an.fftSize = 2048;
         an.smoothingTimeConstant = 0.72;
-        w.src.connect(an);
+        w.sum.connect(an);
         w.an = an;
         setVer((v) => v + 1);
       } catch {
@@ -175,6 +204,8 @@ export function useAudioFx(video: HTMLVideoElement | null, opts: FxOpts = {}) {
     reset,
     /** Whether the effects are on (for a lit button). */
     active: !isNeutral(fx),
+    /** How much Tame boom holds the bass down right now, in dB (0 when off, idle or not routed). */
+    tamed: useCallback(() => wired.current?.graph.tamed() ?? 0, []),
     /** The analyser for the visualizer (null until the route is built). */
     getAnalyser: useCallback(() => wired.current?.an ?? null, []),
     /** The route exists (a re-render hint for whoever shows the analyser). */
@@ -183,5 +214,49 @@ export function useAudioFx(video: HTMLVideoElement | null, opts: FxOpts = {}) {
     fadeInNext: (ms: number) => {
       nextFade.current = ms;
     },
+    /** Opens or closes the element's own sound (smoothly) while other sounds play in its place. */
+    gateOwn: useCallback((on: boolean) => {
+      const w = wired.current;
+      if (!w) return;
+      const t = w.ctx.currentTime;
+      w.gate.gain.cancelScheduledValues(t);
+      w.gate.gain.setTargetAtTime(on ? 1 : 0, t, 0.012);
+    }, []),
+    /** Joins another element's sound to the route (before the effects); null until the route exists. */
+    addInput: useCallback((el: HTMLMediaElement): FxInput | null => {
+      const w = wired.current;
+      if (!w) return null;
+      const had = w.extras.get(el);
+      if (had) return had;
+      try {
+        const src = w.ctx.createMediaElementSource(el);
+        const meter = w.ctx.createAnalyser();
+        meter.fftSize = 512;
+        const gain = w.ctx.createGain();
+        gain.gain.value = 0;
+        src.connect(meter);
+        src.connect(gain);
+        gain.connect(w.sum);
+        const x = { src, gain, meter };
+        w.extras.set(el, x);
+        return x;
+      } catch {
+        return null;
+      }
+    }, []),
+    /** Takes a joined element off the route. */
+    removeInput: useCallback((el: HTMLMediaElement) => {
+      const w = wired.current;
+      const x = w?.extras.get(el);
+      if (!w || !x) return;
+      w.extras.delete(el);
+      try {
+        x.src.disconnect();
+        x.meter.disconnect();
+        x.gain.disconnect();
+      } catch {
+        /* already gone */
+      }
+    }, []),
   };
 }

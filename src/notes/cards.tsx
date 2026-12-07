@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { keyOf } from "../lib/libraryStore";
 import { fs, type FsEntry } from "../lib/files";
+import { matchDiskEntry, parseQuery, queryEmpty } from "../lib/explorer";
 import { clock } from "../lib/timefmt";
 import { formatBytes, formatRelativeTime } from "../lib/format";
 import { shownPath } from "../lib/pathDisplay";
@@ -313,19 +314,9 @@ export function sortEntries(list: FsEntry[], key: SortKey, desc: boolean): FsEnt
 }
 
 export function filterEntries(list: FsEntry[], text: string): FsEntry[] {
-  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return list;
-  return list.filter((e) => {
-    const n = e.name.toLowerCase();
-    return words.every((w) => {
-      const m = /^([<>])(\d+(?:\.\d+)?)\s*(kb|mb|gb)$/.exec(w);
-      if (m) {
-        const v = Number(m[2]) * ({ kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3 }[m[3] as "kb"] ?? 1);
-        return m[1] === ">" ? e.size > v : e.size < v;
-      }
-      return n.includes(w);
-    });
-  });
+  const pq = parseQuery(text);
+  if (queryEmpty(pq)) return list;
+  return list.filter((e) => matchDiskEntry(pq, { name: e.name, path: e.path, dir: e.dir, size: e.size, modified: e.modifiedMs, created: e.createdMs }));
 }
 
 export function FolderBlock({ raw, onRaw, onRemove, seen, onSeen }: CardProps) {
@@ -438,6 +429,7 @@ export function FolderBlock({ raw, onRaw, onRemove, seen, onSeen }: CardProps) {
       </div>
       <div className="flex items-center gap-1.5 border-b border-line px-2.5 py-1">
         <input
+          data-live-box=""
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           onBlur={() => filter !== (f.filter ?? "") && set({ filter })}

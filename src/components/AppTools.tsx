@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { applyControlPrefs, controlPrefs, controlPrefsChanged, resetControlPrefs } from "../lib/valueControl";
 import { lastshot, type FreshBackup, type GuardStatus, type RecorderHealth, type StartupStatus } from "../lib/bridge";
 import { Row } from "./ui";
 import type { AppSettings } from "../lib/types";
@@ -7,9 +8,13 @@ import { CloseX, useEscClose } from "./Popup";
 import { confirmAsk } from "../lib/confirm";
 import { errSentence } from "../lib/errors";
 import { DEFAULT_MODULE_PREFS, modulePrefs } from "../fileview/prefs";
+import { rememberUndone } from "../lib/settingNames";
+import { RESTORE_LABEL, appScope, nameNextSettings, recordApp, skipNextSettings, type RestoreData } from "../lib/history/ops";
+import { stepScope } from "../lib/history/panel";
+import { Portal } from "../lib/layers";
 
 /** Settings that belong to this PC (folders, devices): import and reset keep them. */
-export const MACHINE_FIELDS = ["outputDir", "recordingDir", "screenshotDir", "libraryFolders", "micDeviceId", "snipSaveToFolder"] as const;
+export const MACHINE_FIELDS = ["outputDir", "recordingDir", "screenshotDir", "libraryFolders", "micDeviceId", "micDeviceIds", "snipSaveToFolder"] as const;
 
 /** What an import or a reset applies: everything except this PC's folders and devices. */
 export function portableSettings(s: Partial<AppSettings>): Partial<AppSettings> {
@@ -33,7 +38,7 @@ export function changedFields(now: Partial<AppSettings>, next: Partial<AppSettin
 }
 
 /** Whether the viewer and Files preferences (kept by the page, not in the settings file) differ from how Lastshot comes. */
-export const modulePrefsChanged = (): boolean => JSON.stringify(modulePrefs.get()) !== JSON.stringify(DEFAULT_MODULE_PREFS);
+export const modulePrefsChanged = (): boolean => JSON.stringify(modulePrefs.get()) !== JSON.stringify(DEFAULT_MODULE_PREFS) || controlPrefsChanged();
 
 export type RestoreOutcome =
   | { status: "none" }
@@ -59,22 +64,39 @@ export async function restoreDefaults(settings: AppSettings, onApply: (p: Partia
   const parts = [keys.length ? `${keys.length} setting${keys.length === 1 ? "" : "s"}` : "", prefs ? "the viewer and file-list preferences" : ""].filter(Boolean).join(" and ");
   const yes = await confirmAsk({
     title: "Restore every setting to its default?",
-    body: `${parts[0].toUpperCase()}${parts.slice(1)} go back to how Lastshot comes. Your folders, devices, game profiles and clips stay. Undo is offered right after, and Ctrl+Z works too.`,
+    body: `${parts[0].toUpperCase()}${parts.slice(1)} ${keys.length + (prefs ? 1 : 0) === 1 ? "goes" : "go"} back to how Lastshot comes. Your folders, devices, game profiles and clips stay. Undo is offered right after, and Ctrl+Z works too.`,
     confirmLabel: "Restore defaults",
     danger: true,
   });
   if (!yes) return { status: "cancelled" };
   const was = Object.fromEntries(keys.map((k) => [k, (settings as unknown as Record<string, unknown>)[k]])) as Partial<AppSettings>;
   const prefsWas = modulePrefs.get();
-  if (keys.length && !(await onApply(next))) return { status: "failed", text: "Nothing was changed." };
-  if (prefs) modulePrefs.resetAll();
+  const controlsWas = controlPrefs();
+  // The whole restore is ONE step "Restore defaults" of the Settings history (card T16): the settings
+  // and the viewer and file-list preferences, as plain data, so Ctrl+Z, the note's Undo and a restart replay it.
+  if (keys.length) skipNextSettings();
+  if (keys.length && !(await onApply(next))) return (skipNextSettings(false), { status: "failed", text: "Nothing was changed." });
+  if (prefs) (modulePrefs.resetAll(), resetControlPrefs());
+  const step: RestoreData = {
+    before: was as Record<string, unknown>,
+    after: Object.fromEntries(keys.map((k) => [k, (next as Record<string, unknown>)[k]])),
+    prefs: prefs ? { modules: prefsWas, controls: controlsWas } : undefined,
+  };
+  recordApp(RESTORE_LABEL, { kind: "settings.restore", data: step }, { noGroup: true });
+  // The Undo toast says how many went back: "Undone: Restore defaults (3 settings)".
+  rememberUndone(RESTORE_LABEL, `${RESTORE_LABEL} (${[keys.length ? `${keys.length} setting${keys.length === 1 ? "" : "s"}` : "", prefs ? "viewer and file-list preferences" : ""].filter(Boolean).join(" and ")})`);
+  const node = appScope().tree.cur;
   return {
     status: "done",
     n: keys.length + (prefs ? 1 : 0),
     prefs,
     undo: async () => {
+      // While the step is the last one, the Undo is that step (one note with Redo); after newer changes, only it is put back.
+      const s = appScope();
+      if (s.canUndo && s.tree.cur === node) return (await stepScope(s, "undo")).ok !== false;
+      if (keys.length) nameNextSettings(`Undo ${RESTORE_LABEL.toLowerCase()}`);
       if (keys.length && !(await onApply(was))) return false;
-      if (prefs) modulePrefs.replaceAll(prefsWas);
+      if (prefs) (modulePrefs.replaceAll(prefsWas), applyControlPrefs(controlsWas));
       return true;
     },
   };
@@ -98,7 +120,7 @@ export function SettingsFileRow({
     const path = await save({ defaultPath: "Lastshot settings.json", filters: [{ name: "Lastshot settings", extensions: ["json"] }] });
     if (!path) return;
     try {
-      await lastshot.settingsExportWith(path, modulePrefs.get());
+      await lastshot.settingsExportWith(path, { ...modulePrefs.get(), controls: controlPrefs() });
       say(true, `Saved to ${path} (with the viewer and file-list preferences).`);
     } catch (e) {
       say(false, errSentence(e));
@@ -115,7 +137,7 @@ export function SettingsFileRow({
       // The viewer and Files preferences travel in the same file (older files have none).
       const extra = await lastshot.settingsReadExtra(path).catch(() => null);
       const prefs = !!extra && typeof extra === "object";
-      if (prefs) modulePrefs.replaceAll(extra);
+      if (prefs) (modulePrefs.replaceAll(extra), applyControlPrefs((extra as { controls?: unknown }).controls));
       say(true, n || prefs ? `Imported: ${n} setting${n === 1 ? "" : "s"} changed${prefs ? ", and the viewer and file-list preferences" : ""}. Your folders stay as they are.` : "Imported: it matched your settings already.");
     } catch (e) {
       say(false, errSentence(e));
@@ -414,8 +436,9 @@ export function LogViewer({ onClose }: { onClose: () => void }) {
     if (el) el.scrollTop = el.scrollHeight;
   };
   return (
-    <div
-      className="fixed inset-0 z-[80] flex items-center justify-center bg-black/45 p-6"
+    <Portal>
+<div
+      className="fixed inset-0 z-[900] flex items-center justify-center bg-black/45 p-6"
       role="dialog"
       aria-modal="true"
       aria-label="Log"
@@ -465,5 +488,6 @@ export function LogViewer({ onClose }: { onClose: () => void }) {
         </p>
       </div>
     </div>
+</Portal>
   );
 }

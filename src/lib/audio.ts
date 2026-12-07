@@ -51,6 +51,37 @@ export function dbToPos(db: number): number {
   return Math.min(1, Math.max(0, (db + 60) / 72));
 }
 
+/** The name a person knows an app by: "valorant-win64-shipping.exe" -> "Valorant", "brave.exe" -> "Brave" (as the engine, the library and game detection say it). */
+const KNOWN_APPS: Record<string, string> = {
+  "valorant-win64-shipping": "Valorant",
+  valorant: "Valorant",
+  msedge: "Microsoft Edge",
+  chrome: "Google Chrome",
+  discord: "Discord",
+  spotify: "Spotify",
+  teams: "Microsoft Teams",
+  "ms-teams": "Microsoft Teams",
+  obs64: "OBS Studio",
+  vlc: "VLC",
+  firefox: "Firefox",
+  steam: "Steam",
+  robloxplayerbeta: "Roblox",
+  voicemeeter: "Voicemeeter",
+  voicemeeterpro: "Voicemeeter",
+  voicemeeter8: "Voicemeeter",
+  voicemeeter8x64: "Voicemeeter",
+  voicemeeterpro_x64: "Voicemeeter",
+  voicemeeter_x64: "Voicemeeter",
+};
+export function prettyAppName(exe: string): string {
+  const base = exe.replace(/\.exe$/i, "");
+  const key = base.toLowerCase();
+  if (KNOWN_APPS[key]) return KNOWN_APPS[key];
+  const t = base.replace(/-win(64|32)(-shipping)?$/i, "").replace(/[-_]+/g, " ").trim();
+  if (!t) return base;
+  return t === t.toLowerCase() ? t.replace(/(^|\s)\S/g, (c) => c.toUpperCase()) : t;
+}
+
 /** Voicemeeter's own virtual outputs/inputs, listed first in "Send to". */
 export function isVoicemeeterDevice(name: string): boolean {
   return /voicemeeter|vb-audio/i.test(name);

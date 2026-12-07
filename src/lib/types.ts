@@ -118,19 +118,88 @@ export interface ReplayStatus {
 export interface SourceHealth {
   /** The user asked for this source. */
   wanted: boolean;
-  /** "off" | "starting" | "ok" | "waiting" | "failed" | "muted" | "silent". */
-  state: "off" | "starting" | "ok" | "waiting" | "failed" | "muted" | "silent";
+  /** "off" | "starting" | "ok" | "waiting" | "failed" | "muted" | "silent" | "note" (recorded, with something worth knowing). */
+  state: "off" | "starting" | "ok" | "waiting" | "failed" | "muted" | "silent" | "note";
   /** The device name ("Arctis Nova 7 Chat"), when known. */
   device: string;
   /** What of it is taken ("Everything you hear", "Only Discord", "Everything except Spotify"). */
   scope: string;
   /** Why it is not "ok", in plain words (null when it is). */
   note: string | null;
+  /** PC sound: an app that plays on an output nothing records (the fix buttons use it). */
+  elsewhere?: Elsewhere | null;
+}
+
+/** An app playing on an output the clip doesn't record. */
+export interface Elsewhere {
+  /** As people say it ("Valorant"). */
+  app: string;
+  exe: string;
+  deviceId: string;
+  /** Short device name ("VB3"). */
+  device: string;
+}
+
+/** One stream the clip records right now. */
+export interface RecordedStream {
+  key: string;
+  label: string;
+  mic: boolean;
 }
 
 export interface AudioHealth {
   pc: SourceHealth;
   mic: SourceHealth;
+  /** Every stream recorded right now (apps, outputs, mics). */
+  sources?: RecordedStream[];
+}
+
+/** One output in the sources picker. */
+export interface OutputSource {
+  id: string;
+  name: string;
+  /** Windows' default output. */
+  isDefault: boolean;
+  /** Level now, dBFS (-100 = silence). */
+  db: number;
+  /** A sound router (Voicemeeter, a virtual cable) reads it. */
+  routerInput: boolean;
+}
+
+/** One app with sound now. */
+export interface AppSource {
+  exe: string;
+  name: string;
+  db: number;
+  /** The outputs (ids) its sound is on. */
+  outputs: string[];
+}
+
+/** What can be recorded now (record_sources_view). */
+export interface SourcesView {
+  outputs: OutputSource[];
+  apps: AppSource[];
+  mics: AudioDevice[];
+  /** Per-app sound works on this Windows. */
+  perApp: boolean;
+  /** A running sound router ("Voicemeeter"). */
+  router: string | null;
+  /** The outputs (ids) the router plays on now. */
+  routerOutputs?: string[];
+}
+
+/** The tracks a clip saved now would have (record_tracks_now): "Mix" first. */
+export interface TrackPreview {
+  on: boolean;
+  names: string[];
+}
+
+/** One recorded stream's level now (record_stream_levels). */
+export interface StreamLevel {
+  key: string;
+  label: string;
+  mic: boolean;
+  db: number;
 }
 
 export interface ClipMetadata {
@@ -215,6 +284,47 @@ export interface ShrinkResult {
   copy_warning?: string;
   /** Why this took longer than a plain cut. */
   note?: string;
+}
+
+/** The viewer's quick-edit save (src-tauri/src/quick_edit.rs QuickArgs). */
+export interface QuickEditArgs {
+  key: string;
+  path: string;
+  /** Kept parts, seconds, in play order. */
+  parts: [number, number][];
+  exact?: boolean;
+  /** Fractions of the source frame (before the turn). */
+  crop?: { x: number; y: number; w: number; h: number } | null;
+  /** Clockwise quarter turns on top of the clip's own. */
+  turn?: number;
+  speed?: number;
+  /** Sound volume baked in, 1 = as is (up to 8, limited). */
+  gain?: number;
+  soundOnly?: boolean;
+  dest: "clips" | "replace" | "share" | "send";
+  name?: string;
+}
+
+/** A finished quick-edit save. */
+export interface QuickEditDone extends ShrinkResult {
+  /** "copy" (lossless), "render" (encoded), "shrink" (the lossless cut did not fit the share size). */
+  route: string;
+  over?: boolean;
+  clip?: ClipMetadata;
+  /** Where each part really starts in the source (lossless: its key frame). */
+  starts: number[];
+  /** Overwrite: hand to quickEditUndo to put the original back. */
+  undo?: string;
+  /** Overwrite of an MKV: the clip's old path (it is an .mp4 now). */
+  replaced?: string;
+}
+
+/** Where a lossless cut of a clip can start. */
+export interface CutKeys {
+  keys: number[];
+  duration: number;
+  lossless: boolean;
+  why?: string;
 }
 
 /** One piece of an export: `path` from `start` to `end` seconds (null = to the end). */
@@ -399,9 +509,13 @@ export interface CameraInfo {
   name: string;
 }
 
-/** Whose sound the PC-sound track records. */
+/** Whose sound the PC-sound track records. "only"/"except" are old profiles (one app). */
 export type AppAudio =
   | { kind: "all" }
+  | { kind: "defaultOutput" }
+  | { kind: "outputs"; ids: string[] }
+  | { kind: "apps"; exes: string[] }
+  | { kind: "allExcept"; exes: string[] }
   | { kind: "only"; exe: string }
   | { kind: "except"; exe: string };
 
@@ -518,7 +632,7 @@ export interface AppSettings {
   /** When the foreground game leaves focus, save its last 30 s automatically. */
   autosaveOnGameExit: boolean;
   /** The save card: "auto" (windowed games and the desktop; never over a full-screen game: another screen, else sound, tray dot and summary), "always" (over borderless games too) or "off". */
-  saveCard?: "auto" | "always" | "off";
+  saveCard?: "auto" | "always" | "elsewhere" | "off";
   /** The save card's size. */
   saveCardSize?: "small" | "normal" | "large";
   /** Seconds the save card stays (1-10). */
@@ -557,12 +671,36 @@ export interface AppSettings {
   discordShowButton: boolean;
   /** Also show a status while nothing is being captured. */
   discordShowIdle: boolean;
+  /** Also show Lastshot's own card next to the game's own (friends see it in the full profile). Default off. */
+  discordSecondCard?: boolean;
+  /** Exes the user marked as games (lower case, "mygame.exe"). */
+  discordGames?: string[];
+  /** Exes the user marked as not a game. */
+  discordNotGames?: string[];
+  /** Exes Lastshot learned as games by how they played. */
+  discordLearned?: string[];
+  /** Per game (T67, U6): hide it from the card, its own line under the name, its own name. One row per exe; empty = the default. */
+  discordGameCards?: DiscordGameCard[];
+  /** The card stops showing the game after this many minutes with no keyboard, mouse or controller input (T69, U8); 0 = off. Default 10. */
+  discordAwayMinutes?: number;
+  /** While away: "hide" (nothing, the default) or "away" (the second line says Away). */
+  discordAwayMode?: "hide" | "away";
+  /** Hold Lastshot's toasts while you stream or screen-share (T71); default on. */
+  discordHideToastsStreaming?: boolean;
   /** System (game) audio volume in the mix, 0-100. Applies live. */
   gameVolume: number;
   /** Microphone volume in the mix, 0-100. Applies live. */
   micVolume: number;
   /** Specific microphone device ID, or null for Windows default console device. */
   micDeviceId?: string | null;
+  /** Several microphones at once (ids; "default" = Windows' default). Empty = micDeviceId. */
+  micDeviceIds?: string[];
+  /** Lastshot's own sound (viewer, previews) goes into clips too. */
+  recordOwnSound?: boolean;
+  /** "Separate tracks in clips": after the mix (track 1), each kind of sound heard on its own track. On by default. */
+  separateTracks?: boolean;
+  /** Shares (Discord, the clipboard) keep every track; off: the mix only. */
+  shareTracks?: boolean;
   /** "Clean up my voice": low cut, noise gate, compressor, limiter on the mic. Applies live. */
   cleanVoice?: boolean;
   /**
@@ -586,6 +724,8 @@ export interface AppSettings {
   updateTrack: "auto" | "stable" | "beta";
   /** "Shrink & copy" size limit in MB (Discord's free cap is 10). */
   shareSizeMb: number;
+  /** Discord channels to send clips to from the Share menu (webhook URLs; at most 20). */
+  discordChannels?: { name: string; url: string }[];
   /** Hotkey that opens the snipping overlay. */
   hotkeySnip: string;
   /** Also save every snip as a PNG in <clips folder>\Screenshots. */
@@ -694,6 +834,8 @@ export interface AppSettings {
   recordingDir: string;
   /** Hides folder paths on screen. */
   streamerMode: boolean;
+  /** The mouse wheel over a knob, slider or number: "volume" (default), "all" or "never". */
+  wheelPolicy: "volume" | "all" | "never";
   /** In-app shortcut rebindings: "scope:id" -> keys ("" = no key). */
   shortcuts: Record<string, string>;
   /** UI scale of the app windows (1 = 100 %). */
@@ -925,6 +1067,30 @@ export interface ProfileMapEntry {
 
 /** The window currently owning focus, as reported by the native backend. */
 /** What the Discord status shows right now (Settings › App › Discord status). */
+/** One game's own card settings (settings.rs GameCard). */
+export interface DiscordGameCard {
+  exe: string;
+  /** Lastshot on this game's card (T76, T78): Automatic = only when the game shows no card of its own. Old profiles had "hide" (= never): read by the backend, never written. */
+  card: "automatic" | "always" | "never";
+  line: string;
+  name: string;
+  /** While you are away (U8): the global choice, keep showing the game, show Away, or hide it. Missing = automatic. */
+  away?: "automatic" | "keep" | "away" | "hide";
+}
+
+/** The record the card is built from (discord_card.rs Card as JSON): what Discord is sent, and what the preview draws. */
+export interface DiscordCard {
+  name: string | null;
+  details: string | null;
+  state: string | null;
+  start: number;
+  largeImage: string | null;
+  largeText: string | null;
+  smallImage: string | null;
+  smallText: string | null;
+  button: { label: string; url: string } | null;
+}
+
 export interface DiscordStatus {
   enabled: boolean;
   /** Connected to a running Discord. */
@@ -932,6 +1098,37 @@ export interface DiscordStatus {
   /** "" = nothing is shown. */
   details: string;
   state: string;
+  /** Discord turned the status down, in its own words ("" = accepted). Older builds leave it out. */
+  refused?: string;
+  /** A game is running, so the status is shown. */
+  game?: boolean;
+  /** The game found ("Valorant") and its exe. */
+  gameName?: string;
+  gameExe?: string;
+  /** The card's big picture now (the game's icon, else Lastshot's; "" = nothing shown). */
+  icon?: string;
+  /** The game's own icon is used, with Lastshot's in its corner. */
+  gameIcon?: boolean;
+  /** Games Lastshot learned by itself from how they played. */
+  learned?: string[];
+  /** The game sends its own Discord card (true, or the words of how it was found: "its Discord app is in its exe"). Lastshot then stays out of it. Older builds leave it out. */
+  ownCard?: boolean | string;
+  /** The game's start, unix seconds (the card's timer). */
+  startedUnix?: number;
+  /** Why the game counts, in words ("it is installed in Riot Games"); "" with no game. */
+  why?: string;
+  /** Which card goes out: ours | second | waiting | none | off | idle | away (you are away and chose to show nothing) | "". */
+  card?: string;
+  /** The record the frame is made from (null = nothing is sent). Sent under `record` because `card` is the label above. */
+  record?: DiscordCard | null;
+  /** Why Discord refused, as a key: "pid" (the game's id was refused; the card shows under Lastshot's), "payload" (code 4000), "other", "" = accepted. */
+  refusedKey?: "pid" | "payload" | "other" | "";
+  /** One sentence: why Lastshot's card is on or off for the game shown (T77); "" with the replay off. */
+  cardWhy?: string;
+  /** The game shown is not in front: it was the last one in front (T81, T83), kept while another app is. */
+  lastFront?: boolean;
+  /** You are away: no input for the Away minutes (the card is hidden or says Away, by the choice). */
+  away?: boolean;
 }
 
 export interface ForegroundGame {

@@ -19,6 +19,7 @@
  * `Home`, `End`, `PageUp`, `PageDown`, `Insert`) or a symbol (`?`, `[`, `+`).
  * Symbols are matched by the character typed, so `?` needs no `Shift+`.
  */
+import { isTextField } from "./keyFocus";
 
 export interface Shortcut {
   /** "Ctrl+Shift+R", "F2", "?" … Several alternatives: "F1 | ?". */
@@ -63,7 +64,11 @@ interface Reg {
   scope: string;
   list: Shortcut[];
   seq: number;
+  /** A mode laid over its host (the viewer's quick edit): it wins over every other registration but the app's own, whatever registers later. */
+  top?: boolean;
 }
+/** The order keys are tried in: a tab's own before app-wide, a mode on top first, then the newest. */
+const order = (a: Reg, b: Reg) => Number(a.scope === APP) - Number(b.scope === APP) || Number(!!b.top) - Number(!!a.top) || b.seq - a.seq;
 
 let regs: Reg[] = [];
 let seq = 0;
@@ -206,9 +211,9 @@ function remember(scope: string, s: Pick<Shortcut, "keys" | "label" | "id" | "gr
  * Adds `list` for `scope` until the returned function is called. Later
  * registrations take a key before earlier ones.
  */
-export function registerShortcuts(scope: string, list: Shortcut[]): () => void {
+export function registerShortcuts(scope: string, list: Shortcut[], opts?: { top?: boolean }): () => void {
   install();
-  const reg: Reg = { scope, list, seq: ++seq };
+  const reg: Reg = { scope, list, seq: ++seq, top: !!opts?.top };
   regs.push(reg);
   list.forEach((s) => remember(scope, s));
   notify();
@@ -275,7 +280,7 @@ export function allShortcuts(): ShortcutInfo[] {
 export function activeShortcuts(): (ShortcutInfo & { run: () => void })[] {
   const out: (ShortcutInfo & { run: () => void })[] = [];
   const seen = new Set<string>();
-  for (const r of [...regs].sort((a, b) => b.seq - a.seq)) {
+  for (const r of [...regs].sort(order)) {
     for (const s of r.list) {
       const k = keyOf(r.scope, idOf(s));
       if (seen.has(k) || !usable(r, s)) continue;
@@ -375,18 +380,21 @@ export function findClashes(list: { scope: string; id: string; label: string; ke
 
 // ------------------------------------------------------------------ dispatch
 
-export const isTextField = (t: EventTarget | null): boolean => {
-  const el = t as HTMLElement | null;
-  if (!el || !el.tagName) return false;
-  if (el.isContentEditable) return true;
-  if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
-  if (el.tagName !== "INPUT") return false;
-  const type = (el as HTMLInputElement).type;
-  return !["checkbox", "radio", "range", "button", "submit", "reset", "color", "file"].includes(type);
-};
+export { isTextField };
 
 /** Runs the shortcut for this key event, if any. Exported for tests. */
+let keyNow: KeyboardEvent | null = null;
+/** The key event being dispatched: a shortcut's `when` may ask which key it is (the side list keeps only some). */
+export const currentKey = (): KeyboardEvent | null => keyNow;
 export function dispatchKey(e: KeyboardEvent): boolean {
+  keyNow = e;
+  try {
+    return dispatchKey1(e);
+  } finally {
+    keyNow = null;
+  }
+}
+function dispatchKey1(e: KeyboardEvent): boolean {
   if (e.defaultPrevented && !(e as KeyboardEvent & { __lsGuard?: boolean }).__lsGuard) return false;
   if (e.isComposing) return false;
   const combo = comboFromEvent(e);
@@ -394,7 +402,7 @@ export function dispatchKey(e: KeyboardEvent): boolean {
   const typing = isTextField(e.target);
   // A tab's own key wins over an app-wide one on the same combo (the user
   // chose "keep both"); otherwise the newest registration wins.
-  for (const r of [...regs].sort((a, b) => Number(a.scope === APP) - Number(b.scope === APP) || b.seq - a.seq)) {
+  for (const r of [...regs].sort(order)) {
     if (disabledScopes.has(r.scope)) continue;
     for (const s of r.list) {
       if (s.mouse || (typing && !s.inText)) continue;

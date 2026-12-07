@@ -40,6 +40,8 @@ const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
 const TRACK_UID: u32 = 0x73C5;
 const TRACK_TYPE: u32 = 0x83;
+const FLAG_DEFAULT: u32 = 0x88;
+const TRACK_NAME: u32 = 0x536E;
 const FLAG_LACING: u32 = 0x9C;
 const LANGUAGE: u32 = 0x22_B59C;
 const DEFAULT_DURATION: u32 = 0x23_E383;
@@ -315,6 +317,8 @@ impl MkvWriter {
         let tracks_at = b.len() as u64;
         let m = begin(&mut b, TRACKS);
         let mut wt = Vec::with_capacity(tracks.len());
+        // The first sound track (the mix) is the default; the rest are listed.
+        let first_sound = tracks.iter().position(|t| !t.is_video());
         for (i, c) in tracks.iter().enumerate() {
             let e = begin(&mut b, TRACK_ENTRY);
             let number = i as u64 + 1;
@@ -322,6 +326,12 @@ impl MkvWriter {
             put_uint(&mut b, TRACK_UID, number);
             put_uint(&mut b, TRACK_TYPE, if c.is_video() { 1 } else { 2 });
             put_uint(&mut b, FLAG_LACING, 0);
+            if !c.is_video() && first_sound != Some(i) {
+                put_uint(&mut b, FLAG_DEFAULT, 0);
+            }
+            if let Some(n) = c.name.as_deref().filter(|n| !n.is_empty()) {
+                put_bytes(&mut b, TRACK_NAME, n.as_bytes());
+            }
             put_bytes(&mut b, LANGUAGE, b"und");
             put_bytes(&mut b, CODEC_ID, codec_name(c.codec).as_bytes());
             if !c.config.is_empty() {
@@ -729,12 +739,14 @@ struct RTrack {
 
 fn track_entry(e: &[u8]) -> RTrack {
     let (mut number, mut name, mut private, mut default_ns, mut problem) = (0, String::new(), None, None, None);
+    let mut title: Option<String> = None;
     let mut delay_ns = 0;
     let (mut width, mut height, mut rate, mut channels) = (0, 0, 8000.0, 1);
     for (id, v) in elems(e) {
         match id {
             TRACK_NUMBER => number = uint(v).unwrap_or(0),
             CODEC_ID => name = string(v),
+            TRACK_NAME => title = Some(string(v)).filter(|t| !t.trim().is_empty()),
             CODEC_PRIVATE if v.len() > MAX_CODEC_PRIVATE => problem = Some("CodecPrivate too large"),
             CODEC_PRIVATE => private = Some(v),
             DEFAULT_DURATION => default_ns = uint(v).filter(|&d| d > 0),
@@ -782,7 +794,7 @@ fn track_entry(e: &[u8]) -> RTrack {
                 None => Vec::new(),
             };
             // The timescale is set once Info's TimestampScale is surely known.
-            Some(TrackConfig { codec, timescale: 0, width, height, sample_rate, channels, config, bitrate: 0 })
+            Some(TrackConfig { codec, timescale: 0, width, height, sample_rate, channels, config, bitrate: 0, name: title })
         }
         _ => None,
     };

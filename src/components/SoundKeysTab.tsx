@@ -1,3 +1,4 @@
+import PresetOrCustom from "./PresetOrCustom";
 import { useEffect, useState } from "react";
 import { type AppView, type GuardSettings, type GuardView } from "../lib/devices";
 import { SOUND_KEYS, keyClash, soundAccelFromEvent, type SoundKey } from "../lib/soundKeys";
@@ -153,17 +154,19 @@ export default function SoundKeysTab({
         </label>
         <label className="flex items-center gap-2">
           Step
-          <select
+          <PresetOrCustom
             value={s.volStep}
-            onChange={(e) => set({ volStep: Number(e.target.value) })}
+            presets={[1, 2, 5, 10, 25].map((n) => ({ value: n, label: `${n}% per press` }))}
+            min={1}
+            max={50}
+            step={1}
+            unit="%"
+            defaultValue={5}
+            onChange={(v) => set({ volStep: v })}
+            aria-label="Volume step per press"
             className="rounded-md border border-line bg-surface-2 px-2 py-1 text-[12px] text-ink"
-          >
-            {[...new Set([1, 2, 5, 10, 25, s.volStep])].sort((x, y) => x - y).map((n) => (
-              <option key={n} value={n}>
-                {n}% per press
-              </option>
-            ))}
-          </select>
+            fieldClassName="w-14 rounded-md border border-line bg-surface-2 px-1.5 py-1 text-right text-[12px] text-ink"
+          />
         </label>
       </div>
       <p className="text-[11px] leading-relaxed text-ink-4">

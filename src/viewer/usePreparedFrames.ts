@@ -30,6 +30,8 @@ export interface PreparedFramesArgs {
   budgetMB: number;
   /** Seconds each side of the playhead the automatic window covers. */
   span: number;
+  /** True while this is a tab restored at start that nobody asked for yet: nothing renders by itself. */
+  waits?: () => boolean;
   /** Changes when the file's bytes change (size, date): the sample table and the frames are dropped. */
   fileVer?: string;
 }
@@ -154,21 +156,24 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
         cache.waiting(r);
         return;
       }
-      if (cache.status.state === "preparing") {
+      if (cache.running) {
+        const making = cache.status.state === "preparing";
         resumeAtPause.current = cache.status.explicit;
         token.current++;
-        cache.pause(cache.status.explicit ? "Paused while playing: it carries on when you pause" : null);
+        cache.pause(cache.status.explicit && making ? "Paused while playing: it carries on when you pause" : null);
       }
     };
     const paused = () => {
       if (!resumeAtPause.current) return;
       resumeAtPause.current = false;
       const r = cache.status.range;
-      if (cache.status.state === "paused" && cache.status.explicit && r && args.current.active) void prepareRef.current(r, true, cache.status.done > 0);
+      if ((cache.status.state === "paused" || cache.status.state === "ready") && cache.status.explicit && r && args.current.active) void prepareRef.current(r, true, cache.status.done > 0);
     };
     v.addEventListener("pause", paused);
     const seeking = () => {
       if (held.current !== null && !ours.current.some((x) => Math.abs(x - v.currentTime) < 2e-3)) hold(null);
+      // A running job follows the playhead (the bar, the wheel, a jump): the frames there are made next, the far side goes.
+      if (v.paused) cache.aim(held.current ?? v.currentTime, 0);
     };
     v.addEventListener("play", play);
     v.addEventListener("seeking", seeking);
@@ -188,13 +193,13 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
       cache.clear();
       return;
     }
-    if (cache.status.state === "preparing") cache.pause("Paused when the tab was left");
+    if (cache.running) cache.pause("Paused when the tab was left");
     const t = window.setTimeout(() => cache.clear(), 30_000);
     return () => window.clearTimeout(t);
   }, [a.active, cache]);
 
   const prepare = useCallback(
-    async (range: FrameRange, explicit = true, keep = false) => {
+    async (range: FrameRange, explicit = true, keep = false, dir = 0) => {
       const g = args.current;
       const v = g.video;
       // Never before the first frame; never while playing (a part asked for then starts at the next pause).
@@ -228,6 +233,7 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
         explicit,
         lowMemory: low,
         keep,
+        dir,
       });
     },
     [cache],
@@ -279,18 +285,25 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
       const v = g.video;
       if (!v || !v.paused || !g.active || g.mode === "off" || !(v.videoWidth > 0)) return;
       const st = cache.status;
-      if (st.explicit && st.state !== "idle" && st.state !== "error") return;
       const at = held.current ?? v.currentTime;
+      // A running job turns to the playhead at once (the frames ahead of the way of travel first).
+      cache.aim(at, dir);
+      if (st.explicit && st.state !== "idle" && st.state !== "error") {
+        // A part asked for, waiting with the memory full or paused: it carries on around here.
+        if (!cache.running && st.range && at >= st.range.from && at <= st.range.to && (st.state === "ready" || st.state === "paused") && !cache.has(at)) void prepare(st.range, true, st.done > 0, dir);
+        return;
+      }
       const r = st.range;
       // Already there (or on its way) with room ahead in the direction of travel.
       const room = Math.min(1, g.span / 3);
       const inside = !!r && at >= r.from && at <= r.to && (dir < 0 || r.to - at > room || r.to >= (g.dur || v.duration || 0) - 0.05) && (dir > 0 || at - r.from > room || r.from <= 0.05);
-      if (inside && (st.state === "preparing" || st.state === "ready")) return;
-      if (inside && st.state === "paused") {
-        void prepare(r!, false, st.done > 0);
+      if (inside && (st.state === "preparing" || (st.state === "ready" && (cache.running || cache.has(at))))) return;
+      if (inside && (st.state === "paused" || st.state === "ready")) {
+        void prepare(r!, false, st.done > 0, dir);
         return;
       }
-      void prepare(autoWindow(at, dir, g.span, g.dur || v.duration || 0), false);
+      // Somewhere else: the old spot is let go and the window here is made, the playhead's group first.
+      void prepare(autoWindow(at, dir, g.span, g.dur || v.duration || 0), false, false, dir);
     },
     [cache, prepare],
   );
@@ -299,10 +312,34 @@ export function usePreparedFrames(a: PreparedFramesArgs) {
     const t = window.setTimeout(() => {
       const v = args.current.video;
       if (!v || !v.paused || (typeof document !== "undefined" && !document.hasFocus())) return;
+      // A tab restored at start renders nothing by itself until the user asks (startGate.ts).
+      if (args.current.waits?.()) return;
       around(0);
     }, 600);
     return () => window.clearTimeout(t);
   }, [a.mode, a.active, a.video, pausedAt, focusN, around]);
+  // The PC's free memory is looked at again every 2 s while a job runs: when it falls, the far frames go (never
+  // a freeze, never the PC paging); the memory set stays the most it may use.
+  useEffect(() => {
+    if (!a.active) return;
+    const iv = window.setInterval(() => {
+      if (!cache.running && cache.status.state === "idle") return;
+      void frameBudgetInfo(args.current.budgetMB).then(({ bytes }) => cache.setBudget(bytes));
+    }, 2000);
+    return () => window.clearInterval(iv);
+  }, [a.active, cache]);
+  // The window hidden (minimised, another app full screen over it): like leaving the tab, the job stops; the
+  // automatic window is let go.
+  useEffect(() => {
+    const vis = () => {
+      if (typeof document === "undefined" || !document.hidden) return;
+      token.current++;
+      if (!cache.status.explicit) cache.clear();
+      else if (cache.running) cache.pause("Paused while the window was hidden");
+    };
+    document.addEventListener("visibilitychange", vis);
+    return () => document.removeEventListener("visibilitychange", vis);
+  }, [cache]);
   // Turned off: the automatic window goes at once (a part asked for stays).
   useEffect(() => {
     if (a.mode === "off" && cache.status.state !== "idle" && !cache.status.explicit) cache.clear();

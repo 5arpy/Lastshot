@@ -6,6 +6,8 @@
  */
 import type { AppSettings } from "./types";
 import type { ActionId } from "./actions";
+import { replayMemoryBytes, replayUseText } from "./replayTruth";
+import { lengthText } from "./quality";
 
 export type ModuleId = "replay" | "snip" | "record" | "clips" | "editor" | "audio" | "studio" | "notes";
 
@@ -57,11 +59,11 @@ export function addedModules(s: Pick<AppSettings, "modules">): ModuleId[] {
  * 12 Mbit/s and 60 fps took 194 MB over the app at rest.
  */
 export function replayMb(s: Pick<AppSettings, "bufferSeconds" | "bitrateKbps">): number {
-  return Math.round((((s.bufferSeconds * s.bitrateKbps * 1000) / 8) * 1.6) / (1024 * 1024)) + 125;
+  return Math.round(replayMemoryBytes(s.bufferSeconds, s.bitrateKbps) / (1024 * 1024));
 }
 
-/** The cost line under a module. */
-export function costText(m: ModuleInfo, s: Pick<AppSettings, "bufferSeconds" | "bitrateKbps">): string {
-  if (m.kind === "service") return `Runs in the background: about ${replayMb(s)} MB of memory at ${s.bufferSeconds >= 60 ? `${Math.round(s.bufferSeconds / 60)} min` : `${s.bufferSeconds} s`}`;
+/** The cost line under a module (the same figure as Home and Settings: replayUseText, memory and the disk part). */
+export function costText(m: ModuleInfo, s: Pick<AppSettings, "bufferSeconds" | "bitrateKbps"> & Partial<Pick<AppSettings, "audioKbps" | "replayStore">>): string {
+  if (m.kind === "service") return `Runs in the background, keeping the last ${lengthText(s.bufferSeconds)}: ${replayUseText(s)}`;
   return "Costs nothing until you use it";
 }

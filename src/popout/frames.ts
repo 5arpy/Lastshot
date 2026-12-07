@@ -138,6 +138,8 @@ export interface FrameViewState {
   t?: number;
   playing?: boolean;
   muted?: boolean;
+  /** Video: the volume, 0 to 1 (1 when never set). */
+  vol?: number;
 }
 
 export const EVT_FRAMES = "lastshot://frames";
@@ -219,10 +221,13 @@ export interface VState {
   d: number;
   playing: boolean;
   muted: boolean;
+  /** 0 to 1. */
+  vol?: number;
 }
 export type VCtl =
   | { op: "playPause" }
   | { op: "mute" }
+  | { op: "volume"; v: number }
   | { op: "seek"; t: number }
   | { op: "detach" }
   | { op: "attach" }

@@ -13,6 +13,7 @@ import { useEffect, useRef } from "react";
 import { moduleInfo } from "../lib/modules";
 import { cn } from "../utils/cn";
 import { CloseX } from "./Popup";
+import { Portal } from "../lib/layers";
 
 export default function ModuleAsk({ module, waiting = 1, onAnswer }: { module: string; waiting?: number; onAnswer: (a: "once" | "always" | "cancel") => void }) {
   const name = moduleInfo(module)?.name ?? module;
@@ -41,9 +42,10 @@ export default function ModuleAsk({ module, waiting = 1, onAnswer }: { module: s
   }, []);
   const btn = "rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition-colors";
   return (
-    <div
+    <Portal>
+<div
       ref={box}
-      className="fixed bottom-4 right-4 z-[85] w-[min(380px,calc(100vw-32px))] rounded-2xl border border-line bg-surface p-4 shadow-2xl"
+      className="fixed bottom-4 right-4 z-[950] w-[min(380px,calc(100vw-32px))] rounded-2xl border border-line bg-surface p-4 shadow-2xl"
       role="alertdialog"
       aria-label={`Turn on ${name}?`}
       data-testid="module-ask"
@@ -67,5 +69,6 @@ export default function ModuleAsk({ module, waiting = 1, onAnswer }: { module: s
         </button>
       </div>
     </div>
+</Portal>
   );
 }

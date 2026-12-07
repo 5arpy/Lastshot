@@ -768,6 +768,10 @@ mod imp {
                     }
                 }
             }
+            // The file's first sound track (a clip's mix), not Windows' first stream.
+            if audio_stream_idx.is_some() {
+                audio_stream_idx = crate::media::mftracks::first_sound(source, &reader).or(audio_stream_idx);
+            }
             let video_stream_idx =
                 video_stream_idx.ok_or_else(|| RecorderError::Other("no video stream".into()))?;
 
@@ -930,6 +934,10 @@ pub fn probe(path: &Path) -> RResult<ProbeResult> {
         if (1.0..1000.0).contains(&f) {
             r.fps = f.round() as u32;
         }
+        // A fragmented MP4 (no length in its moov): the system reader says 0, the fragments know (the list showed 0:00).
+        if !(r.duration_seconds > 0.0) && info.duration > 0.0 {
+            r.duration_seconds = info.duration as f32;
+        }
     }
     Ok(r)
 }
@@ -945,12 +953,34 @@ pub fn extract_frame_png(path: &Path, at_seconds: f32, max_width: u32) -> RResul
     imp::extract_frame_png(path, at_seconds, max_width)
 }
 
+/// A key-frame cut with no re-encode that keeps every sound track (Trim, Split, Save part).
 pub fn trim_stream_copy(
     source: &Path,
     dest: &Path,
     start: f32,
     end: f32,
 ) -> RResult<TrimResult> {
+    trim_with(source, dest, start, end, false)
+}
+
+/// The cut a share sends: the mix only unless "Keep the tracks when sharing" is on.
+pub fn trim_for_share(source: &Path, dest: &Path, start: f32, end: f32) -> RResult<TrimResult> {
+    trim_with(source, dest, start, end, !crate::media::audio::share_tracks())
+}
+
+/// A whole clip as a share sends it: None when the file itself can go (one sound track, or the
+/// tracks are kept); else a copy with the mix only in `dest` (no re-encode) and its size.
+pub fn share_whole(source: &Path, dest: &Path) -> RResult<Option<u64>> {
+    if crate::media::audio::share_tracks() || crate::media::container::remux::sound_tracks(source) < 2 {
+        return Ok(None);
+    }
+    crate::media::container::remux::remux_pick(source, dest, Some(0), &mut |_| {}).map_err(|e| RecorderError::Io(e.to_string()))?;
+    Ok(Some(std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0)))
+}
+
+/// A key-frame cut; a file with several sound tracks (a clip with separate tracks) is cut by
+/// Lastshot's own MP4 code, which keeps them all (or only the mix) with their names.
+pub fn trim_with(source: &Path, dest: &Path, start: f32, end: f32, mix_only: bool) -> RResult<TrimResult> {
     if end <= start {
         return Err(RecorderError::Other(
             "trim end must be greater than trim start".into(),
@@ -963,7 +993,12 @@ pub fn trim_stream_copy(
         )));
     }
     let t0 = std::time::Instant::now();
-    let (duration, snapped) = imp::trim(source, dest, start, end)?;
+    let (duration, snapped) = if crate::media::container::remux::sound_tracks(source) >= 2 {
+        let (d, s) = crate::media::container::remux::cut(source, dest, start as f64, end as f64, mix_only).map_err(|e| RecorderError::Io(e.to_string()))?;
+        (d as f32, s as f32)
+    } else {
+        imp::trim(source, dest, start, end)?
+    };
     let size_bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
 
     Ok(TrimResult {
@@ -984,6 +1019,21 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{scan_directory_impl, suggested_trim_path, ProbeCache};
+
+    /// A recording cut off before its end (fragments, no length in the moov): the list showed 0:00 for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_fragmented_file_has_its_length() {
+        use crate::media::container::mp4::tests::{tmp, write_av};
+        use crate::media::container::mp4::Mode;
+        let p = tmp("library-frag-length.mp4");
+        let mut w = write_av(&p, Mode::Hybrid, 3, true);
+        w.flush().unwrap();
+        drop(w);
+        let r = super::probe(&p).expect("probed");
+        let _ = std::fs::remove_file(&p);
+        assert!((r.duration_seconds - 3.0).abs() < 0.2, "length {}", r.duration_seconds);
+    }
 
     #[test]
     fn titles_for_old_and_new_names() {

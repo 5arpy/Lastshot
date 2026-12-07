@@ -879,6 +879,29 @@ pub fn av1c_seq_header(rec: &[u8]) -> Option<&[u8]> {
 
 const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
+/// One AAC-LC frame (1024 samples) of digital silence: no spectral data at
+/// all, so any decoder outputs zeros. Fills the stretches of a separate sound
+/// track that had nothing (an app not running yet), and stands in for the
+/// encoder's own frames of pure silence (they are a whole CBR frame each).
+pub const SILENT_AAC_STEREO: [u8; 6] = [0x21, 0x00, 0x00, 0x00, 0x00, 0x1C];
+/// The same for one channel (a single channel element, global gain 160).
+pub const SILENT_AAC_MONO: [u8; 4] = [0x01, 0x40, 0x20, 0x07];
+
+/// The silent frame for this many channels.
+pub fn silent_aac(channels: u16) -> &'static [u8] {
+    if channels == 1 {
+        &SILENT_AAC_MONO
+    } else {
+        &SILENT_AAC_STEREO
+    }
+}
+
+/// A frame that is our silent frame (a track that only ever had these was
+/// silent the whole time).
+pub fn is_silent_aac(frame: &[u8]) -> bool {
+    frame == SILENT_AAC_STEREO || frame == SILENT_AAC_MONO
+}
+
 /// AudioSpecificConfig for AAC-LC.
 pub fn aac_config(sample_rate: u32, channels: u16) -> [u8; 2] {
     let idx = AAC_RATES.iter().position(|&r| r == sample_rate).unwrap_or(3) as u16;

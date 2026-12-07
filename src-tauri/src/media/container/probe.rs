@@ -458,6 +458,8 @@ fn read_mp4(mut f: File, len: u64) -> io::Result<MediaInfo> {
             .filter(|l| l.chars().all(|c| c.is_ascii_lowercase()))
             .map(|l| lang(&l))
             .unwrap_or_default();
+        // Its own name (a clip's "Mix", "Valorant", "Discord"; ffmpeg's title), as the remux reader sees it.
+        t.name = mp4::track_name(trak, hdlr).unwrap_or_default();
         let tkhd = mp4::child(trak, b"tkhd").unwrap_or(&[]);
         t.default = tkhd.get(3).map_or(true, |f| f & 1 != 0);
         if kind == "video" {

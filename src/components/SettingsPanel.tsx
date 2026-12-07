@@ -1,9 +1,12 @@
+import { UndoSteps } from "./UndoSteps";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import WheelPolicyRow from "./WheelPolicyRow";
+import VolumeStyleRow from "./VolumeStyleRow";
 import pro from "lastshot-pro";
-import { SETTINGS_CATEGORIES } from "../lib/settingsCategories";
+import { SETTINGS_CATEGORIES, settingsCategory } from "../lib/settingsCategories";
 import UpdatesSection from "./UpdatesSection";
 import { newsFor, useUpdates } from "../lib/updateStore";
-import { CloseX } from "./Popup";
+import { CloseX, usePopupLayer } from "./Popup";
 import ChoiceDialog from "./ChoiceDialog";
 import { quitQuestion } from "../lib/replayAsk";
 import { DEFAULT_SETTINGS, lastshot, type HotkeyStatus } from "../lib/bridge";
@@ -24,8 +27,10 @@ import type {
 import { formatBytes } from "../lib/format";
 import { isIntegratedAdapter } from "../lib/gpu";
 import { cn } from "../utils/cn";
+import { DiscordChannels } from "./DiscordChannels";
 import { wordScore, rankRows, strongCut, type RankRow } from "../lib/settingsSearch";
 import AboutSection from "./AboutSection";
+import { readLooksIn, writeLooksIn } from "../lib/explorer";
 import { Choice, Row, SearchBlock, Section, SettingsPage, SettingsReveal, SettingsDefaults, SettingsSearch, Toggle, rowText, searchWords, wordAt } from "./ui";
 import { useShortcuts } from "../lib/useShortcuts";
 import RangeField from "./RangeField";
@@ -34,7 +39,10 @@ import { AFTER_ACTS, AFTER_DEFAULT, AFTER_KEYS, afterChoice } from "../lib/snipA
 import { confirmAsk } from "../lib/confirm";
 import { previewSnipName, DEFAULT_SNIP_NAME, SNIP_NAME_TOKENS } from "../lib/snipName";
 import { retentionAllowed } from "../lib/retention";
-import AppAudioPicker from "./AppAudioPicker";
+import RecordSources from "./RecordSources";
+import SeparateTracks from "./SeparateTracks";
+import MicSources, { useStreamLevels } from "./MicSources";
+import { micSet } from "../lib/recordSources";
 import ClipSoundCard from "./ClipSoundCard";
 import { percentDb } from "../lib/clipSound";
 import { openWindowsPage } from "../lib/errorFixes";
@@ -49,6 +57,8 @@ import { OPTIONAL_OS_HOTKEYS, OS_HOTKEYS, osHotkeyClash, osResetPlan, type OsHot
 import { loadKeyTable, tableClash, type KeyEntry } from "../lib/keyTable";
 import { CountdownRow, ScreenRecordingMore, VideoQualityRows } from "./RecordingSettings";
 import { qualitySummary } from "../lib/recordOptions";
+import { LENGTH_CHOICES, LIGHT_FPS, LIGHT_FPS_IGPU, fpsChoices, fpsPatch, keepQuality, qualityContext, qualityNow, refreshNote, replayMemoryText } from "../lib/replayTruth";
+import { lengthText } from "../lib/quality";
 import ViewerRows from "./ViewerRows";
 import SubtitleRows from "./SubtitleRows";
 import EditorRows from "./EditorRows";
@@ -57,9 +67,11 @@ import NumberField from "./NumberField";
 import HistorySettingsRows from "./HistorySettingsRows";
 import ShareLogRows from "./ShareLogRows";
 import DiscordSection, { DISCORD_KEYS } from "./DiscordSection";
-import { APP_SCOPE_ID, appScope } from "../lib/history/ops";
+import { APP_SCOPE_ID, appScope, nameNextSettings, recordApp, recordPref, skipNextSettings } from "../lib/history/ops";
 import { setFocusScope } from "../lib/history/scope";
-import { describeStep, historyNotice, panel, useScopeVersion } from "../lib/history/panel";
+import { historyNotice, panel, stepScope, useScopeVersion } from "../lib/history/panel";
+import type { LocalSettingsHistory } from "../lib/hubSettingsUndo";
+import { undoneLabel } from "../lib/settingNames";
 import { useTabActive } from "../lib/tabActive";
 
 interface Props {
@@ -78,7 +90,8 @@ interface Props {
   /** Picks a folder to add to "Also show clips from". */
   onAddLibraryFolder: () => void;
   /** Folder picker; resolves to null when cancelled. */
-  onPickFolder: (title: string) => Promise<string | null>;
+  /** `start`: the folder the picker opens in (the setting's own). */
+  onPickFolder: (title: string, start?: string) => Promise<string | null>;
   /** Opens a folder in Explorer. */
   onOpenPath: (path: string) => void;
   /** Old update props (the hub still passes the check one); updates live in UpdatesSection now. */
@@ -88,6 +101,8 @@ interface Props {
   updatesHere?: boolean;
   onOpenScreenshots: () => void;
   native: boolean;
+  /** Hosted in the hub window: it has no app history, so its own short list stands in for it (Undo keeps a minute). */
+  localHistory?: LocalSettingsHistory;
   /** Game profiles editor, shown in the Clips & storage advanced area. */
   profiles?: ReactNode;
   /** Live encoder / pipeline details, shown in the Instant replay advanced area. */
@@ -114,6 +129,26 @@ export const bufferRamCap = (totalRamBytes: number, limitMb = 0) => {
 const RAM_LIMITS_GB = [1, 2, 4, 8];
 
 /** How long a replay of `bytes` lasts at `bitrateKbps` (the engine's 1.6x head room). */
+/** Settings > Files: where a search typed in a folder starts. Each place still starts here again (a pick is never sticky). */
+function SearchLooksInRow() {
+  const [v, setV] = useState(readLooksIn);
+  return (
+    <Row label="Search looks in" hint="Where a search typed in a folder starts. The box's Filter / Find switch and the where-menu change it for the search you are on.">
+      <Choice
+        options={[
+          { value: "below", label: "This folder and subfolders" },
+          { value: "here", label: "Only this folder" },
+        ]}
+        value={v}
+        onPick={(x) => {
+          writeLooksIn(x as "here" | "below");
+          setV(x as "here" | "below");
+        }}
+      />
+    </Row>
+  );
+}
+
 const secondsIn = (bytes: number, bitrateKbps: number) => bytes / (((bitrateKbps || 1) * 1000) / 8 * 1.6);
 
 /** "about 12 min" (or "more than 60 min"): how long `bytes` of replay lasts at `bitrateKbps`. */
@@ -125,35 +160,58 @@ const fitsLabel = (bytes: number, bitrateKbps: number) => {
 
 /** What "Reset this section" puts back (keys, folders and devices stay). */
 const RESET_KEYS = {
-  audio: ["gameVolume","micVolume","cleanVoice","captureMicrophone","captureSystemAudio"],
+  audio: ["gameVolume","micVolume","cleanVoice","captureMicrophone","captureSystemAudio","appAudio","recordOwnSound","separateTracks","shareTracks"],
   snip: ["screenshotFormat","screenshotQuality","screenshotCopy","screenshotCopyPath","screenshotName","screenshotAfter","snipAfterArea","snipAfterLast","snipAfterWindow","snipWindowShadow","snipResize","snipSaveToFolder","hubOpens","snipKeepReady","snipPointer","snipDelaySecs"],
   recording: ["bufferSeconds","performanceMode","targetFps","replayRamLimitMb","replayStore","audioKbps","audioMono","adaptiveEco","ecoBatteryThresholdPct","ecoRamFreeGbs"],
   saveNotice: ["saveCard","saveCardCorner","saveCardSize","saveCardOpacity","saveCardSeconds","saveCardOff","saveCardNeverGames"],
   marks: ["marksPreroll","marksSaveClip","marksChime"],
   storage: ["organizeByGame","autosaveOnGameExit","privacyPauseWhenUnfocused","openTrimmerAfterSave","playSaveSound","autoCleanupDays","cleanupMaxGb"],
-  appLook: ["alwaysOnTop","uiScale","streamerMode"],
+  appLook: ["alwaysOnTop","uiScale","streamerMode","wheelPolicy"],
   appStartup: ["launchAtStartup","startModules","minimizeToTray","keepWindowWarm"],
   appPerf: ["resourceGuard","resourceGuardMode","warmLoading","warmSkip","tabUnloadMinutes"],
   appNotify: ["notifyInfo","notifySound"],
   discord: DISCORD_KEYS,
 };
 const ALL_RESET_KEYS = Object.values(RESET_KEYS).flat();
+/** The section a reset belongs to, in its heading's words: the step is "Reset Appearance" (card T16). */
+const RESET_TITLES: Record<keyof typeof RESET_KEYS, string> = {
+  audio: "Audio",
+  snip: "Screenshots",
+  recording: "Instant replay",
+  saveNotice: "When a clip is saved",
+  marks: "Marks",
+  storage: "Clips & storage",
+  appLook: "Appearance",
+  appStartup: "Startup and tray",
+  appPerf: "Performance and memory",
+  appNotify: "Notifications",
+  discord: "Discord status",
+};
+export const resetTitle = (keys: readonly string[]): string => {
+  const e = (Object.entries(RESET_KEYS) as [keyof typeof RESET_KEYS, readonly string[]][]).find(([, v]) => v === keys || v.join() === keys.join());
+  return e ? RESET_TITLES[e[0]] : "this section";
+};
+/**
+ * A reset's own Undo button (section, Restore defaults, Reset all keys) is the same step as Ctrl+Z (card T16):
+ * while that step is the last one here it is undone through the history (one note, Redo kept); after a
+ * newer change the button's own careful path runs.
+ */
+const undoNamed = (label: string): boolean => {
+  const s = appScope();
+  if (!s.canUndo || s.tree.cur.label !== label) return false;
+  void stepScope(s, "undo");
+  return true;
+};
 
 export { SETTINGS_CATEGORIES };
 
-/** Sections that live in another category than their own id. */
-const SECTION_CATEGORY: Record<string, string> = { hotkeys: "shortcuts", "app-startup": "app", "app-performance": "app", "app-notifications": "app", "app-updates": "app", "app-about": "app", "app-maintenance": "app", notifications: "app", startup: "app", updates: "app", appearance: "app", health: "recording", sounds: "audio", captures: "snip" };
-/** The category an address part names (a category, a section id), else the first. */
-export function settingsCategory(part?: string | null): string {
-  const id = (part ?? "").split("#")[0].split("/")[0].toLowerCase();
-  const c = SECTION_CATEGORY[id] ?? id;
-  return SETTINGS_CATEGORIES.some((x) => x.id === c) ? c : SETTINGS_CATEGORIES[0].id;
-}
+/** The category an address part names: one rule with the tab title (settingsCategories.ts, card T40). */
+export { settingsCategory };
 
-const BUFFER_PRESETS = [15, 30, 60, 120, 300, 600, 1200];
-const FPS_PRESETS = [30, 60, 120, 144];
-/** Discord: 10 MB free, 50 MB Nitro Basic, 500 MB Nitro (as of 2025). */
-const SHARE_PRESETS = [8, 10, 25, 50, 100, 500];
+/** The length choices: the same as Home and the hub (replayTruth LENGTH_CHOICES). The frame rates: fpsChoices. */
+const BUFFER_PRESETS = LENGTH_CHOICES;
+/** Discord: 20 MB free (its developer docs: "The default limit is 20 MiB for all users"), more with Nitro. */
+const SHARE_PRESETS = [10, 20, 25, 50, 100, 500];
 const CLEANUP_PRESETS = [
   { days: 0, label: "Off (keep forever)" },
   { days: 7, label: "7 days" },
@@ -258,6 +316,15 @@ function CardKinds({ off, onChange }: { off: string[]; onChange: (off: string[])
   );
 }
 
+/** The one list of what counts as a game lives in Discord status › Your games: a row that depends on "is a game" points there (card discord-status T45). */
+function GamesLink({ onPage }: { onPage: (p: string) => void }) {
+  return (
+    <button type="button" data-open="lastshot://settings/app#your-games" data-keep-flat onClick={() => onPage("app#your-games")} className="text-accent underline hover:text-accent-fg" data-testid="games-list-link">
+      Discord status › Your games
+    </button>
+  );
+}
+
 /** "Never show over these games": the games as chips with an x, a box to type one (Enter adds), and the game folders as suggestions. */
 function NeverGames({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
   const [text, setText] = useState("");
@@ -331,6 +398,9 @@ function SnipKeyRows({
   error: string | null;
 }) {
   const [open, setOpen] = useState(() => !!keys && Object.values(keys).some(Boolean));
+  // Opened by a click it is a layer: one Esc folds it back. One that starts open does not eat the first Esc.
+  const [byClick, setByClick] = useState(false);
+  usePopupLayer(() => (setOpen(false), setByClick(false)), undefined, open && byClick, { anywhere: true });
   const rows = keys?.hub ? [...SNIP_KEY_ROWS, HUB_KEY_ROW] : SNIP_KEY_ROWS;
   const set = rows.filter((r) => keys?.[r.action]).length;
   return (
@@ -338,7 +408,7 @@ function SnipKeyRows({
       <Row label="More shortcuts" hint={`Text, colour, Draw on screen, the last area or the window in front, straight from any app.`}>
         <button
           type="button"
-          onClick={() => setOpen((o) => !o)}
+          onClick={() => (setByClick(!open), setOpen(!open))}
           aria-expanded={open}
           className="rounded border border-line bg-surface-2 px-2.5 py-1 text-[11px] text-ink-2 hover:text-ink"
           data-testid="snip-keys-toggle"
@@ -551,6 +621,7 @@ function SecondsField({ label, value, max, onCommit }: { label: string; value: n
         step={1}
         digits={0}
         unit=" s"
+        defaultValue={0}
         onChange={(n) => onCommit(Math.round(n))}
         aria-label={`${label} in seconds (0 = ${label === "Length" ? "the whole replay" : "off"})`}
         className="w-14 rounded border border-line bg-app px-1.5 py-0.5 text-right text-[11px] text-ink outline-none focus:border-accent"
@@ -664,6 +735,7 @@ function RamLimitInput({ value, totalRamBytes, onCommit }: { value: number; tota
           offAtMin
           emptyValue={0}
           placeholder="Auto"
+          defaultValue={0}
           unit=" GB"
           onChange={(gb) => onCommit(gb <= 0 ? 0 : Math.round(Math.max(0.25, gb) * 1024))}
           aria-label="Replay memory limit in GB"
@@ -687,7 +759,7 @@ function BufferLengthInput({ value, onCommit }: { value: number; onCommit: (s: n
   return (
     <div className="flex flex-col items-end gap-2">
       <Choice
-        options={BUFFER_PRESETS.map((s) => ({ value: s, label: s >= 60 ? `${s / 60} min` : `${s} s` }))}
+        options={BUFFER_PRESETS.map((s) => ({ value: s, label: lengthText(s) }))}
         value={value}
         onPick={onCommit}
       />
@@ -700,6 +772,7 @@ function BufferLengthInput({ value, onCommit }: { value: number; onCommit: (s: n
           step={5}
           digits={0}
           unit=" s"
+          defaultValue={60}
           onChange={(n) => onCommit(Math.round(n))}
           aria-label="Length in seconds"
           className="w-20 rounded border border-line bg-app px-2 py-1 text-right font-mono text-[12px] text-ink outline-none focus:border-accent"
@@ -904,7 +977,7 @@ export default function SettingsPanel({
   monitors,
   version,
   power,
-  onChange,
+  onChange: onChangeRaw,
   onApply,
   onRestartEngine,
   onOpenFolder,
@@ -915,12 +988,17 @@ export default function SettingsPanel({
   updatesHere = false,
   onOpenScreenshots,
   native,
+  localHistory,
   profiles,
   diagnostics,
   page: pageProp,
   row,
   onPage: onPageProp,
 }: Props) {
+  // Every change keeps a picked quality level when the frame rate, Light recording, the codec or the screen changes
+  // ("Max" stays Max at 144 fps: replayTruth.keepQuality), the same rule as Home's and the hub's quick settings.
+  const qctxFor = (s: AppSettings) => qualityContext(s, { monitors, stats });
+  const onChange = (p: Partial<AppSettings>) => onChangeRaw(keepQuality(p, { ...DEFAULT_SETTINGS, ...settings }, qctxFor));
   // Controlled by a tab (page + onPage), or on its own (the capture hub's Settings panel): a host that
   // passes no onPage still gets a working rail and "Change in Shortcuts" (they were silent no-ops there).
   const [ownPage, setOwnPage] = useState<string | null>(null);
@@ -995,19 +1073,32 @@ export default function SettingsPanel({
   const appHist = appScope();
   useScopeVersion(appHist);
   const tabOn = useTabActive();
+  // A hidden Settings tab stays mounted: its Ctrl+Z must never undo a setting from another tab (card T5, T14).
+  const tabOnRef = useRef(tabOn);
+  tabOnRef.current = tabOn;
   useEffect(() => {
     if (tabOn) setFocusScope(APP_SCOPE_ID);
   }, [tabOn]);
+  // The hub's Settings keep their own short history ("Keeps 1 min"); the main window steps the one app history.
+  const canUndo = localHistory ? localHistory.canUndo : appHist.canUndo;
+  const canRedo = localHistory ? localHistory.canRedo : appHist.canRedo;
+  const undoLabel = localHistory ? localHistory.undoLabel : appHist.tree.undoLabel;
+  const redoLabel = localHistory ? localHistory.redoLabel : appHist.tree.redoLabel;
+  const keeps = localHistory ? " · Keeps 1 min" : "";
+  // Both say it the way Ctrl+Z says it everywhere, Undo reading the state it went back to (card T14, T15).
   const stepApp = (verb: "Undo" | "Redo") => {
-    const label = verb === "Undo" ? appHist.tree.undoLabel : appHist.tree.redoLabel;
-    void (verb === "Undo" ? appHist.undo() : appHist.redo()).then((r) => {
-      const d = describeStep(verb, r, verb === "Undo" ? "Nothing to undo" : "Nothing to redo");
-      historyNotice(r.moved > 0 && !r.skipped?.length ? `${verb === "Undo" ? "Undone" : "Redone"}: ${label ?? "change"}` : d.text, d.tone);
-    });
+    if (localHistory) {
+      void (verb === "Undo" ? localHistory.undo() : localHistory.redo()).then((l) =>
+        historyNotice(l ? `${verb === "Undo" ? "Undone" : "Redone"}: ${verb === "Undo" ? undoneLabel(l) : l}` : verb === "Undo" ? "Nothing to undo" : "Nothing to redo", "info"),
+      );
+      return;
+    }
+    void stepScope(appHist, verb === "Undo" ? "undo" : "redo");
   };
+  // A hidden Settings tab never undoes (T5, T14); the main window reads the live history, the hub its latest props.
   useShortcuts("settings", [
-    { keys: "Ctrl+Z", label: "Undo a settings change", group: "Settings", run: () => stepApp("Undo"), when: () => appHist.canUndo },
-    { keys: "Ctrl+Y | Ctrl+Shift+Z", label: "Redo a settings change", group: "Settings", run: () => stepApp("Redo"), when: () => appHist.canRedo },
+    { keys: "Ctrl+Z", label: "Undo a settings change", group: "Settings", run: () => stepApp("Undo"), when: () => tabOnRef.current && (localHistory ? localHistory.canUndo : appHist.canUndo) },
+    { keys: "Ctrl+Y | Ctrl+Shift+Z", label: "Redo a settings change", group: "Settings", run: () => stepApp("Redo"), when: () => tabOnRef.current && (localHistory ? localHistory.canRedo : appHist.canRedo) },
     {
       keys: "Ctrl+F",
       label: "Search settings",
@@ -1051,14 +1142,35 @@ export default function SettingsPanel({
     const t = window.setTimeout(() => {
       const want = rowAt ?? row;
       const el = want ? root.querySelector<HTMLElement>(`[data-row="${CSS.escape(want)}"]`) : null;
-      if (el) {
+      // An address that names a section (lastshot://settings/discord) scrolls to that section, not to the page's top.
+      const sectionId = (page ?? "").split("#")[0].split("/")[0].toLowerCase();
+      const sec = !el && sectionId && sectionId !== category ? root.querySelector<HTMLElement>(`#settings-${CSS.escape(sectionId)}`) : null;
+      if (sec) {
+        sec.scrollIntoView({ behavior: "smooth", block: "start" });
+        sec.classList.add("ring-2", "ring-accent/60");
+        window.setTimeout(() => sec.classList.remove("ring-2", "ring-accent/60"), 1400);
+      } else if (el) {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
         el.classList.add("ring-2", "ring-accent/60", "rounded-lg");
         window.setTimeout(() => el.classList.remove("ring-2", "ring-accent/60", "rounded-lg"), 1800);
       } else root.parentElement?.closest(".overflow-y-auto")?.scrollTo({ top: 0 });
     }, 60);
     return () => window.clearTimeout(t);
-  }, [category, row, rowAt]);
+  }, [category, row, rowAt, words.length > 0]);
+  /** Esc (or the X) from a search puts the page back where it was when the search began. */
+  const placeRef = useRef<number | null>(null);
+  const searchingNow = query.trim().length > 0;
+  useEffect(() => {
+    const sc = panelRef.current?.parentElement?.closest<HTMLElement>(".overflow-y-auto");
+    if (!sc) return;
+    if (searchingNow) {
+      if (placeRef.current === null) placeRef.current = sc.scrollTop;
+    } else if (placeRef.current !== null) {
+      const at = placeRef.current;
+      placeRef.current = null;
+      requestAnimationFrame(() => requestAnimationFrame(() => sc.scrollTo({ top: at })));
+    }
+  }, [searchingNow]);
   /** Changed rows per category (read off the rows, which stay in the page while hidden). */
   const [changedBy, setChangedBy] = useState<Record<string, number>>({});
   useEffect(() => {
@@ -1087,9 +1199,102 @@ export default function SettingsPanel({
     });
     return () => cancelAnimationFrame(raf);
   });
+  // The lit Jump to chip is the section at the top of the page (the last one at its end), card T40 (F10).
+  // A clicked chip stays lit while its smooth scroll runs and when its section cannot reach the top;
+  // the person's own scroll (wheel, keys, drag) gives the spy back.
+  // A switch that hides the rows under it (Microphone off) at the end of a page would let the
+  // page shrink and the browser pull everything down: the switch leaves the pointer. The page
+  // keeps its height until the person scrolls to where the shorter page fits again.
+  useEffect(() => {
+    const root = panelRef.current;
+    const sc = root?.parentElement?.closest<HTMLElement>(".overflow-y-auto");
+    if (!root || !sc) return;
+    const natural = () => {
+      // The bottom of the last block on screen (other pages' sections stay in the page, hidden; dialogs float).
+      let bottom = 0;
+      for (const c of root.children) {
+        if (!c.getClientRects().length || getComputedStyle(c).position === "fixed") continue;
+        bottom = Math.max(bottom, c.getBoundingClientRect().bottom);
+      }
+      return bottom ? bottom - root.getBoundingClientRect().top : root.offsetHeight;
+    };
+    const hold = (e: Event) => {
+      const t = e.target as Element | null;
+      if (e instanceof KeyboardEvent && e.key !== " " && e.key !== "Enter") return;
+      if (!t?.closest?.('[role="switch"],[role="radio"],input[type="checkbox"],input[type="radio"]')) return;
+      root.style.minHeight = `${root.offsetHeight}px`;
+    };
+    const loose = () => {
+      if (!root.style.minHeight) return;
+      const extra = root.offsetHeight - natural();
+      if (extra <= 1 || sc.scrollTop + sc.clientHeight <= sc.scrollHeight - extra) root.style.minHeight = "";
+    };
+    root.addEventListener("pointerdown", hold, true);
+    root.addEventListener("keydown", hold, true);
+    sc.addEventListener("scroll", loose, { passive: true });
+    return () => {
+      root.removeEventListener("pointerdown", hold, true);
+      root.removeEventListener("keydown", hold, true);
+      sc.removeEventListener("scroll", loose);
+      root.style.minHeight = "";
+    };
+  }, [category, words.length]);
+  const [atSection, setAtSection] = useState("");
+  const pinned = useRef("");
+  useEffect(() => {
+    const root = panelRef.current;
+    const scroller = root?.parentElement?.closest<HTMLElement>(".overflow-y-auto");
+    if (!root || !scroller || words.length) return;
+    let raf = 0;
+    const look = () => {
+      raf = 0;
+      const secs = [...root.querySelectorAll<HTMLElement>("[data-settings-section]")].filter((x) => x.dataset.settingsCategory === category && x.offsetParent);
+      if (!secs.length) return;
+      // Under the sticky bar and the chips (they wrap to a second line in a narrow window).
+      const head = Math.max(scroller.getBoundingClientRect().top, root.querySelector<HTMLElement>("[data-keep-flat]")?.getBoundingClientRect().bottom ?? 0, root.querySelector<HTMLElement>("[data-testid=settings-index]")?.parentElement?.getBoundingClientRect().bottom ?? 0);
+      const view = scroller.getBoundingClientRect();
+      const pin = pinned.current && secs.find((x) => x.dataset.settingsSection === pinned.current);
+      let id: string;
+      if (pin && Math.min(pin.getBoundingClientRect().bottom, view.bottom) - Math.max(pin.getBoundingClientRect().top, head) > 24) id = pinned.current;
+      else if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2 && scroller.scrollTop > 0) id = secs[secs.length - 1].dataset.settingsSection ?? "";
+      else {
+        // The first section with more than 24 px showing under the bar (the gap between two sections is not a section).
+        const shown = (x: HTMLElement) => Math.min(x.getBoundingClientRect().bottom, view.bottom) - Math.max(x.getBoundingClientRect().top, head);
+        id = (secs.find((x) => shown(x) > 24) ?? secs.filter((x) => x.getBoundingClientRect().top <= head + 24).pop() ?? secs[0]).dataset.settingsSection ?? "";
+      }
+      setAtSection((o) => (o === id ? o : id));
+    };
+    const soon = () => void (raf ||= requestAnimationFrame(look));
+    const own = () => (pinned.current = "");
+    soon();
+    scroller.addEventListener("scroll", soon, { passive: true });
+    // A resize reflows the page after the event (chips wrap, rows re-wrap, the page height changes): look again once it has settled.
+    let later = 0;
+    const resized = () => {
+      soon();
+      window.clearTimeout(later);
+      later = window.setTimeout(soon, 350);
+    };
+    window.addEventListener("resize", resized);
+    // The page itself changing height (a section loads its rows, a note opens) moves the sections without a scroll.
+    const grown = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => soon());
+    grown?.observe(root);
+    for (const ev of ["wheel", "keydown", "pointerdown", "touchstart"]) scroller.addEventListener(ev, own, { passive: true });
+    return () => {
+      cancelAnimationFrame(raf);
+      scroller.removeEventListener("scroll", soon);
+      window.removeEventListener("resize", resized);
+      grown?.disconnect();
+      window.clearTimeout(later);
+      for (const ev of ["wheel", "keydown", "pointerdown", "touchstart"]) scroller.removeEventListener(ev, own);
+    };
+  }, [category, words.length, index]);
+  useEffect(() => void (pinned.current = ""), [category]);
   const jumpTo = (id: string) => {
     const el = panelRef.current?.querySelector<HTMLElement>(`#settings-${CSS.escape(id)}`);
     if (!el) return;
+    pinned.current = id;
+    setAtSection(id);
     el.scrollIntoView({ behavior: "smooth", block: "start" });
     el.classList.add("ring-2", "ring-accent/60");
     window.setTimeout(() => el.classList.remove("ring-2", "ring-accent/60"), 1400);
@@ -1129,22 +1334,13 @@ export default function SettingsPanel({
     return () => clearTimeout(t);
   }, [hotkeyErr]);
   const [snipKeyErr, setSnipKeyErr] = useState<string | null>(null);
-  /** Apply restarts the recording engine: the replay buffer (the last seconds) is dropped, so it asks first. */
-  // The monitor the running recording was started on (Settings shows Apply next to the row when it was changed).
-  const monitorRan = useRef(settings.monitorIndex);
-  const [, setMonRev] = useState(0);
-  const applyWithAsk = async () => {
-    const ok = await confirmAsk({
-      title: "Restart instant replay?",
-      body: "Applying this restarts instant replay. What it holds (the last seconds) starts empty, so anything not saved yet is lost. Use Save replay first if you need it.",
-      confirmLabel: "Restart now",
-    });
-    if (ok) {
-      monitorRan.current = settings.monitorIndex;
-      setMonRev((n) => n + 1);
-      onRestartEngine();
-    }
-  };
+  /**
+   * A change of frame rate, quality, Light recording or monitor restarts instant replay at once by itself (commands.rs
+   * update_settings), and the replay keeps what it holds, so nothing is asked and nothing waits for an Apply. This is
+   * only the way out when a change is still not running a few seconds later (a screen recording keeps the settings it
+   * started with until it stops, or the restart failed).
+   */
+  const applyWithAsk = async () => onRestartEngine();
   const setSaveKey = (i: number, key: string, seconds: number, after: number) => {
     setSnipKeyErr(null);
     void lastshot.setSaveKey(i, key, seconds, after).catch((e) => setSnipKeyErr(errSentence(e)));
@@ -1308,7 +1504,13 @@ export default function SettingsPanel({
       Object.fromEntries(OS_HOTKEYS.map((o) => [o.field, DEFAULT_SETTINGS[o.field]])),
       kept,
     );
-    if (Object.keys(plan.patch).length) onChange(plan.patch as Partial<AppSettings>);
+    // One step "Reset all keys" (card T16): the Windows-wide keys and the screenshot keys, so Ctrl+Z and the Undo put both back.
+    if (Object.keys(plan.patch).length) {
+      skipNextSettings(Object.keys(plan.patch));
+      onChange(plan.patch as Partial<AppSettings>);
+    }
+    if (Object.keys(plan.patch).length || cleared.length)
+      recordApp("Reset all keys", { kind: "keys.reset", data: { before: plan.old, after: plan.patch, snip: cleared } }, { noGroup: true });
     const notes: string[] = [];
     if (stuck.length) notes.push(`${stuck.length} screenshot key${stuck.length === 1 ? " was" : "s were"} not reset: ${String((results[snip.indexOf(stuck[0])] as PromiseRejectedResult).reason)}`);
     for (const c of plan.clashed) {
@@ -1320,8 +1522,9 @@ export default function SettingsPanel({
   };
   const undoAllKeys = async () => {
     if (!keysUndo) return;
-    if (Object.keys(keysUndo.os).length) onChange(keysUndo.os as Partial<AppSettings>);
     setKeysUndo(null);
+    if (undoNamed("Reset all keys")) return;
+    if (Object.keys(keysUndo.os).length) (nameNextSettings("Undo reset all keys", Object.keys(keysUndo.os)), onChange(keysUndo.os as Partial<AppSettings>));
     const results = await Promise.allSettled(keysUndo.snip.map(([a, v]) => lastshot.setSnipHotkey(a, v)));
     const bad = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
     setSnipKeyErr(bad.length ? `Undo: ${bad.length} screenshot key${bad.length === 1 ? "" : "s"} could not be put back: ${String(bad[0].reason)}` : null);
@@ -1406,19 +1609,27 @@ export default function SettingsPanel({
     const v = DEFAULT_SETTINGS[defKey(k)] as unknown;
     return typeof v === "boolean" ? (v ? "On" : "Off") : typeof v === "number" || typeof v === "string" ? String(v) : undefined;
   };
-  const d = (k: string) => ({ changed: isChanged(k), defaultText: defWords(k), onReset: () => onChange({ [k]: DEFAULT_SETTINGS[defKey(k)] } as Partial<AppSettings>) });
+  const d = (k: string) => ({ settingKey: k, changed: isChanged(k), defaultText: defWords(k), onReset: () => onChange({ [k]: DEFAULT_SETTINGS[defKey(k)] } as Partial<AppSettings>) });
+  /** The keys of the last section reset (its Undo button finds its step by the section's name). */
+  const lastReset = useRef<string[] | null>(null);
   const defs = {
     changed: (keys: string[]) => keys.filter(isChanged).length,
-    /** Puts the defaults back and returns what was there, so the section can offer Undo. */
+    /** Puts the defaults back and returns what was there, so the section can offer Undo. One step "Reset <section>" (T16). */
     reset: (keys: string[]) => {
       const was = Object.fromEntries(keys.filter(isChanged).map((k) => [k, (withDefaults as AppSettings)[defKey(k)]])) as Partial<AppSettings>;
+      if (!Object.keys(was).length) return {};
+      nameNextSettings(`Reset ${resetTitle(keys)}`, Object.keys(was));
+      lastReset.current = keys;
       onChange(Object.fromEntries(Object.keys(was).map((k) => [k, DEFAULT_SETTINGS[defKey(k)]])) as Partial<AppSettings>);
       return was as Record<string, unknown>;
     },
     // Only what still sits at the default comes back: a value changed after the reset is the user's newer choice.
     restore: (was: Record<string, unknown>) => {
+      if (lastReset.current && undoNamed(`Reset ${resetTitle(lastReset.current)}`)) return;
       const back = Object.fromEntries(Object.entries(was).filter(([k]) => !isChanged(k)));
-      if (Object.keys(back).length) onChange(back as Partial<AppSettings>);
+      if (!Object.keys(back).length) return;
+      if (lastReset.current) nameNextSettings(`Undo reset ${resetTitle(lastReset.current).toLowerCase()}`, Object.keys(back));
+      onChange(back as Partial<AppSettings>);
     },
   };
   const [changedOnly, setChangedOnly] = useState(false);
@@ -1430,6 +1641,7 @@ export default function SettingsPanel({
     return () => window.clearTimeout(t);
   }, [restoreNote]);
   const restoreAll = async () => {
+    // One step named "Restore defaults" (card T16, restoreDefaults records it): its note's Undo and Ctrl+Z are that step.
     const r = await restoreDefaults(settings, onApply ?? (async (p) => (onChange(p), true)));
     if (r.status === "cancelled") return;
     if (r.status === "none") return setRestoreNote({ ok: true, text: "Everything is at its default already." });
@@ -1455,16 +1667,28 @@ export default function SettingsPanel({
     ? Math.min(settings.targetFps, integratedCap)
     : settings.targetFps;
 
-  const micName = settings.micDeviceId
-    ? audioDevices.find((d) => d.id === settings.micDeviceId)?.name || "Selected device"
-    : `Default (${audioDevices.find((d) => d.isDefault)?.name || "system default"})`;
+  const micIds = micSet(settings);
+  const streamLevels = useStreamLevels(!!stats.audio_sources && stats.state !== "idle" && settings.captureMicrophone);
 
   const searching = words.length > 0;
-  /** What the running replay was started without: these changes wait for a restart (one bar, and each row's own Apply). */
-  const pendingRestart: string[] = [];
-  if (stats.state !== "idle" && stats.performance_mode !== settings.performanceMode) pendingRestart.push("Light recording");
-  if (stats.target_fps > 0 && stats.target_fps !== effectiveFps) pendingRestart.push("Frame rate");
-  if (stats.state !== "idle" && settings.monitorIndex !== monitorRan.current) pendingRestart.push("Monitor");
+  /**
+   * What the running replay still runs differently from these settings. A change restarts it at once by itself, so this
+   * is empty except while a screen recording keeps its settings until it stops, or when a restart failed. Said only
+   * after 3 s (the restart itself takes a moment) and only on the replay and recording pages (2026-12-07: "Restart
+   * needed" stayed after the restart and showed on the Audio and Screenshots pages too).
+   */
+  const running = stats.state !== "idle" && stats.state !== "error";
+  const notRunning: string[] = [];
+  if (running && stats.performance_mode !== settings.performanceMode) notRunning.push("Light recording");
+  if (running && stats.target_fps > 0 && stats.target_fps !== effectiveFps) notRunning.push(`${effectiveFps} fps`);
+  const [lateKey, setLateKey] = useState("");
+  const notKey = notRunning.join(", ");
+  useEffect(() => {
+    if (!notKey) return setLateKey("");
+    const t = window.setTimeout(() => setLateKey(notKey), 3000);
+    return () => window.clearTimeout(t);
+  }, [notKey]);
+  const pendingRestart = notKey && lateKey === notKey && (category === "recording" || category === "screen") ? notRunning : [];
   /** Categories with something to fix (a hotkey another app took, no sound). */
   const attention = new Set<string>();
   const updatesState = useUpdates();
@@ -1489,7 +1713,7 @@ export default function SettingsPanel({
         all[to].focus();
         all[to].click();
       }}
-      className="flex gap-1 overflow-x-auto pb-1 md:sticky md:top-0 md:flex-col md:overflow-visible md:pb-0">
+      className="flex flex-wrap gap-1 pb-1 @3xl:sticky @3xl:top-0 @3xl:flex-col @3xl:flex-nowrap @3xl:pb-0">
       {SETTINGS_CATEGORIES.map((c) => {
         const on = !searching && c.id === category;
         const dim = searching && !hitCats.has(c.id);
@@ -1507,7 +1731,7 @@ export default function SettingsPanel({
             }}
             title={c.about}
             className={cn(
-              "flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] transition-colors md:py-2",
+              "flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] transition-colors @3xl:py-2",
               on ? "bg-accent/15 font-semibold text-accent-fg" : "text-ink-2 hover:bg-surface-3 hover:text-ink",
               dim && "opacity-40",
             )}
@@ -1530,8 +1754,10 @@ export default function SettingsPanel({
     <SettingsPage.Provider value={category}>
     <SettingsReveal.Provider value={rowAt ?? row ?? null}>
     <SettingsDefaults.Provider value={defs}>
-    <div className="flex flex-col gap-4 md:flex-row md:items-start">
-    <div className="md:w-[200px] md:shrink-0 md:self-stretch">{nav}</div>
+    {/* The column or the row of categories follows the room Settings has, not the window's (@container): the History dock (card T42) or a narrow window both narrow it. */}
+    <div className="@container">
+    <div className="flex flex-col gap-4 @3xl:flex-row @3xl:items-start">
+    <div className="@3xl:w-[200px] @3xl:shrink-0 @3xl:self-stretch">{nav}</div>
     <div className={cn("min-w-0 flex-1", searching ? "settings-flat flex flex-col gap-2" : "space-y-4")} data-show-weak={searching && showWeak ? "" : undefined} ref={panelRef} data-changed-only={changedOnly ? "" : undefined}>
       <div className="sticky top-0 z-10 -mx-1 bg-app px-1 pt-0.5 pb-1 before:pointer-events-none before:absolute before:inset-x-0 before:-top-6 before:h-6 before:bg-app" data-keep-flat style={{ order: -1 }}>
         <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-3 py-1.5 focus-within:border-accent/60">
@@ -1566,6 +1792,11 @@ export default function SettingsPanel({
                   first.classList.add("ring-2", "ring-accent/60", "rounded-lg");
                   window.setTimeout(() => first.classList.remove("ring-2", "ring-accent/60", "rounded-lg"), 1800);
                   first.querySelector<HTMLElement>("button, input, select, [role=switch]")?.focus({ preventScroll: true });
+                  // The tab says where the result lives (card T40, F8): its page, with the row, so the search
+                  // stays and clearing it lands on that page at that row (Back returns).
+                  const cat = first.closest<HTMLElement>("[data-settings-section]")?.dataset.settingsCategory;
+                  const r = first.closest<HTMLElement>("[data-row]")?.dataset.row ?? first.dataset.row;
+                  if (cat && cat !== category) onPage(r ? `${cat}#${r}` : cat);
                 }
               }
               if (e.key === "Escape" && query) {
@@ -1578,22 +1809,7 @@ export default function SettingsPanel({
             data-testid="settings-search"
             className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-4"
           />
-          {!query && (
-            <span className="flex shrink-0 items-center gap-0.5">
-              <button type="button" disabled={!appHist.canUndo} onClick={() => stepApp("Undo")} title={appHist.tree.undoLabel ? `Undo: ${appHist.tree.undoLabel}` : "Nothing to undo"} aria-label="Undo a settings change" data-testid="settings-undo" className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-3 hover:text-ink disabled:opacity-40">
-                ↶
-              </button>
-              <button type="button" disabled={!appHist.canRedo} onClick={() => stepApp("Redo")} title={appHist.tree.redoLabel ? `Redo: ${appHist.tree.redoLabel}` : "Nothing to redo"} aria-label="Redo a settings change" data-testid="settings-redo" className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-3 hover:text-ink disabled:opacity-40">
-                ↷
-              </button>
-              <button type="button" onClick={() => void restoreAll()} title="Put every setting back to how Lastshot comes (your folders, devices and game profiles stay). Asks first; Undo after." aria-label="Restore defaults" data-testid="settings-restore" className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-3 hover:text-ink">
-                Restore defaults
-              </button>
-              <button type="button" onClick={() => panel.open("tab", APP_SCOPE_ID)} title={`History tree of settings changes (${keyHint(APP_SCOPE, "history-panel")})`} aria-label="History tree" data-testid="settings-history" className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-3 hover:text-ink">
-                History
-              </button>
-            </span>
-          )}
+          {/* "Changed (n)" sits left of the buttons, so the arrows and Restore stay where they are when it appears. */}
           {changedTotal > 0 && !query && (
             <button
               type="button"
@@ -1605,6 +1821,23 @@ export default function SettingsPanel({
             >
               Changed ({changedTotal})
             </button>
+          )}
+          {!query && (
+            <span className="flex shrink-0 items-center gap-0.5">
+              <button type="button" disabled={!canUndo} onClick={() => stepApp("Undo")} title={undoLabel ? `Undo: ${undoLabel}${keeps}` : "Nothing to undo"} aria-label="Undo a settings change" data-testid="settings-undo" className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-3 hover:text-ink disabled:opacity-40">
+                ↶
+              </button>
+              {!localHistory && <UndoSteps scope={appHist} testid="settings-undo-steps" className="rounded border border-line px-1 py-0.5 text-[11px] text-ink-3 hover:text-ink disabled:opacity-40" />}
+              <button type="button" disabled={!canRedo} onClick={() => stepApp("Redo")} title={redoLabel ? `Redo: ${redoLabel}${keeps}` : "Nothing to redo"} aria-label="Redo a settings change" data-testid="settings-redo" className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-3 hover:text-ink disabled:opacity-40">
+                ↷
+              </button>
+              <button type="button" onClick={() => void restoreAll()} title="Put every setting back to how Lastshot comes (your folders, devices and game profiles stay). Asks first; Undo after." aria-label="Restore defaults" data-testid="settings-restore" className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-3 hover:text-ink">
+                Restore defaults
+              </button>
+              <button type="button" onClick={() => panel.open("tab", APP_SCOPE_ID)} title={`History tree of settings changes (${keyHint(APP_SCOPE, "history-panel")})`} aria-label="History tree" data-testid="settings-history" className="rounded border border-line px-1.5 py-0.5 text-[11px] text-ink-3 hover:text-ink">
+                History
+              </button>
+            </span>
           )}
           {query && !noHits && (
             <span className="shrink-0 text-[11px] text-ink-4" aria-live="polite" data-testid="settings-result-count">
@@ -1621,7 +1854,14 @@ export default function SettingsPanel({
           <div className="mt-1.5 flex flex-wrap items-center gap-1" data-testid="settings-index" role="navigation" aria-label="In this page">
             <span className="mr-0.5 text-[11px] text-ink-4">Jump to</span>
             {index.map((x) => (
-              <button key={x.id} type="button" onClick={() => jumpTo(x.id)} data-testid={`settings-index-${x.id}`} className="rounded-full border border-line bg-surface-2 px-2.5 py-0.5 text-[11px] text-ink-3 hover:border-accent/50 hover:text-ink">
+              <button
+                key={x.id}
+                type="button"
+                onClick={() => jumpTo(x.id)}
+                data-testid={`settings-index-${x.id}`}
+                aria-current={atSection === x.id ? "location" : undefined}
+                className={cn("rounded-full border px-2.5 py-0.5 text-[11px]", atSection === x.id ? "border-accent/60 bg-accent/15 font-semibold text-accent-fg" : "border-line bg-surface-2 text-ink-3 hover:border-accent/50 hover:text-ink")}
+              >
                 {x.title}
               </button>
             ))}
@@ -1631,10 +1871,10 @@ export default function SettingsPanel({
       {pendingRestart.length > 0 && (
         <div data-keep-flat style={{ order: -1 }} role="status" data-testid="settings-pending-restart" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/10 px-3 py-2 text-[12px] text-ink-2">
           <span>
-            <b className="text-ink">Restart needed:</b> {pendingRestart.join(", ")} {pendingRestart.length === 1 ? "applies" : "apply"} when instant replay restarts. What it holds now starts empty.
+            <b className="text-ink">Not running yet:</b> {pendingRestart.join(", ")}. Instant replay takes a change at once, but while a screen recording runs it waits until the recording stops. A restart keeps what the replay holds.
           </span>
           <button type="button" onClick={() => void applyWithAsk()} className="shrink-0 rounded border border-accent/50 bg-accent/15 px-2.5 py-1 font-semibold text-accent-fg hover:bg-accent/25">
-            Apply &amp; restart
+            Restart instant replay now
           </button>
         </div>
       )}
@@ -1697,16 +1937,26 @@ export default function SettingsPanel({
         description="The last minutes, kept ready to save with a shortcut."
         advanced={
           <>
-            <VideoQualityRows settings={withDefaults} stats={stats} onChange={onChange} />
+            <VideoQualityRows settings={withDefaults} stats={stats} monitors={monitors} onChange={onChange} />
             <Row {...d("replayRamLimitMb")}
               label="Memory for the replay"
               hint={
                 <>
                   Automatic lets the replay use a quarter of your RAM
-                  {power ? ` (${formatBytes(bufferRamCap(power.totalRamBytes))})` : ""}. Whatever the limit, Lastshot keeps
-                  {power ? ` ${formatBytes(freeFloor(power.totalRamBytes))}` : " some memory"} free for your games: when free
-                  memory runs short, the oldest part of the replay goes first (never below 30 s) and it grows back when
-                  memory is free again.
+                  {power ? ` (${formatBytes(bufferRamCap(power.totalRamBytes))})` : ""}.{" "}
+                  {settings.adaptiveEco ? (
+                    <>
+                      With &quot;Shorter replay on low battery or low memory&quot; on, Lastshot also keeps
+                      {power ? ` ${formatBytes(freeFloor(power.totalRamBytes))}` : " some memory"} free for your games: when
+                      free memory runs short, the oldest part of the replay goes first (never below 30 s) and it grows back
+                      when memory is free again.
+                    </>
+                  ) : (
+                    <>
+                      &quot;Shorter replay on low battery or low memory&quot; is off, so the replay keeps its whole length
+                      even when free memory runs short.
+                    </>
+                  )}
                   {power && settings.bitrateKbps > 0 && (
                     <span className="mt-1 block">
                       {formatBytes(ramCap)} holds {fitsLabel(ramCap, settings.bitrateKbps)} at this bitrate.
@@ -1796,15 +2046,17 @@ export default function SettingsPanel({
             )}
             <SearchBlock always className="flex flex-wrap items-center justify-between gap-2 py-3">
               <span className="text-[11px] text-ink-3">
-                Length and bitrate change live. The rest applies after a restart, and the replay keeps what it holds.
-                During a recording, Apply waits until it stops.
+                Every change here applies at once: the length live, the rest by a quick restart of instant replay that keeps
+                what it holds (a save right after also gives the part from before as its own clip). While a screen
+                recording runs, a change waits until it stops.
               </span>
               <button
                 type="button"
                 onClick={onRestartEngine}
+                title="Starts the capture and the encoder again with these settings. What the replay holds stays."
                 className="rounded-lg border border-accent/50 bg-accent/15 px-3.5 py-1.5 text-[12px] font-semibold text-accent-fg transition-colors hover:bg-accent/25"
               >
-                Apply &amp; restart recording
+                Restart instant replay
               </button>
             </SearchBlock>
             {diagnostics && <SearchBlock className="pb-3">{diagnostics}</SearchBlock>}
@@ -1822,7 +2074,7 @@ export default function SettingsPanel({
                 </>
               ) : (
                 <>
-                  Up to 60 minutes. It only uses memory (about {formatBytes(projectedRam)} now), nothing is written
+                  Up to 60 minutes. It only uses memory, {replayMemoryText(settings.bufferSeconds, settings.bitrateKbps).replace(/ of memory$/, "")} at this length and quality; nothing is written
                   to disk until you save; then cut out what you need in the editor.
                 </>
               )}
@@ -1841,52 +2093,51 @@ export default function SettingsPanel({
         <Row {...d("performanceMode")}
           label="Light recording for games"
           hint={
-            integrated
-              ? "Integrated GPU: records at up to 720p/30 so your game keeps its frames."
-              : "Records at up to 1080p/60 with a light encoder setting, so your game keeps its frames (the cost: some picture quality). Applies after a restart."
+            <>
+              {integrated
+                ? "Records replays and recordings at up to 720p and 30 fps on this graphics chip, so your game keeps its frames. The picture is a little less sharp."
+                : "Records replays and recordings at up to 1080p and 60 fps with a light encoder setting, so your game keeps its frames. The picture is a little less sharp."}
+              {settings.performanceMode && settings.targetFps > effectiveFps && (
+                <span className="mt-1 block text-warn" data-testid="light-cap-note">
+                  You picked {settings.targetFps} fps, so clips run at {effectiveFps} fps while this is on.
+                </span>
+              )}
+            </>
           }
         >
           <Toggle
             on={settings.performanceMode}
             onClick={() => onChange({ performanceMode: !settings.performanceMode })}
           />
-          {stats.state !== "idle" && stats.performance_mode !== settings.performanceMode && (
-            <button
-              type="button"
-              onClick={() => void applyWithAsk()}
-              title="Changes the recording's size and encoder; applies after a restart"
-              data-testid="game-mode-apply"
-              className="ml-2 rounded border border-accent/50 bg-accent/15 px-2 py-1 text-[11px] font-semibold text-accent-fg hover:bg-accent/25"
-            >
-              Apply
-            </button>
-          )}
         </Row>
         <Row {...d("targetFps")}
           label="Frame rate"
           hint={
-            settings.performanceMode && settings.targetFps > effectiveFps
-              ? `Light recording for games caps this at ${effectiveFps} FPS right now. Your choice is kept for when it is off.`
-              : "Smoother clips at 60 fps and up; 30 fps halves the work for your PC."
+            <>
+              {settings.performanceMode && settings.targetFps > effectiveFps ? (
+                <span className="text-warn" data-testid="fps-cap-note">
+                  Light recording for games holds this at {effectiveFps} fps.{" "}
+                  <button type="button" onClick={() => onChange({ performanceMode: false })} className="font-semibold text-accent-fg hover:underline">
+                    Record at {settings.targetFps} fps
+                  </button>
+                </span>
+              ) : (
+                <>
+                  Smoother clips at 60 fps and up; 30 fps halves the work for your PC.
+                  {settings.performanceMode && ` Above ${integrated ? LIGHT_FPS_IGPU : LIGHT_FPS} turns off Light recording for games.`}
+                </>
+              )}
+              {refreshNote(effectiveFps, (monitors.find((m) => m.index === settings.monitorIndex) ?? monitors.find((m) => m.primary))?.refresh_hz) && (
+                <span className="mt-1 block text-warn">{refreshNote(effectiveFps, (monitors.find((m) => m.index === settings.monitorIndex) ?? monitors.find((m) => m.primary))?.refresh_hz)}</span>
+              )}
+            </>
           }
         >
-          <div className="flex items-center gap-2">
-            <Choice
-              options={FPS_PRESETS.map((f) => ({ value: f, label: `${f}` }))}
-              value={settings.targetFps}
-              onPick={(f) => onChange({ targetFps: f })}
-            />
-            {stats.target_fps > 0 && stats.target_fps !== effectiveFps && (
-              <button
-                type="button"
-                onClick={() => void applyWithAsk()}
-                title="The new frame rate starts after a restart"
-                className="rounded border border-accent/50 bg-accent/15 px-2 py-1 text-[11px] font-semibold text-accent-fg hover:bg-accent/25"
-              >
-                Apply
-              </button>
-            )}
-          </div>
+          <Choice
+            options={fpsChoices((monitors.find((m) => m.index === settings.monitorIndex) ?? monitors.find((m) => m.primary))?.refresh_hz).map((f) => ({ value: f, label: `${f}` }))}
+            value={settings.targetFps}
+            onPick={(f) => onChange(fpsPatch(settings, f, integrated))}
+          />
         </Row>
         <Row label="Mouse pointer" hint="Show the mouse pointer (cursor) in recordings and replays.">
           <Toggle
@@ -1895,28 +2146,18 @@ export default function SettingsPanel({
           />
         </Row>
         {monitors.length > 1 && (
-          <Row label="Monitor" hint="Which monitor is recorded. Applies after a restart.">
+          <Row label="Monitor" hint="Which screen instant replay and full-screen recordings capture (the same choice as Captures on Home). A change applies at once.">
             <select
               value={settings.monitorIndex}
-              onChange={(e) => onChange({ monitorIndex: Number(e.target.value) })}
+              onChange={(e) => onChange({ monitorIndex: Number(e.target.value), captureSource: { kind: "display" } })}
               className="max-w-[260px] rounded border border-line bg-app px-2.5 py-1.5 text-[11px] text-ink outline-none focus:border-accent"
             >
               {monitors.map((m) => (
                 <option key={m.index} value={m.index} className="bg-app">
-                  {m.name} ({m.width}×{m.height}){m.primary ? " · primary" : ""}
+                  Screen {m.index + 1} ({m.width}×{m.height}{m.refresh_hz ? `, ${m.refresh_hz} Hz` : ""}){m.primary ? " · main" : ""}
                 </option>
               ))}
             </select>
-            {stats.state !== "idle" && settings.monitorIndex !== monitorRan.current && (
-              <button
-                type="button"
-                onClick={() => void applyWithAsk()}
-                title="The new monitor is recorded after a restart"
-                className="ml-2 rounded border border-accent/50 bg-accent/15 px-2 py-1 text-[11px] font-semibold text-accent-fg hover:bg-accent/25"
-              >
-                Apply
-              </button>
-            )}
           </Row>
         )}
         <Row label="Start instant replay with Lastshot">
@@ -1934,15 +2175,15 @@ export default function SettingsPanel({
       >
         <Row {...d("saveCard")}
           label="Card on screen"
-          hint="Automatic: the card shows on the desktop and over games in a window; over a full-screen game it goes to your other screen. With one screen and a full-screen game it stays away: the save sound plays, the tray icon gets a dot, and one note lists the saves when you leave the game. Over full-screen games too: off until checked, because it can add latency; pick it to see the card over borderless full screen as well (exclusive full screen never shows windows). Off: Windows notifications say it instead. A failed save always plays the error sound and shows."
+          hint="In games too: the card shows on your game's own screen, over windowed and borderless full-screen games as well, without ever taking the focus or the mouse. Exclusive full screen lets Windows show no window over the game (drawing inside it would need a hook into the game, which Lastshot never does): there it goes to your other screen, or with one screen the save sound plays, the tray icon gets a dot, and one note lists the saves when you leave the game. Set the game to borderless to see the card. On a GPU without overlay planes a card over a borderless game can add about one frame of latency for the 2 to 3 seconds it shows: Never over a full-screen game puts it on your other screen instead. Off: Windows notifications say it. A failed save always plays the error sound and shows."
         >
           <Choice
             options={[
-              { value: "auto" as const, label: "Automatic" },
-              { value: "always" as const, label: "Over full-screen games too" },
+              { value: "auto" as const, label: "In games too" },
+              { value: "elsewhere" as const, label: "Never over a full-screen game" },
               { value: "off" as const, label: "Off" },
             ]}
-            value={withDefaults.saveCard ?? "auto"}
+            value={withDefaults.saveCard === "always" ? "auto" : (withDefaults.saveCard ?? "auto")}
             onPick={(v) => onChange({ saveCard: v })}
           />
         </Row>
@@ -2009,7 +2250,7 @@ export default function SettingsPanel({
             <Row {...d("saveCardOff")} label="Show a card for" hint="Clips, recordings, screenshots and marks each have their own switch. A switched-off kind still gets the sound or a Windows notification; a failure always shows.">
               <CardKinds off={withDefaults.saveCardOff ?? []} onChange={(off) => onChange({ saveCardOff: off })} />
             </Row>
-            <Row {...d("saveCardNeverGames")} label="Never show over these games" hint="Type a game's name (or pick one of your game folders). These games get the save sound and the summary when you leave them, never the card, even in a window.">
+            <Row {...d("saveCardNeverGames")} label="Never show over these games" hint={<>Type a game's name (or pick one of your game folders). These games get the save sound and the summary when you leave them, never the card, even in a window. Which programs count as games: <GamesLink onPage={(p) => { setQuery(""); onPage(p); }} />.</>}>
               <NeverGames value={withDefaults.saveCardNeverGames ?? []} onChange={(v) => onChange({ saveCardNeverGames: v })} />
             </Row>
             <SearchBlock className="flex flex-wrap items-center justify-between gap-2 py-3">
@@ -2077,10 +2318,10 @@ export default function SettingsPanel({
         title="Audio"
         description="What you hear in your clips and recordings."
       >
-        <ClipSoundCard stats={stats} gameVolume={settings.gameVolume} micVolume={settings.micVolume} />
+        <ClipSoundCard stats={stats} gameVolume={settings.gameVolume} micVolume={settings.micVolume} appAudio={settings.captureSystemAudio ? settings.appAudio : undefined} onAppAudio={(v) => onChange({ appAudio: v })} />
         <Row {...d("captureSystemAudio")}
           label="PC sound"
-          hint="Everything your PC plays: the game, Discord, music, videos."
+          hint="What your apps play: the game, Discord, music, videos. Below: which outputs or apps. What you hear doesn't change."
         >
           <Toggle
             on={settings.captureSystemAudio}
@@ -2089,15 +2330,38 @@ export default function SettingsPanel({
         </Row>
         {settings.captureSystemAudio && (
           <Row
-            label="Whose sound"
-            hint="Only the game, or everything except a voice chat like Discord. Needs Windows 10 (2004) or newer."
+            {...d("appAudio")}
+            defaultText="Every output"
+            label="What PC sound records"
+            hint="Outputs (the channels your apps play on) or apps, one or several, all or just one. Applies at once, even mid-recording. Where Lastshot itself plays is separate (Audio, the Lastshot row)."
+            below={
+              <RecordSources
+                value={settings.appAudio}
+                onChange={(v) => onChange({ appAudio: v })}
+                ownSound={!!settings.recordOwnSound}
+                onOwnSound={(on) => onChange({ recordOwnSound: on })}
+                windowExe={settings.captureSource?.kind === "window" ? settings.captureSource.exe : undefined}
+              />
+            }
+          />
+        )}
+        {settings.captureSystemAudio && (
+          <Row
+            {...d("separateTracks")}
+            label="Separate tracks in clips"
+            hint="Track 1 is always the mix, what every player, phone and Discord plays. After it, the game, voice chat, other apps and your mic each get their own track, so you can mute or solo one in Lastshot's viewer and editor, or in Premiere, Resolve and OBS. Sharing sends the mix only unless you keep the tracks."
+            below={<SeparateTracks on={settings.separateTracks !== false} running={stats.state !== "idle"} />}
           >
-            <AppAudioPicker
-              value={settings.appAudio}
-              windowExe={settings.captureSource?.kind === "window" ? settings.captureSource.exe : undefined}
-              onChange={(v) => onChange({ appAudio: v })}
-              className="flex flex-wrap items-center justify-end gap-1.5 text-[12px]"
-            />
+            <Toggle on={settings.separateTracks !== false} onClick={() => onChange({ separateTracks: settings.separateTracks === false })} />
+          </Row>
+        )}
+        {settings.captureSystemAudio && settings.separateTracks !== false && (
+          <Row
+            {...d("shareTracks")}
+            label="Keep the tracks when sharing"
+            hint="Off: Copy for Discord, the clipboard and quick shares send the mix only, smaller and what every app plays. On: every track goes with it (for an editor friend). Trim and Save part always keep the tracks."
+          >
+            <Toggle on={!!settings.shareTracks} onClick={() => onChange({ shareTracks: !settings.shareTracks })} />
           </Row>
         )}
         {settings.captureSystemAudio && (
@@ -2127,34 +2391,11 @@ export default function SettingsPanel({
         </Row>
         {settings.captureMicrophone && (
           <>
-            <Row label="Which microphone" hint={`In use: ${micName}${stats.audio_mic ? " (active)" : ""}`}>
-              <div className="flex items-center gap-2">
-                <select
-                  className="max-w-[220px] truncate rounded border border-line bg-app px-2.5 py-1.5 text-[11px] text-ink focus:border-accent focus:outline-none"
-                  value={settings.micDeviceId || "default"}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    onChange({ micDeviceId: val === "default" ? null : val });
-                  }}
-                >
-                  <option value="default">Windows default</option>
-                  {audioDevices.map((dev) => (
-                    <option key={dev.id} value={dev.id}>
-                      {dev.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void refreshAudioDevices()}
-                  title="Look for microphones again"
-                  disabled={scanningDevices}
-                  className="rounded border border-line bg-surface-2 px-2 py-1 text-[11px] text-ink-3 hover:text-ink disabled:opacity-50"
-                >
-                  {scanningDevices ? "Looking…" : "Rescan"}
-                </button>
-              </div>
-            </Row>
+            <Row
+              label="Which microphones"
+              hint="One or several, mixed into the clip's mic sound."
+              below={<MicSources ids={micIds} devices={audioDevices} onChange={(p) => onChange(p)} scanning={scanningDevices} onRescan={() => void refreshAudioDevices()} levels={streamLevels} />}
+            />
             <Row {...d("micVolume")}
               label="Microphone volume in clips"
               hint={
@@ -2186,8 +2427,8 @@ export default function SettingsPanel({
         )}
       </Section>
 
-      <Section id="sounds" category="audio" title="Sounds" description="The dings Lastshot plays. Windows notifications are in App.">
-        <Row {...d("playSaveSound")} label="Sound when a clip is saved" hint={`The short ding (chime or beep) after ${settings.hotkeySave}. With PC sound on "everything you hear", the ding is in the next clip too; "Only the game" keeps it out.`}>
+      <Section id="sounds" category="audio" title="Sounds" description="The dings Lastshot plays, on Lastshot's own output and at its volume (Audio, Apps and volume, the Lastshot row). Windows notifications are in App.">
+        <Row {...d("playSaveSound")} label="Sound when a clip is saved" hint={`The short ding (chime or beep) after ${settings.hotkeySave}. The ding is Lastshot's own sound, so clips don't hear it unless "Lastshot's own sound too" is ticked in Audio.`}>
           <Toggle
             on={settings.playSaveSound}
             onClick={() => onChange({ playSaveSound: !settings.playSaveSound })}
@@ -2215,6 +2456,7 @@ export default function SettingsPanel({
             onPick={(v) => onChange({ mediaDoubleClick: v as "none" | "fullscreen" | "playpause" | "zoom" })}
           />
         </Row>
+        <SearchLooksInRow />
         <ViewerRows />
         <SubtitleRows />
       </Section>
@@ -2313,7 +2555,12 @@ export default function SettingsPanel({
         }
       >
         <Row label="Start / stop recording">{hotkeyLink("record")}</Row>
-        <Row label="Quality and sound" hint={`${qualitySummary(withDefaults)}. Recording uses the same quality, frame rate and sound as instant replay: one place sets them.`}>
+        <Row
+          label="Quality and sound"
+          hint={`${qualitySummary({ ...withDefaults, recordQuality: qualityNow(withDefaults, qctxFor(withDefaults)), targetFps: effectiveFps })}${
+            settings.performanceMode && settings.targetFps > effectiveFps ? ` (Light recording for games holds your ${settings.targetFps} fps at ${effectiveFps})` : ""
+          }. Recording uses the same quality, frame rate and sound as instant replay: one place sets them.`}
+        >
           <button type="button" data-open="lastshot://settings/recording#quality" onClick={() => onPage("recording#quality")} data-testid="screen-quality-link" className="rounded border border-line px-2 py-1 text-[11px] text-ink-3 hover:text-ink" title="Quality is set once, in Instant replay">
             Change in Instant replay
           </button>
@@ -2325,7 +2572,7 @@ export default function SettingsPanel({
           isDefault={!settings.recordingDir}
           onOpen={() => onOpenPath(settings.recordingDir || settings.outputDir)}
           onChange={() =>
-            void onPickFolder("Where should screen recordings go?").then(
+            void onPickFolder("Where should screen recordings go?", settings.recordingDir || settings.outputDir).then(
               (d) => d && onChange({ recordingDir: d }),
             )
           }
@@ -2352,14 +2599,19 @@ export default function SettingsPanel({
         id="sharing"
         category="storage"
         title="Sharing"
-        description="“Make smaller & copy” makes a smaller copy of a clip and puts it on the clipboard, ready to paste into Discord or anywhere else."
+        description="In the Share menu, “Shrink for Discord” makes a smaller copy of a clip and puts it on the clipboard, ready to paste into Discord or anywhere else. “Send to Discord” posts the clip straight to one of your Discord channels below."
       >
         <Row
           label="Size limit"
-          hint="Discord allows 10 MB without Nitro, 50 MB with Nitro Basic and 500 MB with Nitro. If Discord changes that, just change this number."
+          hint="Discord allows 20 MB without Nitro and more with Nitro. If Discord changes that, just change this number."
         >
           <ShareSizeInput value={settings.shareSizeMb} onCommit={(mb) => onChange({ shareSizeMb: mb })} />
         </Row>
+        <Row
+          label="Discord channels"
+          hint="Send clips straight to a channel from the Share menu. In Discord: Server Settings › Integrations › Webhooks › New Webhook › Copy Webhook URL, then paste it here."
+          below={<DiscordChannels value={settings.discordChannels ?? []} onChange={(discordChannels) => onChange({ discordChannels })} />}
+        />
       </Section>
 
       {/* -------------------------------------------------------------- Notes */}
@@ -2551,7 +2803,7 @@ export default function SettingsPanel({
           isDefault={!settings.screenshotDir}
           onOpen={onOpenScreenshots}
           onChange={() =>
-            void onPickFolder("Where should screenshots go?").then((d) => d && onChange({ screenshotDir: d }))
+            void onPickFolder("Where should screenshots go?", screenshotsDir(settings)).then((d) => d && onChange({ screenshotDir: d }))
           }
           onReset={() => onChange({ screenshotDir: "" })}
         />
@@ -2652,7 +2904,7 @@ export default function SettingsPanel({
             </Row>
             <Row {...d("privacyPauseWhenUnfocused")}
               label="Pause outside games"
-              hint="While a window that is not a game is in front, Lastshot pauses and forgets the replay."
+              hint={<>While a window that is not a game is in front, Lastshot pauses and forgets the replay. Which programs count as games: <GamesLink onPage={(p) => { setQuery(""); onPage(p); }} />.</>}
             >
               <Toggle
                 on={settings.privacyPauseWhenUnfocused}
@@ -2747,6 +2999,8 @@ export default function SettingsPanel({
                   type="button"
                   onClick={() => {
                     setRemovedFolder({ path: f, at: settings.libraryFolders.indexOf(f) });
+                    // One named step: Ctrl+Z and the note's Undo are the same step (C5).
+                    nameNextSettings(`Stop showing ${shownPath(f)}`, ["libraryFolders"]);
                     onChange({ libraryFolders: settings.libraryFolders.filter((x) => x !== f) });
                   }}
                   title="Stop showing clips from this folder (the files stay where they are)"
@@ -2758,12 +3012,15 @@ export default function SettingsPanel({
             ))}
           </ul>
         )}
-        {removedFolder && (
+        {/* Gone once the folder is back (Ctrl+Z, the History panel): the note never offers an undo that is done. */}
+        {removedFolder && !settings.libraryFolders.includes(removedFolder.path) && (
           <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 text-[11px] text-ink-2">
             <span className="truncate">Stopped showing {shownPath(removedFolder.path)}. The files stay where they are.</span>
             <button
               type="button"
               onClick={() => {
+                setRemovedFolder(null);
+                if (undoNamed(`Stop showing ${shownPath(removedFolder.path)}`)) return;
                 const list = settings.libraryFolders.filter((x) => x !== removedFolder.path);
                 list.splice(Math.min(removedFolder.at, list.length), 0, removedFolder.path);
                 onChange({ libraryFolders: list });
@@ -2806,6 +3063,7 @@ export default function SettingsPanel({
                 else setCleanupKey((k) => k + 1);
               });
             }}
+            defaultValue={0}
             aria-label="Delete clips older than"
             className="rounded border border-line bg-app px-2 py-1 text-[11px] text-ink outline-none focus:border-accent"
             fieldClassName="w-16 rounded border border-line bg-app px-2 py-1 text-right font-mono text-[12px] text-ink outline-none focus:border-accent"
@@ -2840,7 +3098,7 @@ export default function SettingsPanel({
         <HistorySettingsRows />
       </Section>
 
-      <Section id="sharing-note" title="Sharing note" description="What Lastshot remembers about which clips you shared. Private, on this PC only.">
+      <Section id="sharing-note" category="history" title="Sharing note" description="What Lastshot remembers about which clips you shared. Private, on this PC only.">
         <ShareLogRows />
       </Section>
 
@@ -2854,7 +3112,7 @@ export default function SettingsPanel({
                 type="button"
                 role="radio"
                 aria-checked={theme === t}
-                onClick={() => setTheme(t)}
+                onClick={() => recordPref({ key: "theme", label: "Theme", from: theme, to: t, apply: (v) => setTheme(v as ThemeChoice), show: String })}
                 className={cn(
                   "rounded-md px-3 py-1 text-[12px] font-medium capitalize transition-colors",
                   theme === t ? "bg-accent text-white shadow-sm" : "text-ink-3 hover:bg-surface-4 hover:text-ink",
@@ -2879,6 +3137,8 @@ export default function SettingsPanel({
             onCommit={(v) => onChange({ uiScale: Math.round(v) / 100 })}
           />
         </Row>
+        <VolumeStyleRow />
+        <WheelPolicyRow value={settings.wheelPolicy ?? "volume"} onChange={(wheelPolicy) => onChange({ wheelPolicy })} rowProps={d("wheelPolicy")} />
         <Row {...d("streamerMode")} label="Streamer mode" hint="Hides folder paths, your Windows user name and the log while you stream or share your screen. Clip names and settings stay visible.">
           <Toggle on={settings.streamerMode} onClick={() => onChange({ streamerMode: !settings.streamerMode })} />
         </Row>
@@ -3076,6 +3336,7 @@ export default function SettingsPanel({
           }}
         />
       )}
+    </div>
     </div>
     </div>
     </SettingsDefaults.Provider>

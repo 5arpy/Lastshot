@@ -1,7 +1,18 @@
 import { useState } from "react";
+import ColorField from "../components/ColorField";
 import { cn } from "../utils/cn";
-import { EMOJIS, FONTS, IS_LINE, PALETTE, type Shape, type Style, type StepFmt, type Tool, stepLabel } from "./shapes";
+import { DEFAULT_STYLE, EMOJIS, FONTS, IS_LINE, PALETTE, type Shape, type Style, type StepFmt, type Tool, stepLabel } from "./shapes";
 import { Slider } from "../components/ValueControl";
+import NumberField, { type NumberFieldProps } from "../components/NumberField";
+
+/** The shared number field, with its keys kept away from the canvas shortcuts (Delete would delete the shape). */
+function StyleNum(p: NumberFieldProps) {
+  return (
+    <span onKeyDown={(e) => e.stopPropagation()}>
+      <NumberField {...p} />
+    </span>
+  );
+}
 
 /**
  * Style and arrange controls for annotation objects: colour, fill, width,
@@ -152,10 +163,9 @@ export default function StyleControls({
                 style={{ background: c }}
               />
             ))}
-            <label className="relative h-6 w-6 cursor-pointer overflow-hidden rounded-full border-2 border-dashed border-line" title="Any colour">
-              <input type="color" aria-label="Any colour" value={/^#[0-9a-f]{6}$/i.test(color) ? color : "#ffffff"} onChange={(e) => set({ color: e.target.value }, "Colour", false)} onBlur={(e) => set({ color: e.target.value }, "Colour")} className="absolute inset-0 h-full w-full cursor-pointer opacity-0" />
-              <span className="pointer-events-none grid h-full place-items-center text-[11px] text-ink-3">+</span>
-            </label>
+            <ColorField aria-label="Any colour" value={/^#[0-9a-f]{6}$/i.test(color) ? color : "#ffffff"} defaultValue={DEFAULT_STYLE.color} onChange={(c) => set({ color: c }, "Colour")} className="h-6 w-6 shrink-0 rounded-full border-2 border-dashed border-line">
+              <span className="grid h-full place-items-center text-[11px] text-ink-3">+</span>
+            </ColorField>
             {"EyeDropper" in window && (
               <button
                 type="button"
@@ -197,6 +207,7 @@ export default function StyleControls({
               <span className="rounded-full bg-current" style={{ width: Math.min(14, w + 2), height: Math.min(14, w + 2) }} />
             </Chip>
           ))}
+          <StyleNum aria-label="Line width in px" title="Any width: type it, or drag the number" value={Math.round(width * 10) / 10} min={1} max={100} step={1} digits={1} unit="px" defaultValue={6} onChange={(v) => set({ width: v }, "Width")} className="w-12 rounded border border-line bg-surface-2 px-1 py-0.5 text-right text-ink" />
         </div>
       )}
       {hasStroke && (
@@ -383,17 +394,7 @@ export default function StyleControls({
               </Chip>
             ))}
             {custom ? (
-              <input
-                autoFocus
-                defaultValue={Math.round(size)}
-                onBlur={(e) => {
-                  const n = Number(e.target.value);
-                  if (n >= 6 && n <= 800) set({ size: n }, "Text size");
-                  setCustom(false);
-                }}
-                onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-                className="w-12 rounded border border-accent bg-surface px-1 py-0.5 text-ink"
-              />
+              <StyleNum autoFocus aria-label="Text size in px" value={Math.round(size)} min={6} max={800} step={1} digits={0} unit="px" defaultValue={64} onChange={(n) => set({ size: n }, "Text size")} className="w-14 rounded border border-accent bg-surface px-1 py-0.5 text-ink" />
             ) : (
               <Chip onClick={() => setCustom(true)} title="Type a size">
                 …
@@ -424,25 +425,22 @@ export default function StyleControls({
       )}
       {censor && first && (
         <label className="block">
-          <span className="flex justify-between">
-            Strength <span className="font-mono">{Math.round(first.strength ?? 16)}</span>
-          </span>
-          <Slider min={4} max={60} readout="none" value={first.strength ?? 16} defaultValue={16} aria-label="Strength" onChange={(v) => onPatch(() => ({ strength: v }), false, "Strength")} onCommit={(v) => onPatch(() => ({ strength: v }), true, "Strength")} className="w-full" />
+          <span className="flex justify-between">Strength</span>
+          <Slider min={4} max={60} value={first.strength ?? 16} defaultValue={16} aria-label="Strength" hostUndo onChange={(v) => onPatch(() => ({ strength: v }), false, "Strength")} onCommit={(v) => onPatch(() => ({ strength: v }), true, "Strength")} className="w-full" />
         </label>
       )}
       {!censor && (
         <label className="block">
-          <span className="flex justify-between">
-            Opacity <span className="font-mono">{Math.round(opacity * 100)} %</span>
-          </span>
+          <span className="flex justify-between">Opacity</span>
           <Slider
             min={5}
             max={100}
             unit=" %"
-            readout="none"
             value={Math.round(opacity * 100)}
             defaultValue={100}
             aria-label="Opacity"
+            id="markup-opacity"
+            hostUndo
             onChange={(v) => set({ opacity: v / 100 }, "Opacity", false)}
             onCommit={(v) => set({ opacity: v / 100 }, "Opacity")}
             className="w-full"
@@ -555,23 +553,7 @@ function HexField({ value, onCommit }: { value: string; onCommit: (c: string) =>
   );
 }
 
-/** The step badge's number: emptying the box to type a new one does not turn it into 1 on every key. */
+/** The step badge's number: the shared number field (typed, arrows, scrub, units). */
 function StepNo({ n, onCommit }: { n: number; onCommit: (n: number) => void }) {
-  const [draft, setDraft] = useState<string | null>(null);
-  return (
-    <input
-      type="number"
-      min={1}
-      max={999}
-      value={draft ?? n}
-      onChange={(e) => {
-        setDraft(e.target.value);
-        const v = Number(e.target.value);
-        if (e.target.value.trim() !== "" && Number.isFinite(v)) onCommit(Math.max(1, Math.min(999, Math.round(v))));
-      }}
-      onBlur={() => setDraft(null)}
-      onKeyDown={(e) => e.stopPropagation()}
-      className="w-12 rounded border border-line bg-surface-2 px-1 py-0.5 text-ink"
-    />
-  );
+  return <StyleNum aria-label="Step number" value={n} min={1} max={999} step={1} digits={0} defaultValue={1} onChange={(v) => onCommit(Math.round(v))} className="w-12 rounded border border-line bg-surface-2 px-1 py-0.5 text-ink" />;
 }

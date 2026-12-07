@@ -238,7 +238,198 @@ pub fn folder_name(path: &Path) -> Option<String> {
     None
 }
 
-/// The name a launcher gives the game whose exe is at `path`, if any.
+//// The game library an exe is installed in, by its path alone (no name
+/// table, no web): a launcher's library folder, a launcher's marker file in a
+/// folder above it, or a games folder of the user's. None = not in one.
+pub fn library_of(path: &Path) -> Option<&'static str> {
+    let p = norm(&path.to_string_lossy());
+    if p.contains("/windows/system32/") || p.contains("/windows/syswow64/") {
+        return None;
+    }
+    let has = |s: &str| p.contains(s);
+    if has("/steamapps/common/") {
+        return Some("Steam");
+    }
+    if has("/epic games/") || by_location(path, &cached("epic", epic_items)).is_some() {
+        return Some("Epic Games");
+    }
+    if has("/gog games/") || has("/gog galaxy/games/") || by_location(path, &cached("gog", gog_items)).is_some() {
+        return Some("GOG");
+    }
+    for (folder, lib) in [
+        ("/riot games/", "Riot Games"),
+        ("/ea games/", "EA app"),
+        ("/ubisoft game launcher/games/", "Ubisoft Connect"),
+        ("/xboxgames/", "Xbox"),
+        ("/roblox/versions/", "Roblox"),
+        ("/battle.net games/", "Battle.net"),
+    ] {
+        if has(folder) {
+            return Some(lib);
+        }
+    }
+    // A launcher's marker in a folder above the exe (at most 6 up, never the
+    // drive root): Battle.net's .build.info, Xbox's MicrosoftGame.config, the
+    // EA app's __Installer folder.
+    for dir in path.ancestors().skip(1).take(6) {
+        if dir.parent().is_none() {
+            break;
+        }
+        if dir.join(".build.info").is_file() {
+            return Some("Battle.net");
+        }
+        if dir.join("MicrosoftGame.config").is_file() {
+            return Some("Xbox");
+        }
+        if dir.join("__Installer").is_dir() {
+            return Some("EA app");
+        }
+    }
+    folder_name(path).map(|_| "a games folder")
+}
+
+/// The name a launcher's manifest gives the game (Steam, Epic, GOG): never a
+/// guess from a folder of the user's.
+pub fn manifest_name(path: &Path) -> Option<String> {
+    if let Some(n) = steam_name(path) {
+        return Some(n);
+    }
+    if let Some(n) = by_location(path, &cached("epic", epic_items)) {
+        return Some(n);
+    }
+    if !norm(&path.to_string_lossy()).contains("/windows/") {
+        return by_location(path, &cached("gog", gog_items));
+    }
+    None
+}
+
+/// installdir -> appid for one Steam library (`<library>\steamapps`).
+fn steam_ids(steamapps: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(steamapps) else { return out };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        if !(n.starts_with("appmanifest_") && n.ends_with(".acf")) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        let pairs = acf_pairs(&text);
+        let get = |k: &str| pairs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        if let (Some(dir), Some(id)) = (get("installdir"), get("appid")) {
+            out.push((dir.to_lowercase(), id));
+        }
+    }
+    out
+}
+
+/// The Steam app id of an exe under `steamapps\common`.
+pub fn steam_appid(path: &Path) -> Option<String> {
+    let p = parts(path);
+    let i = p.windows(2).position(|w| w[0] == "steamapps" && w[1] == "common")?;
+    let dir = p.get(i + 2)?.clone();
+    let steamapps: PathBuf = path.components().take(i + 1).collect();
+    let ids = cached(&format!("steamid:{}", steamapps.to_string_lossy().to_lowercase()), || steam_ids(&steamapps));
+    ids.into_iter().find(|(d, _)| *d == dir).map(|(_, id)| id).filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The icon Steam keeps for the game in `librarycache\<appid>\<hash>.jpg`,
+/// as the address Steam's own pages use for it.
+pub fn steam_icon_in(librarycache: &Path, appid: &str) -> Option<String> {
+    let rd = std::fs::read_dir(librarycache.join(appid)).ok()?;
+    let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
+    names.sort();
+    let hash = names.into_iter().find_map(|n| {
+        let h = n.strip_suffix(".jpg")?;
+        (h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_string())
+    })?;
+    Some(format!("https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/{appid}/{hash}.jpg"))
+}
+
+/// The Steam icon of the game at `path`, when Steam has it on this PC.
+pub fn steam_icon(path: &Path) -> Option<String> {
+    let id = steam_appid(path)?;
+    let p = parts(path);
+    let i = p.windows(2).position(|w| w[0] == "steamapps" && w[1] == "common")?;
+    let library: PathBuf = path.components().take(i).collect();
+    let mut roots = vec![library];
+    if let Some(r) = steam_root() {
+        roots.push(r);
+    }
+    roots.iter().find_map(|r| steam_icon_in(&r.join("appcache").join("librarycache"), &id))
+}
+
+/// Where Steam is installed (its own registry value).
+#[cfg(windows)]
+fn steam_root() -> Option<PathBuf> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(r"Software\Valve\Steam"), &HSTRING::from("SteamPath"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)).ok().ok()?;
+    }
+    let n = (len as usize / 2).saturating_sub(1).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..n]);
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+#[cfg(not(windows))]
+fn steam_root() -> Option<PathBuf> {
+    None
+}
+
+/// location -> catalog item id from Epic's manifests.
+fn epic_catalog_ids() -> Vec<(String, String)> {
+    let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(base.join(r"Epic\EpicGamesLauncher\Data\Manifests")) else { return out };
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().to_lowercase().ends_with(".item") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        if let (Some(loc), Some(id)) = (v.get("InstallLocation").and_then(|x| x.as_str()), v.get("CatalogItemId").and_then(|x| x.as_str())) {
+            out.push((norm(loc), id.to_string()));
+        }
+    }
+    out
+}
+
+/// catalog item id -> its picture, from Epic's catalog cache (base64 JSON).
+/// The square-ish pictures first: a card crops to a square.
+pub fn epic_pictures(catcache_b64: &[u8]) -> Vec<(String, String)> {
+    use base64::Engine;
+    let clean: Vec<u8> = catcache_b64.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+    let Ok(json) = base64::engine::general_purpose::STANDARD.decode(clean) else { return Vec::new() };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_slice::<serde_json::Value>(&json) else { return Vec::new() };
+    let order = ["DieselSquareIcon", "Thumbnail", "DieselGameBoxTall", "OfferImageTall", "DieselGameBox", "OfferImageWide"];
+    let mut out = Vec::new();
+    for it in items {
+        let Some(id) = it.get("id").and_then(|x| x.as_str()) else { continue };
+        let Some(imgs) = it.get("keyImages").and_then(|x| x.as_array()) else { continue };
+        let url_of = |t: &str| imgs.iter().find(|k| k.get("type").and_then(|x| x.as_str()) == Some(t)).and_then(|k| k.get("url")).and_then(|x| x.as_str());
+        let url = order.iter().find_map(|t| url_of(t)).or_else(|| imgs.first().and_then(|k| k.get("url")).and_then(|x| x.as_str()));
+        if let Some(u) = url.filter(|u| u.starts_with("https://")) {
+            out.push((id.to_string(), u.to_string()));
+        }
+    }
+    out
+}
+
+/// The Epic picture of the game at `path`, when Epic has it on this PC.
+pub fn epic_icon(path: &Path) -> Option<String> {
+    let ids = cached("epicid", epic_catalog_ids);
+    let p = norm(&path.to_string_lossy());
+    let id = ids.iter().filter(|(loc, _)| !loc.is_empty() && p.starts_with(&format!("{loc}/"))).max_by_key(|(loc, _)| loc.len()).map(|(_, id)| id.clone())?;
+    let pics = cached("epicpic", || {
+        let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        std::fs::read(base.join(r"Epic\EpicGamesLauncher\Data\Catalog\catcache.bin")).map(|b| epic_pictures(&b)).unwrap_or_default()
+    });
+    pics.into_iter().find(|(i, _)| *i == id).map(|(_, u)| u)
+}
+
+// The name a launcher gives the game whose exe is at `path`, if any.
 pub fn name_for(path: &Path) -> Option<String> {
     if let Some(n) = steam_name(path) {
         return Some(n);

@@ -9,7 +9,8 @@ import QuickSettings from "./QuickSettings";
 import { clampLength, formatBytes, parseLength } from "../lib/format";
 import { cn } from "../utils/cn";
 import { ControlRow } from "./ControlRow";
-import { replayMb } from "../lib/modules";
+import { LENGTH_CHOICES, replayLimits, replayUseText } from "../lib/replayTruth";
+import { lengthText } from "../lib/quality";
 import { clockTime } from "./ControlBar";
 import { recordLimitText, timeLeftText } from "../lib/recordOptions";
 import { useCountdown } from "../lib/useCountdown";
@@ -18,6 +19,14 @@ import { lastshot } from "../lib/bridge";
 import { errSentence } from "../lib/errors";
 import { replayStatus } from "../lib/replayState";
 import pro from "lastshot-pro";
+import { appScope } from "../lib/history/ops";
+import { homeCan, homeSteps } from "../lib/homeSteps";
+import { onScopes } from "../lib/history/scope";
+import { stepScope } from "../lib/history/panel";
+import { useShortcuts } from "../lib/useShortcuts";
+import { useTabActive } from "../lib/tabActive";
+import { micSet, micWhat, pcSoundWhat } from "../lib/recordSources";
+import { useSourceNames } from "./RecordSources";
 
 interface Props {
   stats: EngineStats;
@@ -55,7 +64,8 @@ interface Props {
   onOpenAudio?: () => void;
 }
 
-const DURATIONS = [15, 30, 60, 120, 300];
+/** The same length choices as the hub and Settings (replayTruth LENGTH_CHOICES), in the same words. */
+const DURATIONS = LENGTH_CHOICES;
 
 function Kbd({ children }: { children: ReactNode }) {
   return (
@@ -169,12 +179,21 @@ function noticeLabel(notice: string): string {
   return "Note";
 }
 
-/** What the replay costs now: the memory it really holds, how long that is, and frames it had to drop. */
+/**
+ * What the replay costs now: the video it really holds in memory, how long that is, and frames it had to drop. Before
+ * anything is held, the one estimate every surface shows (replayMemoryText: the chooser and Settings say the same).
+ */
 function replayCost(stats: EngineStats, settings: AppSettings): string {
-  if (!stats.ring_bytes) return `about ${replayMb(settings)} MB of memory`;
+  if (!stats.ring_bytes)
+    return replayUseText(
+      { ...settings, bufferSeconds: stats.buffer_seconds || settings.bufferSeconds, bitrateKbps: stats.bitrate_kbps || settings.bitrateKbps },
+      stats.ring_ceiling_bytes,
+    );
   const filling = stats.buffered_seconds + 2 < stats.buffer_seconds;
   const parts = [
-    `${formatBytes(stats.ring_bytes)} of memory`,
+    stats.replay_disk_bytes
+      ? `${formatBytes(stats.ring_bytes)} in memory, ${formatBytes(stats.replay_disk_bytes)} on disk`
+      : `${formatBytes(stats.ring_bytes)} of video in memory`,
     filling ? `${lengthOf(stats.buffered_seconds)} of ${lengthOf(stats.buffer_seconds)} held` : `${lengthOf(stats.buffered_seconds)} held`,
   ];
   if (stats.dropped_frames > 0) parts.push(`${stats.dropped_frames.toLocaleString()} frames dropped`);
@@ -195,8 +214,8 @@ export default function HomeDashboard({
   recordingSeconds,
   onToggleReplay,
   onSaveReplay,
-  onSelectDuration,
-  onPatch,
+  onSelectDuration: onSelectDurationRaw,
+  onPatch: onPatchRaw,
   onStopRecording,
   onPauseRecording,
   onCancelCountdown,
@@ -208,7 +227,7 @@ export default function HomeDashboard({
   onShowBar,
   onScreenshot,
   onOpenSettings,
-  onControlBar,
+  onControlBar: onControlBarRaw,
   onOpenClips,
   onOpenAudio,
 }: Props) {
@@ -217,6 +236,7 @@ export default function HomeDashboard({
   // replay that recovers stays on, the switch can turn it off, Record stays
   // open, and Save still saves what it holds (beta test, 2026-11-30).
   const replay = replayStatus(stats);
+  const limits = replayLimits(stats, settings, eco);
   const on = replay.phase === "on" || replay.phase === "paused";
   const recovering = replay.phase === "recovering";
   const starting = replay.phase === "starting" || recovering;
@@ -232,6 +252,7 @@ export default function HomeDashboard({
   // Each source says for itself what the next clip misses (EngineStats.audio_sources);
   // the old one-line audio_error is only the fallback for an engine that doesn't report it.
   const src = stats.audio_sources;
+  const names = useSourceNames(JSON.stringify([settings.appAudio, settings.micDeviceIds, settings.micDeviceId]));
   const err = (stats.audio_error ?? "").toLowerCase();
   const micProblem = src ? sourceProblem(src.mic) : stats.audio_mic && /microphone/.test(err) ? errSentence(stats.audio_error) : null;
   const pcProblem = src ? sourceProblem(src.pc) : stats.audio_system && stats.audio_error && !micProblem ? errSentence(stats.audio_error) : null;
@@ -240,6 +261,36 @@ export default function HomeDashboard({
   const [noticeShut, setNoticeShut] = useState<string | null>(null);
   const [armed, setArmed] = useState(false);
   const [picking, setPicking] = useState(false);
+  // Ctrl+Z / Ctrl+Y on Home take back only what Home itself changed (a Length chip, a Quick setting, the control bar): the settings steps
+  // made on another surface (a Settings tab) stay for that surface and the History dock. Home marks the step each of its changes records.
+  const homeOn = useTabActive();
+  const pendingStep = useRef<{ from: number; timer: number } | null>(null);
+  useEffect(
+    () =>
+      onScopes(() => {
+        const p = pendingStep.current;
+        const id = appScope().tree.cur.id;
+        if (!p || id === p.from) return;
+        homeSteps.add(id);
+        window.clearTimeout(p.timer);
+        pendingStep.current = null;
+      }),
+    [],
+  );
+  const viaHome =
+    <A extends unknown[]>(f: (...a: A) => void) =>
+    (...a: A) => {
+      if (pendingStep.current) window.clearTimeout(pendingStep.current.timer);
+      pendingStep.current = { from: appScope().tree.cur.id, timer: window.setTimeout(() => (pendingStep.current = null), 3000) };
+      f(...a);
+    };
+  const onSelectDuration = viaHome(onSelectDurationRaw);
+  const onPatch = viaHome(onPatchRaw);
+  const onControlBar = viaHome(onControlBarRaw);
+  useShortcuts("home", [
+    { keys: "Ctrl+Z", label: "Undo a Home change", group: "Home", run: () => void stepScope(appScope(), "undo"), when: () => !document.querySelector('[data-kind="dialog"]') && homeCan("undo") },
+    { keys: "Ctrl+Y | Ctrl+Shift+Z", label: "Redo a Home change", group: "Home", run: () => void stepScope(appScope(), "redo"), when: () => !document.querySelector('[data-kind="dialog"]') && homeCan("redo") },
+  ], homeOn);
   useEffect(() => {
     if (!armed) return;
     const t = setTimeout(() => setArmed(false), 3500);
@@ -259,14 +310,14 @@ export default function HomeDashboard({
           }
         : starting
         ? { dot: "bg-blue-400 animate-rec", text: "Starting…" }
-        : on
-          ? {
-              dot: "bg-emerald-400",
-              text: `Instant replay is on · always keeping the last ${
-                stats.buffer_seconds >= 60 ? `${stats.buffer_seconds / 60} min` : `${stats.buffer_seconds} s`
-              }`,
-            }
-          : { dot: "bg-ink-4", text: "Instant replay is off · nothing is being kept" };
+        : replay.phase === "paused"
+          ? { dot: "bg-amber-400", text: `Instant replay is paused: ${replay.reason ?? "it goes on by itself"}` }
+          : on
+            ? {
+                dot: limits.some((l) => l.id !== "cap") ? "bg-amber-400" : "bg-emerald-400",
+                text: `Instant replay is on · always keeping the last ${lengthText(stats.buffer_seconds)}`,
+              }
+            : { dot: "bg-ink-4", text: "Instant replay is off · nothing is being kept" };
 
   return (
     <section className="space-y-3">
@@ -292,7 +343,7 @@ export default function HomeDashboard({
           disabled={busy || justStarting}
           onToggle={onToggleReplay}
           hint={`${on ? "Turn off" : "Turn on"} instant replay · ${settings.hotkeyToggle}`}
-          cost={on ? replayCost(stats, settings) : undefined}
+          cost={on ? replayCost(stats, settings) : `Turning it on takes ${replayUseText(settings, stats.ring_ceiling_bytes)}`}
           className="flex-1 py-0.5"
           testid="replay-control"
         >
@@ -308,38 +359,36 @@ export default function HomeDashboard({
               {noticeLabel(stats.notice)}
             </span>
           )}
-          {on && stats.protect && (
-            <span title={stats.protect} className="truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-warn">
-              {(stats.protect_level ?? 0) >= 3 ? "Paused for the game" : "Lighter for the game"}
-            </span>
-          )}
-          {on && stats.memory_paused && (
-            <span
-              title="Memory is almost full, so the replay is paused to keep the PC under 90 % used. What it holds can still be saved meanwhile; it goes on by itself when memory frees up, starting fresh after the pause. A recording is never paused."
-              className="truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-warn"
-            >
-              Paused: memory full
-            </span>
-          )}
-          {on && stats.ring_squeezed && (
-            <span
-              title={`Free memory ran short, so the replay gave some back (oldest part first): it holds ${lengthOf(stats.buffered_seconds)} of the ${lengthOf(stats.buffer_seconds)} set, in ${formatBytes(stats.ring_bytes)}. It grows back when memory is free again.`}
-              className="truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-warn"
-            >
-              Low memory
-            </span>
-          )}
-          {eco?.active && (
-            <span title="A shorter, lighter replay while on battery or low on memory. Settings › Instant replay." className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-warn">
-              Shorter replay ({eco.reason === "battery" ? "battery" : "low memory"})
-            </span>
-          )}
+          {/* Whatever makes the replay lower or shorter than set, right now: one chip each, its whole story on hover, and a click
+              goes where it is changed (2026-12-07: "Lower the replay when the PC runs short" acted unseen). Light recording's cap
+              shows on the fps chip below, where the frame rate is picked. */}
+          {(on || starting) &&
+            limits
+              .filter((l) => l.id !== "cap")
+              .map((l) => (
+                <button
+                  key={l.id}
+                  type="button"
+                  title={`${l.why}${l.fix ? ` Click: ${l.fix.label.toLowerCase()}.` : ""}`}
+                  data-testid={`replay-limit-${l.id}`}
+                  // Inside the replay's switch row: the click and its keys are this chip's own, never a flip of the replay.
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (l.fix?.patch) onPatch(l.fix.patch);
+                    else if (l.fix?.page) onOpenSettings(l.fix.page);
+                  }}
+                  onKeyDown={(e) => e.stopPropagation()}
+                  className="truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-warn hover:border-amber-500/60"
+                >
+                  {l.chip}
+                </button>
+              ))}
         </ControlRow>
         {/* The settings people change most, right here (the same ones as in Settings). */}
         <QuickSettings
           className="w-full border-t border-line pt-2.5"
           settings={settings}
-          picture={{ width: stats.width, height: stats.height }}
+          picture={{ width: stats.width, height: stats.height, integrated: !!stats.integrated_gpu }}
           onPatch={onPatch}
           onAdvanced={onOpenSettings}
           which={["quality", "fps", "sound", "screen"]}
@@ -363,7 +412,10 @@ export default function HomeDashboard({
             {busy
               ? "Saving…"
               : on
-                ? `Save the last ${stats.buffer_seconds >= 60 ? `${stats.buffer_seconds / 60} min` : `${stats.buffer_seconds} s`}`
+                ? // What a press saves now: while the replay is still filling (just turned on, a longer length), what it holds.
+                  held > 0 && held + 2 < stats.buffer_seconds
+                  ? `Save the last ${lengthOf(Math.floor(held))}`
+                  : `Save the last ${lengthText(stats.buffer_seconds)}`
                 : replay.can_save
                   ? `Save what it holds (${lengthOf(held)})`
                   : starting
@@ -599,7 +651,7 @@ export default function HomeDashboard({
             </svg>
           }
           name="PC sound"
-          what="Everything you hear: game, Discord, music"
+          what={stats.state !== "idle" && src?.pc.device && src.pc.wanted ? src.pc.device : pcSoundWhat(settings.appAudio, names.outputs)}
           on={settings.captureSystemAudio}
           problem={pcProblem}
           address="lastshot://settings/audio"
@@ -613,7 +665,7 @@ export default function HomeDashboard({
             </svg>
           }
           name="Microphone"
-          what={bar?.micMuted ? "Muted from the control bar" : "Your voice"}
+          what={bar?.micMuted ? "Muted from the control bar" : stats.state !== "idle" && src?.mic.device && micSet(settings).length > 1 ? src.mic.device : micWhat(micSet(settings), names.mics)}
           on={settings.captureMicrophone && !bar?.micMuted}
           problem={micProblem}
           address="lastshot://settings/audio"
@@ -705,11 +757,13 @@ function LengthChips({ seconds, onSelect }: { seconds: number; onSelect: (s: num
   };
   return (
     <>
-    <div className="flex items-center gap-1" role="group" aria-label="Length">
+    {/* Six lengths in a narrow card (a 900 px window, 150 % scale): "15 s" became "15 / s" on two lines; short words there. */}
+    <div className="@container flex items-center gap-1" role="group" aria-label="Length">
       <span className="mr-1 text-[11px] text-ink-3">Length</span>
       {DURATIONS.map((d) => (
-        <button key={d} type="button" onClick={() => onSelect(d)} aria-pressed={seconds === d} title={lengthOf(d)} className={chip(seconds === d)}>
-          {d >= 60 ? `${d / 60}m` : `${d}s`}
+        <button key={d} type="button" onClick={() => onSelect(d)} aria-pressed={seconds === d} title={lengthOf(d)} aria-label={lengthOf(d)} className={cn(chip(seconds === d), "whitespace-nowrap")}>
+          <span className="@[21rem]:hidden">{d < 60 ? `${d}s` : `${d / 60}m`}</span>
+          <span className="hidden @[21rem]:inline">{lengthText(d)}</span>
         </button>
       ))}
       {typing ? (
@@ -749,7 +803,7 @@ function LengthChips({ seconds, onSelect }: { seconds: number; onSelect: (s: num
           title={custom ? `${lengthOf(seconds)}. Click to type another length` : "Type any length, 5 s to 60 min"}
           className={chip(custom)}
         >
-          {custom ? (seconds >= 60 ? `${Math.round((seconds / 60) * 10) / 10}m` : `${seconds}s`) : "…"}
+          {custom ? lengthText(seconds) : "…"}
         </button>
       )}
     </div>

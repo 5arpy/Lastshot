@@ -14,8 +14,25 @@ import { CloseX } from "./Popup";
 import { cn } from "../utils/cn";
 import { t } from "../lib/i18n";
 import { WELCOME_DEFAULTS, type WelcomeChoices } from "../lib/firstRun";
+import { Portal } from "../lib/layers";
 
-export default function ModulePicker({ settings, onDone }: { settings: AppSettings; onDone: (picked: ModuleId[], choices: WelcomeChoices) => void }) {
+/**
+ * mode "first": the first run (welcome words, the Start with Windows and updates switches; Esc keeps what is ticked).
+ * mode "edit": Home's Choose… for someone who already uses Lastshot: only the modules, Esc or × closes without a
+ * change (2026-12-07: Esc here opened Notes and Clips tabs and turned on Start with Windows).
+ */
+export default function ModulePicker({
+  settings,
+  onDone,
+  mode = "first",
+  onCancel,
+}: {
+  settings: AppSettings;
+  onDone: (picked: ModuleId[], choices: WelcomeChoices) => void;
+  mode?: "first" | "edit";
+  onCancel?: () => void;
+}) {
+  const edit = mode === "edit";
   const [choices, setChoices] = useState<WelcomeChoices>(WELCOME_DEFAULTS);
   const [picked, setPicked] = useState<Set<ModuleId>>(() => new Set((settings.modules as ModuleId[] | null | undefined) ?? SUGGESTED));
   const flip = (id: ModuleId) =>
@@ -26,10 +43,22 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
       return n;
     });
   const done = () => onDone(MODULES.map((m) => m.id).filter((id) => picked.has(id)), choices);
-  // Enter confirms and Esc keeps what is ticked wherever the focus is (also
-  // after a click on the backdrop); Enter on a card toggles that card.
+  // The first run: Esc keeps what is ticked. Choose… from Home: Esc and × close without a change.
+  const leave = () => (edit && onCancel ? onCancel() : done());
+  // Enter confirms wherever the focus is (also after a click on the backdrop); Enter on a card toggles that card.
   const doneRef = useRef(done);
   doneRef.current = done;
+  const leaveRef = useRef(leave);
+  leaveRef.current = leave;
+  // Closed, the focus goes back to what opened it (Home's Choose…), not to the page.
+  const opener = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  useEffect(
+    () => () => {
+      const o = opener.current;
+      if (o && o.isConnected) requestAnimationFrame(() => o.isConnected && o.focus());
+    },
+    [],
+  );
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       const id = e.target instanceof HTMLElement ? (e.target.dataset.testid ?? "") : "";
@@ -37,14 +66,16 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
       if (e.key === "Escape" || (e.key === "Enter" && !onCard)) {
         e.preventDefault();
         e.stopPropagation();
-        doneRef.current();
+        if (e.key === "Escape") leaveRef.current();
+        else doneRef.current();
       }
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
   }, []);
   return (
-    <div className="fixed inset-0 z-[80] grid place-items-center bg-black/55 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label={t("welcome.title")} data-testid="module-picker" data-kind="dialog">
+    <Portal>
+<div className="fixed inset-0 z-[900] grid place-items-center bg-black/55 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label={edit ? "What you use Lastshot for" : t("welcome.title")} data-testid="module-picker" data-mode={mode} data-kind="dialog">
       <div
         className="relative flex max-h-full w-full max-w-[720px] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl"
         onKeyDown={(e) => {
@@ -60,10 +91,19 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
         }}
       >
         <div className="border-b border-line px-6 pb-4 pt-5 pr-12">
-          <CloseX corner onClick={done} />
-          <h2 className="text-[17px] font-semibold text-ink">{t("welcome.title")}: what do you want it for?</h2>
-          <p className="mt-1 text-[12.5px] text-ink-3">Add what you will use. You can add or remove any of them later on Home. Everything stays on your PC.</p>
-          <p className="mt-1 text-[11.5px] text-ink-4">Want Print Screen to take a screenshot? One click in Settings, Screenshots.</p>
+          <CloseX corner onClick={leave} />
+          {edit ? (
+            <>
+              <h2 className="text-[17px] font-semibold text-ink">What you use Lastshot for</h2>
+              <p className="mt-1 text-[12.5px] text-ink-3">Add or remove modules. Only what you change here changes; Esc closes without a change.</p>
+            </>
+          ) : (
+            <>
+              <h2 className="text-[17px] font-semibold text-ink">{t("welcome.title")}: what do you want it for?</h2>
+              <p className="mt-1 text-[12.5px] text-ink-3">Add what you will use. You can add or remove any of them later on Home. Everything stays on your PC.</p>
+              <p className="mt-1 text-[11.5px] text-ink-4">Want Print Screen to take a screenshot? One click in Settings, Screenshots.</p>
+            </>
+          )}
         </div>
         <div className="grid gap-2 overflow-y-auto p-4 sm:grid-cols-2">
           {MODULES.map((m) => {
@@ -108,6 +148,7 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
             );
           })}
         </div>
+        {!edit && (
         <div className="grid gap-2 border-t border-line px-4 py-3 sm:grid-cols-2" data-testid="welcome-switches">
           {(
             [
@@ -132,8 +173,12 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
             </button>
           ))}
         </div>
+        )}
         <div className="flex items-center justify-between gap-3 border-t border-line px-6 py-3.5">
-          <span className="text-[12px] text-ink-4">{picked.size ? `${picked.size} added. ` : "Nothing added: Lastshot waits in the tray. "}{t("welcome.keys.more")} Esc keeps these.</span>
+          <span className="text-[12px] text-ink-4">
+            {picked.size ? `${picked.size} added. ` : "Nothing added: Lastshot waits in the tray. "}
+            {edit ? "Esc closes without a change." : `${t("welcome.keys.more")} Esc keeps these.`}
+          </span>
           <button
             type="button"
             autoFocus
@@ -146,5 +191,6 @@ export default function ModulePicker({ settings, onDone }: { settings: AppSettin
         </div>
       </div>
     </div>
+</Portal>
   );
 }

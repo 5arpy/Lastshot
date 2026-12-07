@@ -130,7 +130,7 @@ const many = (n: number, one: string, other: (n: number) => string) => (n > 1 ? 
 
 /** The one list. Add a verb here and every surface that carries it gets it. */
 export type ClipActionId =
-  | "play-here" | "play-next" | "queue-add" | "open" | "open-new-tab" | "open-new-tab-front" | "open-new-window" | "open-editor" | "add-to-edit" | "pin" | "trim" | "open-default" | "open-with"
+  | "play-here" | "play-next" | "queue-add" | "play-together" | "open" | "open-new-tab" | "open-new-tab-front" | "open-new-window" | "open-editor" | "add-to-edit" | "pin" | "trim" | "open-default" | "open-with"
   | "copy" | "copy-discord" | "save-as" | "star" | "tag" | "untag" | "note" | "join" | "repair" | "list-top" | "list-end"
   | "export-parts" | "copy-one" | "set-cover" | "clear-cover" | "compare" | "make-vertical" | "make-gif" | "copy-caption"
   | "cut" | "rename" | "move-to" | "copy-to" | "pin-folder" | "show-folder" | "copy-path"
@@ -143,13 +143,14 @@ export const CLIP_ACTIONS: Record<ClipActionId, ClipAction> = {
   "open-new-tab-front": { id: "open-new-tab-front", label: () => "Open in new tab (front)", about: "Opens it (a folder too) in a tab of its own and goes to it.", icon: "open", kinds: [...MEDIA, "doc", "folder"], many: false, only: ["files"], group: 1 },
   "open-new-window": { id: "open-new-window", label: () => "Open in new window", about: "Opens it (a folder too) in a window of its own.", icon: "open", kinds: [...MEDIA, "doc", "folder"], many: false, only: ["files"], group: 1 },
   "play-next": { id: "play-next", label: () => "Play next", about: "Plays it after the one on show.", icon: "list", kinds: [...MEDIA, "folder"], many: true, only: ["files-side", "viewer-list"], group: 1 },
-  "queue-add": { id: "queue-add", label: () => "Add to the playlist", about: "Puts it at the end of the playlist.", icon: "list", kinds: [...MEDIA, "folder"], many: true, only: ["files-side"], group: 1, keys: { "files-side": "Middle-click" } },
+  "play-together": { id: "play-together", label: (s) => `Play ${s.paths.length} as a playlist`, about: "Opens the selected songs, clips and pictures as one playlist in a viewer tab (Enter does the same).", icon: "list", kinds: MEDIA, many: true, partial: true, only: ["files"], group: 1, keys: { files: "Enter" } },
+  "queue-add": { id: "queue-add", label: () => "Add to the playlist", about: "Puts it at the end of the playlist.", icon: "list", kinds: [...MEDIA, "folder"], many: true, only: ["files-side"], group: 1, keys: { "files-side": "Q or Middle-click" } },
   "open-editor": { id: "open-editor", label: () => "Open in editor", about: "Opens it in the editor as a new project: trim, cut, crop, draw, export.", icon: "editor", kinds: MEDIA, many: false, group: 1, keys: { viewer: ["clipview", "open-editor"], files: ["clips", "open-editor"] } },
   "add-to-edit": { id: "add-to-edit", label: (s) => many(s.paths.length, "Add to the edit", (n) => `Add ${n} items to the edit`), about: "Puts it in the editor's media bin, ready for the timeline.", icon: "editor", kinds: MEDIA, many: true, group: 1, keys: { viewer: ["clipview", "to-editor"] } },
   pin: { id: "pin", label: () => "Pin to screen", about: "Keeps it on top of other apps, in a small window you can move and resize.", icon: "pin", kinds: ["video", "picture"], many: false, native: true, group: 1 },
   trim: { id: "trim", label: () => "Trim", about: "Saves the part between the in and out marks as a new clip.", icon: "trim", kinds: ["video"], many: false, only: ["viewer"], group: 1, keys: { viewer: ["clipview", "save-part"] } },
   "open-default": { id: "open-default", label: () => "Open with Windows app", about: "Opens it with the app Windows uses for this kind of file, instead of in Lastshot.", icon: "open", kinds: FILES, many: false, native: true, group: 1, keys: { files: ["clips", "open-default"] } },
-  "open-with": { id: "open-with", label: () => "Open with…", about: "Pick the app to open it with.", icon: "open", kinds: FILES, many: false, native: true, only: ["files", "files-side"], group: 1 },
+  "open-with": { id: "open-with", label: () => "Open with…", about: "Pick the app to open it with.", icon: "open", kinds: FILES, many: false, native: true, only: ["files", "files-side", "viewer-list"], group: 1 },
 
   copy: { id: "copy", label: (s) => (s.part ? "Copy part" : "Copy"), about: "Copies the file: paste it in a chat, a mail or a folder with Ctrl+V.", icon: "copy", kinds: ANY, many: true, group: 2, keys: { files: ["clips", "copy"], viewer: ["clipview", "copy"] } },
   "copy-discord": { id: "copy-discord", label: () => "Copy for Discord", about: "Copies it ready to paste into Discord: as it is when it fits your size limit, else a smaller copy is made first.", icon: "discord", kinds: ["video"], many: true, group: 2, keys: { files: ["clips", "copy-discord"], viewer: ["clipview", "share"] } },
@@ -195,14 +196,14 @@ export const CLIP_ACTIONS: Record<ClipActionId, ClipAction> = {
   "move-to": { id: "move-to", label: () => "Move to…", about: "Moves it to a folder you pick.", icon: "folder", kinds: ANY, many: true, only: ["files", "files-side"], group: 5, keys: { files: ["clips", "move-to"] } },
   "copy-to": { id: "copy-to", label: () => "Copy to…", about: "Copies it to a folder you pick.", icon: "folder", kinds: ANY, many: true, only: ["files", "files-side"], group: 5, keys: { files: ["clips", "copy-to"] } },
   "pin-folder": { id: "pin-folder", label: (s) => (s.starred ? "Unpin from Quick access" : "Pin to Quick access"), about: "Keeps the folder in the list at the left, for a click.", icon: "pin", kinds: ["folder"], many: false, only: ["files", "files-side"], group: 5 },
-  "show-folder": { id: "show-folder", label: () => "Show in folder", about: "Opens its folder in File Explorer with it selected.", icon: "folder", kinds: ANY, many: true, native: true, group: 5 },
+  "show-folder": { id: "show-folder", label: () => "Show in folder", about: "Opens its folder in File Explorer with it selected.", icon: "folder", kinds: ANY, many: true, native: true, group: 5, keys: { files: ["clips", "show-folder"] } },
   "copy-path": { id: "copy-path", label: () => "Copy path", about: "Copies where the file is, as text.", icon: "path", kinds: ANY, many: true, group: 5, keys: { files: ["clips", "copy-path"] } },
 
   "remove-link": { id: "remove-link", label: () => "Remove from Clips (keeps the files)", about: "Takes the added folder out of Lastshot; its files stay.", icon: "trash", kinds: ["folder"], many: false, only: ["files", "files-side"], group: 6 },
-  "remove-from-list": { id: "remove-from-list", label: () => "Remove from the list (the file stays)", about: "Takes it out of the playlist; the file stays where it is.", icon: "trash", kinds: MEDIA, many: false, only: ["viewer-list"], group: 6 },
+  "remove-from-list": { id: "remove-from-list", label: () => "Remove from the list (the file stays)", about: "Takes it out of the playlist; the file stays where it is.", icon: "trash", kinds: MEDIA, many: false, only: ["viewer-list"], group: 6, keys: { "viewer-list": "Delete" } },
   "remove-from-bin": { id: "remove-from-bin", label: (s) => (s.paths.length > 1 ? "Remove them from the media bin" : "Remove from the media bin"), about: "Takes it off the bin's list; the file stays.", icon: "trash", kinds: MEDIA, many: true, only: ["editor-bin"], group: 6 },
-  delete: { id: "delete", label: (s) => (s.shift ? "Delete permanently" : "Delete") + (s.paths.length > 1 ? ` ${s.paths.length} items` : ""), about: "Moves it to the Recycle Bin (hold Shift to delete it for good, after asking).", icon: "trash", kinds: ANY, many: true, danger: true, group: 6, keys: { files: ["clips", "delete"], viewer: ["clipview", "delete"] } },
-  properties: { id: "properties", label: () => "Properties", about: "Windows' own Properties for it.", icon: "path", kinds: ANY, many: false, native: true, only: ["files", "files-side"], group: 6, keys: { files: ["clips", "properties"] } },
+  delete: { id: "delete", label: (s) => (s.shift ? "Delete permanently" : "Delete") + (s.paths.length > 1 ? ` ${s.paths.length} items` : ""), about: "Moves it to the Recycle Bin (hold Shift to delete it for good, after asking).", icon: "trash", kinds: ANY, many: true, danger: true, group: 6, keys: { files: ["clips", "delete"], viewer: ["clipview", "delete"], "viewer-list": "Shift+Delete" } },
+  properties: { id: "properties", label: () => "Properties", about: "Windows' own Properties for it.", icon: "path", kinds: ANY, many: false, native: true, only: ["files", "files-side", "viewer-list"], group: 6, keys: { files: ["clips", "properties"] } },
 };
 
 /** One order, everywhere: this is the order of the rows on every surface that carries them. */
@@ -216,7 +217,7 @@ export const SURFACES: Record<Surface, { ids: ClipActionId[]; why: string }> = {
   files: { ids: CANON.filter((i) => i !== "play-here" && i !== "play-next" && i !== "queue-add" && i !== "list-top" && i !== "list-end" && i !== "remove-from-list" && i !== "remove-from-bin" && i !== "trim"), why: "the full set: Files is the file manager" },
   "files-side": { ids: CANON.filter((i) => i !== "open-new-tab" && i !== "open-new-tab-front" && i !== "open-new-window" && i !== "list-top" && i !== "list-end" && i !== "remove-from-list" && i !== "remove-from-bin" && i !== "trim"), why: "the viewer's side list: Files plus Show here, Play next and Add to the playlist" },
   viewer: { ids: ["open-editor", "add-to-edit", "pin", "trim", "open-default", "copy", "copy-discord", "make-vertical", "make-gif", "copy-caption", "compare", "export-parts", "save-as", "star", "set-cover", "clear-cover", "tag", "untag", "note", "rename", "show-folder", "copy-path", "delete"], why: "the clip on show: no Open (it is open), no folder moves (the playlist has them)" },
-  "viewer-list": { ids: ["open", "play-next", "compare", "show-folder", "copy-path", "list-top", "list-end", "remove-from-list"], why: "a playlist row: the list's own verbs plus where the file is" },
+  "viewer-list": { ids: ["open", "open-new-tab", "open-editor", "add-to-edit", "open-default", "open-with", "play-next", "compare", "copy", "copy-discord", "star", "show-folder", "copy-path", "rename", "list-top", "list-end", "remove-from-list", "delete", "properties"], why: "a playlist row: the list's own verbs and the file's own, the same as Files (open with, edit, share, star, rename, delete, properties) and where it is" },
   home: { ids: ["open", "open-new-tab", "open-editor", "add-to-edit", "pin", "open-default", "copy", "copy-discord", "make-vertical", "make-gif", "copy-caption", "compare", "export-parts", "save-as", "star", "tag", "untag", "note", "rename", "show-folder", "copy-path", "delete"], why: "recent clips on Home: what Files does for one clip, without the folder moves" },
   hub: { ids: ["open", "open-editor", "pin", "open-default", "copy", "copy-discord", "make-vertical", "copy-caption", "star", "note", "show-folder", "copy-path"], why: "over a game: quick verbs only, nothing that types or deletes (that is for Lastshot's window)" },
   saved: { ids: ["copy", "open", "open-editor", "show-folder"], why: "the toast after a save: the four next steps, in the order people take them" },
@@ -251,6 +252,7 @@ export function pathsFor(a: ClipAction, s: Subject): string[] {
 /** Whether the action is offered for this subject at all (kinds, surface, app), before enabled or not. */
 export function applies(a: ClipAction, s: Subject, surface: Surface): boolean {
   if (!s.paths.length) return false;
+  if (a.id === "play-together" && s.paths.length < 2) return false;
   if (a.only && !a.only.includes(surface)) return false;
   const fit = s.kinds.filter((k) => a.kinds.includes(k)).length;
   return a.partial ? fit > 0 : fit === s.paths.length;
@@ -286,7 +288,7 @@ export function clipRow(id: ClipActionId, surface: Surface, s: Subject, h: ClipH
     id,
     label: a.label(s, surface),
     key: keyFor(id, surface) || undefined,
-    title: why ?? a.about,
+    title: why ?? (a.id === "star" && s.starred ? "Takes the star off the clip: it leaves Starred." : a.about),
     icon: a.icon,
     off: !!why,
     why: why ?? undefined,
@@ -338,7 +340,7 @@ export type MenuGroup = "open" | "share" | "edit" | "organize" | "file";
 export const MENU_GROUP_LABEL: Record<MenuGroup, string> = { open: "Open in…", share: "Share", edit: "Edit", organize: "Organize", file: "File" };
 const GROUP_ORDER: MenuGroup[] = ["open", "share", "edit", "organize", "file"];
 /** On the first level, in this order, whenever the surface has them. */
-const TOP: ClipActionId[] = ["play-here", "open", "open-new-tab", "open-new-tab-front", "open-new-window", "play-next", "queue-add", "open-editor", "add-to-edit", "copy", "copy-discord", "copy-one", "join", "star"];
+const TOP: ClipActionId[] = ["play-here", "open", "open-new-tab", "open-new-tab-front", "open-new-window", "play-next", "queue-add", "play-together", "open-editor", "add-to-edit", "copy", "copy-discord", "copy-one", "join", "star"];
 /** On the first level, last, after a divider: the verbs that remove. */
 const BOTTOM: ClipActionId[] = ["rename", "remove-link", "remove-from-list", "remove-from-bin", "delete"];
 const GROUP_OF: Partial<Record<ClipActionId, MenuGroup>> = {

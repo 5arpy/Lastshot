@@ -136,9 +136,47 @@ pub fn plain_error(raw: &str, app: &str, device: &str) -> (String, String) {
     }
 }
 
+/// Windows' refusal to make `device` the default, in words a person can act
+/// on (the raw code stays at the end for a bug report).
+pub fn plain_default_error(raw: &str, device: &str) -> String {
+    let l = raw.to_ascii_lowercase();
+    let dev = if device.trim().is_empty() { "that device" } else { device.trim() };
+    let code = |c: &str| l.contains(c);
+    let why = if code("0x80070490") || code("element not found") || code("0x88890004") || code("device_invalidated") {
+        format!("{dev} is not there any more (unplugged, turned off or renamed by its driver). Plug it in or pick it again from the list.")
+    } else if code("0x80070057") || code("parameter is incorrect") {
+        format!("Windows did not take {dev} as a default right now. It may have just been plugged in, unplugged or renamed: wait a second and pick it again.")
+    } else if code("0x80070005") || code("access is denied") {
+        "Something on this PC locks the default device (a work or school policy, or another sound app). Change it in Windows' Sound settings, or close the other app.".to_string()
+    } else if code("0x80040154") || code("class not registered") || code("0x80004002") || code("no such interface") {
+        "This version of Windows does not let other apps change the default device. Change it in Windows' Sound settings.".to_string()
+    } else if code("windows only") {
+        "Default devices can only be changed on Windows.".to_string()
+    } else {
+        format!("Windows refused to make {dev} the default. Try again, or change it in Windows' Sound settings.")
+    };
+    if raw.trim().is_empty() || code("windows only") {
+        why
+    } else {
+        format!("{why} (Windows said: {})", raw.trim())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_refusals_are_said_in_plain_words() {
+        let gone = plain_default_error("Element not found. (0x80070490)", "Headphones (Arctis)");
+        assert!(gone.starts_with("Headphones (Arctis) is not there any more"), "{gone}");
+        assert!(gone.ends_with("(Windows said: Element not found. (0x80070490))"));
+        assert!(plain_default_error("The parameter is incorrect. (0x80070057)", "LG TV").contains("pick it again"));
+        assert!(plain_default_error("Access is denied. (0x80070005)", "x").contains("locks the default device"));
+        assert!(plain_default_error("Class not registered (0x80040154)", "x").contains("does not let other apps"));
+        assert!(plain_default_error("weird", "").starts_with("Windows refused to make that device the default"));
+        assert_eq!(plain_default_error("Windows only", "x"), "Default devices can only be changed on Windows.");
+    }
 
     fn p(pid: u32, ppid: u32, exe: &str) -> ProcInfo {
         ProcInfo { pid, ppid, exe: exe.into() }

@@ -9,7 +9,7 @@ import { TOOLS } from "../annotate/StyleControls";
 import { isTauri, lastshot } from "../lib/bridge";
 import { reportUnsaved } from "../lib/jobs";
 import { openPage } from "../lib/shell";
-import { formatBytes } from "../lib/format";
+import { MB, formatBytes } from "../lib/format";
 import EtaText from "../components/EtaText";
 import type { ClipMetadata } from "../lib/types";
 import { popOutCanvas, popOutClip } from "../popout/frames";
@@ -41,7 +41,9 @@ import { type Scope, getScope, setFocusScope } from "../lib/history/scope";
 import { describeStep, panel as historyPanel, usePanel } from "../lib/history/panel";
 import { useTabActive } from "../lib/tabActive";
 import TimelineView, { type ContextHit, type EditPhase, type TimelineApi } from "../timeline/TimelineView";
-import { type TlView, clampScroll, clampZoom, easeView, fitView, follow, keyZoomAnchor, parseTime, reveal, timecode, zoomAt } from "../timeline/view";
+import { type TlView, clampScroll, clampZoom, easeView, fitView, follow, keyZoomAnchor, reveal, timecode, zoomAt } from "../timeline/view";
+import NumberField from "../components/NumberField";
+import { acrossText, parseAcross, pxPerSecAt, secondsAcross, sliderAt } from "./zoomSpan";
 import { cn } from "../utils/cn";
 import { type ExportArgs, type ExportDone, editorApi } from "./api";
 import ExportPanel from "./ExportPanel";
@@ -52,7 +54,7 @@ import { isVerticalShort, mainPicture, makeVerticalShort } from "./vertical";
 import CaptionsPanel from "./CaptionsPanel";
 import { ShareButton } from "../components/ShareMenu";
 import { shareInput, shareOps, type ShareSubject } from "../lib/shareOps";
-import { shareSettingsMb } from "../lib/shareHub";
+import { shareAvailable, shareChannels, shareSendFile, shareSettingsMb } from "../lib/shareHub";
 import { openGifDialog } from "../lib/shareUi";
 import { readText as readTextFile } from "../viewer/io";
 import { freezeFrame, hasSpeed, setSpeed, speedLabel } from "./speed";
@@ -113,6 +115,9 @@ import { Btn, Ico, I, Menu, type MenuItem, Sep, usePersist } from "./ui";
 import { dirOf, exportDefaultPath } from "./exportPath";
 import { errSentence, errText } from "../lib/errors";
 import { Slider } from "../components/ValueControl";
+import { matchName } from "../lib/explorer";
+import { TimeBox } from "./TimeBox";
+import { checkName } from "../lib/checkName";
 
 /**
  * The editor: one window-sized place for everything that used to be split
@@ -122,6 +127,8 @@ import { Slider } from "../components/ValueControl";
  */
 
 type Tone = "ok" | "warn" | "err" | "info";
+/** An export that is sent on to a Discord channel (its index in Settings) when made. */
+type SendTo = { channel: number; title: string };
 
 export interface EditorProps {
   clips: ClipMetadata[];
@@ -130,6 +137,8 @@ export interface EditorProps {
   /** Files in the library changed (saved, renamed, deleted). */
   onClipsChanged?: () => void;
   shareLimitMb?: number;
+  /** The clips folder and the linked folders: where the media bin's Find looks. */
+  searchRoots?: string[];
   /** The tab it lives in (its exports keep it loaded and "Show" comes back to it). */
   tabId?: string;
   /** Keys work only while the editor is showing. */
@@ -371,6 +380,10 @@ export default function EditorView(props: EditorProps) {
   // ------------------------------------------------------------ player
   const player = useMemo(() => new Player(urlOf), []);
   useEffect(() => () => player.dispose(), [player]);
+  // For the proof harness and the console: the preview's sound-track copies (read only).
+  useEffect(() => {
+    (window as unknown as { __lastshotEditorCopies?: () => unknown }).__lastshotEditorCopies = () => player.copiesNow();
+  }, [player]);
   useEffect(() => player.setProject(p), [player, p]);
   const [imgVer, setImgVer] = useState(0);
   const images = useMemo(() => new ImageCache(() => setImgVer((v) => v + 1)), []);
@@ -424,7 +437,7 @@ export default function EditorView(props: EditorProps) {
   const [ask, setAsk] = useState<Ask | null>(null);
   const [busy, setBusy] = useState<{ label: string; p: number | null; t0?: number; pass?: number; key?: string } | null>(null);
   // Exports asked while one runs wait in line (see exportQueue.ts) and start by themselves, in order.
-  const [queue, setQueueState] = useState<Queue<{ s: ExportSettings; cur: EdProject; file: string | null }>>(() => loadQueue());
+  const [queue, setQueueState] = useState<Queue<{ s: ExportSettings; cur: EdProject; file: string | null; send?: SendTo }>>(() => loadQueue());
   const queueRef = useRef(queue);
   const setQueue = (q: typeof queue) => {
     queueRef.current = q;
@@ -762,7 +775,7 @@ export default function EditorView(props: EditorProps) {
   const removeMissing = (it: EdItem) => removeIds(pRef.current.tl.items.filter((i) => i.path === it.path).map((i) => i.id), false, "Remove from the edit");
 
   /** Opens a library clip (or video file) as its own project. */
-  const openClip = async (path: string, range?: { start: number; end: number }) => {
+  const openClip = async (path: string, range?: { start: number; end: number }, parts?: [number, number][]) => {
     const cur = pRef.current;
     const existing = loadProjects().find((x) => x.source === path);
     if (cur.source === path) return;
@@ -779,10 +792,33 @@ export default function EditorView(props: EditorProps) {
     np.source = path;
     const v = mainTrack(np.tl)!;
     const it = { ...items[0], track: v, start: 0 };
+    const marks = clip?.markers ?? it.srcMarkers ?? [];
+    // A quick edit with holes: its kept parts go onto the timeline back to back, as the viewer plays them (markers move with them).
+    const cuts = (parts ?? []).filter(([a, b]) => b - a >= 0.05 && a < it.duration);
+    if (cuts.length > 1) {
+      let at = 0;
+      const pieces = cuts.map(([a, b]) => {
+        const len = Math.min(b, it.duration) - a;
+        const p = { ...it, id: newId("i"), start: at, srcIn: it.srcIn + a, duration: len };
+        at += len;
+        return p;
+      });
+      const moved = marks.flatMap((t) => {
+        let off = 0;
+        for (const [a, b] of cuts) {
+          if (t >= a && t <= b) return [off + (t - a)];
+          off += b - a;
+        }
+        return [];
+      });
+      np.tl = { ...np.tl, items: pieces, markers: moved.map((t) => ({ id: newId("m"), t, label: "", color: "#4fb3ff" })) };
+      switchTo(np);
+      return;
+    }
     np.tl = {
       ...np.tl,
       items: [it],
-      markers: (clip?.markers ?? it.srcMarkers ?? []).map((t) => ({ id: newId("m"), t, label: "", color: "#4fb3ff" })),
+      markers: marks.map((t) => ({ id: newId("m"), t, label: "", color: "#4fb3ff" })),
     };
     switchTo(np);
     if (range) keepRange(range);
@@ -846,10 +882,16 @@ export default function EditorView(props: EditorProps) {
     shareOps(editShareSubject(), null, {
       copy: () => void runExport(copyKind === "discord" ? "share" : "copy"),
       shrink: (mb) => void doExport({ ...quick("share"), targetMb: mb }),
+      discord: shareAvailable() ? sendEdit : undefined,
       edit: (intent) => (intent === "vertical" ? verticalShort() : openExportPanel()),
       toast: (tone, title, body) => onToast(tone, title, body),
       native: isTauri(),
     });
+  /** Send to a Discord channel: the edit is made like the Discord copy (under the limit) into a temp file, never the clipboard, then sent. -1 opens Settings. */
+  const sendEdit = (mb: number, channel: number) => {
+    if (channel < 0 || channel >= shareChannels().length) return shareSendFile("", -1, "");
+    void doExport({ ...quick("share"), targetMb: mb }, undefined, { channel, title: exportStem(pRef.current) });
+  };
   /** GIF of the edit: made from the clip itself when the edit is that one clip (cut to the range); anything more is exported first. */
   const gifOfEdit = (mb: number) => {
     const cur = pRef.current;
@@ -899,7 +941,7 @@ export default function EditorView(props: EditorProps) {
     // library only. The timeline gets a file only when it is dropped on it
     // (user, 2026-11-19 and 2026-11-20).
     if (r.mode === "open" && single) {
-      await openClip(r.paths[0], r.range);
+      await openClip(r.paths[0], r.range, r.parts);
       runIntent(r.intent);
       return;
     }
@@ -1439,20 +1481,22 @@ export default function EditorView(props: EditorProps) {
     const t = takeNext(queueRef.current);
     setQueue(t.q);
     if (t.next) unlistQueued(t.next.id);
-    if (t.next) void doExport(t.next.work.s, { cur: t.next.work.cur, file: t.next.work.file });
+    if (t.next) void doExport(t.next.work.s, { cur: t.next.work.cur, file: t.next.work.file }, t.next.work.send);
   };
 
   /** A waiting export that returns early (nothing to export, a file missing) never reaches the run's `finally`: the line must still go on. */
-  const doExport = async (s: ExportSettings, snap?: { cur: EdProject; file: string | null }) => {
-    const ran = { v: false };
+  /** The path of what was made, or null (nothing made, stopped, failed, or put in the queue). `send`: made into a temp file and sent to that Discord channel. */
+  const doExport = async (s: ExportSettings, snap?: { cur: EdProject; file: string | null }, send?: SendTo): Promise<string | null> => {
+    const ran: { v: boolean; path?: string } = { v: false };
     try {
-      await doExportRun(s, snap, ran);
+      await doExportRun(s, snap, ran, send);
     } finally {
       if (snap && !ran.v) startNext();
     }
+    return ran.path ?? null;
   };
 
-  const doExportRun = async (s: ExportSettings, snap: { cur: EdProject; file: string | null } | undefined, ran: { v: boolean }) => {
+  const doExportRun = async (s: ExportSettings, snap: { cur: EdProject; file: string | null } | undefined, ran: { v: boolean; path?: string }, send?: SendTo) => {
     // The optional end card (Export panel) is added to the edit once, when asked; a waiting export already has it.
     const cur = snap ? snap.cur : withEndCard(pRef.current, loadEndCard());
     if (!cur.tl.items.some((i) => !i.disabled)) return onToast("info", "Nothing to export yet", "Add a clip to the timeline first.");
@@ -1485,7 +1529,7 @@ export default function EditorView(props: EditorProps) {
     const label = s.targetMb ? `Making it ${s.targetMb} MB or less` : s.dest === "copy" ? "Making the copy" : "Exporting";
     // One is running: this one waits its turn, with the edit as it is now.
     if (!snap && busyRef.current) {
-      const r2 = enqueue(queueRef.current, label, exportStem(cur), { s, cur, file });
+      const r2 = enqueue(queueRef.current, label, exportStem(cur), { s, cur, file, send });
       setQueue(r2.q);
       listQueued(r2.item);
       return onToast("info", "Added to the export queue", `${exportStem(cur)} starts when the one running is done (${queueText(r2.q)}). The edit can keep changing: this one is made from it as it is now.`);
@@ -1503,7 +1547,7 @@ export default function EditorView(props: EditorProps) {
           j.progress(e.progress);
           prog(e.progress, e.pass);
         });
-        const base = { key, dest: s.dest === "file" ? "file" : share ? "share" : "clips", file: file ?? undefined, name: exportStem(cur), targetMb: s.targetMb } as const;
+        const base = { key, dest: s.dest === "file" ? "file" : send && share ? "send" : share ? "share" : "clips", file: file ?? undefined, name: exportStem(cur), targetMb: s.targetMb } as const;
         let args: ExportArgs;
         if (d.kind === "copy" && route.kind === "copy") args = { ...base, route: "copy", path: route.path, start: route.start, end: route.end };
         else if (d.kind === "segments" && route.kind === "segments") args = { ...base, route: "segments", segments: route.segments, crop: route.crop };
@@ -1540,7 +1584,12 @@ export default function EditorView(props: EditorProps) {
       const note = (out.note ? ` ${out.note}` : "") + (cur.tl.items.some((i) => i.name === "End card") ? " · with an end card (Export ▸ End card)" : "");
       if (out.clip) props.onRendered(out.clip);
       if (s.dest !== "copy" || !share) props.onClipsChanged?.();
-      if (out.copy_warning) onToast("warn", "Made, but not copied", `${out.copy_warning} ${out.path}`, { label: "Show in folder", run: () => void lastshot.revealClip(out.path) }, undefined, out.path);
+      ran.path = out.path;
+      // A send: no "Copied" toast; the send shows its own progress and result.
+      if (send && share) {
+        if (out.over) onToast("warn", "Over the limit, sending anyway", `${out.file_name} · ${formatBytes(out.size_bytes)} · ${how}. The channel may refuse a file this big.${note}`, undefined, undefined, out.path);
+        shareSendFile(out.path, send.channel, send.title);
+      } else if (out.copy_warning) onToast("warn", "Made, but not copied", `${out.copy_warning} ${out.path}`, { label: "Show in folder", run: () => void lastshot.revealClip(out.path) }, undefined, out.path);
       else if (s.dest === "file") exported("Exported", out.path, ` · ${formatBytes(out.size_bytes)} · ${how}${note}`);
       else if (s.dest === "clips") exported("Saved to Clips", out.path, ` · ${formatBytes(out.size_bytes)} · ${how}${note}`);
       else if (share && out.over) onToast("warn", "Copied, but over the limit", `${out.file_name} · ${formatBytes(out.size_bytes)} · ${how}.${note}`, undefined, undefined, out.path);
@@ -2229,9 +2278,9 @@ export default function EditorView(props: EditorProps) {
     const lossless = exportRoute(p).kind === "copy";
     const full = decide(p, quick("copy"));
     // Whether the cut already fits a size (from the sources' own bitrate), before pressing.
-    const fits = (mb: number) => (sizeGuess > 0 ? (sizeGuess <= mb * 1e6 * 0.98 ? "fits as it is" : `~${formatBytes(sizeGuess)}: fitted to ${mb} MB`) : undefined);
+    const fits = (mb: number) => (sizeGuess > 0 ? (sizeGuess <= mb * MB * 0.98 ? "fits as it is" : `~${formatBytes(sizeGuess)}: fitted to ${mb} MB`) : undefined);
     // Said on the row itself (hints are only tooltips): whether it fits, before pressing.
-    const fitTag = (mb: number) => (sizeGuess > 0 ? (sizeGuess <= mb * 1e6 * 0.98 ? " · fits" : ` · from ~${formatBytes(sizeGuess)}`) : "");
+    const fitTag = (mb: number) => (sizeGuess > 0 ? (sizeGuess <= mb * MB * 0.98 ? " · fits" : ` · from ~${formatBytes(sizeGuess)}`) : "");
     const pick = (kind: "full" | "discord") => {
       setCopyKind(kind);
       void runExport(kind === "discord" ? "share" : "copy");
@@ -2778,7 +2827,7 @@ Projects: new, recent, rename, duplicate · autosaved ${new Date(p.updated).toLo
           <Ico d={I.exportI} /> Export ▼
         </Btn>
         <ShareButton
-          input={(mb) => shareInput(editShareSubject(), mb, null, isTauri())}
+          input={(mb) => shareInput(editShareSubject(), mb, null, isTauri(), shareAvailable() ? shareChannels() : undefined)}
           ops={{ ...editShareOps(), gif: gifOfEdit }}
           settingsMb={shareSettingsMb()}
           testid="editor-share"
@@ -2802,6 +2851,7 @@ Projects: new, recent, rename, duplicate · autosaved ${new Date(p.updated).toLo
           <div className="w-[260px] shrink-0 border-r border-line bg-surface" onPointerDownCapture={() => (focusArea.current = "other")}>
             <MediaBin
               clips={props.clips}
+              searchRoots={props.searchRoots}
               p={p}
               focusProject={binFocus}
               onAdd={(paths) => void addPaths(paths)}
@@ -2876,11 +2926,11 @@ Projects: new, recent, rename, duplicate · autosaved ${new Date(p.updated).toLo
                     <div className="mt-5 text-left" data-testid="editor-recent-projects">
                       {recentFiles.length > 0 && <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-ink-4">Recent projects</div>}
                       {recentFiles.length > 5 && (
-                        <input value={startQ} onChange={(e) => setStartQ(e.target.value)} placeholder="Search projects" aria-label="Search projects" className="mb-1 w-full rounded-md border border-line bg-surface-2 px-2 py-1 text-[11.5px] text-ink placeholder:text-ink-4 focus:border-accent focus:outline-none" />
+                        <input data-live-box="" value={startQ} onChange={(e) => setStartQ(e.target.value)} placeholder="Search projects" aria-label="Search projects" className="mb-1 w-full rounded-md border border-line bg-surface-2 px-2 py-1 text-[11.5px] text-ink placeholder:text-ink-4 focus:border-accent focus:outline-none" />
                       )}
                       <div className="max-h-[220px] overflow-y-auto">
                       {recentFiles
-                        .filter((f) => f.path !== projectFileOf(p.id) && f.name.toLowerCase().includes(startQ.trim().toLowerCase()))
+                        .filter((f) => f.path !== projectFileOf(p.id) && matchName(startQ, f.name))
                         .map((f) => (
                           <div key={f.path} className="group flex items-center gap-1 rounded-md pr-1 hover:bg-surface-3">
                             <button type="button" onClick={() => void openProjectFile(f.path)} title={f.path} className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left">
@@ -2915,7 +2965,6 @@ Projects: new, recent, rename, duplicate · autosaved ${new Date(p.updated).toLo
           <Transport
             player={player}
             timeRef={timeRef}
-            say={say}
             playing={playing}
             fps={fps}
             length={length}
@@ -3066,10 +3115,12 @@ Projects: new, recent, rename, duplicate · autosaved ${new Date(p.updated).toLo
             max={1000}
             step={1}
             readout="none"
-            blurOnRelease
-            value={Math.round((Math.log(view.pxPerSec / 0.02) / Math.log(2400 / 0.02)) * 1000)}
+            value={sliderAt(view.pxPerSec)}
+            format={(v) => `${acrossText(secondsAcross(v, tlApi.current?.lanesWidth() ?? 800))} across`}
+            typeText={(v) => acrossText(secondsAcross(v, tlApi.current?.lanesWidth() ?? 800))}
+            parse={(t) => parseAcross(t, tlApi.current?.lanesWidth() ?? 800)}
             onChange={(v) => {
-              const z = 0.02 * Math.pow(2400 / 0.02, v / 1000);
+              const z = pxPerSecAt(v);
               const w = tlApi.current?.lanesWidth() ?? 800;
               setView(zoomAt(view, z / view.pxPerSec, keyZoomAnchor(view, player.time, w)));
             }}
@@ -3122,7 +3173,7 @@ Projects: new, recent, rename, duplicate · autosaved ${new Date(p.updated).toLo
                 onRename={() => renameTrack(tr as Track)}
                 canHide={tr.kind !== "audio"}
                 sound={tr.kind !== "overlay"}
-                onPatch={(patch, label) => apply({ ...pRef.current, tl: patchTrack(pRef.current.tl, tr.id, patch) }, "once", label)}
+                onPatch={(patch, label, phase) => apply({ ...pRef.current, tl: patchTrack(pRef.current.tl, tr.id, patch) }, phase ?? "once", label)}
                 onMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
@@ -3222,10 +3273,8 @@ function Transport({
   hand,
   setHand,
   timeRef,
-  say,
 }: {
   timeRef: React.MutableRefObject<HTMLInputElement | null>;
-  say: (text: string) => void;
   player: Player;
   playing: boolean;
   fps: number;
@@ -3246,15 +3295,8 @@ function Transport({
   hand: boolean;
   setHand: (v: boolean) => void;
 }) {
-  const cancelTime = useRef(false);
-  const [typing, setTyping] = useState<string | null>(null);
-  useEffect(
-    () =>
-      player.subscribe((t) => {
-        if (timeRef.current && document.activeElement !== timeRef.current) timeRef.current.value = timecode(t, fps);
-      }),
-    [player, fps],
-  );
+  /** "Custom…" was picked in the picture zoom list: the typed field takes the focus. */
+  const [zoomEdit, setZoomEdit] = useState(false);
   return (
     // Wraps onto a second row when the preview column is narrow (it used to
     // run under the inspector at 1040 px wide).
@@ -3280,36 +3322,7 @@ function Transport({
       <Btn title={k("Go to end")} onClick={actions.end}>
         <Ico d="M12 3v10M3 3l7 5-7 5z" />
       </Btn>
-      <input
-        ref={timeRef}
-        defaultValue={timecode(0, fps)}
-        onFocus={(e) => {
-          setTyping(e.target.value);
-          e.target.select();
-        }}
-        onChange={(e) => setTyping(e.target.value)}
-        onBlur={() => {
-          // Esc cancels: the typed text must not jump the playhead.
-          if (typing !== null && !cancelTime.current) {
-            const t = parseTime(typing, player.time);
-            if (t !== null) player.seek(t);
-            else if (typing.trim() && typing !== timecode(player.time, fps)) say("Not a time: type 1:05 or 1:05.10, or +2 / -0.5 to move");
-          }
-          cancelTime.current = false;
-          setTyping(null);
-          if (timeRef.current) timeRef.current.value = timecode(player.time, fps);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-          if (e.key === "Escape") {
-            cancelTime.current = true;
-            setTyping(null);
-            (e.target as HTMLInputElement).blur();
-          }
-        }}
-        title={`Playhead. Type a time (1:05.10) or +2 / -0.5 to jump${kl("Go to a time (type it)") ? ` · ${kl("Go to a time (type it)")}` : ""}`}
-        className="ml-1 w-[86px] rounded border border-transparent bg-transparent px-1 font-mono text-[12px] text-ink hover:border-line focus:border-accent focus:outline-none"
-      />
+      <TimeBox player={player} fps={fps} boxRef={timeRef} title={`Playhead. Type a time (1:05.10) or +2 / -0.5 to jump${kl("Go to a time (type it)") ? ` · ${kl("Go to a time (type it)")}` : ""}`} />
       <span className="whitespace-nowrap font-mono text-[11px] text-ink-4" title="Length of the edit">/ {timecode(length, fps)}</span>
       <Sep />
       <Btn title={k("Mark in")} onClick={actions.markIn} wide>
@@ -3335,7 +3348,15 @@ function Transport({
       </Btn>
       <select
         value={pzoom.fit ? "fit" : "now"}
-        onChange={(e) => e.target.value !== "now" && pzoom.set(e.target.value === "fit" ? "fit" : Number(e.target.value))}
+        onChange={(e) => {
+          if (e.target.value === "type") {
+            setZoomEdit(true);
+            pzoom.set(Math.round(pzoom.pct));
+          } else if (e.target.value !== "now") {
+            setZoomEdit(false);
+            pzoom.set(e.target.value === "fit" ? "fit" : Number(e.target.value));
+          }
+        }}
         title={`Picture zoom. Without the wheel: Z+drag on the picture (right or down = closer); ${PAN_HINT}, the Hand button or the middle button pans`}
         className="h-7 rounded-md border border-line bg-surface-2 px-1 text-[11px] text-ink-2"
         data-testid="editor-zoom"
@@ -3347,7 +3368,11 @@ function Transport({
             {z}%
           </option>
         ))}
+        <option value="type">Custom…</option>
       </select>
+      {!pzoom.fit && (
+        <NumberField aria-label="Picture zoom in percent" autoFocus={zoomEdit} value={Math.round(pzoom.pct)} min={5} max={3200} step={5} digits={0} unit="%" defaultValue={100} onChange={(v) => pzoom.set(v)} className="h-7 w-14 rounded-md border border-line bg-surface-2 px-1 text-right text-[11px] text-ink-2" />
+      )}
       <select
         value={quality}
         onChange={(e) => setQuality(Number(e.target.value))}
@@ -3414,29 +3439,34 @@ function AddTrack({ p, onAdd }: { p: EdProject; onAdd: (k: TrackKind) => void })
 
 function AskDialog({ ask, onClose }: { ask: Ask; onClose: () => void }) {
   const [v, setV] = useState(ask.field ?? "");
-  const [empty, setEmpty] = useState(false);
+  const [empty, setEmpty] = useState<string | null>(null);
   const ok = () => {
-    if (ask.required && !v.trim()) return setEmpty(true);
+    if (ask.required) {
+      const c = checkName(v, { free: true });
+      if (!c.ok) return setEmpty(c.why);
+    }
     onClose();
     ask.run(v);
   };
   // The shared Dialog: focus in on open (the field, or Cancel for a plain question, never a red Yes),
   // Tab stays inside, Esc and the x close, focus returns to the opener.
   return (
-    <Dialog title={ask.title} onClose={onClose} z="z-[90]" className="w-[360px] max-w-[360px] rounded-xl p-4" testid="editor-ask">
+    <Dialog title={ask.title} onClose={onClose} className="w-[360px] max-w-[360px] rounded-xl p-4" testid="editor-ask">
       {ask.body && <p className="mt-1 text-[12px] text-ink-3">{ask.body}</p>}
       {ask.field !== undefined && (
         <input
           aria-label={ask.title}
+          data-form-field=""
+          aria-invalid={empty ? true : undefined}
           value={v}
-          onChange={(e) => (setV(e.target.value), setEmpty(false))}
+          onChange={(e) => (setV(e.target.value), setEmpty(null))}
           onKeyDown={(e) => e.key === "Enter" && ok()}
           className="mt-3 w-full rounded-md border border-line bg-surface-2 px-2 py-1.5 text-[12px] text-ink focus:border-accent focus:outline-none"
         />
       )}
       {empty && (
         <p role="alert" className="mt-1 text-[11px] text-danger">
-          The name can't be empty.
+          {empty}
         </p>
       )}
       <div className="mt-4 flex justify-end gap-2">

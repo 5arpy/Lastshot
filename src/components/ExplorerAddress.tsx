@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { attachDismiss } from "../lib/popupDismiss";
 import { fs, type DriveInfo } from "../lib/files";
 import { cn } from "../utils/cn";
@@ -7,7 +7,8 @@ import { addressPieces, displayPath, foldPieces } from "../lib/fileSearch";
 import { keyHint, withKeys } from "../lib/shortcuts";
 import { NameCell } from "../fileview/NameCell";
 import FloatPop from "./FloatPop";
-import { resolvePath, folderWordsFor, type Resolved } from "../lib/pathResolve";
+import { resolvePath, folderWordsFor, looksLikePath, type Resolved } from "../lib/pathResolve";
+import { NO_PROGRESS, runningText } from "../lib/searchProgress";
 import { driveRoots, listWithTimeout, loadKnown, pinnedRoots } from "../lib/pathResolveCtx";
 
 /**
@@ -51,6 +52,14 @@ interface Props {
   dropProps: (dest: string) => Record<string, unknown>;
   dropOn: string | null;
   onFocusList: () => void;
+  /** Live file hits for typed words (the host searches this folder and below). Returns its cancel. */
+  find?: (text: string, stale: () => boolean, push: (hits: X.Listed[], st?: { done: boolean; scanned: number }) => void) => () => void;
+  /** A hit chosen: a folder opens, a file opens or shows in its folder. */
+  onOpenHit?: (hit: X.Listed, opts?: { newTab?: boolean }) => void;
+  /** The "Search for ..." row: the words go to the search box (a results tab with Ctrl+Enter). */
+  onSearchFor?: (text: string, opts?: { newTab?: boolean }) => void;
+  /** Where that row looks, in words ("Documents and below"). */
+  searchPlace?: string;
   /** A search in force: shown as the last piece. */
   search?: { text: string; scope: string; onClear: () => void } | null;
 }
@@ -63,9 +72,13 @@ interface Item {
   icon?: Glyph;
   /** Only says something ("No folder named x in Documents"); Enter opens its place. */
   note?: boolean;
+  /** A file or folder found by name. */
+  hit?: X.Listed;
+  /** The "Search for ..." row. */
+  search?: boolean;
 }
 
-type Glyph = "folder" | "drive" | "pc" | "recent" | "all" | "star" | "tag" | "pin" | "link" | "net" | "search" | "history";
+type Glyph = "folder" | "drive" | "pc" | "recent" | "all" | "star" | "tag" | "pin" | "link" | "net" | "search" | "history" | "file";
 
 function GlyphIcon({ g, className }: { g: Glyph; className?: string }) {
   const c = cn("h-4 w-4 shrink-0", className);
@@ -123,6 +136,13 @@ function GlyphIcon({ g, className }: { g: Glyph; className?: string }) {
       return (
         <svg viewBox="0 0 24 24" className={cn(c, "text-accent-fg")} fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
           <path d="M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14zm9 2-4-4" strokeLinecap="round" />
+        </svg>
+      );
+    case "file":
+      return (
+        <svg viewBox="0 0 24 24" className={cn(c, "text-ink-3")} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" aria-hidden>
+          <path d="M6 3h8l4 4v14H6z" />
+          <path d="M14 3v4h4" />
         </svg>
       );
     case "pin":
@@ -224,6 +244,7 @@ export default function ExplorerAddress(props: Props) {
   const ctxRef = useRef<HTMLDivElement | null>(null);
 
   // ------------------------------------------------------------ pieces
+  // The drive is named as Explorer names it ("Windows (C:)") at every width (card T31); the bar scrolls/collapses the middle instead.
   const pieces: Piece[] = useMemo(() => {
     switch (loc.kind) {
       case "pc":
@@ -272,9 +293,13 @@ export default function ExplorerAddress(props: Props) {
     setWidths((cur) => (cur.length === ws.length && cur.every((w, i) => Math.abs(w - ws[i]) < 0.5) ? cur : ws));
   }, [key, editing === null, width]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const searchW = props.search ? Math.min(420, 64 + (props.search.text.length + props.search.scope.length + 5) * 6.8) : 0;
+  // A cramped bar (150 %, a narrow window) shows no Results chip: the status line says it and the box has its own x.
+  const searchPiece = !!props.search && width >= 520;
+  const searchW = searchPiece ? 110 : 0;
   // Fixed parts: place button 30, copy 28, recent 22, room to click 28, padding 8.
-  const avail = Math.max(0, width - 30 - 28 - 22 - 28 - 8 - searchW);
+  // In a narrow bar (the viewer's side panel) the room to click shrinks so the folder you are in shows whole.
+  const room = width < 320 ? 10 : 28;
+  const avail = Math.max(0, width - 30 - 28 - 22 - room - 8 - searchW);
   const fold = foldPieces(widths.length === pieces.length ? widths : pieces.map((p) => p.label.length * 7 + 30), avail, 28);
   const hidden = pieces.map((_, i) => i).filter((i) => !fold.keep.includes(i));
 
@@ -288,10 +313,15 @@ export default function ExplorerAddress(props: Props) {
     return attachDismiss({ close: () => setCtx(null), inside: (t) => !!ctxRef.current?.contains(t as Node) });
   }, [ctx]);
   useEffect(() => {
-    if (pop && !pop.busy) (popRef.current?.querySelector<HTMLButtonElement>("button[data-cur]") ?? popRef.current?.querySelector<HTMLButtonElement>("button"))?.focus();
+    if (!pop || pop.busy) return;
+    // FloatPop is hidden until it is measured (one frame): a focus() before that is refused and Esc/arrows would never reach the list.
+    const id = requestAnimationFrame(() => (popRef.current?.querySelector<HTMLButtonElement>("button[data-cur]") ?? popRef.current?.querySelector<HTMLButtonElement>("button"))?.focus());
+    return () => cancelAnimationFrame(id);
   }, [pop?.key, pop?.busy]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (ctx) ctxRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    if (!ctx) return;
+    const id = requestAnimationFrame(() => ctxRef.current?.querySelector<HTMLButtonElement>("button")?.focus());
+    return () => cancelAnimationFrame(id);
   }, [ctx]);
 
   const places: Item[] = useMemo(
@@ -338,8 +368,7 @@ export default function ExplorerAddress(props: Props) {
     const btns = Array.from(popRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
     const i = btns.indexOf(document.activeElement as HTMLButtonElement);
     if (e.key === "Escape") {
-      setPop(null);
-      props.onFocusList();
+      setPop(null); // the focus goes back to the control that opened it (usePopupLayer)
     } else if (e.key === "ArrowDown") btns[(i + 1) % btns.length]?.focus();
     else if (e.key === "ArrowUp") btns[(i - 1 + btns.length) % btns.length]?.focus();
     else if (e.key === "Home") btns[0]?.focus();
@@ -364,6 +393,7 @@ export default function ExplorerAddress(props: Props) {
     <FloatPop
       anchor={() => (document.contains(pop.anchor) ? pop.anchor.getBoundingClientRect() : null)}
       popRef={popRef}
+      onEsc={() => setPop(null)}
       role="menu"
       label={pop.title}
       testid="address-pop"
@@ -418,6 +448,9 @@ export default function ExplorerAddress(props: Props) {
   const [sugg, setSugg] = useState<Item[]>([]);
   const [hi, setHi] = useState(-1);
   const [listOpen, setListOpen] = useState(true);
+  const [hits, setHits] = useState<X.Listed[]>([]);
+  // The live name search under the typed words: running until its last event (never "no match" before that).
+  const [finding, setFinding] = useState({ done: true, scanned: 0 });
   const inputRef = useRef<HTMLInputElement | null>(null);
   const editRef = useRef<HTMLDivElement | null>(null);
   const typedText = useRef("");
@@ -473,7 +506,7 @@ export default function ExplorerAddress(props: Props) {
               const k = X.locText(i.loc).toLowerCase();
               if (seen.has(k)) return false;
               seen.add(k);
-              return raw === editing || !q || i.label.toLowerCase().includes(q) || k.includes(q) || (i.loc.kind === "folder" && X.baseName(i.loc.path).toLowerCase().startsWith(q));
+              return raw === editing || !q || i.label.toLowerCase().includes(q) || k.includes(q) || (i.loc.kind === "folder" && X.baseName(i.loc.path).toLowerCase().startsWith(q)); // search-guard-ok: folder-name completion of a typed path, not a file search
             })
             .sort((a, b) => (raw === editing || !q ? 0 : Number(!b.label.toLowerCase().startsWith(q)) - Number(!a.label.toLowerCase().startsWith(q))));
         } else if (!native) {
@@ -505,22 +538,46 @@ export default function ExplorerAddress(props: Props) {
       if (alive) {
         setSugg(list.slice(0, 60));
         setHi(-1);
+        setHits([]);
+        // Plain words (not a path, not a place): a live search of this folder and below, a few hits, never a wait.
+        const words = raw.trim();
+        if (props.find && raw !== editing && words.length >= 2 && !looksLikePath(words) && !/^lastshot:/i.test(words)) {
+          setFinding({ done: false, scanned: 0 });
+          stopFind = props.find(words, () => !alive, (h, st) => {
+            if (!alive) return;
+            setHits(h.slice(0, 6));
+            if (st) setFinding((f) => ({ done: st.done, scanned: Math.max(f.scanned, st.scanned) }));
+          });
+        } else setFinding({ done: true, scanned: 0 });
       }
     }, 70);
+    let stopFind: (() => void) | undefined;
     return () => {
       alive = false;
       window.clearTimeout(t);
+      stopFind?.();
     };
   }, [typedText.current, editing === null, native, places, recentItems]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const textOf = (i: Item) => (i.loc.kind === "folder" ? displayPath(i.loc.path) : X.locText(i.loc));
+  // The typed words, when they are a name to find rather than a path or a place.
+  const typedWords = (() => {
+    const w = typedText.current.trim().replace(/^"|"$/g, "").trim();
+    return editing !== null && props.onSearchFor && w.length >= 2 && w !== editing.trim() && !looksLikePath(w) && !/^lastshot:/i.test(w) && !w.startsWith(">") ? w : "";
+  })();
+  const hitItems: Item[] = hits.map((h) => ({ label: h.name, sub: displayPath(h.dir ? h.path : X.parentOf(h.path)), loc: { kind: "folder" as const, path: h.dir ? h.path : X.parentOf(h.path) }, icon: h.dir ? ("folder" as const) : ("file" as const), hit: h }));
+  const searchWords = typedWords;
+  const rows: Item[] = [...sugg, ...hitItems, ...(searchWords ? [{ label: `Search ${props.searchPlace ?? "here"} for “${searchWords}”`, loc: props.loc, icon: "search" as const, search: true }] : [])];
+  const textOf = (i: Item) => (i.search ? typedText.current : i.hit ? i.hit.path : i.loc.kind === "folder" ? displayPath(i.loc.path) : X.locText(i.loc));
   const leave = () => {
     props.onEditing(null);
     props.onFocusList();
   };
 
   if (editing !== null) {
-    const showList = listOpen && sugg.length > 0;
+    // Nothing found yet for typed words: say so, never a silent empty box.
+    const none = listOpen && !!typedWords && sugg.length === 0 && hitItems.length === 0 && finding.done;
+    const looking = listOpen && !!typedWords && !finding.done;
+    const showList = listOpen && rows.length > 0;
     return (
       <div ref={editRef} className="relative flex min-w-0 flex-1 items-center" data-testid="explorer-address">
         <input
@@ -549,8 +606,14 @@ export default function ExplorerAddress(props: Props) {
             e.stopPropagation();
             if (e.key === "Enter") {
               e.preventDefault();
-              const s = hi >= 0 ? sugg[hi] : null;
-              if (s && e.ctrlKey && props.onNewTab) {
+              const s = hi >= 0 ? rows[hi] : null;
+              if (s?.search) {
+                props.onEditing(null);
+                props.onSearchFor?.(typedText.current.trim(), { newTab: e.ctrlKey });
+              } else if (s?.hit) {
+                props.onEditing(null);
+                props.onOpenHit?.(s.hit, { newTab: e.ctrlKey });
+              } else if (s && e.ctrlKey && props.onNewTab) {
                 props.onEditing(null);
                 props.onNewTab(s.loc);
                 props.onFocusList();
@@ -568,13 +631,13 @@ export default function ExplorerAddress(props: Props) {
                 typedText.current = editing;
                 requestAnimationFrame(() => inputRef.current?.select());
               } else leave();
-            } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && sugg.length) {
+            } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && rows.length) {
               e.preventDefault();
               setListOpen(true);
-              const n = hi < 0 ? (e.key === "ArrowDown" ? 0 : sugg.length - 1) : (hi + (e.key === "ArrowDown" ? 1 : -1) + sugg.length) % sugg.length;
+              const n = hi < 0 ? (e.key === "ArrowDown" ? 0 : rows.length - 1) : (hi + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
               setHi(n);
-              setText(textOf(sugg[n]));
-            } else if (e.key === "Tab" && !e.shiftKey && showList && (hi >= 0 || sugg.length >= 1)) {
+              setText(textOf(rows[n]));
+            } else if (e.key === "Tab" && !e.shiftKey && showList && (hi >= 0 || sugg.length >= 1) && !rows[Math.max(0, hi)]?.hit && !rows[Math.max(0, hi)]?.search) {
               // Completes the folder and goes on inside it.
               e.preventDefault();
               const s = sugg[Math.max(0, hi)];
@@ -588,9 +651,21 @@ export default function ExplorerAddress(props: Props) {
         />
         {showList && (
           <FloatPop anchor={editRef} role="listbox" id="files-address-suggestions" label="Suggestions" testid="address-suggestions" minWidth={320} maxWidth={720} onMouseDown={(e) => e.preventDefault()}>
-            {sugg.map((s, i) => (
+            {looking && (
+              <div className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] text-accent-fg" data-testid="address-searching">
+                <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" aria-hidden />
+                <span className="min-w-0 truncate">{runningText(props.searchPlace ?? "here", { ...NO_PROGRESS, scanned: finding.scanned }, hitItems.length)}</span>
+              </div>
+            )}
+            {none && (
+              <div className="px-3 py-1.5 text-[12px] text-ink-3" data-testid="address-nothing">
+                No folder or file name matches “{typedWords}” yet
+              </div>
+            )}
+            {rows.map((s, i) => (
+              <React.Fragment key={i}>
+              {s.hit && !rows[i - 1]?.hit && <div className="px-3 pb-0.5 pt-1 text-[10.5px] font-semibold uppercase tracking-wide text-ink-4">Files</div>}
               <button
-                key={i}
                 id={`files-addr-s${i}`}
                 type="button"
                 role="option"
@@ -599,16 +674,19 @@ export default function ExplorerAddress(props: Props) {
                 onMouseEnter={() => setHi(i)}
                 onClick={(e) => {
                   props.onEditing(null);
-                  if (e.ctrlKey && props.onNewTab) props.onNewTab(s.loc);
+                  if (s.search) props.onSearchFor?.(typedText.current.trim(), { newTab: e.ctrlKey });
+                  else if (s.hit) props.onOpenHit?.(s.hit, { newTab: e.ctrlKey });
+                  else if (e.ctrlKey && props.onNewTab) props.onNewTab(s.loc);
                   else props.onGo(s.loc);
                   props.onFocusList();
                 }}
                 className={cn("mx-1 flex w-[calc(100%-0.5rem)] items-center gap-2.5 rounded-md px-2 py-1.5 text-left", i === hi ? "bg-pop-hover text-ink" : "text-ink-2")}
               >
                 <GlyphIcon g={s.icon ?? "folder"} />
-                <span className="min-w-0 shrink-0 max-w-[45%] truncate">{matched(s.label, text)}</span>
-                <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-ink-4">{s.sub ?? (s.loc.kind === "folder" ? displayPath(s.loc.path) : X.locText(s.loc))}</span>
+                <span className={cn("min-w-0 truncate", s.search ? "flex-1" : "max-w-[45%] shrink-0")}>{s.search ? s.label : matched(s.label, typedText.current)}</span>
+                <span className="min-w-0 flex-1 truncate text-right font-mono text-[11px] text-ink-4">{s.search ? "" : s.sub ?? (s.loc.kind === "folder" ? displayPath(s.loc.path) : X.locText(s.loc))}</span>
               </button>
+              </React.Fragment>
             ))}
             <div className="mx-3 mt-1 border-t border-pop-line/50 pt-1 text-[10.5px] text-ink-4">↑↓ pick · Tab complete · Enter go · Ctrl+Enter new tab · Esc back</div>
           </FloatPop>
@@ -748,21 +826,20 @@ export default function ExplorerAddress(props: Props) {
           {fold.keep.includes(i) && renderPiece(i)}
         </span>
       ))}
-      {props.search && (
-        <span className="flex min-w-0 shrink items-center" style={{ maxWidth: searchW }}>
+      {searchPiece && props.search && (
+        <span className="@container flex min-w-0 shrink items-center" style={{ maxWidth: searchW }}>
           <span className="px-0.5 text-ink-4">›</span>
-          <span className="flex min-w-0 items-center gap-1 rounded-md bg-accent/15 py-0.5 pl-1.5 pr-0.5 text-[12px] text-ink" data-testid="address-search" title={`Search results for "${props.search.text}" in ${props.search.scope}`}>
+          <span className="flex min-w-0 items-center gap-1 rounded-md bg-accent/15 py-0.5 pl-1.5 pr-0.5 text-[12px] text-ink" data-testid="address-search" title={`Results for ${props.search.text} (${props.search.scope.toLowerCase()})`}>
             <GlyphIcon g="search" className="h-3.5 w-3.5" />
-            <span className="min-w-0 truncate">
-              “{props.search.text}” <span className="text-ink-3">in {props.search.scope}</span>
-            </span>
+            {/* The query is said once, on the status line; here only "you are in results" and the way out. */}
+            <span className="min-w-0 truncate @max-[84px]:hidden">Results</span>
             <button type="button" aria-label="Clear the search" title="Clear the search (Esc in the search box)" className="grid h-5 w-5 shrink-0 place-items-center rounded text-ink-3 hover:bg-surface-4 hover:text-ink" onClick={props.search.onClear}>
               ✕
             </button>
           </span>
         </span>
       )}
-      <span className="h-full min-w-[28px] flex-1" onClick={() => props.onEditing(X.locText(loc))} />
+      <span className={cn("h-full flex-1", room === 10 ? "min-w-[10px]" : "min-w-[28px]")} onClick={() => props.onEditing(X.locText(loc))} />
       <button
         type="button"
         title={`Copy the path\n${here}`}
@@ -805,6 +882,7 @@ export default function ExplorerAddress(props: Props) {
         <FloatPop
           anchor={() => new DOMRect(ctx.x, ctx.y, 0, 0)}
           popRef={ctxRef}
+          onEsc={() => setCtx(null)}
           role="menu"
           label="Address"
           width={240}

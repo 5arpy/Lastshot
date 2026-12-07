@@ -1,7 +1,9 @@
+import { isTextField } from "../lib/keyFocus";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "../utils/cn";
 import { CROP_ASPECTS } from "../lib/edit";
 import { Slider } from "../components/ValueControl";
+import NumberField from "../components/NumberField";
 import type { Rect } from "./scene";
 
 /**
@@ -118,7 +120,8 @@ export default function CropBox(p: {
   const H = Math.max(1, p.size.h);
   const host = useRef<HTMLDivElement | null>(null);
   const cv = useRef<HTMLCanvasElement | null>(null);
-  const [area, setArea] = useState({ w: 0, h: 0 });
+  const [area, setArea] = useState({ w: 0, h: 0, bar: 44 });
+  const barRef = useRef<HTMLDivElement | null>(null);
   const [shape, setShapeRaw] = useState(p.shape ?? "free");
   const setShape = (id: string) => {
     setShapeRaw(id);
@@ -127,8 +130,34 @@ export default function CropBox(p: {
   /** While a drag is on: what is dragged and whether Shift holds the shape (for the readout and the thirds). */
   const [live, setLive] = useState<{ what: string; lock: boolean } | null>(null);
   const [hotH, setHotH] = useState<string | null>(null);
+  // The open crop is a draft (card T25): the host sees one change, on apply, and only when the box moved.
+  // Esc leaves the host as it was; Ctrl+Z / Ctrl+Y step the box while it is open.
   const start = useRef(p.value);
-  const r = p.value ?? { x: 0, y: 0, w: W, h: H };
+  const [draft, setDraftS] = useState<Rect | null>(p.value);
+  const draftRef = useRef(draft);
+  const back = useRef<(Rect | null)[]>([]);
+  const fwd = useRef<(Rect | null)[]>([]);
+  const setDraft = (d: Rect | null, step: boolean) => {
+    if (step && JSON.stringify(d) !== JSON.stringify(draftRef.current)) {
+      back.current.push(draftRef.current);
+      fwd.current = [];
+    }
+    draftRef.current = d;
+    setDraftS(d);
+  };
+  // The host's value changed while open (its own Undo button): the box follows and starts again from there.
+  const seen = useRef(JSON.stringify(p.value));
+  useEffect(() => {
+    const now = JSON.stringify(p.value);
+    if (now === seen.current) return;
+    seen.current = now;
+    start.current = p.value;
+    back.current = [];
+    fwd.current = [];
+    draftRef.current = p.value;
+    setDraftS(p.value);
+  }, [p.value]);
+  const r = draft ?? { x: 0, y: 0, w: W, h: H };
   const rRef = useRef(r);
   rRef.current = r;
   const pRef = useRef(p);
@@ -137,13 +166,16 @@ export default function CropBox(p: {
   useLayoutEffect(() => {
     const el = host.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setArea({ w: el.clientWidth, h: el.clientHeight }));
+    // The bar wraps onto a second row when narrow (a host with its own tools open): the picture starts below it.
+    const read = () => setArea({ w: el.clientWidth, h: el.clientHeight, bar: barRef.current?.offsetHeight ?? 44 });
+    const ro = new ResizeObserver(read);
     ro.observe(el);
-    setArea({ w: el.clientWidth, h: el.clientHeight });
+    if (barRef.current) ro.observe(barRef.current);
+    read();
     return () => ro.disconnect();
   }, []);
 
-  const top = 44;
+  const top = Math.max(44, area.bar);
   const s = area.w > 0 ? Math.min((area.w - 32) / W, (area.h - top - 16) / H) : 0;
   const dw = W * s;
   const dh = H * s;
@@ -170,19 +202,33 @@ export default function CropBox(p: {
   const fixed = ratioOf(shape);
   const sizeNow = fixed ? r.w / (W / H > fixed ? H * fixed : W) : 1;
 
+  /** A change of the box: "live" moves it during a drag (the drag's start made the step), the rest are one step each. */
   const emit = (next: Rect | null, phase: CropPhase) => {
-    const full = next && next.x <= 0 && next.y <= 0 && next.w >= W && next.h >= H;
-    p.onChange(full ? null : next && fitInside(next, W, H), phase);
+    const full = !next || (next.x <= 0 && next.y <= 0 && next.w >= W && next.h >= H);
+    setDraft(full ? null : fitInside(next, W, H), phase !== "live" && phase !== "end");
   };
 
-  /** Esc or Cancel: the crop goes back as it was (no step when nothing changed), and a drag in progress ends. */
+  /** Esc or Cancel: the host never changed, so nothing goes back and no step is made; a drag in progress ends. */
   const dragOff = useRef<(() => void) | null>(null);
   const cancel = () => {
     dragOff.current?.();
-    const cur = pRef.current.value;
-    if (JSON.stringify(cur) !== JSON.stringify(start.current)) pRef.current.onChange(start.current, "once");
     pRef.current.onCancel();
   };
+  /** Enter, Apply or a double-click: one step on the host, only when the box differs from where it started. */
+  const done = () => {
+    dragOff.current?.();
+    const d = draftRef.current;
+    if (JSON.stringify(d) !== JSON.stringify(start.current)) {
+      start.current = d;
+      seen.current = JSON.stringify(d);
+      pRef.current.onChange(d, "once");
+    }
+    pRef.current.onDone();
+  };
+  const doneRef = useRef(done);
+  doneRef.current = done;
+  /** Esc during a drag: only that drag goes back (one layer per Esc). */
+  const dragUndo = useRef<(() => void) | null>(null);
   const cancelRef = useRef(cancel);
   cancelRef.current = cancel;
   useEffect(() => () => dragOff.current?.(), []);
@@ -191,15 +237,30 @@ export default function CropBox(p: {
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+      if (host.current && host.current.getClientRects().length === 0) return; // a crop in a tab that is not showing never takes a key from the tab that is
+      if (isTextField(t)) return;
+      const low = e.key.toLowerCase();
       if (e.key === "Enter") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        pRef.current.onDone();
+        doneRef.current();
       } else if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        cancelRef.current();
+        if (dragUndo.current) dragUndo.current();
+        else cancelRef.current();
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && (low === "z" || low === "y")) {
+        // Inside the open crop Ctrl+Z steps the box (the tab's history waits until it is applied or cancelled).
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const redo = low === "y" || e.shiftKey;
+        const from = redo ? fwd.current : back.current;
+        const to = redo ? back.current : fwd.current;
+        if (!from.length || dragUndo.current) return;
+        to.push(draftRef.current);
+        const d = from.pop()!;
+        draftRef.current = d;
+        setDraftS(d);
       } else if (e.key.startsWith("Arrow")) {
         if (pRef.current.arrowsWhenFocused && !(document.activeElement as HTMLElement | null)?.dataset?.cropHot) return;
         e.preventDefault();
@@ -231,7 +292,8 @@ export default function CropBox(p: {
     // The whole picture is the box: there is nothing to move, so a drag inside draws a new box (as in every other cropper).
     if (what === "move" && r0.w >= W && r0.h >= H) what = "new";
     let last: Rect = r0;
-    p.onChange(p.value, "start");
+    const before = draftRef.current;
+    let moved = false;
     setLive({ what, lock: e.shiftKey });
     const mv = (ev: PointerEvent) => {
       const b = toPx(ev);
@@ -257,24 +319,37 @@ export default function CropBox(p: {
         const y = dy < 0 ? a[1] - h : a[1];
         last = { x: clamp(x, 0, W), y: clamp(y, 0, H), w: Math.min(w, W - clamp(x, 0, W)), h: Math.min(h, H - clamp(y, 0, H)) };
       } else last = dragHandle(r0, what, dx, dy, W, H, keep, ev.altKey);
-      if (last.w >= MIN && last.h >= MIN) emit(last, "live");
+      if (last.w >= MIN && last.h >= MIN) {
+        // The drag's first move is its one step; the rest move the box.
+        emit(last, moved ? "live" : "once");
+        moved = true;
+      }
     };
     const off = () => {
       window.removeEventListener("pointermove", mv);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
       dragOff.current = null;
+      dragUndo.current = null;
       setLive(null);
     };
     const up = () => {
       off();
-      if (what === "new" && (last.w < MIN || last.h < MIN)) {
-        p.onChange(r0.x <= 0 && r0.y <= 0 && r0.w >= W && r0.h >= H ? null : r0, "end");
-        return;
+      // A click outside the box without a drag (too small a box) leaves it as it was.
+      if (what === "new" && (last.w < MIN || last.h < MIN) && moved) {
+        if (back.current[back.current.length - 1] === before) back.current.pop();
+        draftRef.current = before;
+        setDraftS(before);
       }
-      emit(last, "end");
     };
     dragOff.current = off;
+    dragUndo.current = () => {
+      off();
+      if (!moved) return;
+      if (back.current[back.current.length - 1] === before) back.current.pop();
+      draftRef.current = before;
+      setDraftS(before);
+    };
     window.addEventListener("pointermove", mv);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", up);
@@ -288,9 +363,10 @@ export default function CropBox(p: {
   const hp = (h: string): [number, number] => [bx + (h.includes("w") ? 0 : h.includes("e") ? bw : bw / 2), by + (h.includes("n") ? 0 : h.includes("s") ? bh : bh / 2)];
   const cursorOf = (h: string) => (h === "n" || h === "s" ? "ns-resize" : h === "e" || h === "w" ? "ew-resize" : h === "nw" || h === "se" ? "nwse-resize" : "nesw-resize");
 
+  // An open tool layer declares its end keys (card T25): G-keys then accepts a toggle change only from these keys while it shows.
   return (
-    <div ref={host} className="absolute inset-0 z-[30] select-none bg-[#0b0c10]" data-testid="crop-box">
-      <div className="absolute inset-x-0 top-0 z-[3] flex h-11 flex-wrap items-center justify-center gap-1.5 border-b border-white/10 bg-[#16181f]/95 px-2 text-[11.5px] text-white/80">
+    <div ref={host} className="absolute inset-0 z-[30] select-none bg-[#0b0c10]" data-testid="crop-box" data-layer-keys="Enter Escape">
+      <div ref={barRef} className="absolute inset-x-0 top-0 z-[3] flex min-h-11 flex-wrap items-center justify-center gap-1.5 border-b border-white/10 bg-[#16181f]/95 px-2 py-1 text-[11.5px] text-white/80">
         <span className="mr-1 font-semibold">{p.title ?? "Crop"}</span>
         {SHAPES.map((a) => (
           <button
@@ -313,9 +389,11 @@ export default function CropBox(p: {
             max={100}
             unit=" %"
             readout="none"
+            onDark
             value={Math.round(clamp(sizeNow, 0.2, 1) * 100)}
             defaultValue={100}
             aria-label="Size of the box"
+            hostUndo
             title="Size of the box"
             onChange={(v) => emit(shapeBox(W, H, fixed, v / 100, [r.x + r.w / 2, r.y + r.h / 2]), "once")}
             className="w-24"
@@ -327,7 +405,21 @@ export default function CropBox(p: {
         <button type="button" onClick={() => emit(null, "once")} className="rounded-md px-2 py-0.5 text-white/60 hover:text-white" title="The whole picture again">
           Reset
         </button>
-        {p.extra}
+        {/* A host button on the bar (Export short) acts on the box as it shows: the draft is applied first. */}
+        {p.extra && (
+          <span
+            className="contents"
+            onClickCapture={() => {
+              const d = draftRef.current;
+              if (JSON.stringify(d) === JSON.stringify(start.current)) return;
+              start.current = d;
+              seen.current = JSON.stringify(d);
+              pRef.current.onChange(d, "once");
+            }}
+          >
+            {p.extra}
+          </span>
+        )}
         <button
           type="button"
           onClick={cancel}
@@ -336,7 +428,7 @@ export default function CropBox(p: {
         >
           Cancel
         </button>
-        <button type="button" onClick={p.onDone} className="rounded-md bg-[#5d72db] px-2.5 py-0.5 font-semibold text-white hover:bg-[#6c80e6]" title="Apply (Enter)" data-testid="crop-done">
+        <button type="button" onClick={done} className="rounded-md bg-[#5d72db] px-2.5 py-0.5 font-semibold text-white hover:bg-[#6c80e6]" title="Apply (Enter)" data-testid="crop-done">
           Apply
         </button>
       </div>
@@ -360,7 +452,7 @@ export default function CropBox(p: {
             </g>
           ))}
       </svg>
-      <div className="absolute cursor-move outline-none" tabIndex={-1} data-crop-hot="1" style={{ left: bx, top: by, width: bw, height: bh }} onPointerDown={(e) => drag(e, "move")} onDoubleClick={p.onDone} title="Drag to move; double-click to apply" />
+      <div className="absolute cursor-move outline-none" tabIndex={-1} data-crop-hot="1" style={{ left: bx, top: by, width: bw, height: bh }} onPointerDown={(e) => drag(e, "move")} onDoubleClick={done} title="Drag to move; double-click to apply" />
       {/* Whole edges size it too (not only the handles). */}
       {(["n", "s", "e", "w"] as const)
         .filter(() => !fixed)
@@ -445,26 +537,9 @@ function Readout({ box, at, area, top, lock, fixed }: { box: Rect; at: { x: numb
 }
 
 function PxField({ label, value, max, onCommit }: { label: string; value: number; max: number; onCommit: (v: number) => void }) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const commit = () => {
-    if (draft === null) return;
-    const v = Number(draft);
-    if (Number.isFinite(v) && v >= MIN) onCommit(Math.min(max, Math.round(v)));
-    setDraft(null);
-  };
   return (
-    <input
-      aria-label={`${label} in px`}
-      title={`${label} in px (type it, Enter sets it)`}
-      value={draft ?? String(value)}
-      onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, ""))}
-      onBlur={commit}
-      onKeyDown={(e) => {
-        e.stopPropagation();
-        if (e.key === "Enter") commit();
-        if (e.key === "Escape") setDraft(null);
-      }}
-      className="h-6 w-14 rounded border border-white/15 bg-black/30 px-1 text-center font-mono text-[11px] text-white focus:border-[#5d72db] focus:outline-none"
-    />
+    <span onKeyDown={(e) => e.stopPropagation()}>
+      <NumberField aria-label={`${label} in px`} value={value} min={MIN} max={max} step={1} digits={0} unit="px" defaultValue={max} onChange={(v) => onCommit(Math.round(v))} className="h-6 w-14 rounded border border-white/15 bg-black/30 px-1 text-center font-mono text-[11px] text-white focus:border-[#5d72db] focus:outline-none" />
+    </span>
   );
 }

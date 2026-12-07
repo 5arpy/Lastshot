@@ -23,7 +23,7 @@ import { useFitInWindow } from "../lib/popupDismiss";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cn } from "../utils/cn";
 import { MAIN, shell, tabAddress, tabIcon, tabKind, tabTitle, type ShellLayout, type ShellWin, type TabId } from "../lib/shell";
-import { PAGES, getClipsRoot } from "../lib/pages";
+import { PAGES, getClipsRoot, pageIcon, pageTitle } from "../lib/pages";
 import { shownPath } from "../lib/pathDisplay";
 import TabIcon from "./TabIcon";
 import { keyHint, withKeys } from "../lib/shortcuts";
@@ -32,6 +32,7 @@ import { dragHasFiles } from "../lib/files";
 import { dropSlot, tabRects } from "../lib/tabDrop";
 import { errText } from "../lib/errors";
 import { tabLabelsById } from "../lib/tabLabels";
+import { Portal } from "../lib/layers";
 
 interface Props {
   tabs: TabId[];
@@ -543,6 +544,28 @@ export default function TabStrip(props: Props) {
     else cardTimer.current = window.setTimeout(show, 550);
   };
   useEffect(() => () => window.clearTimeout(cardTimer.current), []);
+  // The card leaves with the pointer, whatever way it leaves (F13): off the strip, out of the window, a click, a key, the wheel, the window losing focus.
+  useEffect(() => {
+    if (!card) return;
+    const move = (e: PointerEvent) => {
+      if (!(e.target as Element | null)?.closest?.("[data-kind=tab]")) hideCard();
+    };
+    const off = () => hideCard();
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerdown", off, true);
+    window.addEventListener("keydown", off, true);
+    window.addEventListener("wheel", off, true);
+    window.addEventListener("blur", off);
+    document.documentElement.addEventListener("mouseleave", off);
+    return () => {
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerdown", off, true);
+      window.removeEventListener("keydown", off, true);
+      window.removeEventListener("wheel", off, true);
+      window.removeEventListener("blur", off);
+      document.documentElement.removeEventListener("mouseleave", off);
+    };
+  }, [!!card]);
 
   // ------------------------------------------------------------ menus
   const k = (id: string) => keyHint("global", id) || undefined;
@@ -825,13 +848,16 @@ export default function TabStrip(props: Props) {
         {rest.map(renderTab)}
       </div>
       {fileDrag && (
-        <span
-          className="pointer-events-none absolute left-2 top-full z-50 mt-1 whitespace-nowrap rounded-md border border-line bg-surface-2 px-2 py-1 text-xs text-ink shadow-lg"
+        <Portal>
+<span
+          style={{ left: (rootRef.current?.getBoundingClientRect().left ?? 0) + 8, top: (rootRef.current?.getBoundingClientRect().bottom ?? 0) + 4 }}
+          className="pointer-events-none fixed z-[1100] whitespace-nowrap rounded-md border border-line bg-surface-2 px-2 py-1 text-xs text-ink shadow-lg"
           data-testid="tab-drop-hint"
           role="status"
         >
           {fileDrag.onTab ? "Drop to add to the Editor" : fileDrag.shift ? "Drop: each file opens in its own tab" : "Drop to open here. Several files become one playlist; hold Shift for one tab each"}
         </span>
+</Portal>
       )}
       {(hintAt !== null || (fileDrag && !fileDrag.onTab)) && (
         <span
@@ -904,13 +930,14 @@ export default function TabStrip(props: Props) {
         </button>
       )}
       {cardTab && card && (
-        <div
-          className="pointer-events-none fixed z-[60] w-[280px] rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-[12px] shadow-2xl"
+        <Portal>
+<div
+          className="pointer-events-none fixed z-[1100] w-[280px] rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-[12px] shadow-2xl"
           style={{ left: card.x, top: card.y }}
           role="tooltip"
           data-testid="tab-card"
         >
-          <div className="truncate font-semibold text-ink">{nameOf(cardTab)}</div>
+          <div className="line-clamp-3 font-semibold text-ink [overflow-wrap:anywhere]">{nameOf(cardTab)}</div>
           <div className="mt-0.5 break-all text-[11px] text-ink-4">{cardAddress.startsWith("lastshot://") ? cardAddress : shownPath(cardAddress)}</div>
           {(isBusy(cardTab) || unloaded?.has(cardTab) || pinnedSet.has(cardTab) || props.recording === cardTab) && (
             <div className="mt-1.5 space-y-0.5 border-t border-line pt-1.5 text-[11px] text-ink-3">
@@ -922,6 +949,7 @@ export default function TabStrip(props: Props) {
           )}
           {native && <div className="mt-1.5 text-[10.5px] text-ink-4">{(() => { const i = shown.indexOf(cardTab); const n = i < 0 ? 0 : i < 8 ? i + 1 : i === shown.length - 1 ? 9 : 0; /* Ctrl+9 is the last tab */ return n ? `Ctrl+${n} comes here · ` : ""; })()}Delete or middle-click closes · drag off for its own window · right-click for more</div>}
         </div>
+</Portal>
       )}
       {menu && <PopMenu at={menu.at} label={`${nameOf(menu.tab)} tab`} items={menuItems(menu.tab)} onClose={() => setMenu(null)} />}
       {plusAt && <PopMenu at={plusAt} label="Open a tab" items={plusItems()} onClose={() => setPlusAt(null)} />}
@@ -936,6 +964,10 @@ export default function TabStrip(props: Props) {
             closeSearch();
             onSelect(t);
           }}
+          onReopen={(i) => {
+            closeSearch();
+            void shell.reopenClosed(i).catch(() => undefined);
+          }}
           onClose={closeSearch}
         />
       )}
@@ -948,7 +980,7 @@ export default function TabStrip(props: Props) {
 }
 
 /** Search every open tab (all windows): type to filter, ↑↓, Enter goes there. */
-function TabSearch({ at, layout, here, active, nameOf, onPick, onClose }: { nameOf: (t: TabId) => string; at: { x: number; y: number }; layout: ShellLayout; here: string; active: TabId; onPick: (t: TabId) => void; onClose: () => void }) {
+function TabSearch({ at, layout, here, active, nameOf, onPick, onReopen, onClose }: { onReopen: (index: number) => void; nameOf: (t: TabId) => string; at: { x: number; y: number }; layout: ShellLayout; here: string; active: TabId; onPick: (t: TabId) => void; onClose: () => void }) {
   const [q, setQ] = useState("");
   const [pick, setPick] = useState(0);
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -958,6 +990,23 @@ function TabSearch({ at, layout, here, active, nameOf, onPick, onClose }: { name
     if (!s) return true;
     return nameOf(t).toLowerCase().includes(s) || tabAddress(t, layout).toLowerCase().includes(s);
   });
+  // Recently closed tabs (newest first) follow the open ones: Enter on one brings it back with its history (Ctrl+Shift+T takes the same list).
+  const [closedAll, setClosedAll] = useState<string[]>([]);
+  useEffect(() => {
+    let alive = true;
+    void shell.closedList().then((l) => alive && setClosedAll(l), () => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const closed = closedAll
+    .map((address, index) => ({ address, index, name: pageTitle(address) }))
+    .filter((c) => {
+      const s = q.trim().toLowerCase();
+      return !s || c.name.toLowerCase().includes(s) || c.address.toLowerCase().includes(s);
+    })
+    .slice(0, 8);
+  const total = list.length + closed.length;
   useEffect(() => setPick(0), [q]);
   useFitInWindow(boxRef, true);
   useEffect(() => {
@@ -968,9 +1017,10 @@ function TabSearch({ at, layout, here, active, nameOf, onPick, onClose }: { name
     return () => window.removeEventListener("pointerdown", down, true);
   }, [onClose]);
   return (
-    <div
+    <Portal>
+<div
       ref={boxRef}
-      className="no-drag fixed z-[70] w-[300px] overflow-hidden rounded-xl border border-line bg-surface-2 shadow-2xl"
+      className="no-drag fixed z-[1000] w-[300px] overflow-hidden rounded-xl border border-line bg-surface-2 shadow-2xl"
       style={{ left: Math.min(at.x, window.innerWidth - 308), top: at.y }}
       role="dialog"
       aria-label="Search tabs"
@@ -991,19 +1041,20 @@ function TabSearch({ at, layout, here, active, nameOf, onPick, onClose }: { name
             onClose();
           } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
             e.preventDefault();
-            if (list.length) setPick((i) => (i + (e.key === "ArrowDown" ? 1 : list.length - 1)) % list.length);
+            if (total) setPick((i) => (i + (e.key === "ArrowDown" ? 1 : total - 1)) % total);
           } else if (e.key === "Enter") {
             e.preventDefault();
             e.stopPropagation();
             const it = list[pick];
             if (it) onPick(it.t);
+            else if (closed[pick - list.length]) onReopen(closed[pick - list.length].index);
           }
         }}
       />
       <CloseX onClick={onClose} />
       </div>
       <div className="max-h-[360px] overflow-y-auto py-1">
-        {list.length === 0 && <div className="px-3 py-2 text-[12px] text-ink-4">No open tab matches</div>}
+        {list.length === 0 && closed.length === 0 && <div className="px-3 py-2 text-[12px] text-ink-4">No open tab matches</div>}
         {list.map(({ t, win }, i) => (
           <button
             key={t}
@@ -1017,7 +1068,31 @@ function TabSearch({ at, layout, here, active, nameOf, onPick, onClose }: { name
             {win.label !== here && <span className="shrink-0 text-[10.5px] text-ink-4">{win.label === MAIN ? "Main window" : "Other window"}</span>}
           </button>
         ))}
+        {closed.length > 0 && (
+          <div className="px-3 pb-0.5 pt-2 text-[10.5px] font-semibold uppercase tracking-wide text-ink-4" data-testid="tab-search-closed-head">
+            Recently closed
+          </div>
+        )}
+        {closed.map((c, j) => {
+          const i = list.length + j;
+          return (
+            <button
+              key={c.index}
+              type="button"
+              data-testid="tab-search-closed"
+              onMouseEnter={() => setPick(i)}
+              onClick={() => onReopen(c.index)}
+              title={c.address}
+              className={cn("flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-[12.5px]", i === pick ? "bg-accent/12 text-ink" : "text-ink-2")}
+            >
+              <TabIcon kind={pageIcon(c.address)} className="h-3.5 w-3.5 shrink-0 text-ink-4" />
+              <span className="min-w-0 flex-1 truncate">{c.name}</span>
+              <span className="shrink-0 text-[10.5px] text-ink-4">Reopen</span>
+            </button>
+          );
+        })}
       </div>
     </div>
+</Portal>
   );
 }

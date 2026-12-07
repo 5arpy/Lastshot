@@ -51,6 +51,13 @@ const KNOWN: &[(&str, &str)] = &[
     ("cyberpunk2077", "Cyberpunk 2077"),
     ("bf2042", "Battlefield 2042"),
     ("eafc25", "EA Sports FC 25"),
+    // Aim trainers: games too (Discord status, the game rules), installed
+    // outside a launcher folder more often than not.
+    ("openvaim", "openVaim"),
+    ("aimlab_tb", "Aim Lab"),
+    ("fpsaimtrainer-win64-shipping", "KovaaK's"),
+    ("fpsaimtrainer", "KovaaK's"),
+    ("aimbeast", "Aimbeast"),
     ("chrome", "Chrome"),
     ("msedge", "Edge"),
     ("firefox", "Firefox"),
@@ -66,6 +73,32 @@ pub fn known_game(stem: &str) -> Option<&'static str> {
         return None;
     }
     KNOWN.iter().find(|(k, _)| *k == stem).map(|(_, n)| *n)
+}
+
+/// Where a system program lives (T63, F30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemPath {
+    /// The Windows folder: System32, SysWOW64, DriverStore (Intel's LMS.exe,
+    /// NVIDIA's and Intel's services), WinSxS, SystemApps. Never a game.
+    Windows,
+    /// A Microsoft store part (Program Files\WindowsApps\Microsoft.*): Photos,
+    /// Widgets, the Xbox app; a game only when Discord's list or the user says.
+    MicrosoftStore,
+}
+
+/// Whether the exe lives where Windows keeps its own programs.
+pub fn system_path(path: &std::path::Path) -> Option<SystemPath> {
+    let p = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let p = p.strip_prefix(r"\\?\").unwrap_or(&p);
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_ascii_lowercase();
+    let root = root.trim_end_matches('\\');
+    if p.starts_with(&format!("{root}\\")) || p.get(1..).is_some_and(|r| r.starts_with(r":\windows\")) {
+        return Some(SystemPath::Windows);
+    }
+    if p.contains(r"\windowsapps\microsoft.") {
+        return Some(SystemPath::MicrosoftStore);
+    }
+    None
 }
 
 /// Process names that are never "the app" (our own, the shell, lock screen).
@@ -412,18 +445,59 @@ pub fn never_a_game(exe: &str) -> bool {
                 | "vlc" | "mpc-hc" | "mpc-hc64" | "mpc-be" | "mpc-be64" | "potplayermini" | "potplayermini64" | "potplayer" | "mpv" | "wmplayer" | "kodi"
                 | "photos" | "microsoft.photos" | "video.ui" | "mediaplayer" | "microsoft.media.player" | "applicationframehost" | "netflix" | "spotify" | "discord"
                 | "obs64" | "obs32" | "teams" | "ms-teams" | "zoom" | "slack"
+                // Chat, editors, office, creative tools and remote screens: they
+                // fill the screen or hide the cursor without being a game. One
+                // list for Discord's card and clip naming (was two, 2026-12-04).
+                | "discordptb" | "discordcanary" | "telegram" | "whatsapp" | "signal" | "skype"
+                | "code" | "devenv" | "idea64" | "rider64" | "notepad" | "notepad++" | "winword" | "excel" | "powerpnt"
+                | "onenote" | "outlook" | "acrord32" | "acrobat" | "mspaint" | "streamlabs desktop" | "streamlabs obs"
+                | "robloxstudiobeta" | "blender" | "premiere pro" | "afterfx" | "resolve" | "photoshop" | "figma"
+                | "unity" | "unrealeditor" | "ue4editor" | "godot" | "mstsc" | "vmconnect" | "vmware" | "virtualboxvm"
+                | "anydesk" | "teamviewer" | "wallpaper32" | "wallpaper64" | "livelywpf" | "steam" | "steamwebhelper"
+                | "epicgameslauncher" | "battle.net" | "riotclientservices" | "riotclientux" | "eadesktop" | "upc" | "galaxyclient"
         )
+}
+
+/// Words in an exe or folder name that mark a launcher, updater, crash
+/// handler, anti-cheat or helper beside a game: never the game itself, even
+/// in a game library (`UnityCrashHandler64`, `EasyAntiCheat`, `Riot Client`).
+pub const TOOL_WORDS: &[&str] = &[
+    "crash", "launcher", "updater", "update", "setup", "unins", "redist", "helper", "anticheat", "anti-cheat",
+    "battleye", "beservice", "service", "overlay", "installer", "bootstrap", "subprocess", "reporter", "riot client",
+    "prereq", "dxsetup", "vcredist", "vc_redist", "cefprocess", "webview",
+];
+
+/// A launcher, updater, crash handler or anti-cheat beside a game: by the exe
+/// name, or by a folder it sits in (`...\Riot Client\...`, `_CommonRedist`).
+pub fn is_tool(exe: &str, path: Option<&std::path::Path>) -> bool {
+    let stem = exe.to_ascii_lowercase();
+    let stem = stem.trim_end_matches(".exe");
+    if TOOL_WORDS.iter().any(|w| stem.contains(w)) {
+        return true;
+    }
+    let Some(path) = path else { return false };
+    let dirs: Vec<String> = path.parent().map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()).unwrap_or_default();
+    // The drive and the user's own name (C:\Users\<name>) never decide it.
+    let user = dirs.iter().position(|d| d == "users").map(|i| i + 2).unwrap_or(0);
+    dirs.iter().enumerate().filter(|(i, d)| *i >= user && !d.contains(':')).map(|(_, d)| d).any(|d| {
+        ["launcher", "riot client", "installer", "redist", "crash", "updater", "uninstall", "easyanticheat", "battleye", "anticheat"].iter().any(|w| d.contains(w))
+    })
 }
 
 /// Whether the app with this pid and exe is a game: a well-known game, or an
 /// exe a game launcher installed (Steam, Epic, GOG, Xbox, a games folder).
 /// Read while it runs (the path is gone with the process).
 pub fn is_game(pid: u32, exe: &str) -> bool {
-    if never_a_game(exe) {
+    if never_a_game(exe) || is_not_an_app(exe) {
         return false;
     }
     let stem = exe.to_ascii_lowercase();
-    known_game(stem.trim_end_matches(".exe")).is_some() || exe_path_for_pid(pid).is_some_and(|p| crate::game_names::name_for(&p).is_some())
+    if known_game(stem.trim_end_matches(".exe")).is_some() {
+        return true;
+    }
+    // The same library rule as Discord's card (game_detect): a launcher or
+    // crash handler in a game's folder is no game, so closing it saves no clip.
+    exe_path_for_pid(pid).is_some_and(|p| !is_tool(exe, Some(&p)) && crate::game_names::library_of(&p).is_some())
 }
 
 /// The exe's full path, with a limited query (fails quietly for protected
@@ -452,10 +526,43 @@ pub fn exe_path_for_pid(_pid: u32) -> Option<std::path::PathBuf> {
 /// with a limited query (fails quietly for protected processes).
 #[cfg(windows)]
 fn description_for_pid(pid: u32) -> Option<String> {
+    version_string(&exe_path_for_pid(pid)?, "FileDescription")
+}
+
+/// The title of the window in front (a game names itself there).
+#[cfg(windows)]
+pub(crate) fn foreground_title() -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        let t = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
+        (!t.is_empty()).then_some(t)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn foreground_title() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn version_string(_path: &std::path::Path, _key: &str) -> Option<String> {
+    None
+}
+
+/// One string of the exe's version info ("ProductName", "FileDescription"),
+/// in its first language. Reads the file only; no process is opened.
+#[cfg(windows)]
+pub fn version_string(path: &std::path::Path, key: &str) -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     unsafe {
-        let path = HSTRING::from(exe_path_for_pid(pid)?.as_os_str());
+        let path = HSTRING::from(path.as_os_str());
         let size = GetFileVersionInfoSizeW(&path, None);
         if size == 0 || size > 4 * 1024 * 1024 {
             return None;
@@ -465,10 +572,10 @@ fn description_for_pid(pid: u32) -> Option<String> {
         // First language / code page from the translation table.
         let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut n = 0u32;
-        let mut sub = String::from("\\StringFileInfo\\040904b0\\FileDescription");
+        let mut sub = format!("\\StringFileInfo\\040904b0\\{key}");
         if VerQueryValueW(data.as_ptr() as *const _, &HSTRING::from("\\VarFileInfo\\Translation"), &mut p, &mut n).as_bool() && n >= 4 {
             let t = std::slice::from_raw_parts(p as *const u16, 2);
-            sub = format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", t[0], t[1]);
+            sub = format!("\\StringFileInfo\\{:04x}{:04x}\\{}", t[0], t[1], key);
         }
         if !VerQueryValueW(data.as_ptr() as *const _, &HSTRING::from(sub), &mut p, &mut n).as_bool() || n == 0 {
             return None;

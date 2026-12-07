@@ -24,20 +24,24 @@ export const CLIPVIEW_KEYS: { id: string; keys: string; label: string; group: st
   { id: "rename", keys: "F2", label: "Rename", group: "Clips" },
   { id: "delete", keys: "Delete", label: "Delete (to the Recycle Bin, then the next clip)", group: "Clips" },
   { id: "delete-permanent", keys: "Shift+Delete", label: "Delete permanently (asks first, skips the Recycle Bin)", group: "Clips" },
-  { id: "in", keys: "I", label: "Cut: in here", group: "Cut" },
-  { id: "out", keys: "O", label: "Cut: out here", group: "Cut" },
-  { id: "clear-cut", keys: "Ctrl+Shift+X", label: "Cut: clear in and out", group: "Cut" },
+  { id: "quick-edit", keys: "E", label: "Quick edit: the bar becomes a cutting bar (split, remove parts, drag the ends), with crop, turn, speed, save, overwrite and copy for Discord", group: "Cut" },
+  { id: "in", keys: "I", label: "The clip starts here (opens quick edit)", group: "Cut" },
+  { id: "out", keys: "O", label: "The clip ends here (opens quick edit)", group: "Cut" },
+  { id: "clear-cut", keys: "Ctrl+Shift+X", label: "Keep the whole clip (clear the cut)", group: "Cut" },
   { id: "copy", keys: "Ctrl+C", label: "Copy the clip (or the in–out part), ready to paste", group: "Share" },
   { id: "copy-frame", keys: "Ctrl+Shift+C", label: "Copy this frame as a picture", group: "Share" },
-  { id: "save-part", keys: "Ctrl+S", label: "Trim: save the in–out part as a new clip", group: "Share" },
+  { id: "save-part", keys: "Ctrl+S", label: "Trim: save the cut as a new clip", group: "Share" },
   { id: "share", keys: "Ctrl+D", label: "Copy for Discord (under the size limit)", group: "Share" },
   { id: "to-editor", keys: "Ctrl+E", label: "Add to the edit: send it to the editor's media bin", group: "Share" },
   { id: "open-editor", keys: "Ctrl+Shift+E", label: "Open in editor as a new project", group: "Share" },
   { id: "markup", keys: "Ctrl+M", label: "Mark up: arrows, text, blur, steps, crop (a video: this frame); saves a copy", group: "Share" },
   { id: "playlist", keys: "P", label: "Playlist panel", group: "Playlist" },
   { id: "shuffle", keys: "X", label: "Shuffle on / off", group: "Playlist" },
-  { id: "repeat", keys: "Shift+X", label: "Repeat: off, this one, the whole list", group: "Playlist" },
-  { id: "slideshow", keys: "Shift+P", label: "Slideshow: pictures advance by themselves", group: "Playlist" },
+  { id: "repeat", keys: "Shift+X", label: "Repeat: off, the whole list, this one", group: "Playlist" },
+  { id: "slideshow", keys: "Shift+S", label: "Slideshow: pictures advance by themselves", group: "Playlist" },
+  { id: "list-first", keys: "Shift+Home", label: "Play the first item of the list", group: "Playlist" },
+  { id: "list-last", keys: "Shift+End", label: "Play the last item of the list", group: "Playlist" },
+  { id: "list-position", keys: "Shift+P", label: "Say where you are in the list: 2 of 5, the name, what is next", group: "Playlist" },
   { id: "scrub-mode", keys: "Q", label: "Scrub mode: drag on the picture to sweep through the clip (Shift+drag: frame by frame)", group: "Watch" },
   { id: "goto", keys: "Ctrl+G", label: "Go to a time (type 1:23, 90 or +10)", group: "Watch" },
   { id: "subs", keys: "V", label: "Subtitles on / off (picks a file when there is none)", group: "Subtitles" },
@@ -73,3 +77,9 @@ export const ck = (id: string) => {
   if (!k) throw new Error(`no clip viewer key ${id}`);
   return k;
 };
+
+/** The plain keys the viewer answers (its declared single keys, plus J K L , . which it reads itself): a list beside it never takes them as type-to-find. */
+export const VIEWER_PLAIN_KEYS = new RegExp(
+  "^(?:" + [...CLIPVIEW_KEYS.map((k) => k.keys).filter((k) => k.length === 1), "j", "k", "l", ",", "."].map((k) => k.replace(/[[\]\\^$.*+?()|{}]/g, "\\$&")).join("|") + ")$",
+  "i",
+);

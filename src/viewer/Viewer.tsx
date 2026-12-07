@@ -19,7 +19,9 @@
  * The picture is drawn on one canvas through a transform (see render.ts);
  * nothing is decoded again when zooming.
  */
+import { controlKeepsKey, isTextField } from "../lib/keyFocus";
 import { scrubIdle, scrubSeek } from "../lib/scrub";
+import ColorField from "../components/ColorField";
 import { FrameStepper, holdStep, keyIsRepeating } from "./frameStep";
 import { StatusPill } from "../components/Popup";
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
@@ -144,6 +146,8 @@ export interface ViewerApi {
   redo: () => boolean;
   /** Whether the view follows the stage as fitted (not zoomed or panned by the user). */
   fitted: () => boolean;
+  /** Starts drawing a crop on the picture (the crop tool, as Shift+C). */
+  startCrop: () => void;
 }
 
 export interface ContentPointer {
@@ -221,14 +225,14 @@ export interface ViewerProps {
   /** Keyboard shortcuts (on the window). */
   keys?: boolean;
   /** Asked on each key: false lets it pass (focus is in a host's panel that has its own keys). */
-  keysWhen?: () => boolean;
+  keysWhen?: (e?: KeyboardEvent) => boolean;
   /**
    * Frame gestures (the clip viewer): while `on` says so (a paused clip, not
    * zoomed), the plain wheel steps a frame (Shift: ten) and Ctrl+wheel zooms,
    * and a plain sideways drag goes to `drag` (px from where it began) instead
    * of panning. A click without a drag is still a tap.
    */
-  frameGestures?: { on: (how: "drag" | "wheel") => boolean; drag: (dx: number, shift: boolean, phase: "move" | "end") => void };
+  frameGestures?: { on: (how: "drag" | "wheel") => boolean; drag: (dx: number, shift: boolean, phase: "move" | "end") => void; wheelSign?: () => number };
   /**
    * Pre-render (the clip viewer): while the video is paused, a picture of the frame on show
    * that is already decoded, at least `minW` device px across (null: draw the video).
@@ -254,10 +258,7 @@ type Drag =
   /** A sideways drag that steps frames (`frameGestures`). */
   | { kind: "frames"; x0: number; y0: number; moved: boolean; vertical: boolean };
 
-const isTyping = (t: EventTarget | null) => {
-  const el = t as HTMLElement | null;
-  return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
-};
+const isTyping = isTextField;
 
 const SETTING_WORDS: Record<string, string> = { speed: "Speed", ab: "A to B loop", mono: "Value check", grid: "Grid", crop: "Crop", adjust: "Colour", loopAll: "Loop", onion: "Onion skin" };
 /** "Colour", "Grid"…: what a change of these settings is called in the history. */
@@ -856,6 +857,7 @@ export default function Viewer(props: ViewerProps) {
       undo: undoStep,
       redo: redoStep,
       fitted: () => !userMoved.current,
+      startCrop: () => setCropping(true),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [fit, move, frame, copyFrame, saveFrame, redraw, stage, content, dpr, zoom100, fill, resetAll],
@@ -1128,7 +1130,7 @@ export default function Viewer(props: ViewerProps) {
     if (act === "frames") {
       // Shift+wheel arrives as a sideways scroll on Windows; a touchpad's small deltas add up to whole steps.
       const n = notches.current(e.deltaY || e.deltaX, e.deltaMode);
-      if (n) step(n * (e.shiftKey ? 10 : 1));
+      if (n) step(n * (e.shiftKey ? 10 : 1) * (props.frameGestures?.wheelSign?.() ?? 1));
       return;
     }
     if (act === "turn") {
@@ -1217,7 +1219,8 @@ export default function Viewer(props: ViewerProps) {
     { ...vk("redo"), run: () => void redoStep(), when: () => undoOn && hist.canRedo },
     { ...vk("play"), when: hasVideo, run: () => (setSpeed(1), toggleVideo()) },
     { ...vk("slower"), when: hasVideo, run: () => setSpeed(nextSpeed(settingsRef.current.speed, -1)) },
-    { ...vk("faster"), when: hasVideo, run: () => setSpeed(nextSpeed(settingsRef.current.speed, 1)) },
+    // L on a paused clip starts it going forward (as in an editor); on a playing one it steps the speed up.
+    { ...vk("faster"), when: hasVideo, run: () => (video?.paused ? (setSpeed(Math.max(1, settingsRef.current.speed)), toggleVideo()) : setSpeed(nextSpeed(settingsRef.current.speed, 1))) },
     { ...vk("frame-back"), when: hasVideo, run: () => step(-1) },
     { ...vk("frame-on"), when: hasVideo, run: () => step(1) },
     { ...vk("frame-back-10"), when: hasVideo, run: () => step(-10) },
@@ -1250,12 +1253,12 @@ export default function Viewer(props: ViewerProps) {
   useEffect(() => {
     if (!keys) return;
     const down = (e: KeyboardEvent) => {
-      if (keysWhenRef.current && !keysWhenRef.current()) return;
+      if (keysWhenRef.current && !keysWhenRef.current(e)) return;
       if (e.code === "KeyZ" && !e.ctrlKey && !e.metaKey && !e.altKey && !isTyping(e.target) && !zRef.current) {
         zRef.current = true;
         setZHeld(true);
       }
-      if (e.code !== "Space" || isTyping(e.target) || !spacePlays || !video) return;
+      if (e.code !== "Space" || isTyping(e.target) || !spacePlays || !video || controlKeepsKey(e)) return;
       e.preventDefault();
       if (e.repeat) return;
       if (video.paused) void video.play().catch(() => undefined);
@@ -1266,7 +1269,7 @@ export default function Viewer(props: ViewerProps) {
         zRef.current = false;
         setZHeld(false);
       }
-      if (e.code === "Space" && spacePlays && video && !isTyping(e.target)) e.preventDefault();
+      if (e.code === "Space" && spacePlays && video && !isTyping(e.target) && !controlKeepsKey(e)) e.preventDefault();
     };
     const blur = () => {
       zRef.current = false;
@@ -1403,6 +1406,7 @@ export default function Viewer(props: ViewerProps) {
                   max={6400}
                   step={1}
                   curve={3}
+                  unit="%"
                   fmt={(v) => `${Math.round(v)}%`}
                   onChange={(v) => move(zoomAt(viewRef.current, centre(), v / 100 / dpr / viewRef.current.scale, dpr))}
                   title="Drag to zoom (Shift: fine). Double-click: 100 %. Right-click: type a value"
@@ -1442,7 +1446,7 @@ export default function Viewer(props: ViewerProps) {
                 <Icon d={I.free} />
               </Btn>
               <Pop open={pop === "rotate"} onClose={() => setPop(null)}>
-                <Slider label="Angle" reset={0} value={view.rot} min={-180} max={180} step={0.5} fmt={(v) => `${v}°`} onChange={(v) => move({ ...viewRef.current, rot: v })} />
+                <Slider label="Angle" reset={0} value={view.rot} min={-180} max={180} step={0.5} unit="°" fmt={(v) => `${v}°`} onChange={(v) => move({ ...viewRef.current, rot: v })} />
                 <div className="mt-1 flex gap-1">
                   <Chip onClick={() => turn(-15)} title={tip("turn-left-15", "Turn left 15°")}>
                     ↺ 15°
@@ -1493,7 +1497,7 @@ export default function Viewer(props: ViewerProps) {
                     </div>
                   </>
                 )}
-                <Slider label="Opacity" reset={0.7} value={s.grid.opacity} min={0.1} max={1} step={0.05} fmt={fmtPct} onChange={(v) => patch({ grid: { ...s.grid, opacity: v } })} />
+                <Slider label="Opacity" reset={0.7} value={s.grid.opacity} min={0.1} max={1} step={0.05} scale={100} unit="%" fmt={fmtPct} onChange={(v) => patch({ grid: { ...s.grid, opacity: v } })} />
                 <div className="mt-1 flex items-center gap-2">
                   <span className="w-[74px] text-white/65">Colour</span>
                   {["#00e5ff", "#ff3b6b", "#ffd60a", "#7cff6b", "#ffffff", "#000000"].map((c) => (
@@ -1506,7 +1510,7 @@ export default function Viewer(props: ViewerProps) {
                       style={{ background: c }}
                     />
                   ))}
-                  <input type="color" value={s.grid.color} onChange={(e) => patch({ grid: { ...s.grid, color: e.target.value } })} className="h-4 w-5 cursor-pointer bg-transparent" title="Any colour" />
+                  <ColorField onDark aria-label="Grid colour" value={s.grid.color} onChange={(c) => patch({ grid: { ...s.grid, color: c } })} className="h-4 w-5 shrink-0 rounded border border-white/25" />
                 </div>
                 <label className="mt-1.5 flex items-center gap-2 text-white/75">
                   <input type="checkbox" checked={s.grid.diagonals} onChange={(e) => patch({ grid: { ...s.grid, diagonals: e.target.checked } })} />
@@ -1579,7 +1583,7 @@ export default function Viewer(props: ViewerProps) {
                     </Chip>
                   ))}
                 </div>
-                {compare === "wipe" && <Slider label="Wipe" reset={0.5} value={wipe} min={0} max={1} step={0.01} fmt={fmtPct} onChange={setWipe} title="Or drag the line on the picture" />}
+                {compare === "wipe" && <Slider label="Wipe" reset={0.5} value={wipe} min={0} max={1} step={0.01} scale={100} unit="%" fmt={fmtPct} onChange={setWipe} title="Or drag the line on the picture" />}
                 {!compareWith && compare !== "off" && <div className="mt-1.5 text-amber-300/90">Pick a picture B first.</div>}
                 <input
                   ref={fileInput}
@@ -1881,14 +1885,14 @@ function AdjustPanel({ value, onChange }: { value: Adjust; onChange: (a: Adjust)
   const pc = (v: number) => `${Math.round(v * 100)}%`;
   return (
     <div>
-      <Slider label="Brightness" value={value.brightness} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => set({ brightness: v })} />
-      <Slider label="Contrast" value={value.contrast} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => set({ contrast: v })} />
-      <Slider label="Saturation" value={value.saturation} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => set({ saturation: v })} />
+      <Slider label="Brightness" value={value.brightness} min={0} max={3} step={0.01} reset={1} scale={100} unit="%" fmt={pc} onChange={(v) => set({ brightness: v })} />
+      <Slider label="Contrast" value={value.contrast} min={0} max={3} step={0.01} reset={1} scale={100} unit="%" fmt={pc} onChange={(v) => set({ contrast: v })} />
+      <Slider label="Saturation" value={value.saturation} min={0} max={3} step={0.01} reset={1} scale={100} unit="%" fmt={pc} onChange={(v) => set({ saturation: v })} />
       <Slider label="Gamma" value={value.gamma} min={0.3} max={3} step={0.01} reset={1} fmt={(v) => v.toFixed(2)} title="Mid-tones: above 1 lifts dark scenes without washing out the highlights" onChange={(v) => set({ gamma: v })} />
-      <Slider label="Sharpness" value={value.sharpness} min={0} max={1} step={0.01} reset={0} fmt={pc} onChange={(v) => set({ sharpness: v })} />
-      <Slider label="Hue" value={value.hue} min={-180} max={180} step={1} reset={0} fmt={(v) => `${v}°`} onChange={(v) => set({ hue: v })} />
-      <Slider label="Grayscale" reset={0} value={value.grayscale} min={0} max={1} step={0.01} fmt={pc} onChange={(v) => set({ grayscale: v })} />
-      <Slider label="Tint" reset={0} value={value.tintAmount} min={0} max={1} step={0.01} fmt={pc} onChange={(v) => set({ tintAmount: v })} />
+      <Slider label="Sharpness" value={value.sharpness} min={0} max={1} step={0.01} reset={0} scale={100} unit="%" fmt={pc} onChange={(v) => set({ sharpness: v })} />
+      <Slider label="Hue" value={value.hue} min={-180} max={180} step={1} reset={0} unit="°" fmt={(v) => `${v}°`} onChange={(v) => set({ hue: v })} />
+      <Slider label="Grayscale" reset={0} value={value.grayscale} min={0} max={1} step={0.01} scale={100} unit="%" fmt={pc} onChange={(v) => set({ grayscale: v })} />
+      <Slider label="Tint" reset={0} value={value.tintAmount} min={0} max={1} step={0.01} scale={100} unit="%" fmt={pc} onChange={(v) => set({ tintAmount: v })} />
       <div className="mt-1 flex items-center gap-2">
         <label className="flex items-center gap-1.5 text-white/75">
           <input type="checkbox" checked={value.invert} onChange={(e) => set({ invert: e.target.checked })} />
@@ -1896,7 +1900,7 @@ function AdjustPanel({ value, onChange }: { value: Adjust; onChange: (a: Adjust)
         </label>
         <label className="flex items-center gap-1.5 text-white/75" title="Tint colour">
           Tint
-          <input type="color" value={value.tint} onChange={(e) => set({ tint: e.target.value, tintAmount: value.tintAmount || 0.4 })} className="h-4 w-6 cursor-pointer bg-transparent" />
+          <ColorField onDark aria-label="Tint colour" value={value.tint} onChange={(c) => set({ tint: c, tintAmount: value.tintAmount || 0.4 })} className="h-4 w-6 shrink-0 rounded border border-white/25" />
         </label>
         <button type="button" onClick={() => onChange(NO_ADJUST)} className="ml-auto rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
           Reset

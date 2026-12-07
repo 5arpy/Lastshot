@@ -71,7 +71,7 @@ export function pasteAttrs(tl: EdTimeline, ids: string[], src: EdItem, pick: Att
         }
         next = { ...next, pic };
       }
-      if (on.has("sound") && hasSound(it) && hasSound(src)) next = { ...next, audio: { ...DEFAULT_FX, ...src.audio } };
+      if (on.has("sound") && hasSound(it) && hasSound(src)) next = { ...next, audio: { ...DEFAULT_FX, ...src.audio, tracks: src.path === it.path ? src.audio?.tracks : it.audio?.tracks } };
       return next;
     }),
   };

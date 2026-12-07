@@ -29,6 +29,7 @@ export function fitWidth(
 export interface HeaderCol<T> {
   def: ColumnDef<T>;
   width: number;
+  set?: boolean;
 }
 
 export interface ListHeaderProps<T> {
@@ -112,7 +113,7 @@ export default function ListHeader<T>(p: ListHeaderProps<T>) {
     e.stopPropagation();
     resizing.current = true;
     const x0 = e.clientX;
-    const w0 = c.width;
+    const w0 = realWidth(e.currentTarget as HTMLElement, c);
     let last = w0;
     const mv = (ev: PointerEvent) => {
       last = w0 + ev.clientX - x0;
@@ -231,7 +232,7 @@ export default function ListHeader<T>(p: ListHeaderProps<T>) {
                 onPointerDown={(e) => edgeDown(e, c)}
                 onKeyDown={(e) => {
                   const d = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
-                  if (d) p.onResize(c.def.id, c.width + d * (e.shiftKey ? 40 : 10), true);
+                  if (d) p.onResize(c.def.id, realWidth(e.currentTarget as HTMLElement, c) + d * (e.shiftKey ? 40 : 10), true);
                   else if (e.key === "Enter") p.onFit(c.def.id);
                   else return;
                   e.preventDefault();
@@ -251,6 +252,13 @@ export default function ListHeader<T>(p: ListHeaderProps<T>) {
       </div>
     </div>
   );
+}
+
+/** The name column stretches (1fr) until it is set, so a drag or an arrow key starts from what is on screen, not from its minimum. */
+function realWidth<T>(edge: HTMLElement, c: HeaderCol<T>): number {
+  if (!c.def.fixed || c.set) return c.width;
+  const w = edge.parentElement?.getBoundingClientRect().width;
+  return w && w > c.width ? Math.round(w) : c.width;
 }
 
 function DropMark({

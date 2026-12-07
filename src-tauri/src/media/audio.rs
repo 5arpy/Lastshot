@@ -37,7 +37,297 @@ use serde::{Deserialize, Serialize};
 pub static APP_AUDIO: parking_lot::RwLock<super::procaudio::AppAudio> =
     parking_lot::RwLock::new(super::procaudio::AppAudio::All);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The microphones recorded (ids; "default" = Windows' default mic). Empty =
+/// the one mic of `mic_device` (old profiles). Read live by the planner.
+pub static MIC_IDS: parking_lot::RwLock<Vec<String>> = parking_lot::RwLock::new(Vec::new());
+
+/// Lastshot's own sound (the viewer, previews) goes into clips too. Off by
+/// default: watching a clip while the replay runs never ends up in the next one.
+pub static OWN_SOUND: AtomicBool = AtomicBool::new(false);
+
+/// What PC sound and the mics record, applied live (no engine restart): the
+/// planner picks the change up within 100 ms.
+pub fn set_sources(app_audio: super::procaudio::AppAudio, mics: Vec<String>, own_sound: bool) {
+    *APP_AUDIO.write() = app_audio;
+    *MIC_IDS.write() = mics;
+    OWN_SOUND.store(own_sound, Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------
+// Separate tracks: each kind of sound on its own track after the mix
+// ---------------------------------------------------------------------------
+//
+// The mix stays track 1 (every player, Discord and phones play it). With
+// "Separate tracks in clips" on, the clip also gets one track per kind of
+// sound: the game, voice chat, other apps and the mic. Each is encoded beside
+// the mix from the same frames on the same grid, so the tracks line up to the
+// sample. A track nothing was heard on is left out of the file.
+
+/// The separate tracks, 0-based ("parts"); the file track is the part + 1
+/// (0 is the mix).
+pub const PARTS: usize = super::mixer::PARTS;
+pub const PART_GAME: usize = 0;
+pub const PART_VOICE: usize = 1;
+pub const PART_OTHER: usize = 2;
+pub const PART_MIC: usize = 3;
+/// What a track is called when no single app names it.
+pub const PART_ROLES: [&str; PARTS] = ["Game", "Voice chat", "Other apps", "Mic"];
+
+static SEPARATE: AtomicBool = AtomicBool::new(true);
+
+/// Separate tracks on or off, applied live (the planner opens or closes the
+/// per-app streams within 100 ms; the next clip has them or not).
+pub fn set_separate(on: bool) {
+    SEPARATE.store(on, Ordering::Release);
+}
+
+pub fn separate() -> bool {
+    SEPARATE.load(Ordering::Acquire)
+}
+
+static SHARE_TRACKS: AtomicBool = AtomicBool::new(false);
+
+/// "Keep the tracks when sharing": off, a shared clip (Discord, the clipboard) carries the
+/// mix only, smaller and what every app plays; on, every track goes with it.
+pub fn set_share_tracks(on: bool) {
+    SHARE_TRACKS.store(on, Ordering::Release);
+}
+
+pub fn share_tracks() -> bool {
+    SHARE_TRACKS.load(Ordering::Acquire)
+}
+
+/// Test copies' engine tests: the made-up sound without the environment.
+#[cfg(test)]
+pub(crate) static TEST_SYNTH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, windows, not(feature = "headless-sim")))]
+pub(crate) use imp::time_aac_frames;
+
+/// Voice chat apps: their sound goes on the voice chat track.
+pub fn voice_app(exe: &str) -> bool {
+    let e = exe.to_ascii_lowercase();
+    let stem = e.trim_end_matches(".exe");
+    matches!(
+        stem,
+        "discord" | "discordptb" | "discordcanary" | "discorddevelopment" | "vesktop" | "legcord" | "armcord" | "webcord"
+            | "teamspeak" | "ts3client_win64" | "ts3client_win32" | "mumble" | "skype" | "teams" | "ms-teams" | "zoom"
+            | "slack" | "telegram" | "whatsapp" | "signal" | "guilded" | "element" | "revolt" | "ventrilo" | "raidcall"
+            | "viber" | "webex" | "ciscocollabhost" | "lync" | "jitsi meet"
+    )
+}
+
+/// The track an app's sound goes on.
+pub fn part_of(pid: u32, exe: &str) -> usize {
+    if voice_app(exe) {
+        PART_VOICE
+    } else if crate::appname::is_game(pid, exe) {
+        PART_GAME
+    } else {
+        PART_OTHER
+    }
+}
+
+/// Who was heard on which track, and when (engine clock, 100 ns).
+#[derive(Debug, Clone, PartialEq)]
+struct Heard {
+    part: usize,
+    name: String,
+    from: i64,
+    to: i64,
+    /// When it was last heard, in app-run milliseconds (the Settings preview).
+    seen_ms: u64,
+}
+
+fn run_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+static HEARD: parking_lot::RwLock<Vec<Heard>> = parking_lot::RwLock::new(Vec::new());
+
+/// Notes that `name` was heard on `part` at `at` (several times a second).
+pub fn note_heard(part: usize, name: &str, at: i64) {
+    note_heard_in(&mut HEARD.write(), part, name, at);
+}
+
+fn note_heard_in(list: &mut Vec<Heard>, part: usize, name: &str, at: i64) {
+    // A pause of up to a minute is the same stretch (a round, a call).
+    let seen_ms = run_ms();
+    if let Some(h) = list.iter_mut().rev().find(|h| h.part == part && h.name == name && at - h.to <= 60 * HEARD_GAP && at >= h.from) {
+        h.to = h.to.max(at);
+        h.seen_ms = seen_ms;
+        return;
+    }
+    list.push(Heard { part, name: name.to_string(), from: at, to: at, seen_ms });
+    // Bounded: the oldest stretches go first (hours of recording stay named
+    // by what is newest).
+    if list.len() > 512 {
+        list.drain(..list.len() - 512);
+    }
+}
+
+const HEARD_GAP: i64 = HNS_PER_SECOND;
+
+/// What a track of a clip from `from` to `to` (engine clock) is called: the
+/// app heard on it ("Valorant"), two apps ("Discord and TeamSpeak"), else
+/// what it is ("Game", "Other apps"). The mic is always "Mic".
+pub fn part_name(part: usize, from: i64, to: i64) -> String {
+    part_name_in(&HEARD.read(), part, from, to)
+}
+
+fn part_name_in(list: &[Heard], part: usize, from: i64, to: i64) -> String {
+    let role = PART_ROLES.get(part).copied().unwrap_or("Sound").to_string();
+    if part == PART_MIC {
+        return role;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for h in list.iter().filter(|h| h.part == part && h.to + HEARD_GAP >= from && h.from <= to + HEARD_GAP) {
+        if !names.contains(&h.name.as_str()) {
+            names.push(&h.name);
+        }
+    }
+    match names.as_slice() {
+        [one] => one.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        _ => role,
+    }
+}
+
+/// The names of every track for a clip from `from` to `to` (engine clock).
+pub fn part_names(from: i64, to: i64) -> Vec<String> {
+    let list = HEARD.read();
+    (0..PARTS).map(|p| part_name_in(&list, p, from, to)).collect()
+}
+
+/// What the tracks of a clip saved now would be called (Settings shows it
+/// under "Separate tracks in clips"): every track that has a source now,
+/// named by what was heard on it in the last two minutes.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackPreview {
+    pub on: bool,
+    /// Track 1 first ("Mix"), then the separate ones.
+    pub names: Vec<String>,
+}
+
+pub fn tracks_now() -> TrackPreview {
+    let now = run_ms();
+    let recent: Vec<Heard> = HEARD.read().iter().filter(|h| now.saturating_sub(h.seen_ms) <= 120_000).cloned().collect();
+    let mut names = vec!["Mix".to_string()];
+    for p in 0..PARTS {
+        if recent.iter().any(|h| h.part == p) {
+            names.push(part_name_in(&recent, p, i64::MIN / 4, i64::MAX / 4));
+        }
+    }
+    TrackPreview { on: separate(), names }
+}
+
+/// What the tracks of a clip saved now would be called (Settings).
+#[tauri::command]
+pub fn record_tracks_now() -> TrackPreview {
+    tracks_now()
+}
+
+/// One recorded stream's level (the source meters), ten times a second.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamLevel {
+    pub key: String,
+    pub label: String,
+    pub mic: bool,
+    pub db: f32,
+}
+
+pub static STREAM_LEVELS: parking_lot::RwLock<Vec<StreamLevel>> = parking_lot::RwLock::new(Vec::new());
+
+pub fn stream_levels() -> Vec<StreamLevel> {
+    STREAM_LEVELS.read().clone()
+}
+
+/// A linear peak in dBFS (-100 = silence).
+pub fn db_of(peak: f32) -> f32 {
+    if peak <= 0.00001 {
+        -100.0
+    } else {
+        (20.0 * peak.log10()).max(-100.0)
+    }
+}
+
+/// One output in the sources picker, with its level now.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSource {
+    pub id: String,
+    pub name: String,
+    /// Windows' default output (the console role, where games play).
+    pub is_default: bool,
+    pub db: f32,
+    /// A sound router reads it (a virtual cable): its sound reaches the
+    /// speakers again through the router.
+    pub router_input: bool,
+}
+
+/// One app that has sound, in the sources picker.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSource {
+    pub exe: String,
+    /// As people say it ("Valorant").
+    pub name: String,
+    pub db: f32,
+    /// The outputs its sound is on now (ids).
+    pub outputs: Vec<String>,
+}
+
+/// What can be recorded right now: the outputs (with levels), the apps
+/// with sound, the mics, whether per-app sound works, and a running router.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcesView {
+    pub outputs: Vec<OutputSource>,
+    pub apps: Vec<AppSource>,
+    pub mics: Vec<AudioDevice>,
+    pub per_app: bool,
+    /// A sound router that runs (Voicemeeter...), as people say it.
+    pub router: Option<String>,
+    /// The outputs the router plays on now (ids): their sound is the router's copy.
+    pub router_outputs: Vec<String>,
+}
+
+/// The sources picker's view (read-only: sessions, meters, device names).
+#[tauri::command]
+pub async fn record_sources_view() -> SourcesView {
+    tauri::async_runtime::spawn_blocking(imp::sources_view).await.unwrap_or(SourcesView { outputs: vec![], apps: vec![], mics: vec![], per_app: true, router: None, router_outputs: vec![] })
+}
+
+/// Each recorded stream's level now (the meters beside the sources).
+#[tauri::command]
+pub fn record_stream_levels() -> Vec<StreamLevel> {
+    stream_levels()
+}
+
+/// An app that plays on an output nothing records.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Elsewhere {
+    /// As people say it ("Valorant").
+    pub app: String,
+    pub exe: String,
+    pub device_id: String,
+    /// Short device name ("VB3").
+    pub device: String,
+}
+
+/// One stream recorded right now (Settings lists them under "The next clip gets").
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceLine {
+    pub key: String,
+    pub label: String,
+    pub mic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioDevice {
     pub id: String,
@@ -149,10 +439,12 @@ pub struct SourceHealth {
     pub scope: Option<String>,
     /// What the user should know, in plain words (None when all is well).
     pub note: Option<String>,
+    /// PC sound: an app playing on an output nothing records (the fix buttons use it).
+    pub elsewhere: Option<Elsewhere>,
 }
 
 impl SourceHealth {
-    pub const OFF: Self = Self { wanted: false, state: "off", device: None, scope: None, note: None };
+    pub const OFF: Self = Self { wanted: false, state: "off", device: None, scope: None, note: None, elsewhere: None };
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -160,11 +452,13 @@ impl SourceHealth {
 pub struct AudioHealth {
     pub pc: SourceHealth,
     pub mic: SourceHealth,
+    /// Every stream recorded right now (apps, outputs, mics).
+    pub sources: Vec<SourceLine>,
 }
 
 /// Written by the audio thread once a second; read by the engine's stats.
 pub static HEALTH: parking_lot::RwLock<AudioHealth> =
-    parking_lot::RwLock::new(AudioHealth { pc: SourceHealth::OFF, mic: SourceHealth::OFF });
+    parking_lot::RwLock::new(AudioHealth { pc: SourceHealth::OFF, mic: SourceHealth::OFF, sources: Vec::new() });
 
 pub fn health() -> AudioHealth {
     HEALTH.read().clone()
@@ -190,16 +484,30 @@ pub struct Facts {
     pub windows_muted: bool,
     /// Seconds in a row without any sound (PC sound only).
     pub silent_secs: u32,
-    /// While silent: an app that plays on another output, and that output.
+    /// An app that plays on an output nothing records, and that output.
     pub elsewhere: Option<(String, String)>,
+    /// Something else the user should know (double sound, an unplugged
+    /// output, older Windows), in plain words.
+    pub extra: Option<String>,
 }
 
 /// Seconds of PC-sound silence before the "plays elsewhere" check runs.
 pub const SILENT_CHECK_SECS: u32 = 10;
 
-fn app_name(exe: &str) -> String {
+/// An exe as people say it: "VALORANT-Win64-Shipping.exe" -> "Valorant".
+pub fn app_name(exe: &str) -> String {
     let e = exe.trim();
-    let base = e.strip_suffix(".exe").or_else(|| e.strip_suffix(".EXE")).unwrap_or(e);
+    let mut base = e.strip_suffix(".exe").or_else(|| e.strip_suffix(".EXE")).unwrap_or(e);
+    // Anti-cheat tails come last ("..-Win64-Shipping_EAC"): strip until none is left.
+    let tails = ["_EAC", "_BE", "_x64", "_x86", "-Win64-Shipping", "-Win32-Shipping", "-WinGDK-Shipping", "-Shipping"];
+    while let Some(t) = tails.iter().find(|t| base.len() > t.len() && base.is_char_boundary(base.len() - t.len()) && base[base.len() - t.len()..].eq_ignore_ascii_case(t)) {
+        base = &base[..base.len() - t.len()];
+    }
+    if base.len() > 3 && base.chars().all(|c| !c.is_lowercase()) && base.chars().any(|c| c.is_alphabetic()) {
+        let lower = base.to_lowercase();
+        let mut c = lower.chars();
+        return c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+    }
     let mut c = base.chars();
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
@@ -211,14 +519,18 @@ fn app_name(exe: &str) -> String {
 /// Home, and the mark kept for the clip's self-check.
 pub fn judge(pc: bool, f: &Facts) -> (SourceHealth, u8) {
     use super::selfcheck::mark;
-    let mut h = SourceHealth { wanted: f.wanted, state: "ok", device: f.device.clone(), scope: f.scope.clone(), note: None };
+    let mut h = SourceHealth { wanted: f.wanted, state: "ok", device: f.device.clone(), scope: f.scope.clone(), note: None, elsewhere: None };
     if !f.wanted {
         return (SourceHealth::OFF, mark::OFF);
     }
     let what = if pc { "PC sound" } else { "Mic" };
     if let Some(app) = &f.waiting_for {
         h.state = "waiting";
-        h.note = Some(format!("Waiting for {}: you record only its sound, and it isn't running.", app_name(app)));
+        h.note = Some(if app.contains(" and ") {
+            format!("Waiting for {app}: you record only their sound, and none of them is running.")
+        } else {
+            format!("Waiting for {}: you record only its sound, and it isn't running.", app_name(app))
+        });
         return (h, mark::WAITING);
     }
     if !f.open {
@@ -241,19 +553,20 @@ pub fn judge(pc: bool, f: &Facts) -> (SourceHealth, u8) {
         h.note = Some("Windows has this mic muted (the mic shortcut, a headset button or Windows' sound settings), so clips get no voice.".into());
         return (h, mark::MUTED_WINDOWS);
     }
-    if pc && f.silent_secs >= SILENT_CHECK_SECS {
+    if pc {
         if let Some((app, dev)) = &f.elsewhere {
             h.state = "silent";
-            h.note = Some(format!(
-                "No PC sound for {} s: {} plays on {}, and Lastshot records {}. Make that the Windows default, or send {} to it on the Audio page.",
-                f.silent_secs,
-                app_name(app),
-                dev,
-                f.device.as_deref().unwrap_or("the Windows default output"),
-                app_name(app),
-            ));
+            // One calm line that stays the same while it holds (no growing
+            // counter); the fix is a button inside Lastshot (record that
+            // output too, or every output), never a change to Windows.
+            let short = |d: &str| d.split(" (").next().unwrap_or(d).trim().to_string();
+            h.note = Some(format!("{} plays on {}, which isn't recorded.", app_name(app), short(dev)));
             return (h, mark::OK);
         }
+    }
+    if let Some(n) = &f.extra {
+        h.state = "note";
+        h.note = Some(n.clone());
     }
     (h, mark::OK)
 }
@@ -317,7 +630,7 @@ impl AudioCapture {
         let mut handles = Vec::new();
         {
             let starting = |on: bool| if on { SourceHealth { wanted: true, state: "starting", ..SourceHealth::OFF } } else { SourceHealth::OFF };
-            *HEALTH.write() = AudioHealth { pc: starting(system), mic: starting(mic) };
+            *HEALTH.write() = AudioHealth { pc: starting(system), mic: starting(mic), sources: Vec::new() };
         }
 
         if system || mic {
@@ -359,7 +672,7 @@ impl AudioCapture {
     /// ones still running then (the engine keeps them and joins them later).
     pub fn stop_within(self, wait: std::time::Duration) -> Vec<std::thread::JoinHandle<()>> {
         self.stop.store(true, Ordering::Release);
-        *HEALTH.write() = AudioHealth { pc: SourceHealth::OFF, mic: SourceHealth::OFF };
+        *HEALTH.write() = AudioHealth { pc: SourceHealth::OFF, mic: SourceHealth::OFF, sources: Vec::new() };
         let deadline = std::time::Instant::now() + wait;
         let mut stuck = Vec::new();
         for h in self.handles {
@@ -495,12 +808,8 @@ mod imp {
         pub(super) bits: u32,
         pub(super) resample_phase: f64,
         pub(super) temp_stereo: Vec<f32>,
-        /// Per-app sound: the process this stream follows (0 = none, i.e.
-        /// plain loopback). Re-checked every second so the stream follows
-        /// the app when it restarts or starts after the recording.
-        pub(super) target_pid: u32,
-        /// The output device this loopback listens to ("" for per-app sound
-        /// and microphones). Checked against Windows' default every second.
+        /// The device this stream reads (an output for loopback, the mic for
+        /// microphones; "" for per-app sound).
         pub(super) device_id: String,
         /// The device's name as Windows shows it ("" for per-app sound).
         pub(super) name: String,
@@ -539,72 +848,45 @@ mod imp {
             .unwrap_or_else(|| "an unnamed device".to_string())
     }
 
-    /// The pid per-app sound should follow right now (0 = none).
-    pub(super) fn wanted_pid() -> u32 {
-        use super::super::procaudio::{self, AppAudio};
-        match &*super::APP_AUDIO.read() {
-            AppAudio::All => 0,
-            AppAudio::Only { exe } | AppAudio::Except { exe } => procaudio::pids_of(exe).first().copied().unwrap_or(0),
-        }
+    /// A process-loopback stream as an endpoint (48 kHz stereo float).
+    unsafe fn process_endpoint(pid: u32, include: bool, name: String) -> windows::core::Result<Endpoint> {
+        let (client, capture) = super::super::procaudio::open(pid, include)?;
+        Ok(Endpoint {
+            client,
+            capture,
+            channels: 2,
+            rate: 48_000,
+            float: true,
+            bits: 32,
+            resample_phase: 0.0,
+            temp_stereo: Vec::new(),
+            device_id: String::new(),
+            name,
+            volume: None,
+        })
     }
 
+    /// Opens a stream: an output's loopback (`loopback`, the output `device_id`
+    /// or Windows' default when None) or a microphone (the picked one, or
+    /// Windows' default for None / "default").
     pub(super) unsafe fn open_endpoint(loopback: bool, device_id: Option<&str>) -> windows::core::Result<Endpoint> {
-        if loopback {
-            use super::super::procaudio::{self, AppAudio};
-            let mode = super::APP_AUDIO.read().clone();
-            let target = match &mode {
-                AppAudio::All => None,
-                AppAudio::Only { exe } => Some((exe.clone(), true)),
-                AppAudio::Except { exe } => Some((exe.clone(), false)),
-            };
-            if let Some((exe, include)) = target {
-                match procaudio::pids_of(&exe).first() {
-                    Some(&pid) => {
-                        let (client, capture) = procaudio::open(pid, include)?;
-                        return Ok(Endpoint {
-                            client,
-                            capture,
-                            channels: 2,
-                            rate: 48_000,
-                            float: true,
-                            bits: 32,
-                            resample_phase: 0.0,
-                            temp_stereo: Vec::new(),
-                            target_pid: pid,
-                            device_id: String::new(),
-                            name: String::new(),
-                            volume: None,
-                        });
-                    }
-                    // "Only <app>" while the app is not running: no sound
-                    // yet (the audio thread retries and picks it up).
-                    None if include => {
-                        return Err(windows::core::Error::new(
-                            windows::core::HRESULT(0x8007_0490u32 as i32),
-                            format!("{exe} is not running"),
-                        ));
-                    }
-                    // "Everything except <app>" with the app closed: everything.
-                    None => {}
-                }
-            }
-        }
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = if loopback {
-            enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
-        } else if let Some(id) = device_id.filter(|s| !s.is_empty() && *s != "default") {
-            // The mic the user picked, and only that one. It used to fall
-            // back to Windows' default mic without a word when the picked
-            // one was gone, so a clip could carry the room through a laptop
-            // or webcam mic the user never chose. Now the clip and Settings
-            // say the picked mic is missing; Windows' default is one click away.
+        let picked = device_id.filter(|s| !s.is_empty() && *s != "default");
+        let device = if let Some(id) = picked {
+            // The device the user picked, and only that one. A mic used to
+            // fall back to Windows' default mic without a word when the picked
+            // one was gone, so a clip could carry the room through a laptop or
+            // webcam mic the user never chose. Now the clip and Settings say
+            // the picked device is missing.
             let hstring = windows::core::HSTRING::from(id);
             let d = enumerator.GetDevice(&hstring)?;
             if d.GetState().map(|s| s != DEVICE_STATE_ACTIVE).unwrap_or(true) {
                 return Err(windows::core::Error::new(windows::core::HRESULT(0x8889_0004u32 as i32), "not connected"));
             }
             d
+        } else if loopback {
+            enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
         } else {
             enumerator
                 .GetDefaultAudioEndpoint(eCapture, eConsole)
@@ -616,18 +898,14 @@ mod imp {
             CoTaskMemFree(Some(p.0 as *const std::ffi::c_void));
             s
         });
-        // Kept for both: the run loop follows Windows' default output, and a
-        // mic left on "Windows default" follows the default mic (a headset
-        // that becomes the default must not leave clips on the old mic).
-        let device_id = if loopback {
+        let device_id = id.unwrap_or_default();
+        if loopback {
             // Said once per device, so a clip without sound can be traced
             // to the device that was listened to.
-            log::info!("[lastshot::audio] system sound from \"{name}\" (Windows' default output)");
-            id.unwrap_or_default()
+            log::info!("[lastshot::audio] system sound from \"{name}\" (output loopback)");
         } else {
             log::info!("[lastshot::audio] microphone \"{name}\"");
-            id.unwrap_or_default()
-        };
+        }
         let volume = if loopback {
             None
         } else {
@@ -642,15 +920,29 @@ mod imp {
         } else {
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         };
+        // 200 ms of room: the audio thread drains every ~10 ms, and a longer
+        // buffer costs nothing in a capture (nobody hears it) while it rides
+        // out a slow moment without losing sound.
+        const BUFFER_HNS: i64 = 2_000_000;
 
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            flags,
-            20_0000, // 20 ms buffer in 100 ns units
-            0,
-            mix,
-            None,
-        )?;
+        // The loopback gets a hidden session of its own: on the default
+        // session it showed in Windows' mixers as a second, silent "Lastshot"
+        // echoing everything a moment late. The mic keeps its flags.
+        let mut client = client;
+        if loopback {
+            let guid = windows::core::GUID::from_u128(crate::audio_self::fresh_session_guid());
+            let hidden = flags | crate::audio_self::HIDDEN_SESSION_FLAGS;
+            match client.Initialize(AUDCLNT_SHAREMODE_SHARED, hidden, BUFFER_HNS, 0, mix, Some(&guid)) {
+                Ok(()) => crate::audio_self::note_stream(crate::audio_self::OwnStream::PcSound, true, ""),
+                Err(e) => {
+                    crate::audio_self::note_stream(crate::audio_self::OwnStream::PcSound, false, &e.to_string());
+                    client = device.Activate(CLSCTX_ALL, None)?;
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, mix, None)?;
+                }
+            }
+        } else {
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, mix, None)?;
+        }
 
         let capture: IAudioCaptureClient = client.GetService()?;
         let channels = wf.nChannels as u32;
@@ -678,7 +970,6 @@ mod imp {
             bits,
             resample_phase: 0.0,
             temp_stereo: Vec::new(),
-            target_pid: 0,
             device_id,
             name,
             volume,
@@ -693,36 +984,6 @@ mod imp {
             None => en.GetDefaultAudioEndpoint(eCapture, eConsole).ok(),
         };
         dev.map(|d| device_name(&d)).unwrap_or_default()
-    }
-
-    /// While PC sound is silent: an app that plays on another output than
-    /// the one Lastshot records, with that output's name. Read only; runs
-    /// on its own short thread (it walks every device's sessions), never on
-    /// the audio thread.
-    fn probe_elsewhere(listened: String, slot: Arc<Mutex<Option<(String, String)>>>, busy: Arc<AtomicBool>) {
-        let busy_c = Arc::clone(&busy);
-        let spawned = std::thread::Builder::new().name("lastshot-audio-probe".into()).spawn(move || {
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let me = std::process::id();
-            let found = crate::audio_guard::win::sessions(true)
-                .into_iter()
-                .filter(|s| s.render && s.pid != me && !s.mute && s.peak > 0.001 && !s.device_id.is_empty() && s.device_id != listened)
-                .max_by(|a, b| a.peak.total_cmp(&b.peak))
-                .map(|s| {
-                    let dev = crate::audio_routing::endpoints::list_endpoints(true)
-                        .into_iter()
-                        .find(|e| e.id == s.device_id)
-                        .map(|e| e.name)
-                        .unwrap_or_else(|| "another output".into());
-                    (s.exe, dev)
-                });
-            *slot.lock() = found;
-            busy_c.store(false, Ordering::Release);
-            unsafe { CoUninitialize() };
-        });
-        if spawned.is_err() {
-            busy.store(false, Ordering::Release);
-        }
     }
 
     /// The HRESULT of an open error, for `plain_failure`.
@@ -764,12 +1025,16 @@ mod imp {
         *phase = (p - in_frames as f64).max(0.0);
     }
 
-    unsafe fn drain_endpoint(ep: &mut Endpoint, out: &mut Vec<f32>, qpc_first: &mut Option<i64>) -> bool {
+    /// Drains every packet waiting on `ep` into the mixer under `key`, each
+    /// placed at the time Windows stamped on it. `origin_hns` is the engine
+    /// clock's origin in the same 100 ns QPC units WASAPI stamps with.
+    /// False when the stream broke (device gone, app closed).
+    unsafe fn drain_endpoint(ep: &mut Endpoint, key: &str, mixer: &mut crate::media::mixer::Mixer, origin_hns: i64, scratch: &mut Vec<f32>) -> bool {
         loop {
             let packet = match ep.capture.GetNextPacketSize() {
                 Ok(p) => p,
                 Err(e) => {
-                    log::warn!("[lastshot::audio] GetNextPacketSize failed (device may be reset/disconnected): {e}");
+                    log::warn!("[lastshot::audio] {key}: GetNextPacketSize failed (device reset, unplugged or the app closed): {e}");
                     return false;
                 }
             };
@@ -788,47 +1053,34 @@ mod imp {
                 Some(&mut dev_pos),
                 Some(&mut qpc),
             ) {
-                log::warn!("[lastshot::audio] GetBuffer failed: {e}");
+                log::warn!("[lastshot::audio] {key}: GetBuffer failed: {e}");
                 return false;
             }
-            if qpc_first.is_none() && qpc != 0 {
-                *qpc_first = Some(qpc as i64);
-            }
+            let at = (qpc != 0).then(|| crate::media::mixer::frame_of_hns(qpc as i64 - origin_hns));
 
             let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
             let n = frames as usize * ep.channels as usize;
             let frames_channels = frames as usize * CHANNELS as usize;
-
-            if ep.rate == SAMPLE_RATE {
-                if silent || data.is_null() {
-                    out.resize(out.len() + frames_channels, 0.0);
-                } else if ep.float {
-                    let src = std::slice::from_raw_parts(data as *const f32, n);
-                    downmix(src, ep.channels, out);
-                } else if ep.bits == 16 {
-                    let src = std::slice::from_raw_parts(data as *const i16, n);
-                    let tmp: Vec<f32> = src.iter().map(|s| *s as f32 / 32768.0).collect();
-                    downmix(&tmp, ep.channels, out);
-                } else {
-                    out.resize(out.len() + frames_channels, 0.0);
-                }
+            scratch.clear();
+            ep.temp_stereo.clear();
+            let dst: &mut Vec<f32> = if ep.rate == SAMPLE_RATE { scratch } else { &mut ep.temp_stereo };
+            if silent || data.is_null() {
+                dst.resize(frames_channels, 0.0);
+            } else if ep.float {
+                let src = std::slice::from_raw_parts(data as *const f32, n);
+                downmix(src, ep.channels, dst);
+            } else if ep.bits == 16 {
+                let src = std::slice::from_raw_parts(data as *const i16, n);
+                let tmp: Vec<f32> = src.iter().map(|s| *s as f32 / 32768.0).collect();
+                downmix(&tmp, ep.channels, dst);
             } else {
-                ep.temp_stereo.clear();
-                if silent || data.is_null() {
-                    ep.temp_stereo.resize(frames_channels, 0.0);
-                } else if ep.float {
-                    let src = std::slice::from_raw_parts(data as *const f32, n);
-                    downmix(src, ep.channels, &mut ep.temp_stereo);
-                } else if ep.bits == 16 {
-                    let src = std::slice::from_raw_parts(data as *const i16, n);
-                    let tmp: Vec<f32> = src.iter().map(|s| *s as f32 / 32768.0).collect();
-                    downmix(&tmp, ep.channels, &mut ep.temp_stereo);
-                } else {
-                    ep.temp_stereo.resize(frames_channels, 0.0);
-                }
-                resample_stereo(&ep.temp_stereo, ep.rate, SAMPLE_RATE, &mut ep.resample_phase, out);
+                dst.resize(frames_channels, 0.0);
+            }
+            if ep.rate != SAMPLE_RATE {
+                resample_stereo(&ep.temp_stereo, ep.rate, SAMPLE_RATE, &mut ep.resample_phase, scratch);
             }
             let _ = ep.capture.ReleaseBuffer(frames);
+            mixer.push(key, at, scratch);
         }
     }
 
@@ -972,45 +1224,528 @@ mod imp {
         }
     }
 
-    /// Opens an endpoint; on failure, the reason in plain words (logged once
-    /// per new reason, not every second).
-    unsafe fn open_reported(
-        loopback: bool,
-        device_id: Option<&str>,
-        enumerator: Option<&IMMDeviceEnumerator>,
-    ) -> Result<Endpoint, String> {
-        let key = if loopback { "loopback" } else { "microphone" };
-        match open_endpoint(loopback, device_id) {
-            Ok(ep) => {
-                super::warn_changed(key, None);
-                Ok(ep)
+    /// How long Windows' AAC encoder takes for `n` frames of a tone (the
+    /// cost of one more track: tests measure it, nothing else calls it).
+    #[cfg(test)]
+    pub(crate) fn time_aac_frames(n: usize) -> Option<std::time::Duration> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            let enc = AacEncoder::new().ok()?;
+            let ch = enc.channels as usize;
+            let pcm: Vec<i16> = (0..1024 * ch).map(|i| ((i / ch) as f32 * 0.0575).sin()).map(|v| (v * 8000.0) as i16).collect();
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                enc.encode(&pcm, i as i64 * 213_333, |_, _, _| {}).ok()?;
             }
-            Err(e) => {
-                use crate::errors::{kind_of_hresult, tagged, Kind};
-                let name = if loopback {
-                    "The Windows default output".to_string()
-                } else {
-                    let n = mic_name(enumerator, device_id);
-                    if n.is_empty() {
-                        if device_id.is_some_and(|s| !s.is_empty() && s != "default") { "The microphone you picked".into() } else { "The default microphone".into() }
-                    } else {
-                        n
+            Some(t.elapsed())
+        }
+    }
+
+    /// A failed open in plain words (logged once per new reason, not every
+    /// second). `name` names the device or app; `pc` picks the wording.
+    fn reported_failure(key: &str, pc: bool, name: &str, e: &windows::core::Error) -> String {
+        use crate::errors::{kind_of_hresult, tagged, Kind};
+        let plain = plain_failure(pc, code_of(e), name, &e.message());
+        // The kind gives the app's fix button (EC1: a blocked mic offers the privacy page).
+        let kind = match kind_of_hresult(e.code().0 as u32) {
+            Some(Kind::AccessDenied) if !pc => Kind::AccessDenied,
+            _ => Kind::DeviceLost,
+        };
+        let what = if pc { "PC sound" } else { "microphone" };
+        let msg = tagged(&format!("{plain} Lastshot keeps trying."), kind, &format!("{what} unavailable ({key}): {e}"));
+        // Retried every second: one log line per change, not 3600 an hour.
+        let slot: &'static str = if pc { "loopback" } else { "microphone" };
+        super::warn_changed(slot, Some(&msg));
+        msg
+    }
+
+    /// A stream opened on the planner thread, handed to the audio thread.
+    /// Both threads are in the multithreaded apartment, where WASAPI's
+    /// objects may be used from any thread.
+    struct SendEp(Endpoint);
+    unsafe impl Send for SendEp {}
+
+    enum ToAudio {
+        /// `part`: the separate track it also feeds and the name it is heard
+        /// as there; `in_mix` false: a side stream, only on its track.
+        Open { key: String, group: crate::media::mixer::Group, label: String, ep: SendEp, part: Option<(usize, String)>, in_mix: bool },
+        Close(String),
+    }
+
+    /// What the planner found this second (the audio thread's health reads it).
+    #[derive(Default, Clone)]
+    struct PlanFacts {
+        /// What PC sound records, as one short line ("Every output").
+        pc_label: Option<String>,
+        /// Streams PC sound wants open right now.
+        pc_wanted: usize,
+        pc_failure: Option<String>,
+        /// Plain lines about the plan (double sound, fall back, unplugged...).
+        pc_notes: Vec<String>,
+        /// Chosen apps not running (Apps mode), when none of them runs.
+        waiting_for: Option<String>,
+        elsewhere: Option<super::Elsewhere>,
+        mic_wanted: usize,
+        mic_failure: Option<String>,
+        /// Names of the mics recorded (or wanted).
+        mic_names: Vec<String>,
+    }
+
+    /// Process loopback works on this PC: 0 not tried, 1 yes, 2 no.
+    static PER_APP: AtomicU32 = AtomicU32::new(0);
+
+    unsafe fn per_app_works() -> bool {
+        match PER_APP.load(Ordering::Acquire) {
+            1 => true,
+            2 => false,
+            _ => {
+                let ok = match super::super::procaudio::open(std::process::id(), false) {
+                    Ok((client, _capture)) => {
+                        let _ = client.Stop();
+                        true
+                    }
+                    Err(e) => {
+                        log::warn!("[lastshot::audio] per-app sound (process loopback) is not available here ({e}); recording outputs instead");
+                        false
                     }
                 };
-                // The plain reason names the device (AU1); the kind gives the
-                // app's fix button (EC1: a blocked mic offers the privacy page).
-                let plain = plain_failure(loopback, code_of(&e), &name, &e.message());
-                let kind = match kind_of_hresult(e.code().0 as u32) {
-                    Some(Kind::AccessDenied) if !loopback => Kind::AccessDenied,
-                    _ => Kind::DeviceLost,
-                };
-                let what = if loopback { "system audio loopback" } else { "microphone" };
-                let msg = tagged(&format!("{plain} Lastshot keeps trying."), kind, &format!("{what} unavailable: {e}"));
-                // Retried every second: one log line per change, not 3600 an hour.
-                super::warn_changed(key, Some(&msg));
-                Err(msg)
+                PER_APP.store(if ok { 1 } else { 2 }, Ordering::Release);
+                super::super::procaudio::BROKEN.store(!ok, Ordering::Relaxed);
+                ok
             }
         }
+    }
+
+    pub(super) fn sources_view() -> SourcesView {
+        use super::super::procaudio;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let enumerator: Option<IMMDeviceEnumerator> = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+        let default_id = enumerator.as_ref().and_then(|e| unsafe { default_render_id(e) });
+        let peaks = crate::audio_guard::win::endpoint_peaks(true);
+        let outputs: Vec<OutputSource> = crate::audio_routing::endpoints::list_endpoints(true)
+            .into_iter()
+            .map(|e| OutputSource {
+                is_default: default_id.as_deref() == Some(e.id.as_str()),
+                db: db_of(peaks.iter().find(|(id, _)| *id == e.id).map(|p| p.1).unwrap_or(0.0)),
+                router_input: procaudio::is_router_input(&e.name),
+                id: e.id,
+                name: e.name,
+            })
+            .collect();
+        let mut apps: Vec<AppSource> = Vec::new();
+        let mut router = None;
+        let mut router_outputs: Vec<String> = Vec::new();
+        for s in crate::audio_guard::win::settled(crate::audio_guard::win::sessions(true)).into_iter().filter(|s| s.render) {
+            if procaudio::is_router(&s.exe) {
+                router.get_or_insert_with(|| app_name(&s.exe));
+                if !s.device_id.is_empty() && !router_outputs.contains(&s.device_id) {
+                    router_outputs.push(s.device_id.clone());
+                }
+                continue;
+            }
+            let peak = if s.mute { 0.0 } else { s.peak };
+            match apps.iter_mut().find(|a| a.exe.eq_ignore_ascii_case(&s.exe)) {
+                Some(a) => {
+                    a.db = a.db.max(db_of(peak));
+                    if !s.device_id.is_empty() && !a.outputs.contains(&s.device_id) {
+                        a.outputs.push(s.device_id.clone());
+                    }
+                }
+                None => apps.push(AppSource { name: app_name(&s.exe), db: db_of(peak), outputs: if s.device_id.is_empty() { vec![] } else { vec![s.device_id.clone()] }, exe: s.exe }),
+            }
+        }
+        if router.is_none() {
+            let procs = procaudio::snapshot();
+            router = procaudio::ROUTERS.iter().find(|r| !procaudio::tops_of(&procs, r).is_empty()).map(|r| app_name(r));
+        }
+        apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let per_app = unsafe { per_app_works() };
+        SourcesView { outputs, apps, mics: enumerate_audio_devices(), per_app, router, router_outputs }
+    }
+
+    fn lane_key(l: &super::super::procaudio::Lane) -> String {
+        use super::super::procaudio::Lane;
+        match l {
+            Lane::Exclude { pid } => format!("x:{pid}"),
+            Lane::Include { pid, .. } => format!("p:{pid}"),
+            Lane::Endpoint { id } => format!("d:{id}"),
+        }
+    }
+
+    /// A side stream's key (one app beside a mixed stream, separate tracks only).
+    fn side_key(l: &super::super::procaudio::Lane) -> String {
+        format!("s{}", lane_key(l))
+    }
+
+    /// The short words for a device name: "VB3 (VB-Audio Voicemeeter VAIO)" ->
+    /// "VB3". A generic head ("Speakers", "Headphones") keeps its brand, as
+    /// the Settings picker shows it (lib/recordSources.ts shortDevice).
+    pub(super) fn short(d: &str) -> String {
+        let head = d.split(" (").next().unwrap_or(d).trim();
+        if head.is_empty() {
+            return d.to_string();
+        }
+        let generic = ["speaker", "speakers", "headphone", "headphones", "headset", "headset earphone", "microphone", "line", "digital audio"];
+        let h = head.to_lowercase();
+        if generic.contains(&h.as_str()) || h.starts_with("realtek") {
+            return d.trim().to_string();
+        }
+        head.to_string()
+    }
+
+    fn join_names(names: &[String]) -> String {
+        match names.len() {
+            0 => String::new(),
+            1 => names[0].clone(),
+            2 => format!("{} and {}", names[0], names[1]),
+            _ => format!("{} and {} more", names[..2].join(", "), names.len() - 2),
+        }
+    }
+
+    /// The planner: every second (and at once when a choice changes) it
+    /// reads the processes, the sound sessions and the outputs, works out the
+    /// streams PC sound and the mics need, opens the new ones and closes the
+    /// old ones. Opening can take a moment (Windows activates process
+    /// loopback asynchronously), so it never runs on the audio thread.
+    #[allow(clippy::too_many_arguments)]
+    fn planner(
+        system: bool,
+        mic: bool,
+        synth: bool,
+        mic_device: Arc<parking_lot::RwLock<Option<String>>>,
+        open_keys: Arc<Mutex<Vec<String>>>,
+        tx: std::sync::mpsc::Sender<ToAudio>,
+        facts: Arc<Mutex<PlanFacts>>,
+        stop: Arc<AtomicBool>,
+    ) {
+        use super::super::procaudio::{self, AppAudio, Lane};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let own = std::process::id();
+        let mut last_choice = String::new();
+        let mut last_tick = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        // Mic keys -> the device each resolved to (a mic on "Windows default"
+        // re-opens when the default changes).
+        let mut mic_resolved: Vec<(String, String)> = Vec::new();
+        // An app sounding on an output that is not recorded: since when, and
+        // when it was last seen (the line stays calm: shown after 2 s, kept 15 s).
+        let mut elsewhere_seen: Option<(super::Elsewhere, std::time::Instant, std::time::Instant)> = None;
+        let mut fails: std::collections::HashMap<String, (u32, std::time::Instant)> = std::collections::HashMap::new();
+        // Which track each app's sound goes on, by pid (reading whether an
+        // exe is a game opens its path once, not every second).
+        let mut parts_by_pid: std::collections::HashMap<u32, (String, usize)> = std::collections::HashMap::new();
+        while !stop.load(Ordering::Acquire) {
+            let split = super::separate();
+            let choice = format!(
+                "{:?}|{:?}|{:?}|{}|{}",
+                *super::APP_AUDIO.read(),
+                *super::MIC_IDS.read(),
+                *mic_device.read(),
+                super::OWN_SOUND.load(Ordering::Acquire),
+                split
+            );
+            let changed = choice != last_choice;
+            if !changed && last_tick.elapsed() < std::time::Duration::from_secs(1) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            if changed {
+                fails.clear();
+                elsewhere_seen = None;
+            }
+            last_choice = choice;
+            last_tick = std::time::Instant::now();
+            let mut f = PlanFacts::default();
+            let open_now = open_keys.lock().clone();
+            let enumerator: Option<IMMDeviceEnumerator> = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+            // A failed open is tried again after 1 s, then 5 s, then 30 s.
+            let may_try = |fails: &std::collections::HashMap<String, (u32, std::time::Instant)>, key: &str| {
+                fails.get(key).map_or(true, |(n, at)| at.elapsed() >= std::time::Duration::from_secs(match n {
+                    0..=2 => 1,
+                    3..=5 => 5,
+                    _ => 30,
+                }))
+            };
+
+            if system && !synth {
+                let mode = super::APP_AUDIO.read().normalized();
+                let own_sound = super::OWN_SOUND.load(Ordering::Acquire);
+                let procs = procaudio::snapshot();
+                let all_sessions = crate::audio_guard::win::settled(crate::audio_guard::win::sessions(true));
+                let mut sessions: Vec<procaudio::Sess> = all_sessions
+                    .iter()
+                    .filter(|s| s.render && !s.device_id.is_empty())
+                    .map(|s| procaudio::Sess { pid: s.pid, device_id: s.device_id.clone() })
+                    .collect();
+                let default_id = enumerator.as_ref().and_then(|e| unsafe { default_render_id(e) });
+                if own_sound {
+                    // Lastshot's own sessions are hidden from the session list.
+                    sessions.push(procaudio::Sess { pid: own, device_id: default_id.clone().unwrap_or_default() });
+                }
+                let outputs: Vec<(String, String)> = crate::audio_routing::endpoints::list_endpoints(true).into_iter().map(|e| (e.id, e.name)).collect();
+                let name_of = |id: &str| outputs.iter().find(|(o, _)| o == id).map(|(_, n)| n.clone());
+                // Separate tracks need per-app sound even for the default output.
+                let needs_per_app = !matches!(mode, AppAudio::DefaultOutput) || split;
+                let per_app = needs_per_app && unsafe { per_app_works() };
+                let world = procaudio::World {
+                    procs: &procs,
+                    sessions: &sessions,
+                    outputs: &outputs,
+                    default_output: default_id.as_deref(),
+                    own_pid: own,
+                    own_sound,
+                    per_app,
+                    split,
+                };
+                let plan = procaudio::plan(&mode, &world);
+                let wanted: Vec<(String, Lane)> = plan.lanes.iter().map(|l| (lane_key(l), l.clone())).collect();
+                let sides: Vec<(String, Lane)> = plan.side.iter().map(|l| (side_key(l), l.clone())).collect();
+                f.pc_wanted = wanted.len();
+                parts_by_pid.retain(|pid, _| procs.iter().any(|p| p.pid == *pid));
+                let mut part_for = |pid: u32, exe: &str| -> usize {
+                    match parts_by_pid.get(&pid) {
+                        Some((e, p)) if e.eq_ignore_ascii_case(exe) => *p,
+                        _ => {
+                            let p = super::part_of(pid, exe);
+                            parts_by_pid.insert(pid, (exe.to_string(), p));
+                            p
+                        }
+                    }
+                };
+
+                // What it records, in one line.
+                let default_name = default_id.as_deref().and_then(name_of).map(|n| short(&n));
+                f.pc_label = Some(match (&mode, plan.fell_back) {
+                    (AppAudio::DefaultOutput, _) | (AppAudio::All, true) => format!("Windows default output{}", default_name.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()),
+                    (AppAudio::All, false) => match &plan.router_left_out {
+                        Some(r) => format!("Every output, without {}'s copy", app_name(r)),
+                        None => "Every output".to_string(),
+                    },
+                    (AppAudio::Outputs { ids }, _) => join_names(&ids.iter().map(|id| name_of(id).map(|n| short(&n)).unwrap_or_else(|| "an unplugged output".into())).collect::<Vec<_>>()),
+                    (AppAudio::Apps { exes }, _) => format!("Only {}", join_names(&exes.iter().map(|e| app_name(e)).collect::<Vec<_>>())),
+                    (AppAudio::AllExcept { exes }, _) => format!("Every app except {}", join_names(&exes.iter().map(|e| app_name(e)).collect::<Vec<_>>())),
+                    _ => "PC sound".to_string(),
+                });
+
+                // What the user should know about the plan, in plain words.
+                if plan.fell_back {
+                    f.pc_notes.push(match &mode {
+                        AppAudio::Outputs { .. } => "This Windows can't record app by app, so each output is recorded as it is.".into(),
+                        AppAudio::Apps { .. } => "This Windows can't record app by app (it needs Windows 10 2004 or Windows 11), so the Windows default output is recorded instead.".into(),
+                        AppAudio::AllExcept { exes } => format!("This Windows can't record app by app, so the Windows default output is recorded, {} included.", join_names(&exes.iter().map(|e| app_name(e)).collect::<Vec<_>>())),
+                        _ => "This Windows can't record app by app, so only the Windows default output is recorded.".into(),
+                    });
+                }
+                if let Some((a, b)) = &plan.double {
+                    f.pc_notes.push(format!("{} also reaches {} through your sound router, so that sound is in clips twice. Pick one of them.", short(a), short(b)));
+                }
+                if !plan.missing_outputs.is_empty() {
+                    f.pc_notes.push(format!("Not connected now: {}. Recorded again when it's back.", join_names(&plan.missing_outputs.iter().map(|id| name_of(id).map(|n| short(&n)).unwrap_or_else(|| "an output you picked".into())).collect::<Vec<_>>())));
+                }
+                if !plan.not_split.is_empty() {
+                    f.pc_notes.push(format!("{}'s own sounds aren't recorded: an app you left out runs inside it.", join_names(&plan.not_split.iter().map(|e| app_name(e)).collect::<Vec<_>>())));
+                }
+                if let AppAudio::Apps { exes } = &mode {
+                    if !exes.is_empty() && plan.waiting_apps.len() == exes.len() {
+                        f.waiting_for = Some(join_names(&exes.iter().map(|e| app_name(e)).collect::<Vec<_>>()));
+                    }
+                }
+
+                // An app sounding on an output nothing records (default-only
+                // or chosen outputs): said once, calmly, with the fix.
+                let recorded_outputs: Option<Vec<String>> = match (&mode, plan.fell_back) {
+                    (AppAudio::DefaultOutput, _) | (_, true) => Some(plan.lanes.iter().filter_map(|l| if let Lane::Endpoint { id } = l { Some(id.clone()) } else { None }).collect()),
+                    (AppAudio::Outputs { ids }, _) => Some(ids.clone()),
+                    _ => None,
+                };
+                let now = std::time::Instant::now();
+                let found = recorded_outputs.and_then(|rec| {
+                    all_sessions
+                        .iter()
+                        .filter(|s| s.render && !s.mute && s.peak > 0.003 && !s.device_id.is_empty() && !rec.contains(&s.device_id) && !procaudio::is_router(&s.exe))
+                        .max_by(|a, b| a.peak.total_cmp(&b.peak))
+                        .map(|s| super::Elsewhere {
+                            app: app_name(&s.exe),
+                            exe: s.exe.clone(),
+                            device_id: s.device_id.clone(),
+                            device: name_of(&s.device_id).map(|n| short(&n)).unwrap_or_else(|| "another output".into()),
+                        })
+                });
+                elsewhere_seen = match (found, elsewhere_seen.take()) {
+                    (Some(e), Some((old, since, _))) if old.exe == e.exe && old.device_id == e.device_id => Some((old, since, now)),
+                    (Some(e), Some((old, since, seen))) if seen.elapsed() < std::time::Duration::from_secs(15) && since.elapsed() >= std::time::Duration::from_secs(2) => {
+                        // Another app now: keep the line already shown until it settles.
+                        let _ = e;
+                        Some((old, since, seen))
+                    }
+                    (Some(e), _) => Some((e, now, now)),
+                    (None, Some((old, since, seen))) if seen.elapsed() < std::time::Duration::from_secs(15) => Some((old, since, seen)),
+                    (None, _) => None,
+                };
+                f.elsewhere = elsewhere_seen.as_ref().filter(|(_, since, _)| since.elapsed() >= std::time::Duration::from_secs(2)).map(|(e, ..)| e.clone());
+
+                // Close what is no longer wanted, open what is missing.
+                for k in open_now.iter().filter(|k| !k.starts_with("m:") && !k.starts_with("synth")) {
+                    if !wanted.iter().chain(sides.iter()).any(|(w, _)| w == k) {
+                        let _ = tx.send(ToAudio::Close(k.clone()));
+                    }
+                }
+                let mut opened_any = open_now.iter().any(|k| wanted.iter().any(|(w, _)| w == k));
+                let mut last_err: Option<String> = None;
+                for (key, lane) in &wanted {
+                    if open_now.contains(key) || !may_try(&fails, key) {
+                        continue;
+                    }
+                    let (opened, label) = match lane {
+                        Lane::Exclude { pid } => (unsafe { process_endpoint(*pid, false, "Every app".into()) }, "Every app".to_string()),
+                        Lane::Include { pid, exe } => (unsafe { process_endpoint(*pid, true, app_name(exe)) }, app_name(exe)),
+                        Lane::Endpoint { id } => {
+                            let label = name_of(id).map(|n| short(&n)).unwrap_or_else(|| "Output".into());
+                            (unsafe { open_endpoint(true, Some(id)) }, label)
+                        }
+                    };
+                    match opened {
+                        Ok(ep) => {
+                            fails.remove(key);
+                            opened_any = true;
+                            // An app's own stream is its track too; a mixed
+                            // stream is one only when nothing splits it
+                            // (no per-app sound here): "PC sound".
+                            let part = match lane {
+                                Lane::Include { pid, exe } => Some((part_for(*pid, exe), label.clone())),
+                                Lane::Endpoint { .. } if !per_app => Some((super::PART_OTHER, "PC sound".to_string())),
+                                _ => None,
+                            };
+                            let _ = tx.send(ToAudio::Open { key: key.clone(), group: crate::media::mixer::Group::Pc, label, ep: SendEp(ep), part, in_mix: true });
+                        }
+                        Err(e) => {
+                            let n = fails.get(key).map(|x| x.0).unwrap_or(0) + 1;
+                            fails.insert(key.clone(), (n, std::time::Instant::now()));
+                            let name = match lane {
+                                Lane::Endpoint { .. } => label.clone(),
+                                Lane::Include { .. } => label.clone(),
+                                Lane::Exclude { .. } => "Every-app sound".to_string(),
+                            };
+                            last_err = Some(reported_failure(key, true, &name, &e));
+                        }
+                    }
+                }
+                // Side streams (separate tracks): one per app beside a mixed
+                // stream. A failure here only costs that app its own track
+                // (its sound is in the mix), so it is logged, never shown.
+                for (key, lane) in &sides {
+                    if open_now.contains(key) || !may_try(&fails, key) {
+                        continue;
+                    }
+                    let Lane::Include { pid, exe } = lane else { continue };
+                    let name = app_name(exe);
+                    match unsafe { process_endpoint(*pid, true, name.clone()) } {
+                        Ok(ep) => {
+                            fails.remove(key);
+                            let part = Some((part_for(*pid, exe), name.clone()));
+                            let _ = tx.send(ToAudio::Open { key: key.clone(), group: crate::media::mixer::Group::Pc, label: name, ep: SendEp(ep), part, in_mix: false });
+                        }
+                        Err(e) => {
+                            let n = fails.get(key).map(|x| x.0).unwrap_or(0) + 1;
+                            if n == 1 {
+                                log::info!("[lastshot::audio] {name} on its own track: not available ({e}); it stays in the mix");
+                            }
+                            fails.insert(key.clone(), (n, std::time::Instant::now()));
+                        }
+                    }
+                }
+                if opened_any || wanted.is_empty() {
+                    super::warn_changed("loopback", None);
+                } else {
+                    f.pc_failure = last_err.or_else(|| {
+                        // Still waiting for a retry: keep the last reason.
+                        facts.lock().pc_failure.clone()
+                    });
+                }
+            }
+
+            if mic && !synth {
+                let ids: Vec<String> = {
+                    let list = super::MIC_IDS.read().clone();
+                    if list.is_empty() {
+                        vec![mic_device.read().clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into())]
+                    } else {
+                        list
+                    }
+                };
+                let default_cap = enumerator.as_ref().and_then(|e| unsafe { default_capture_id(e) });
+                // "Windows default" and the mic it points at, both ticked: one
+                // stream, or the voice would be in clips twice.
+                let ids: Vec<String> = if ids.len() > 1 && default_cap.as_ref().is_some_and(|d| ids.contains(d)) {
+                    ids.into_iter().filter(|id| id != "default").collect()
+                } else {
+                    ids
+                };
+                f.mic_wanted = ids.len();
+                let mut opened_any = false;
+                let mut last_err: Option<String> = None;
+                let wanted_keys: Vec<String> = ids.iter().map(|id| format!("m:{id}")).collect();
+                for k in open_now.iter().filter(|k| k.starts_with("m:")) {
+                    if !wanted_keys.contains(k) {
+                        let _ = tx.send(ToAudio::Close(k.clone()));
+                        mic_resolved.retain(|(m, _)| m != k);
+                    }
+                }
+                for id in &ids {
+                    let key = format!("m:{id}");
+                    let resolved = if id == "default" { default_cap.clone().unwrap_or_default() } else { id.clone() };
+                    let name = unsafe { mic_name(enumerator.as_ref(), Some(id)) };
+                    f.mic_names.push(if name.is_empty() { "Microphone".into() } else { name.clone() });
+                    if open_now.contains(&key) {
+                        // "Windows default" follows the default mic.
+                        if mic_resolved.iter().any(|(k, r)| *k == key && *r != resolved && !resolved.is_empty()) {
+                            log::info!("[lastshot::audio] Windows' default microphone changed; following it");
+                            let _ = tx.send(ToAudio::Close(key.clone()));
+                            mic_resolved.retain(|(k, _)| *k != key);
+                        } else {
+                            opened_any = true;
+                        }
+                        continue;
+                    }
+                    if !may_try(&fails, &key) {
+                        continue;
+                    }
+                    match unsafe { open_endpoint(false, Some(id)) } {
+                        Ok(ep) => {
+                            fails.remove(&key);
+                            opened_any = true;
+                            mic_resolved.retain(|(k, _)| *k != key);
+                            mic_resolved.push((key.clone(), ep.device_id.clone()));
+                            let label = if ep.name.is_empty() { "Microphone".to_string() } else { short(&ep.name) };
+                            let _ = tx.send(ToAudio::Open { key, group: crate::media::mixer::Group::Mic, label, ep: SendEp(ep), part: None, in_mix: true });
+                        }
+                        Err(e) => {
+                            let n = fails.get(&key).map(|x| x.0).unwrap_or(0) + 1;
+                            fails.insert(key.clone(), (n, std::time::Instant::now()));
+                            let shown = if !name.is_empty() {
+                                name.clone()
+                            } else if id != "default" {
+                                "The microphone you picked".into()
+                            } else {
+                                "The default microphone".into()
+                            };
+                            last_err = Some(reported_failure(&key, false, &shown, &e));
+                        }
+                    }
+                }
+                if opened_any {
+                    super::warn_changed("microphone", None);
+                } else {
+                    f.mic_failure = last_err.or_else(|| facts.lock().mic_failure.clone());
+                }
+            }
+            *facts.lock() = f;
+        }
+        unsafe { CoUninitialize() };
     }
 
     pub(super) fn run(
@@ -1027,9 +1762,10 @@ mod imp {
         performance_mode: bool,
         privacy_gate: Arc<AtomicBool>,
     ) {
+        use crate::media::mixer::{self, Group, Mixer, Pulled};
         unsafe {
             // Game Mode uses NORMAL priority and a 10 ms poll: the loop drains
-            // up to ~340 ms of audio, so it does not need to outrank the game.
+            // up to 200 ms of audio, so it does not need to outrank the game.
             // Outside Game Mode, above-normal keeps capture reliable.
             let priority = if performance_mode {
                 THREAD_PRIORITY_NORMAL
@@ -1051,192 +1787,187 @@ mod imp {
                         SourceHealth::OFF
                     }
                 };
-                *HEALTH.write() = AudioHealth { pc: failed(system), mic: failed(mic) };
+                *HEALTH.write() = AudioHealth { pc: failed(system), mic: failed(mic), sources: Vec::new() };
                 CoUninitialize();
                 return;
             }
-
-            let mut loopback: Option<Endpoint> = None;
-            let mut microphone: Option<Endpoint> = None;
-            let mut enumerator: Option<IMMDeviceEnumerator> = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
-            // The loudest system sound and mic sample of the current second,
-            // for the saved clip's own check (selfcheck.rs) and the health.
-            let mut second_peak = 0.0f32;
-            let mut mic_second_peak = 0.0f32;
-            let mut second_started = clock.now_hns();
-            // Why each source could not be opened (plain words), and the
-            // last reason logged (so the log says each new reason once).
-            let mut pc_failure: Option<String> = None;
-            let mut mic_failure: Option<String> = None;
-            let mut pc_silent_secs: u32 = 0;
-            let elsewhere: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
-            let probe_busy = Arc::new(AtomicBool::new(false));
-            let mut encode_errors: u32 = 0;
-            // COM reads for the health, kept off the per-second path: the
-            // Windows mic mute is read every 3 s, a missing mic's name once
-            // per picked id (and again after 30 s).
-            let mut mute_read: Option<(std::time::Instant, bool)> = None;
-            let mut name_read: Option<(Option<String>, std::time::Instant, String)> = None;
-            let mut limiter = crate::media::voice::Limiter::new();
-            let mut encoder: Option<AacEncoder> = None;
-            let mut aac_fails = 0u32;
-            let mut aac_next = std::time::Instant::now();
-            // First attempt right away (not after a second).
-            let mut last_attempt = std::time::Instant::now() - std::time::Duration::from_secs(2);
-            let mut current_mic_id = mic_device.read().clone();
-
-            // AAC-LC frames are 1024 samples per channel; feed the MFT in exact multiples.
-            const FRAME_SAMPLES: usize = 1024 * CHANNELS as usize;
-            let frame_duration_hns: i64 = (1024 * HNS_PER_SECOND) / SAMPLE_RATE as i64;
-
-            let mut sys_pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 8);
-            let mut mic_pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 8);
-            let mut mixed_pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 8);
-            let mut pcm = Vec::<i16>::with_capacity(FRAME_SAMPLES);
-            let mut mono_pcm = Vec::<i16>::with_capacity(FRAME_SAMPLES / 2);
-            let mut qpc_first: Option<i64> = None;
-            let mut voice = crate::media::voice::VoiceChain::new();
-
-            // Audio PTS matches clock time directly.
-            let mut next_pts = clock.now_hns();
 
             // Test copies: a made-up sound instead of the PC's audio (see
             // `recorder::synthetic_source`): a quiet 440 Hz tone with a 1 kHz
             // beep in the first tenth of every second of the engine clock,
             // where the test picture flashes.
             let synth = crate::media::recorder::synthetic_source();
+            #[cfg(test)]
+            let synth = synth || super::TEST_SYNTH.load(Ordering::Relaxed);
+
+            // The planner opens and closes the streams; this thread only
+            // drains, mixes and encodes.
+            let open_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let facts: Arc<Mutex<PlanFacts>> = Arc::new(Mutex::new(PlanFacts::default()));
+            let (tx, rx) = std::sync::mpsc::channel::<ToAudio>();
+            let planner_handle = {
+                let (ok, fc, st, md) = (Arc::clone(&open_keys), Arc::clone(&facts), Arc::clone(&stop), Arc::clone(&mic_device));
+                std::thread::Builder::new()
+                    .name("lastshot-audio-plan".into())
+                    .spawn(move || planner(system, mic, synth, md, ok, tx, fc, st))
+                    .ok()
+            };
+
+            let origin_hns = (clock.origin_qpc() as i128 * HNS_PER_SECOND as i128 / clock.freq().max(1) as i128) as i64;
+            let mut mixer = Mixer::new(mixer::frame_of_hns(clock.now_hns()));
+            // Streams: key, label, group, endpoint.
+            let mut streams: Vec<(String, String, Group, Endpoint)> = Vec::new();
+            // Every mixer stream's separate track (part, the name it is heard
+            // as) and whether it is in the mix; side streams are not sources.
+            let mut stream_parts: Vec<(String, Option<(usize, String)>, bool)> = Vec::new();
+            let mut scratch: Vec<f32> = Vec::with_capacity(4096);
+            let mut pulled = Pulled::default();
+            // The loudest system sound and mic sample of the current second,
+            // for the saved clip's own check (selfcheck.rs) and the health.
+            let mut second_peak = 0.0f32;
+            let mut mic_second_peak = 0.0f32;
+            let mut second_started = clock.now_hns();
+            let mut pc_silent_secs: u32 = 0;
+            let mut encode_errors: u32 = 0;
+            // The Windows mic mute is read every 3 s (COM reads kept off the per-loop path).
+            let mut mute_read: Option<(std::time::Instant, bool)> = None;
+            let mut limiter = crate::media::voice::Limiter::new();
+            let mut encoder: Option<AacEncoder> = None;
+            let mut aac_fails = 0u32;
+            let mut aac_next = std::time::Instant::now();
+            let mut aac_failure: Option<String> = None;
+            let mut levels_at = std::time::Instant::now();
+            let mut stream_peaks: Vec<(String, f32)> = Vec::new();
+
+            // AAC-LC frames are 1024 samples per channel; feed the MFT in exact multiples.
+            const FRAME_SAMPLES: usize = 1024 * CHANNELS as usize;
+            let mut mixed_pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 8);
+            // Timeline frame of mixed_pending[0] (the encoder's next PTS).
+            let mut pending_frame: i64 = mixer.pos();
+            // The timeline frame after the last one fed to the limiter. The
+            // limiter holds back its look-ahead, so mixed_pending ends a
+            // little before this: continuity is judged here, not there.
+            let mut fed_end: i64 = mixer.pos();
+            // Separate tracks: one encoder per kind of sound, fed the same
+            // frames on the same grid as the mix (pending_frame), so every
+            // track lines up with the mix to the sample.
+            let mut parts_live = false;
+            let mut part_enc: [Option<AacEncoder>; super::PARTS] = Default::default();
+            let mut part_enc_next = std::time::Instant::now();
+            let mut part_pending: [Vec<f32>; super::PARTS] = Default::default();
+            // Consecutive all-zero frames per track: past a few, the track
+            // writes a 6-byte silent frame instead of a full-rate one.
+            let mut part_zero: [u32; super::PARTS] = [0; super::PARTS];
+            // The timeline frame each track's next packet starts at.
+            let mut part_next: [i64; super::PARTS] = [i64::MIN; super::PARTS];
+            let mut part_pcm = Vec::<i16>::with_capacity(FRAME_SAMPLES);
+            let mut part_mono = Vec::<i16>::with_capacity(FRAME_SAMPLES / 2);
+            let mut batch: Vec<EncodedPacket> = Vec::with_capacity(8);
+            let mut pcm = Vec::<i16>::with_capacity(FRAME_SAMPLES);
+            let mut mono_pcm = Vec::<i16>::with_capacity(FRAME_SAMPLES / 2);
+            let mut voice = crate::media::voice::VoiceChain::new();
+
             let synth_t0 = clock.now_hns();
             let mut synth_done: i64 = 0;
+            let mut synth_voice: Vec<f32> = Vec::new();
+            let mut synth_mic: Vec<f32> = Vec::new();
+            // The made-up sound has a game, a voice chat and a mic of its own
+            // (440, 660 and 880 Hz), so test copies get every track.
+            if synth && system {
+                for (key, part, name) in [("synth", super::PART_GAME, "Test game"), ("synth-voice", super::PART_VOICE, "Test voice chat")] {
+                    mixer.add(key, Group::Pc);
+                    mixer.set_part(key, Some(part), true);
+                    stream_parts.push((key.to_string(), Some((part, name.to_string())), true));
+                }
+            }
+            if synth && mic {
+                mixer.add("synth-mic", Group::Mic);
+                stream_parts.push(("synth-mic".to_string(), None, true));
+            }
 
             while !stop.load(Ordering::Acquire) {
-                // If the selected microphone device changes live, switch immediately.
-                let requested_mic_id = mic_device.read().clone();
-                if requested_mic_id != current_mic_id {
-                    current_mic_id = requested_mic_id;
-                    if let Some(ep) = microphone.take() {
-                        let _ = ep.client.Stop();
+                // Streams the planner opened or closed.
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        ToAudio::Open { key, group, label, ep, part, in_mix } => {
+                            streams.retain(|(k, ..)| *k != key);
+                            mixer.remove(&key);
+                            mixer.add(&key, group);
+                            mixer.set_part(&key, part.as_ref().map(|p| p.0), in_mix);
+                            stream_parts.retain(|(k, ..)| *k != key);
+                            stream_parts.push((key.clone(), part, in_mix));
+                            streams.push((key.clone(), label, group, ep.0));
+                            let mut ok = open_keys.lock();
+                            if !ok.contains(&key) {
+                                ok.push(key);
+                            }
+                        }
+                        ToAudio::Close(key) => {
+                            if let Some(i) = streams.iter().position(|(k, ..)| *k == key) {
+                                let (_, _, _, ep) = streams.remove(i);
+                                let _ = ep.client.Stop();
+                            }
+                            mixer.remove(&key);
+                            stream_parts.retain(|(k, ..)| *k != key);
+                            open_keys.lock().retain(|k| *k != key);
+                        }
                     }
-                    last_attempt = std::time::Instant::now() - std::time::Duration::from_secs(2);
                 }
 
-                // (Re)open endpoints every second if closed or invalidated.
-                if last_attempt.elapsed() >= std::time::Duration::from_secs(1) {
-                    last_attempt = std::time::Instant::now();
-                    AUDIO_AT.set("opening the sound devices");
-                    // Per-app sound: the app (re)started or closed -> reopen
-                    // so the stream follows it (or stops leaking it).
-                    if !matches!(*super::APP_AUDIO.read(), super::super::procaudio::AppAudio::All) {
-                        if let Some(ep) = loopback.as_ref() {
-                            if wanted_pid() != ep.target_pid {
-                                let _ = ep.client.Stop();
-                                loopback = None;
-                            }
+                // The encoder runs whenever sound is wanted, even before a
+                // device opens (it then writes silence): recordings always get
+                // a sound track that starts with the video. A missing encoder
+                // is retried after 1 s three times, then every 10 s, then every minute.
+                if encoder.is_none() && (system || mic) && std::time::Instant::now() >= aac_next {
+                    AUDIO_AT.set("starting the sound encoder");
+                    match AacEncoder::new() {
+                        Ok(e) => {
+                            encoder = Some(e);
+                            aac_fails = 0;
+                            aac_failure = None;
+                            super::warn_changed("aac", None);
+                            // Start the sound at the mix's position now.
+                            mixed_pending.clear();
+                            limiter.reset();
+                            pending_frame = mixer.pos();
+                            fed_end = pending_frame;
+                            part_pending.iter_mut().for_each(Vec::clear);
                         }
-                    }
-                    // The default output device changed (headphones plugged
-                    // in, a switch in the sound menu, Voicemeeter): listen to
-                    // the new one, or the clip stays silent while the game
-                    // plays on it.
-                    if let Some(ep) = loopback.as_ref() {
-                        if ep.target_pid == 0 && !ep.device_id.is_empty() {
-                            if enumerator.is_none() {
-                                enumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
-                            }
-                            let now_default = enumerator.as_ref().and_then(|e| default_render_id(e));
-                            if now_default.is_some_and(|d| d != ep.device_id) {
-                                log::info!("[lastshot::audio] Windows' default output device changed; following it");
-                                let _ = ep.client.Stop();
-                                loopback = None;
-                            }
-                        }
-                    }
-                    // A mic left on "Windows default" follows the default mic.
-                    let follows_default = current_mic_id.as_deref().map_or(true, |s| s.is_empty() || s == "default");
-                    if let Some(ep) = microphone.as_ref().filter(|ep| follows_default && !ep.device_id.is_empty()) {
-                        let now_default = enumerator.as_ref().and_then(|e| default_capture_id(e));
-                        if now_default.is_some_and(|d| d != ep.device_id) {
-                            log::info!("[lastshot::audio] Windows' default microphone changed; following it");
-                            let _ = ep.client.Stop();
-                            microphone = None;
-                            name_read = None;
-                            mute_read = None;
-                        }
-                    }
-                    // "Only <app>" while the app is not running: nothing to
-                    // open yet; the health says "waiting", not "failed".
-                    let waiting = matches!(&*super::APP_AUDIO.read(), super::super::procaudio::AppAudio::Only { .. }) && wanted_pid() == 0;
-                    if system && loopback.is_none() && !synth && !waiting {
-                        match open_reported(true, None, enumerator.as_ref()) {
-                            Ok(ep) => {
-                                loopback = Some(ep);
-                                pc_failure = None;
-                            }
-                            Err(why) => pc_failure = Some(why),
-                        }
-                    }
-                    if mic && microphone.is_none() && !synth {
-                        match open_reported(false, current_mic_id.as_deref(), enumerator.as_ref()) {
-                            Ok(ep) => {
-                                microphone = Some(ep);
-                                mic_failure = None;
-                            }
-                            Err(why) => mic_failure = Some(why),
-                        }
-                    }
-                    // The encoder runs whenever sound is wanted, even before a
-                    // device opens (it then writes silence): recordings always
-                    // get a sound track that starts with the video.
-                    // A missing encoder does not come back by itself: after a
-                    // few tries it is retried every 10 s, then every minute.
-                    if encoder.is_none() && (system || mic) && std::time::Instant::now() >= aac_next {
-                        match AacEncoder::new() {
-                            Ok(e) => {
-                                encoder = Some(e);
-                                aac_fails = 0;
-                                super::warn_changed("aac", None);
-                                pc_failure = None;
-                                mic_failure = None;
-                            }
-                            Err(e) => {
-                                aac_fails += 1;
-                                aac_next = std::time::Instant::now() + super::retry_after(aac_fails);
-                                let msg = crate::errors::tagged(
-                                    "The sound encoder (AAC) did not start, so clips are saved without sound. Lastshot keeps trying.",
-                                    crate::errors::Kind::Encoder,
-                                    &format!("AAC encoder unavailable: {e}"),
-                                );
-                                super::warn_changed("aac", Some(&msg));
-                                pc_failure = Some(msg.clone());
-                                mic_failure = Some(msg);
-                            }
+                        Err(e) => {
+                            aac_fails += 1;
+                            aac_next = std::time::Instant::now() + super::retry_after(aac_fails);
+                            let msg = crate::errors::tagged(
+                                "The sound encoder (AAC) did not start, so clips are saved without sound. Lastshot keeps trying.",
+                                crate::errors::Kind::Encoder,
+                                &format!("AAC encoder unavailable: {e}"),
+                            );
+                            super::warn_changed("aac", Some(&msg));
+                            aac_failure = Some(msg);
                         }
                     }
                 }
 
                 AUDIO_AT.set("capturing sound");
-                if loopback.is_none() && microphone.is_none() && encoder.is_none() {
-                    // Nothing captured yet (device busy). Keep next_pts tracking live wall-clock
-                    // so when devices arrive, audio does not start at t=0.
-                    next_pts = clock.now_hns();
-                    std::thread::sleep(std::time::Duration::from_millis(poll_ms));
-                    continue;
-                }
-
-                let sys_start_idx = sys_pending.len();
-                if let Some(ep) = loopback.as_mut() {
-                    if !drain_endpoint(ep, &mut sys_pending, &mut qpc_first) {
-                        loopback = None;
+                // Drain every stream into the mixer; a broken one is dropped
+                // (the planner opens it again within a second).
+                let mut broken: Vec<String> = Vec::new();
+                for (key, _, _, ep) in streams.iter_mut() {
+                    if !drain_endpoint(ep, key, &mut mixer, origin_hns, &mut scratch) {
+                        broken.push(key.clone());
                     }
                 }
-                let mic_start_idx = mic_pending.len();
-                if let Some(ep) = microphone.as_mut() {
-                    if !drain_endpoint(ep, &mut mic_pending, &mut qpc_first) {
-                        microphone = None;
-                    }
+                for key in broken {
+                    streams.retain(|(k, ..)| *k != key);
+                    stream_parts.retain(|(k, ..)| *k != key);
+                    mixer.remove(&key);
+                    open_keys.lock().retain(|k| *k != key);
                 }
                 if synth {
                     let due = (clock.now_hns() - synth_t0) * SAMPLE_RATE as i64 / HNS_PER_SECOND;
-                    let out = if system { &mut sys_pending } else { &mut mic_pending };
+                    let first = synth_done;
+                    scratch.clear();
+                    synth_voice.clear();
+                    synth_mic.clear();
                     while synth_done < due {
                         let t_hns = synth_t0 + synth_done * HNS_PER_SECOND / SAMPLE_RATE as i64;
                         let t = synth_done as f32 / SAMPLE_RATE as f32;
@@ -1246,43 +1977,133 @@ mod imp {
                         } else {
                             0.05 * (std::f32::consts::TAU * 440.0 * t).sin()
                         };
-                        out.push(v);
-                        out.push(v);
+                        scratch.push(v);
+                        scratch.push(v);
+                        let voice_v = 0.05 * (std::f32::consts::TAU * 660.0 * t).sin();
+                        synth_voice.push(voice_v);
+                        synth_voice.push(voice_v);
+                        let mic_v = 0.05 * (std::f32::consts::TAU * 880.0 * t).sin();
+                        synth_mic.push(mic_v);
+                        synth_mic.push(mic_v);
                         synth_done += 1;
+                    }
+                    let at = mixer::frame_of_hns(synth_t0 + first * HNS_PER_SECOND / SAMPLE_RATE as i64);
+                    if system {
+                        mixer.push("synth", Some(at), &scratch);
+                        mixer.push("synth-voice", Some(at), &synth_voice);
+                    }
+                    if mic {
+                        mixer.push("synth-mic", Some(at), &synth_mic);
                     }
                 }
 
-                // Apply live volume gains to newly drained samples. A plain
-                // gain, no clamp: the limiter on the mix keeps the ceiling.
+                // Mix everything up to a little behind the clock: every
+                // stream's packets for that moment are in by then.
                 let game_permille = game_gain.load(Ordering::Acquire);
                 let mic_permille = mic_gain.load(Ordering::Acquire);
-                let gg = game_permille as f32 * 0.001;
-                let mg = mic_permille as f32 * 0.001;
-                if gg != 1.0 && sys_pending.len() > sys_start_idx {
-                    for s in sys_pending.iter_mut().skip(sys_start_idx) {
-                        *s *= gg;
+                let until = mixer::frame_of_hns(clock.now_hns()) - mixer::DELAY_FRAMES;
+                let before = mixer.pos();
+                mixer.pull(until, game_permille as f32 * 0.001, mic_permille as f32 * 0.001, &mut pulled);
+                // Separate tracks turned on or off: the part encoders start or
+                // go. Turned on, each track starts where the mix's queue starts.
+                let want_parts = super::separate() && encoder.is_some();
+                if want_parts != parts_live {
+                    parts_live = want_parts;
+                    part_enc = Default::default();
+                    part_next = [i64::MIN; super::PARTS];
+                    part_zero = [0; super::PARTS];
+                    let lead = ((fed_end - pending_frame).max(0) * 2) as usize;
+                    for p in part_pending.iter_mut() {
+                        p.clear();
+                        p.resize(lead, 0.0);
+                    }
+                    part_enc_next = std::time::Instant::now();
+                }
+                if parts_live && part_enc.iter().any(Option::is_none) && std::time::Instant::now() >= part_enc_next {
+                    for slot in part_enc.iter_mut().filter(|e| e.is_none()) {
+                        match AacEncoder::new() {
+                            Ok(e) => *slot = Some(e),
+                            Err(e) => {
+                                // The track writes silence until it starts (the mix is fine).
+                                log::warn!("[lastshot::audio] a separate track's encoder did not start: {e}");
+                                part_enc_next = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                                break;
+                            }
+                        }
                     }
                 }
-                if mg != 1.0 && mic_pending.len() > mic_start_idx {
-                    for s in mic_pending.iter_mut().skip(mic_start_idx) {
-                        *s *= mg;
+                if pulled.frames > 0 {
+                    if pulled.start != before || pulled.start != fed_end {
+                        // The mix jumped (sleep, a stall): start the sound again there.
+                        mixed_pending.clear();
+                        limiter.reset();
+                        pending_frame = pulled.start;
+                        part_pending.iter_mut().for_each(Vec::clear);
+                    }
+                    fed_end = pulled.start + pulled.frames as i64;
+                    if crate::media::voice::clean_voice() && mic {
+                        voice.process(&mut pulled.mic);
+                    }
+                    if system {
+                        crate::media::voice::meter_game(&pulled.pc);
+                        second_peak = pulled.pc.iter().fold(second_peak, |m, s| m.max(s.abs()));
+                    }
+                    if mic {
+                        crate::media::voice::meter_mic(&pulled.mic);
+                        mic_second_peak = pulled.mic.iter().fold(mic_second_peak, |m, s| m.max(s.abs()));
+                    }
+                    let mixed_start = mixed_pending.len();
+                    crate::media::voice::mix_into(&mut limiter, &pulled.pc, &pulled.mic, &mut mixed_pending);
+                    if mixed_pending.len() > mixed_start {
+                        crate::media::voice::meter_clip(&mixed_pending[mixed_start..]);
+                    }
+                    if parts_live {
+                        // Each track gets exactly what it adds to the mix (same
+                        // volume, the mic after its clean-up), without the limiter.
+                        for (k, dst) in part_pending.iter_mut().enumerate() {
+                            let src: &[f32] = if k == super::PART_MIC { &pulled.mic } else { &pulled.parts[k] };
+                            if src.is_empty() {
+                                dst.resize(dst.len() + pulled.frames * 2, 0.0);
+                            } else {
+                                dst.extend_from_slice(src);
+                            }
+                        }
+                        if mic && pulled.mic.iter().any(|s| s.abs() >= crate::media::selfcheck::SILENT_PEAK) {
+                            super::note_heard(super::PART_MIC, "Mic", mixer::hns_of_frame(pulled.start));
+                        }
                     }
                 }
-                if mic_pending.len() > mic_start_idx {
-                    if crate::media::voice::clean_voice() {
-                        voice.process(&mut mic_pending[mic_start_idx..]);
+                // Each stream's level for the source meters, ten times a second.
+                if levels_at.elapsed() >= std::time::Duration::from_millis(100) {
+                    levels_at = std::time::Instant::now();
+                    let heard_at = clock.now_hns();
+                    for (k, p) in mixer.take_peaks() {
+                        // Who is heard on which track names the tracks of the clip.
+                        if p >= crate::media::selfcheck::SILENT_PEAK {
+                            if let Some((_, Some((part, name)), _)) = stream_parts.iter().find(|(sk, ..)| *sk == k) {
+                                super::note_heard(*part, name, heard_at);
+                            }
+                        }
+                        match stream_peaks.iter_mut().find(|(sk, _)| *sk == k) {
+                            Some(e) => e.1 = e.1.max(p),
+                            None => stream_peaks.push((k, p)),
+                        }
                     }
-                    crate::media::voice::meter_mic(&mic_pending[mic_start_idx..]);
-                    for s in &mic_pending[mic_start_idx..] {
-                        mic_second_peak = mic_second_peak.max(s.abs());
-                    }
+                    let is_side = |k: &str| stream_parts.iter().any(|(sk, _, in_mix)| sk == k && !*in_mix);
+                    let lines: Vec<super::StreamLevel> = streams
+                        .iter()
+                        .filter(|s| !is_side(&s.0))
+                        .map(|(k, label, g, _)| super::StreamLevel {
+                            key: k.clone(),
+                            label: label.clone(),
+                            mic: *g == Group::Mic,
+                            db: super::db_of(stream_peaks.iter().find(|(sk, _)| sk == k).map(|x| x.1).unwrap_or(0.0)),
+                        })
+                        .collect();
+                    *super::STREAM_LEVELS.write() = lines;
+                    stream_peaks.clear();
                 }
-                if sys_pending.len() > sys_start_idx {
-                    crate::media::voice::meter_game(&sys_pending[sys_start_idx..]);
-                    for s in &sys_pending[sys_start_idx..] {
-                        second_peak = second_peak.max(s.abs());
-                    }
-                }
+
                 {
                     let now = clock.now_hns();
                     if now - second_started >= HNS_PER_SECOND {
@@ -1291,46 +2112,34 @@ mod imp {
                         // second without the device open counts as silent
                         // and missing: that is what the clip holds.
                         use crate::media::selfcheck::SILENT_PEAK;
-                        let pc_open = (loopback.is_some() || (synth && system)) && encoder.is_some();
-                        let mic_open = (microphone.is_some() || (synth && mic)) && encoder.is_some();
+                        let pf = facts.lock().clone();
+                        let side = |k: &str| stream_parts.iter().any(|(sk, _, in_mix)| sk == k && !*in_mix);
+                        let pc_streams = streams.iter().filter(|s| s.2 == Group::Pc && !side(&s.0)).count();
+                        let mic_streams = streams.iter().filter(|s| s.2 == Group::Mic).count();
+                        let pc_open = encoder.is_some() && (synth && system || pc_streams > 0 || pf.pc_wanted == 0 && pf.pc_failure.is_none());
+                        let mic_open = encoder.is_some() && (synth && mic || mic_streams > 0);
                         if pc_open && second_peak < SILENT_PEAK {
                             pc_silent_secs = pc_silent_secs.saturating_add(1);
                         } else {
                             pc_silent_secs = 0;
-                            *elsewhere.lock() = None;
                         }
-                        // Silent for a while: is the sound playing elsewhere?
-                        // Checked at 10 s, then every 15 s (all-apps mode only;
-                        // per-app sound has no device to compare).
-                        let listened = loopback.as_ref().filter(|ep| ep.target_pid == 0).map(|ep| ep.device_id.clone());
-                        if let Some(listened) = listened.filter(|_| pc_silent_secs >= SILENT_CHECK_SECS && (pc_silent_secs - SILENT_CHECK_SECS) % 15 == 0) {
-                            if !probe_busy.swap(true, Ordering::AcqRel) {
-                                probe_elsewhere(listened, Arc::clone(&elsewhere), Arc::clone(&probe_busy));
-                            }
-                        }
-                        let scope = match &*super::APP_AUDIO.read() {
-                            super::super::procaudio::AppAudio::All => None,
-                            super::super::procaudio::AppAudio::Only { exe } => Some(format!("Only {}", app_name(exe))),
-                            super::super::procaudio::AppAudio::Except { exe } => Some(format!("Everything except {}", app_name(exe))),
-                        };
-                        let waiting_for = match &*super::APP_AUDIO.read() {
-                            super::super::procaudio::AppAudio::Only { exe } if loopback.is_none() && wanted_pid() == 0 => Some(exe.clone()),
-                            _ => None,
-                        };
                         let enc_failure = (encode_errors > 0).then(|| format!("Windows' sound encoder failed {encode_errors} times in the last second; this part of the clip has no sound."));
+                        let pc_failure = aac_failure.clone().or_else(|| pf.pc_failure.clone());
+                        let mic_failure = aac_failure.clone().or_else(|| pf.mic_failure.clone());
                         let pc_facts = Facts {
                             wanted: system,
                             open: pc_open && encode_errors == 0,
-                            device: loopback.as_ref().map(|ep| ep.name.clone()).filter(|n| !n.is_empty()),
-                            scope,
+                            device: if synth { Some("Test sound".into()) } else { pf.pc_label.clone() },
+                            scope: None,
                             failure: enc_failure.clone().or_else(|| pc_failure.as_deref().map(|f| crate::errors::plain(f).to_string())),
-                            waiting_for,
+                            waiting_for: pf.waiting_for.clone().filter(|_| pc_streams == 0),
                             gain: game_permille,
                             silent_secs: pc_silent_secs,
-                            elsewhere: elsewhere.lock().clone(),
+                            elsewhere: pf.elsewhere.as_ref().map(|e| (e.app.clone(), e.device.clone())),
+                            extra: pf.pc_notes.first().cloned(),
                             ..Default::default()
                         };
-                        let windows_muted = match microphone.as_ref().and_then(|ep| ep.volume.as_ref()) {
+                        let windows_muted = match streams.iter().find(|s| s.2 == Group::Mic).and_then(|s| s.3.volume.as_ref()) {
                             None => {
                                 mute_read = None;
                                 false
@@ -1344,29 +2153,24 @@ mod imp {
                                 }
                             },
                         };
-                        let mic_device = match microphone.as_ref() {
-                            Some(ep) => Some(ep.name.clone()),
-                            None if mic => {
-                                let fresh = name_read.as_ref().is_some_and(|(id, at, _)| *id == current_mic_id && at.elapsed() < std::time::Duration::from_secs(30));
-                                if !fresh {
-                                    name_read = Some((current_mic_id.clone(), std::time::Instant::now(), mic_name(enumerator.as_ref(), current_mic_id.as_deref())));
-                                }
-                                name_read.as_ref().map(|n| n.2.clone()).filter(|n| !n.is_empty())
-                            }
-                            None => None,
-                        };
+                        let mic_label = if pf.mic_names.is_empty() { None } else { Some(join_names(&pf.mic_names.iter().map(|n| short(n)).collect::<Vec<_>>())) };
                         let mic_facts = Facts {
                             wanted: mic,
                             open: mic_open && encode_errors == 0,
-                            device: mic_device,
+                            device: if synth { Some("Test sound".into()) } else { mic_label },
                             failure: enc_failure.or_else(|| mic_failure.as_deref().map(|f| crate::errors::plain(f).to_string())),
                             gain: mic_permille,
                             muted_in_clips: crate::media::voice::mic_muted_in_clips(),
                             windows_muted,
+                            extra: (mic_streams > 0 && mic_streams < pf.mic_wanted).then(|| match pf.mic_failure.as_deref() {
+                                Some(f) => format!("{} of {} mics recorded. {}", mic_streams, pf.mic_wanted, crate::errors::plain(f)),
+                                None => format!("{} of {} mics recorded.", mic_streams, pf.mic_wanted),
+                            }),
                             ..Default::default()
                         };
-                        let (pc_h, pc_mark) = judge(true, &pc_facts);
+                        let (mut pc_h, pc_mark) = judge(true, &pc_facts);
                         let (mic_h, mic_mark) = judge(false, &mic_facts);
+                        pc_h.elsewhere = pf.elsewhere.clone().filter(|_| pc_h.state == "silent");
                         for (pc, h, m) in [(true, &pc_h, pc_mark), (false, &mic_h, mic_mark)] {
                             if m == crate::media::selfcheck::mark::MISSING {
                                 if let Some(n) = &h.note {
@@ -1374,7 +2178,8 @@ mod imp {
                                 }
                             }
                         }
-                        let h = AudioHealth { pc: pc_h, mic: mic_h };
+                        let sources = streams.iter().filter(|s| !side(&s.0)).map(|(k, label, g, _)| super::SourceLine { key: k.clone(), label: label.clone(), mic: *g == Group::Mic }).collect();
+                        let h = AudioHealth { pc: pc_h, mic: mic_h, sources };
                         // The engine's one-line status: the tagged failure (EC1 kinds,
                         // so the toast offers the right fix), else the plain line.
                         *status.lock() = match (h.pc.state == "failed", h.mic.state == "failed") {
@@ -1399,77 +2204,23 @@ mod imp {
                     }
                 }
 
-                // Mix available samples into mixed_pending, through the
-                // limiter (a plain sum: no -3 dB pad, so the game is exactly
-                // as loud in a clip with the mic on as without it).
-                // - If one source has samples but the other is silent/empty, pad the silent one
-                //   with silence so neither the game audio nor the mic is EVER starved or dropped!
-                let mixed_start = mixed_pending.len();
-                if system && mic {
-                    let common = sys_pending.len().min(mic_pending.len());
-                    crate::media::voice::mix_into(&mut limiter, &sys_pending[..common], &mic_pending[..common], &mut mixed_pending);
-                    sys_pending.drain(..common);
-                    mic_pending.drain(..common);
-
-                    // If mic has excess samples (e.g. game is quiet / loopback gave 0 packets):
-                    // Mix mic over silence so the mic is never dropped!
-                    if sys_pending.is_empty() && mic_pending.len() >= FRAME_SAMPLES {
-                        let take = (mic_pending.len() / FRAME_SAMPLES) * FRAME_SAMPLES;
-                        limiter.push_all(&mic_pending[..take], &mut mixed_pending);
-                        mic_pending.drain(..take);
-                    }
-                    // If system has excess samples (e.g. user is not speaking into mic):
-                    if mic_pending.is_empty() && sys_pending.len() >= FRAME_SAMPLES {
-                        let take = (sys_pending.len() / FRAME_SAMPLES) * FRAME_SAMPLES;
-                        limiter.push_all(&sys_pending[..take], &mut mixed_pending);
-                        sys_pending.drain(..take);
-                    }
-                } else if system {
-                    limiter.push_all(&sys_pending, &mut mixed_pending);
-                    sys_pending.clear();
-                } else if mic {
-                    limiter.push_all(&mic_pending, &mut mixed_pending);
-                    mic_pending.clear();
-                }
-
-                let now_hns = clock.now_hns();
-
-                // If elapsed time has outpaced audio samples (e.g. the game is silent so
-                // loopback produced 0 packets, and nobody is speaking into the mic):
-                // Inject silence so audio PTS NEVER freezes and stays in sync with video!
-                // The silence goes through the limiter too, so the order of
-                // what is in its look-ahead is kept.
-                if now_hns > next_pts + frame_duration_hns && mixed_pending.len() < FRAME_SAMPLES {
-                    // Detect massive sleep/wake jump (> 2 seconds behind):
-                    if now_hns - next_pts > HNS_PER_SECOND * 2 {
-                        next_pts = now_hns;
-                        mixed_pending.clear();
-                        limiter.reset();
-                    } else {
-                        let silence = [0.0f32; FRAME_SAMPLES];
-                        let mut guard = 0;
-                        while now_hns > next_pts + frame_duration_hns && mixed_pending.len() < FRAME_SAMPLES * 4 && guard < 8 {
-                            limiter.push_all(&silence, &mut mixed_pending);
-                            guard += 1;
-                        }
-                    }
-                }
-                if mixed_pending.len() > mixed_start {
-                    crate::media::voice::meter_clip(&mixed_pending[mixed_start.min(mixed_pending.len())..]);
-                }
-
-                // Cap the queues so runaway buffers cannot grow indefinitely
-                if sys_pending.len() > FRAME_SAMPLES * 16 {
-                    sys_pending.drain(..sys_pending.len() - FRAME_SAMPLES * 16);
-                }
-                if mic_pending.len() > FRAME_SAMPLES * 16 {
-                    mic_pending.drain(..mic_pending.len() - FRAME_SAMPLES * 16);
-                }
+                // Never let the queue run away (an encoder that stalls).
                 if mixed_pending.len() > FRAME_SAMPLES * 32 {
-                    mixed_pending.drain(..mixed_pending.len() - FRAME_SAMPLES * 32);
+                    let cut = (mixed_pending.len() - FRAME_SAMPLES * 32) / 2 * 2;
+                    mixed_pending.drain(..cut);
+                    pending_frame += (cut / 2) as i64;
+                    for p in part_pending.iter_mut() {
+                        p.drain(..cut.min(p.len()));
+                    }
                 }
 
                 let Some(enc) = encoder.as_ref() else {
+                    // No encoder yet: nothing is kept, and the sound starts
+                    // at the mix's position once one exists.
+                    mixed_pending.clear();
+                    pending_frame = mixer.pos();
+                    fed_end = pending_frame;
+                    part_pending.iter_mut().for_each(Vec::clear);
                     std::thread::sleep(std::time::Duration::from_millis(poll_ms));
                     continue;
                 };
@@ -1482,8 +2233,21 @@ mod imp {
                             .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16),
                     );
 
-                    let pts = next_pts;
-                    next_pts += frame_duration_hns;
+                    let frame_at = pending_frame;
+                    let pts = mixer::hns_of_frame(pending_frame);
+                    pending_frame += 1024;
+                    // The same 1024 frames of every separate track (each queue
+                    // starts at pending_frame too, and runs at least as far).
+                    let mut part_frames: [Option<Vec<f32>>; super::PARTS] = Default::default();
+                    if parts_live {
+                        for (k, q) in part_pending.iter_mut().enumerate() {
+                            if q.len() >= FRAME_SAMPLES {
+                                part_frames[k] = Some(q.drain(..FRAME_SAMPLES).collect());
+                            } else {
+                                q.clear();
+                            }
+                        }
+                    }
 
                     // Privacy mode: the engine cleared the ring and stopped
                     // feeding video. Pushing audio into an empty ring used to
@@ -1495,6 +2259,9 @@ mod imp {
                     // sound reaches a tap the replay would not record).
                     let gated = privacy_gate.load(Ordering::Acquire);
                     if gated {
+                        // Nothing reaches the ring: the tracks start again
+                        // where the replay does.
+                        part_next = [i64::MIN; super::PARTS];
                         if !crate::media::tap::wants_audio() {
                             continue;
                         }
@@ -1514,6 +2281,7 @@ mod imp {
                     } else {
                         &pcm
                     };
+                    let batch_ref = &mut batch;
                     let r = enc.encode(to_encode, pts, |payload, t, d| {
                         let pkt = EncodedPacket {
                             track: TrackKind::Audio,
@@ -1521,13 +2289,85 @@ mod imp {
                             pts_hns: t,
                             duration_hns: d,
                             keyframe: true,
-                            generation: gen,
+                            generation: gen, atrack: 0,
                         };
                         crate::media::tap::emit(crate::media::tap::Source::Audio, &pkt);
                         if !gated {
-                            ring_ref.lock().push(pkt);
+                            batch_ref.push(pkt);
                         }
                     });
+                    if !gated && parts_live {
+                        for k in 0..super::PARTS {
+                            let Some(frame) = part_frames[k].take() else { continue };
+                            part_pcm.clear();
+                            part_pcm.extend(frame.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
+                            let zero = part_pcm.iter().all(|s| *s == 0);
+                            part_zero[k] = if zero { part_zero[k].saturating_add(1) } else { 0 };
+                            // A jump (sleep, a stall, the replay paused) is left
+                            // as the mix leaves it, never minutes of filler.
+                            if part_next[k] == i64::MIN || frame_at - part_next[k] > 2 * mixer::RATE || part_next[k] > frame_at + 4096 {
+                                part_next[k] = frame_at;
+                            }
+                            let atrack = (k + 1) as u8;
+                            let silent_packet = |at: i64| EncodedPacket {
+                                track: TrackKind::Audio,
+                                data: Arc::from(crate::media::container::codec::silent_aac(enc.channels as u16)),
+                                pts_hns: mixer::hns_of_frame(at),
+                                duration_hns: mixer::hns_of_frame(at + 1024) - mixer::hns_of_frame(at),
+                                keyframe: true,
+                                generation: gen,
+                                atrack,
+                            };
+                            match part_enc[k].as_ref() {
+                                // Real sound (or the first silent frames, which
+                                // let the encoder fade out cleanly): encoded.
+                                Some(pe) if part_zero[k] <= 4 => {
+                                    let input: &[i16] = if pe.channels == 1 {
+                                        downmix_mono(&part_pcm, &mut part_mono);
+                                        &part_mono
+                                    } else {
+                                        &part_pcm
+                                    };
+                                    let next = &mut part_next[k];
+                                    let out = &mut batch;
+                                    let r = pe.encode(input, pts, |payload, t, d| {
+                                        let at = mixer::frame_of_hns(t + 5);
+                                        // A frame the encoder held back from
+                                        // before a silent stretch is already
+                                        // covered by silent frames.
+                                        if at + 512 < *next {
+                                            return;
+                                        }
+                                        while *next + 512 < at {
+                                            out.push(silent_packet(*next));
+                                            *next += 1024;
+                                        }
+                                        out.push(EncodedPacket { track: TrackKind::Audio, data: Arc::from(payload), pts_hns: t, duration_hns: d, keyframe: true, generation: gen, atrack });
+                                        *next = at + 1024;
+                                    });
+                                    if let Err(e) = r {
+                                        log::warn!("[lastshot::audio] a separate track's frame failed: {e}");
+                                    }
+                                }
+                                // Silence (or no encoder): a tiny silent frame
+                                // for every frame up to this one.
+                                _ => {
+                                    while part_next[k] <= frame_at {
+                                        batch.push(silent_packet(part_next[k]));
+                                        part_next[k] += 1024;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !batch.is_empty() {
+                        // The mix and its tracks go in together, so a reader
+                        // never sees one track ahead of the others.
+                        let mut r = ring_ref.lock();
+                        for p in batch.drain(..) {
+                            r.push(p);
+                        }
+                    }
                     if let Err(e) = r {
                         if encode_errors == 0 {
                             log::warn!("[lastshot::audio] AAC encode failed: {e}");
@@ -1544,20 +2384,29 @@ mod imp {
             }
 
             AUDIO_AT.set("stopping the sound devices");
-            if let Some(ep) = loopback.as_ref() {
+            for (_, _, _, ep) in &streams {
                 let _ = ep.client.Stop();
             }
-            if let Some(ep) = microphone.as_ref() {
-                let _ = ep.client.Stop();
+            *super::STREAM_LEVELS.write() = Vec::new();
+            AUDIO_AT.set("waiting for the sound planner");
+            if let Some(h) = planner_handle {
+                // The planner checks `stop` every 100 ms; an open in progress
+                // gives up within 5 s.
+                let _ = super::super::recorder::join_within(h, std::time::Duration::from_secs(6));
+            }
+            // Streams the planner opened after the last drain.
+            while let Ok(msg) = rx.try_recv() {
+                if let ToAudio::Open { ep, .. } = msg {
+                    let _ = ep.0.client.Stop();
+                }
             }
             AUDIO_AT.set("closing the sound encoder and devices");
             // Release every COM object before COM goes: after the last
             // CoUninitialize the AAC encoder's DLL can be unloaded, and
             // releasing it then crashes the app (seen in engine restarts).
             drop(encoder);
-            drop(loopback);
-            drop(microphone);
-            drop(enumerator);
+            drop(part_enc);
+            drop(streams);
             AUDIO_AT.set("shutting down Media Foundation (sound)");
             let _ = MFShutdown();
             CoUninitialize();
@@ -1623,6 +2472,10 @@ mod imp {
 mod imp {
     use super::*;
 
+    pub(super) fn sources_view() -> SourcesView {
+        SourcesView { outputs: vec![], apps: vec![], mics: enumerate_audio_devices(), per_app: true, router: None, router_outputs: vec![] }
+    }
+
     pub(super) fn enumerate_audio_devices() -> Vec<AudioDevice> {
         vec![
             AudioDevice {
@@ -1655,7 +2508,7 @@ mod imp {
         // The simulated engine records what it is asked to.
         {
             let sim = |on: bool| if on { SourceHealth { wanted: true, state: "ok", device: Some("Simulated".into()), ..SourceHealth::OFF } } else { SourceHealth::OFF };
-            *HEALTH.write() = AudioHealth { pc: sim(_system), mic: sim(_mic) };
+            *HEALTH.write() = AudioHealth { pc: sim(_system), mic: sim(_mic), sources: Vec::new() };
         }
         // 21.3 ms AAC frames of silence keep the muxer path exercised.
         let frame_hns = 1024 * HNS_PER_SECOND / SAMPLE_RATE as i64;
@@ -1671,7 +2524,7 @@ mod imp {
                     pts_hns: pts,
                     duration_hns: frame_hns,
                     keyframe: true,
-                    generation: generation.load(Ordering::Acquire),
+                    generation: generation.load(Ordering::Acquire), atrack: 0,
                 };
                 crate::media::tap::emit(crate::media::tap::Source::Audio, &pkt);
                 if !gated {
@@ -1822,7 +2675,32 @@ mod tests {
         // The clip itself still holds what was there: silence, not a gap.
         assert_eq!(m, crate::media::selfcheck::mark::OK);
         let n = h.note.unwrap();
-        assert!(n.contains("Valorant plays on Arctis") && n.contains("records Speakers"), "{n}");
+        assert_eq!(n, "Valorant plays on Arctis, which isn't recorded.");
+        // The same words a minute later: nothing counts up.
+        let later = Facts { silent_secs: 661, ..elsewhere.clone() };
+        assert_eq!(judge(true, &later).0.note.unwrap(), n);
+        assert!(!n.contains(" s:") && !n.contains("Windows default"), "{n}");
+    }
+
+    #[test]
+    fn a_plan_note_is_said_calmly_and_several_waiting_apps_read_as_people_say_them() {
+        let doubled = Facts { extra: Some("VB1 also reaches Headphones through your sound router, so that sound is in clips twice. Pick one of them.".into()), ..facts() };
+        let (h, m) = judge(true, &doubled);
+        assert_eq!((h.state, m), ("note", crate::media::selfcheck::mark::OK));
+        let waiting = Facts { open: true, waiting_for: Some("Valorant and Discord".into()), ..facts() };
+        let n = judge(true, &waiting).0.note.unwrap();
+        assert!(n.starts_with("Waiting for Valorant and Discord: you record only their sound"), "{n}");
+        assert_eq!(db_of(1.0), 0.0);
+        assert_eq!(db_of(0.0), -100.0);
+    }
+
+    #[test]
+    fn apps_are_named_as_people_say_them() {
+        assert_eq!(app_name("VALORANT-Win64-Shipping.exe"), "Valorant");
+        assert_eq!(app_name("Discord.exe"), "Discord");
+        assert_eq!(app_name("cs2.exe"), "Cs2");
+        assert_eq!(app_name("RobloxPlayerBeta.exe"), "RobloxPlayerBeta");
+        assert_eq!(app_name("FortniteClient-Win64-Shipping_EAC.exe"), "FortniteClient");
     }
 
     #[test]
@@ -1834,8 +2712,9 @@ mod tests {
         let h = AudioHealth {
             pc: SourceHealth { wanted: true, state: "ok", ..SourceHealth::OFF },
             mic: SourceHealth { wanted: true, state: "failed", note: Some("Arctis Mic is not connected.".into()), ..SourceHealth::OFF },
+            sources: vec![],
         };
         assert_eq!(error_line(&h).as_deref(), Some("Microphone: Arctis Mic is not connected."));
-        assert_eq!(error_line(&AudioHealth { pc: SourceHealth::OFF, mic: SourceHealth::OFF }), None);
+        assert_eq!(error_line(&AudioHealth { pc: SourceHealth::OFF, mic: SourceHealth::OFF, sources: vec![] }), None);
     }
 }

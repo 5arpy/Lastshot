@@ -10,6 +10,7 @@ import { DEFAULT_FX, type AudioFx, type EdItem } from "./project";
 import { Ico, I } from "./ui";
 import { editorTip } from "./keyTables";
 import { Slider } from "../components/ValueControl";
+import { waveOfPicks } from "./trackWaves";
 
 /**
  * What a timeline bar shows: filmstrip pictures, the waveform, the volume
@@ -24,10 +25,14 @@ const useMediaVersion = () => useSyncExternalStore((l) => media.subscribe(l), ()
 function Waveform({ it, g, height, vol }: { it: EdItem; g: ItemGeom; height: number; vol: number }) {
   const ref = useRef<HTMLCanvasElement | null>(null);
   const ver = useMediaVersion();
+  // Some of the clip's sound tracks picked: the wave of what plays (null while reading).
+  const picks = it.audio?.tracks;
+  const picked = it.path && picks ? waveOfPicks(it.path, picks) : "own";
+  const shows = picked === "own" ? (picks ? "own-fallback" : "own") : picked ? `tracks:${picks!.filter((t) => t.vol > 0).map((t) => t.pick).join(",")}` : "reading";
   useEffect(() => {
     const c = ref.current;
     if (!c || !it.path) return;
-    const peaks = media.peaksOf(it.path);
+    const peaks = picked && picked !== "own" ? picked : media.peaksOf(it.path);
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(1, Math.round(g.w));
     c.width = Math.round(w * dpr);
@@ -53,8 +58,8 @@ function Waveform({ it, g, height, vol }: { it: EdItem; g: ItemGeom; height: num
     // Parts of the file not read yet: a faint dotted line, so the lane is there while it fills.
     x.fillStyle = "rgba(255,255,255,0.22)";
     for (let px = 0; px < w; px++) if (pending[px]) x.fillRect(px, mid - 0.5, 1, 1);
-  }, [it.path, it.srcIn, it.start, it.rate, g.t0, g.w, g.pxPerSec, height, vol, ver]);
-  return <canvas ref={ref} className="pointer-events-none absolute left-0" style={{ width: g.w, height, bottom: 0 }} />;
+  }, [it.path, it.srcIn, it.start, it.rate, g.t0, g.w, g.pxPerSec, height, vol, ver, picked]);
+  return <canvas ref={ref} className="pointer-events-none absolute left-0" style={{ width: g.w, height, bottom: 0 }} data-testid="editor-item-wave" data-wave={shows} />;
 }
 
 function Filmstrip({ it, g, height }: { it: EdItem; g: ItemGeom; height: number }) {
@@ -181,6 +186,7 @@ export const ItemContent = memo(function ItemContent({ it, g, selected, onFx }: 
   useMediaVersion();
   const fx = { ...DEFAULT_FX, ...it.audio };
   const sound = it.kind === "audio" || (it.kind === "video" && it.hasAudio);
+  const heard = fx.tracks ? fx.tracks.filter((t) => t.vol > 0).length : 0;
   const label =
     it.kind === "shape" ? (it.shape?.kind === "text" ? `T ${it.shape.text || "Text"}` : SHAPE_LABEL[it.shape?.kind ?? ""] ?? it.name) : it.name;
   const nameLeft = Math.max(0, (it.start - g.t0) * g.pxPerSec) + 4;
@@ -209,6 +215,11 @@ export const ItemContent = memo(function ItemContent({ it, g, selected, onFx }: 
         {!it.missing && it.path && sound && media.noPeaks(it.path) && <span className="opacity-80">No waveform ·</span>}
         {it.kind === "audio" && <Ico d={I.music} className="h-3 w-3" />}
         {sound && fx.muted && <Ico d={I.mute} className="h-3 w-3" />}
+        {sound && !fx.muted && fx.tracks && (
+          <span className="rounded bg-sky-400/90 px-1 font-mono text-[9.5px] text-black" title="Plays only some of its file's sound tracks (Inspector, Audio: the tracks of this clip)" data-testid="editor-item-tracks">
+            {heard === 0 ? "No tracks" : `${heard} ${heard === 1 ? "track" : "tracks"}`}
+          </span>
+        )}
         {it.disabled && <span>Off ·</span>}
         {it.kind === "video" && rateOf(it) !== 1 && (
           <span className="rounded bg-amber-400/90 px-1 font-mono text-[9.5px] text-black" title={rateOf(it) === 0 ? "A held frame (freeze)" : editorTip("Clip speed", "Change the speed")}>
@@ -252,11 +263,13 @@ export function TrackHeader({
   track: Track;
   /** Double-click the name. */
   onRename?: () => void;
-  onPatch: (p: Partial<Track>, label: string) => void;
+  /** `phase`: "live" while a slider moves, "end" when it lets go on a new value, "cancel" when Esc put it back; default one undo step. */
+  onPatch: (p: Partial<Track>, label: string, phase?: "live" | "end" | "cancel") => void;
   onMenu: (e: React.MouseEvent) => void;
   canHide: boolean;
   sound: boolean;
 }) {
+  const volGesture = useRef(false);
   const btn = (on: boolean, title: string, d: string, run: () => void, txt?: string) => (
     <button
       type="button"
@@ -293,9 +306,23 @@ export function TrackHeader({
           value={Math.round((track.volume ?? 1) * 100)}
           defaultValue={100}
           aria-label="Track volume"
+          hostUndo
           loudness="percent"
           title="Track volume. Drag, Shift for fine, double-click: 100 %, right-click: type a value."
-          onChange={(v) => onPatch({ volume: v / 100 }, "Track volume")}
+          onChange={(v) => {
+            volGesture.current = true;
+            onPatch({ volume: v / 100 }, "Track volume", "live");
+          }}
+          onCommit={(v) => {
+            volGesture.current = false;
+            onPatch({ volume: v / 100 }, "Track volume", "end");
+          }}
+          onEnd={() => {
+            // Esc (or a drag that came back to where it began) leaves nothing half-recorded.
+            if (!volGesture.current) return;
+            volGesture.current = false;
+            onPatch({}, "Track volume", "cancel");
+          }}
           className="w-full"
         />
       )}

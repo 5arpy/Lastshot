@@ -21,6 +21,60 @@ pub struct Session {
     pub peak: f32,
 }
 
+/// Where an app really plays: Windows keeps a quiet session on every output an
+/// app has used until the app closes it, so a browser that moved from VB3 to
+/// VB1 still lists VB3 (state "inactive"). A session that is not playing is
+/// dropped when the same app has one that plays on another output; an app
+/// with nothing playing keeps its quiet sessions (that is where it will play).
+/// Playback and recording are judged apart.
+pub fn settled(all: Vec<Session>) -> Vec<Session> {
+    fn playing(all: &[Session], exe: &str, render: bool) -> bool {
+        all.iter().any(|s| s.active && s.render == render && s.exe.eq_ignore_ascii_case(exe))
+    }
+    let keep: Vec<bool> = all.iter().map(|s| s.active || !playing(&all[..], &s.exe, s.render)).collect();
+    all.into_iter().zip(keep).filter_map(|(s, k)| k.then_some(s)).collect()
+}
+
+#[cfg(test)]
+mod settled_tests {
+    use super::*;
+
+    fn s(pid: u32, exe: &str, dev: &str, active: bool) -> Session {
+        Session { pid, exe: exe.into(), device_id: dev.into(), render: true, active, volume: 1.0, mute: false, peak: 0.0 }
+    }
+
+    #[test]
+    fn a_browser_that_moved_shows_only_where_it_plays() {
+        // Brave played on VB3 first, now plays on VB1: the quiet VB3 session is a leftover.
+        let out = settled(vec![s(1, "brave.exe", "vb3", false), s(1, "brave.exe", "vb1", true), s(2, "spotify.exe", "vb3", false)]);
+        let brave: Vec<_> = out.iter().filter(|x| x.exe == "brave.exe").map(|x| x.device_id.as_str()).collect();
+        assert_eq!(brave, ["vb1"]);
+        // Spotify plays nothing: its quiet session stays (where it will play).
+        assert!(out.iter().any(|x| x.exe == "spotify.exe" && x.device_id == "vb3"));
+    }
+
+    #[test]
+    fn two_outputs_playing_at_once_are_both_kept() {
+        let out = settled(vec![s(1, "brave.exe", "vb3", true), s(1, "brave.exe", "vb1", true)]);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn the_exe_name_is_compared_without_case_and_across_processes() {
+        let out = settled(vec![s(5, "Brave.exe", "vb3", false), s(9, "brave.exe", "vb1", true)]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].device_id, "vb1");
+    }
+
+    #[test]
+    fn a_playing_microphone_does_not_hide_a_quiet_speaker_session() {
+        let mut mic = s(1, "discord.exe", "mic", true);
+        mic.render = false;
+        let out = settled(vec![mic, s(1, "discord.exe", "vb1", false)]);
+        assert_eq!(out.len(), 2);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// flow (0 render / 1 capture), role, new default id ("" = none).
@@ -51,6 +105,9 @@ mod imp {
     }
     pub fn device_peaks() -> (f32, f32) {
         (0.0, 0.0)
+    }
+    pub fn endpoint_peaks(_render: bool) -> Vec<(String, f32)> {
+        Vec::new()
     }
     pub fn master(_render: bool, _volume: Option<f32>, _mute: Option<bool>) -> Result<(f32, bool), String> {
         Err("Windows only".into())
@@ -126,7 +183,9 @@ mod imp {
                             continue;
                         }
                         let Ok(pid) = s2.GetProcessId() else { continue };
-                        if pid == 0 {
+                        // Lastshot never steers its own sound from here: its volume and mute are one
+                        // truth in audio_self, and a write here would be taken for the user's.
+                        if pid == 0 || crate::audio_self::is_own(pid) {
                             continue;
                         }
                         f(&dev_id, render, pid, &s2);
@@ -237,6 +296,23 @@ mod imp {
                 .unwrap_or(0.0)
         };
         (peak(eRender), peak(eCapture))
+    }
+
+    /// Every active output's (or mic's) level right now, by id: read-only
+    /// meters, nothing is opened or recorded.
+    pub fn endpoint_peaks(render: bool) -> Vec<(String, f32)> {
+        let Some(en) = enumerator() else { return Vec::new() };
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(col) = en.EnumAudioEndpoints(if render { eRender } else { eCapture }, DEVICE_STATE_ACTIVE) else { return out };
+            for i in 0..col.GetCount().unwrap_or(0) {
+                let Ok(dev) = col.Item(i) else { continue };
+                let Some(id) = id_of(&dev) else { continue };
+                let peak = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok().and_then(|m| m.GetPeakValue().ok()).unwrap_or(0.0);
+                out.push((id, peak));
+            }
+        }
+        out
     }
 
     /// Reads (None) or sets the default microphone's mute. Returns the state.

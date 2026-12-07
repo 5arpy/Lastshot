@@ -7,6 +7,9 @@
 pub mod actions;
 pub mod appname;
 mod discord;
+pub mod discord_card;
+mod discord_send;
+mod discord_icons;
 mod area_frame;
 mod floating;
 mod countdown_overlay;
@@ -15,6 +18,8 @@ pub mod marks;
 pub mod notes;
 pub mod textfile;
 mod storage_watch;
+pub mod game_app;
+pub mod game_detect;
 mod game_names;
 mod browser_keys;
 pub mod audio_guard;
@@ -22,6 +27,7 @@ pub mod background;
 pub mod bg_work;
 pub mod busy;
 pub mod audio_routing;
+pub mod audio_self;
 // Lastshot Pro: virtual audio cables (the `pro-cables` feature).
 #[cfg(feature = "pro-cables")]
 pub mod cables;
@@ -33,6 +39,7 @@ pub mod fs_thumb;
 pub mod commands;
 pub mod editor;
 pub mod editor_media;
+pub mod quick_edit;
 pub mod wave_stream;
 pub mod errors;
 pub mod explorer_fs;
@@ -82,6 +89,7 @@ pub mod snip_name;
 pub mod present;
 pub mod projects;
 pub mod startup;
+pub mod ui_guard;
 pub mod updater;
 pub mod assoc;
 pub mod about;
@@ -159,7 +167,9 @@ pub fn run() {
                 cli::run(app, *a);
             }
             if !flags.quiet_start() {
-                startup::show_main(app);
+                // Started again by the user (Start menu, a shortcut): their
+                // own ask, so it opens now, off the game's screen if it can.
+                startup::show_main_asked(app);
             }
         }));
     }
@@ -186,7 +196,12 @@ pub fn run() {
         // single-instance app by design (one buffer, one encoder session).
         .manage(AppState::new())
         // Real paths for files dropped into any window (the Clips explorer).
-        .on_page_load(|webview, _| {
+        .on_page_load(|webview, payload| {
+            // The UI watchdog: a dead renderer reloads; a new page must beat soon.
+            ui_guard::attach(webview);
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                ui_guard::page_loading(webview.label());
+            }
             explorer_fs::attach_drop_paths(webview);
             // No browser keys (reload, find, print, zoom, devtools, back…)
             // and no browser menus in any Lastshot window.
@@ -194,6 +209,9 @@ pub fn run() {
         })
         .setup(|app| {
             let handle = app.handle().clone();
+            // Before any window: was the last run clean, which tabs stay unloaded (ui_guard.rs).
+            ui_guard::start_up();
+            ui_guard::spawn(handle.clone());
             // Started by Windows (or quietly by a flag): only the tray. The
             // window (WebView) is made when it is opened.
             // A file opened from Explorer shows only the viewer: no main window
@@ -241,6 +259,10 @@ pub fn run() {
                     editor::sweep_parts(&editor::parts_list(), &|p| {
                         library_ops::recycle_each(p);
                     });
+                    // Viewer overwrites: a swap a crash cut short is rolled back; kept originals go to the Recycle Bin.
+                    quick_edit::sweep(&quick_edit::journal(), &|p| {
+                        library_ops::recycle_each(p);
+                    });
                 });
             }
             // Scrolling screenshot rows left in %TEMP% by a crash.
@@ -256,6 +278,9 @@ pub fn run() {
             // Audio tab: remembered "this app plays on that output" choices
             // are set again whenever the app starts.
             audio_routing::start_watcher(&handle);
+            // One "Lastshot" in Windows' mixers: its sessions named, grouped
+            // and at Lastshot's own volume.
+            audio_self::init(&handle);
 
             // Audio tab → Cables (Pro): Lastshot's own virtual cables.
             #[cfg(feature = "pro-cables")]
@@ -541,6 +566,9 @@ pub fn run() {
             }
         })
         .invoke_handler(invoke_handler(tauri::generate_handler![
+            discord_send::discord_webhook_check,
+            discord_send::discord_webhook_send,
+            discord_send::discord_webhook_cancel,
             commands::start_replay_buffer,
             commands::restart_replay_buffer,
             commands::stop_replay_buffer,
@@ -577,6 +605,7 @@ pub fn run() {
             commands::get_audio_input_devices,
             commands::get_foreground_game,
             commands::get_discord_status,
+            commands::retry_discord,
             commands::get_profiles,
             commands::save_profile,
             commands::delete_profile,
@@ -635,6 +664,7 @@ pub fn run() {
             files::move_clip_to_library,
             files::open_video_file,
             files::take_pending_open,
+            files::opened_files,
             share::start_clip_drag,
             snip::start_snip,
             snip::snip_get_capture,
@@ -664,6 +694,7 @@ pub fn run() {
             editor::embedded_fonts,
             editor::viewer_media_info,
             editor::audio_variant,
+            editor::sound_track_file,
             viewer_io::viewer_read_text,
             viewer_io::viewer_write_text,
             viewer_io::viewer_real_ts,
@@ -674,6 +705,9 @@ pub fn run() {
             media_facts::media_facts,
             file_id::file_ids,
             editor::render_project,
+            quick_edit::quick_edit_save,
+            quick_edit::quick_edit_undo,
+            quick_edit::cut_keyframes,
             editor::editor_export,
             projects::project_dir,
             projects::project_list,
@@ -740,9 +774,17 @@ pub fn run() {
             explorer_fs::fs_properties,
             explorer_fs::start_file_drag,
             media::voice::get_audio_levels,
+            media::audio::record_sources_view,
+            media::audio::record_stream_levels,
+            media::audio::record_tracks_now,
             hotkey_guard::get_hotkey_status,
             hotkey_guard::retry_hotkeys,
             startup::crash_for_test,
+            ui_guard::ui_guard_info,
+            ui_guard::ui_beat,
+            ui_guard::ui_guard_hold,
+            ui_guard::ui_guard_release,
+            ui_guard::ui_guard_pause,
             startup::startup_status,
             guard::resource_guard_status,
             guard::recorder_health,
@@ -772,6 +814,10 @@ pub fn run() {
             audio_routing::app_output_retry,
             audio_routing::app_output_notice,
             audio_routing::app_output_notice_dismiss,
+            audio_self::lastshot_sound_get,
+            audio_self::lastshot_sound_set,
+            audio_self::audio_self_report,
+            audio_self::reset_stale_routes,
             shell::shell_restore,
             fresh::fresh_backups,
             fresh::fresh_start,
@@ -799,6 +845,7 @@ pub fn run() {
             shell::shell_show_tab,
             shell::shell_close_tab,
             shell::shell_reopen_closed,
+            shell::shell_closed_list,
             shell::shell_pin_tab,
             shell::shell_window_fullscreen,
             shell::shell_window_on_top,
@@ -1013,7 +1060,8 @@ pub(crate) fn quit_or_ask(app: &tauri::AppHandle) {
     // A window that does not exist yet is made now and asks when its page
     // starts (`take_quit_ask`); one that is open hears the event.
     commands::QUIT_ASK.store(true, std::sync::atomic::Ordering::Release);
-    startup::show_main(app);
+    // Quit chosen in the tray menu: the user's own ask, the question shows now.
+    startup::show_main_asked(app);
     let _ = app.emit(EVT_QUIT_ASK, ());
 }
 
@@ -1027,6 +1075,7 @@ pub(crate) fn quit_cleanup(app: &tauri::AppHandle) {
     guard::want_replay(false);
     discord::shutdown();
     startup::mark_clean_exit();
+    ui_guard::mark_clean_exit();
     updater::on_clean_quit();
     frames::flush();
     // Window places and tabs, as they are now (a quit never docks tabs).
@@ -1036,6 +1085,7 @@ pub(crate) fn quit_cleanup(app: &tauri::AppHandle) {
     #[cfg(feature = "pro")]
     pro::shutdown(app);
     audio_guard::shutdown(app);
+    audio_self::shutdown(std::time::Duration::from_millis(400));
 }
 
 /// Adds `dir` to the `asset:` protocol scope so the webview can stream clips
@@ -1212,7 +1262,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("Lastshot · Instant replay")
+        .tooltip("Lastshot")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "save" => hotkeys::trigger_save(app.clone()),
@@ -1230,18 +1280,16 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             "snip_rec" => snip::begin_with(app.clone(), false, "rec"),
             "bar" => recording::bring_bar(app),
             "record" => recording::toggle(app.clone()),
-            "show" => {
-                open_safe::open(app, open_safe::Open::Main);
-            }
-            "settings" => shell::open_soon(app, "lastshot://settings".to_string()),
+            "show" => open_safe::open_asked(app, open_safe::Open::Main),
+            "settings" => shell::open_soon_asked(app, "lastshot://settings".to_string()),
             "pause" => recording::toggle_pause(app),
             "gather" => shell::shell_gather(app.clone()),
-            "keys" => shell::open_soon(app, "lastshot://settings/shortcuts".to_string()),
-            "about" => shell::open_soon(app, "lastshot://settings/app#about".to_string()),
+            "keys" => shell::open_soon_asked(app, "lastshot://settings/shortcuts".to_string()),
+            "about" => shell::open_soon_asked(app, "lastshot://settings/app#about".to_string()),
             "folder" => {
                 if let Some(state) = app.try_state::<AppState>() {
                     let dir = state.settings.read().output_dir.clone();
-                    open_safe::open(app, open_safe::Open::Folder(std::path::PathBuf::from(dir)));
+                    open_safe::open_asked(app, open_safe::Open::Folder(std::path::PathBuf::from(dir)));
                 }
             }
             "quit" => quit_or_ask(app),
@@ -1260,7 +1308,9 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     button_state: MouseButtonState::Up,
                     ..
                 } => {
-                    open_safe::open(tray.app_handle(), open_safe::Open::Main);
+                    // The user's own click: opens now, even over a game
+                    // (on its free screen when there is one).
+                    open_safe::open_asked(tray.app_handle(), open_safe::Open::Main);
                 }
                 // Before its menu can open: Recent is read again.
                 TrayIconEvent::Enter { .. } => {

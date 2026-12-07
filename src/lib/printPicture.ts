@@ -3,6 +3,7 @@
  * alone on the page, fitted, centred, 10 mm margins. One function for the
  * picture editor and the snip, so both print the same way.
  */
+import { whileBlocking } from "./uiGuard";
 export function printPicture(url: string): void {
   const f = document.createElement("iframe");
   f.setAttribute("aria-hidden", "true");
@@ -18,7 +19,7 @@ export function printPicture(url: string): void {
   const im = d.querySelector("img")!;
   im.onload = () => {
     f.contentWindow?.focus();
-    f.contentWindow?.print();
+    void whileBlocking(() => f.contentWindow?.print());
     window.setTimeout(() => f.remove(), 60_000);
   };
   im.src = url;

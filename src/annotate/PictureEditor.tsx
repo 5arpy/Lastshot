@@ -10,6 +10,7 @@
  *   again brings the arrows and blur boxes back as objects.
  * - Every change is one step in the app's undo history.
  */
+import { controlKeepsKey, isTextField } from "../lib/keyFocus";
 import { printPicture } from "../lib/printPicture";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import AnnotationLayer, { type LayerView } from "./AnnotationLayer";
@@ -235,8 +236,9 @@ function Editor(p: PictureEditorProps & { loaded: Loaded }) {
   // Space+drag or a middle drag pans.
   const [space, setSpace] = useState(false);
   useEffect(() => {
-    const typing = (t: EventTarget | null) => !!(t as HTMLElement | null)?.closest?.("input, textarea, [contenteditable=true]");
-    const dn = (e: KeyboardEvent) => e.code === "Space" && !typing(e.target) && (e.preventDefault(), setSpace(true));
+    const typing = (t: EventTarget | null) => isTextField(t);
+    // A button reached with Tab keeps Space for its own click; the pan hand is for the canvas.
+    const dn = (e: KeyboardEvent) => e.code === "Space" && !typing(e.target) && !controlKeepsKey(e) && (e.preventDefault(), setSpace(true));
     const up = (e: KeyboardEvent) => e.code === "Space" && setSpace(false);
     const blur = () => setSpace(false);
     window.addEventListener("keydown", dn);
@@ -460,7 +462,7 @@ function Editor(p: PictureEditorProps & { loaded: Loaded }) {
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       if (cropping) return;
-      if ((e.target as HTMLElement | null)?.closest?.("input, textarea, select, [contenteditable=true]")) return;
+      if (isTextField(e.target)) return;
       const text = e.clipboardData?.getData("text") ?? "";
       const objs = storedFor(text);
       if (objs) {
@@ -926,7 +928,11 @@ function Editor(p: PictureEditorProps & { loaded: Loaded }) {
               const o = orient(img, W, H, m.stateRef.current.ops);
               c.getContext("2d")?.drawImage(o, 0, 0, c.width, c.height);
             }}
-            onChange={(r) => setDraft(r)}
+            onChange={(r) => {
+              // Read by onDone right after (CropBox applies, then ends): the ref must not wait for a render.
+              draftRef.current = r;
+              setDraft(r);
+            }}
             onDone={() => applyCrop(draftRef.current)}
             onCancel={() => {
               setDraft(m.stateRef.current.ops.crop);

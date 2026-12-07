@@ -4,16 +4,20 @@
  * and it remembers where it was. Plain sliders for now (the shared value control replaces `Slider`).
  */
 import { useEffect, useRef, useState } from "react";
+import { SinkSelect } from "../components/LastshotSoundRow";
+import { kindName, thisKind } from "../lib/sink";
 import { Chip, Slider } from "./ui";
-import { Slider as ValueSlider } from "../components/ValueControl";
 import { cn } from "../utils/cn";
-import { EQ_LABELS, EQ_MAX, EQ_MIN, EQ_PRESETS, MAX_DELAY_MS, presetOf, type AudioFx } from "./audioFx";
+import { MAX_DELAY_MS, TAME_HZ, parseBalance, type AudioFx } from "./audioFx";
+import SoundEq from "./SoundEq";
 import { NO_ADJUST, type Adjust } from "./math";
 import { ASPECTS, audioLabel, audioTracks, chapterAt } from "./mediaFacts";
 import type { FileMediaInfo, FileTrack } from "../lib/types";
 import Histogram from "./Histogram";
 import { cssFilter } from "./render";
 import type { ViewerPrefs } from "./prefs";
+import SoundTracksList from "./SoundTracksList";
+import type { SoundTracks } from "./useSoundTracks";
 
 export type PanelTab = "sound" | "picture" | "speed" | "tracks" | "chapters" | "info";
 
@@ -45,6 +49,8 @@ export interface MediaPanelProps {
   fx: AudioFx;
   setFx: (p: Partial<AudioFx>) => void;
   resetFx: () => void;
+  /** How much Tame boom holds the bass down right now (dB, 0 when idle). */
+  tamed?: () => number;
   adjust: Adjust;
   setAdjust: (a: Adjust) => void;
   aspect: number | null;
@@ -56,6 +62,10 @@ export interface MediaPanelProps {
   seek: (t: number) => void;
   /** The sound track chosen with the switch (null: the file's own choice). */
   audioPick: number | null;
+  /** A file with several sound tracks: the mixer (mute, solo, a volume each). */
+  tracks?: SoundTracks;
+  /** The "next sound track" key, for the hints. */
+  trackKey?: string;
   audioBusy: boolean;
   onPickAudio: (t: FileTrack | null) => void;
   rows: [string, string][];
@@ -100,8 +110,35 @@ function Stats({ video }: { video: HTMLVideoElement | null }) {
 
 const SLEEP = [0, 15, 30, 45, 60, 90];
 
+/** Tame boom at work, live: how far the bass is held down right now (the detection), or that it is fine. */
+function TameMeter({ tamed }: { tamed?: () => number }) {
+  const [db, setDb] = useState(0);
+  const peak = useRef({ db: 0, at: 0 });
+  useEffect(() => {
+    if (!tamed) return;
+    const id = window.setInterval(() => {
+      const now = performance.now();
+      const r = -tamed();
+      // Holds the deepest reading for a second, so a kick is readable instead of a flicker.
+      if (r >= peak.current.db || now - peak.current.at > 1000) peak.current = { db: r, at: now };
+      setDb(Math.round(peak.current.db));
+    }, 150);
+    return () => window.clearInterval(id);
+  }, [tamed]);
+  return (
+    <div className="mt-1 text-[10.5px] text-white/55" data-testid="viewer-tame-meter" aria-live="off">
+      {db >= 1 ? (
+        <span>
+          Bass held down <span className="tabular-nums text-amber-300">{db} dB</span> now
+        </span>
+      ) : (
+        "Bass is under control here: nothing to tame"
+      )}
+    </div>
+  );
+}
+
 export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
-  const [eqHover, setEqHover] = useState<number | null>(null);
   const [pos, setPos] = useState(readPos);
   const [width, setWidth] = useState(readW);
   const drag = useRef<{ x: number; y: number; right: number; top: number } | null>(null);
@@ -119,7 +156,8 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
     ["sound", "Sound"],
     ["picture", "Picture"],
     ["speed", p.speed !== 1 ? `Speed ${p.speed}×` : "Speed"],
-    ["tracks", audio.length > 1 ? `Tracks (${audio.length})` : "Tracks"],
+    // The same count as the bar's button and the list: a clip's mix is not counted as a track of its own.
+    ["tracks", audio.length > 1 ? `Tracks (${p.tracks?.set.rows.length || audio.length})` : "Tracks"],
     ["chapters", chapters.length ? `Chapters (${chapters.length})` : "Chapters"],
     ["info", "Info"],
   ];
@@ -146,7 +184,7 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
     <div
       className={
         p.docked
-          ? "relative z-10 order-last flex min-h-0 shrink-0 flex-col overflow-hidden border-l border-line-3 bg-[#0e1015] text-[11.5px] text-white"
+          ? "relative z-10 order-last flex min-h-0 shrink-0 flex-col border-l border-line-3 bg-[#0e1015] text-[11.5px] text-white"
           : "absolute z-30 flex max-h-[calc(100%-70px)] w-[300px] max-w-[calc(100%-16px)] flex-col overflow-hidden rounded-lg border border-line-3 bg-[#0e1015] text-[11.5px] text-white shadow-xl"
       }
       style={p.docked ? { width, maxWidth: "min(60%, calc(100% - 240px))", animation: "dock-in 140ms ease-out" } : { right: pos.right, top: pos.top }}
@@ -159,7 +197,7 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
           role="separator"
           aria-orientation="vertical"
           title="Drag to resize (double-click: 300 px)"
-          className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-col-resize hover:bg-[#7d8ff0]/50"
+          className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-[#7d8ff0]/50"
           onDoubleClick={() => {
             setWidth(300);
             try {
@@ -230,9 +268,14 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
         {p.tab === "sound" && (
           <div data-testid="viewer-panel-sound">
-            <div className="mb-1 text-[10.5px] text-white/50">Volume and boost (up to 200 %) are on the bar's volume control.</div>
-            <Slider label="Balance" value={fx.balance} min={-1} max={1} step={0.05} reset={0} fmt={(v) => (v === 0 ? "centre" : v < 0 ? `L ${Math.round(-v * 100)}%` : `R ${Math.round(v * 100)}%`)} onChange={(v) => p.setFx({ balance: v })} />
-            <Slider label="Audio delay" value={fx.delayMs} min={0} max={MAX_DELAY_MS} step={10} reset={0} fmt={(v) => `${v} ms`} title="Sound later than the picture, when a file is out of sync (double-click: 0)" onChange={(v) => p.setFx({ delayMs: v })} />
+            <label className="mb-1.5 flex items-center gap-2" data-testid="viewer-sound-output" title={`Where the sound of this window plays (${kindName(thisKind())}). Lastshot's own output and every window: Audio, Apps and volume, the Lastshot row`}>
+              <span className="w-[74px] shrink-0 text-white/65">Plays on</span>
+              <SinkSelect kind={thisKind()} dark label="This window plays on" className="max-w-none flex-1" testid="viewer-sound-output-select" />
+            </label>
+            <div className="mb-1 text-[10.5px] text-white/50">Volume and boost (up to {p.prefs.volMax} %, peaks held under -1 dBFS) are on the bar's volume control.</div>
+            <SoundEq fx={fx} setFx={p.setFx} volMax={p.prefs.volMax} setVolMax={(m) => p.setPrefs({ volMax: m })} />
+            <Slider label="Balance" value={fx.balance} min={-1} max={1} step={0.05} reset={0} parse={parseBalance} fmt={(v) => (v === 0 ? "centre" : v < 0 ? `L ${Math.round(-v * 100)}%` : `R ${Math.round(v * 100)}%`)} onChange={(v) => p.setFx({ balance: v })} />
+            <Slider label="Audio delay" value={fx.delayMs} min={0} max={MAX_DELAY_MS} step={10} reset={0} unit=" ms" fmt={(v) => `${v} ms`} title="Sound later than the picture, when a file is out of sync (double-click: 0)" onChange={(v) => p.setFx({ delayMs: v })} />
             <div className="mt-1.5 flex flex-wrap gap-1">
               <Chip on={fx.normalize} onClick={() => p.setFx({ normalize: !fx.normalize, night: false })} title="Evens out loud and quiet parts a little">
                 Normalise
@@ -243,74 +286,14 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
               <Chip on={fx.mono} onClick={() => p.setFx({ mono: !fx.mono })} title="Both ears hear the same">
                 Mono
               </Chip>
+              <Chip on={fx.tame} onClick={() => p.setFx({ tame: !fx.tame })} title={`Badly mixed bass, explosions or a boomy mic: the sound below ${TAME_HZ} Hz gets its own limiter, so it stops distorting and drowning steps and voices. The rest plays untouched; quiet bass is left alone`} data-testid="viewer-tame">
+                Tame boom
+              </Chip>
             </div>
-            <label className="mt-2 flex items-center gap-2">
-              <span className="w-[74px] shrink-0 text-white/65">Equalizer</span>
-              <select
-                className="min-w-0 flex-1 rounded bg-white/10 px-1 py-0.5 text-white"
-                value={fx.eqOn ? (presetOf(fx) ?? "custom") : "off"}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  if (v === "off") return p.setFx({ eqOn: false });
-                  const pr = EQ_PRESETS.find((x) => x.id === v);
-                  if (pr) p.setFx({ eqOn: true, bands: pr.bands, preamp: pr.preamp ?? 0 });
-                }}
-              >
-                <option value="off">Off</option>
-                {EQ_PRESETS.map((x) => (
-                  <option key={x.id} value={x.id}>
-                    {x.label}
-                  </option>
-                ))}
-                {fx.eqOn && !presetOf(fx) && <option value="custom">Custom</option>}
-              </select>
-            </label>
-            {fx.eqOn && (
-              <div data-testid="viewer-eq">
-                <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-white/60">
-                  <span data-testid="viewer-eq-readout" className="font-mono">
-                    {eqHover !== null ? `${EQ_LABELS[eqHover]} Hz: ${fx.bands[eqHover] > 0 ? "+" : ""}${fx.bands[eqHover]} dB` : "Drag a band, double-click resets it"}
-                  </span>
-                  <button type="button" className="rounded bg-white/10 px-1.5 py-0.5 text-white/80 hover:bg-white/20" onClick={() => p.setFx({ bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], preamp: 0 })} title="Every band back to 0 dB" data-testid="viewer-eq-flat">
-                    Flat
-                  </button>
-                </div>
-                <div className="mt-1 flex items-stretch gap-0.5">
-                  <div className="flex w-5 shrink-0 flex-col justify-between pb-[18px] pt-[6px] text-right font-mono text-[9px] leading-none text-white/45" aria-hidden>
-                    <span>+{EQ_MAX}</span>
-                    <span className="text-white/80">0</span>
-                    <span>{EQ_MIN}</span>
-                  </div>
-                  <div className="relative flex min-w-0 flex-1 items-end justify-between" data-testid="viewer-eq-bands">
-                    <div className="pointer-events-none absolute inset-x-0 top-[calc(50%-9px)] h-px bg-white/25" aria-hidden />
-                    {fx.bands.map((b, i) => (
-                      <div key={i} className="flex flex-col items-center gap-0.5 text-[10px] text-white/70" onPointerEnter={() => setEqHover(i)} onPointerLeave={() => setEqHover(null)}>
-                        <ValueSlider
-                          vertical
-                          onDark
-                          readout="none"
-                          bubble={false}
-                          min={EQ_MIN}
-                          max={EQ_MAX}
-                          step={0.5}
-                          value={b}
-                          defaultValue={0}
-                          unit=" dB"
-                          title={`${EQ_LABELS[i]} Hz: ${b > 0 ? "+" : ""}${b} dB. Drag (Shift: fine), double-click: 0, right-click: type`}
-                          aria-label={`${EQ_LABELS[i]} Hz`}
-                          onChange={(v) => p.setFx({ bands: fx.bands.map((x, j) => (j === i ? v : x)) })}
-                          className="h-20 w-[22px]"
-                        />
-                        {EQ_LABELS[i]}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
+            {fx.tame && <TameMeter tamed={p.tamed} />}
             <div className="mb-1 mt-3 text-white/60">Between songs</div>
-            <Slider label="Fade" value={p.prefs.fadeMs} min={0} max={5000} step={100} reset={0} fmt={(v) => (v === 0 ? "off" : `${(v / 1000).toFixed(1)} s`)} title="Sound fades in at the start (and after a pause) and out at the end of a track" onChange={(v) => p.setPrefs({ fadeMs: v })} />
-            <Slider label="Crossfade" value={p.prefs.crossfadeMs} min={0} max={12000} step={500} reset={0} fmt={(v) => (v === 0 ? "off" : `${(v / 1000).toFixed(1)} s`)} title="The next song starts this long before the end of this one and fades in while this one fades out (songs only)" onChange={(v) => p.setPrefs({ crossfadeMs: v })} />
+            <Slider label="Fade" value={p.prefs.fadeMs} min={0} max={5000} step={100} reset={0} scale={0.001} unit=" s" digits={1} fmt={(v) => (v === 0 ? "off" : `${(v / 1000).toFixed(1)} s`)} title="Sound fades in at the start (and after a pause) and out at the end of a track" onChange={(v) => p.setPrefs({ fadeMs: v })} />
+            <Slider label="Crossfade" value={p.prefs.crossfadeMs} min={0} max={12000} step={500} reset={0} scale={0.001} unit=" s" digits={1} fmt={(v) => (v === 0 ? "off" : `${(v / 1000).toFixed(1)} s`)} title="The next song starts this long before the end of this one and fades in while this one fades out (songs only)" onChange={(v) => p.setPrefs({ crossfadeMs: v })} />
             <div className="mt-1 flex flex-wrap items-center gap-1">
               <span className="w-[74px] shrink-0 text-white/65">ReplayGain</span>
               {(["off", "track", "album"] as const).map((m) => (
@@ -321,7 +304,7 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
             </div>
             {p.prefs.replayGain !== "off" && (
               <>
-                <Slider label="Pre-amp" value={p.prefs.rgPreamp} min={-15} max={15} step={0.5} reset={0} fmt={(v) => `${v > 0 ? "+" : ""}${v} dB`} title="Added to the ReplayGain level" onChange={(v) => p.setPrefs({ rgPreamp: v })} />
+                <Slider label="Pre-amp" value={p.prefs.rgPreamp} min={-15} max={15} step={0.5} reset={0} unit=" dB" fmt={(v) => `${v > 0 ? "+" : ""}${v} dB`} title="Added to the ReplayGain level" onChange={(v) => p.setPrefs({ rgPreamp: v })} />
                 <div className="text-[10.5px] text-white/50" data-testid="viewer-rg-note">
                   {p.rg.tagged === null ? "Reading the tags…" : p.rg.tagged ? `This file: ${p.rg.db > 0 ? "+" : ""}${Math.round(p.rg.db * 10) / 10} dB` : "This file has no ReplayGain tag: played as it is."}
                 </div>
@@ -334,12 +317,12 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
         )}
         {p.tab === "picture" && (
           <div data-testid="viewer-panel-picture">
-            <Slider label="Brightness" value={p.adjust.brightness} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => setAdj({ brightness: v })} />
-            <Slider label="Contrast" value={p.adjust.contrast} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => setAdj({ contrast: v })} />
-            <Slider label="Saturation" value={p.adjust.saturation} min={0} max={3} step={0.01} reset={1} fmt={pc} onChange={(v) => setAdj({ saturation: v })} />
+            <Slider label="Brightness" value={p.adjust.brightness} min={0} max={3} step={0.01} reset={1} scale={100} unit="%" fmt={pc} onChange={(v) => setAdj({ brightness: v })} />
+            <Slider label="Contrast" value={p.adjust.contrast} min={0} max={3} step={0.01} reset={1} scale={100} unit="%" fmt={pc} onChange={(v) => setAdj({ contrast: v })} />
+            <Slider label="Saturation" value={p.adjust.saturation} min={0} max={3} step={0.01} reset={1} scale={100} unit="%" fmt={pc} onChange={(v) => setAdj({ saturation: v })} />
             <Slider label="Gamma" value={p.adjust.gamma} min={0.3} max={3} step={0.01} reset={1} fmt={(v) => v.toFixed(2)} title="Mid-tones: above 1 lifts dark scenes" onChange={(v) => setAdj({ gamma: v })} />
-            <Slider label="Hue" value={p.adjust.hue} min={-180} max={180} step={1} reset={0} fmt={(v) => `${v}°`} onChange={(v) => setAdj({ hue: v })} />
-            <Slider label="Sharpness" value={p.adjust.sharpness} min={0} max={1} step={0.01} reset={0} fmt={pc} title="Sharpens on the graphics card; very large pictures may need a strong one" onChange={(v) => setAdj({ sharpness: v })} />
+            <Slider label="Hue" value={p.adjust.hue} min={-180} max={180} step={1} reset={0} unit="°" fmt={(v) => `${v}°`} onChange={(v) => setAdj({ hue: v })} />
+            <Slider label="Sharpness" value={p.adjust.sharpness} min={0} max={1} step={0.01} reset={0} scale={100} unit="%" fmt={pc} title="Sharpens on the graphics card; very large pictures may need a strong one" onChange={(v) => setAdj({ sharpness: v })} />
             <Histogram source={p.video} filter={cssFilter({ adjust: p.adjust, mono: false })} playing={p.playing} version={p.playing ? 0 : p.time} />
             <div className="mb-1 mt-2 text-white/60">Shape (aspect ratio)</div>
             <div className="flex flex-wrap gap-1">
@@ -360,7 +343,7 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
         )}
         {p.tab === "speed" && (
           <div data-testid="viewer-panel-speed">
-            <Slider label="Speed" value={p.speed} min={0.25} max={4} step={0.05} curve={2.3} reset={1} fmt={(v) => `${(Math.round(v * 100) / 100).toString()}×`} title="0.25× to 4× (double-click: normal 1×). Pitch follows the setting below." onChange={p.setSpeed} />
+            <Slider label="Speed" value={p.speed} min={0.25} max={4} step={0.05} curve={2.3} reset={1} unit="×" fmt={(v) => `${(Math.round(v * 100) / 100).toString()}×`} title="0.25× to 4× (double-click: normal 1×). Pitch follows the setting below." onChange={p.setSpeed} />
             <div className="mt-1.5 flex flex-wrap gap-1">
               {[0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4].map((s) => (
                 <Chip key={s} on={p.speed === s} onClick={() => p.setSpeed(s)}>
@@ -386,7 +369,8 @@ export default function MediaPanel(p: MediaPanelProps & { docked?: boolean }) {
         {p.tab === "tracks" && (
           <div data-testid="viewer-panel-tracks">
             {audio.length === 0 && <div className="text-white/60">{p.info ? "This file has one sound track or none Lastshot can list." : "No track information for this file."}</div>}
-            {audio.length > 0 && (
+            {p.tracks && p.tracks.set.rows.length > 0 && <SoundTracksList t={p.tracks} keyHint={p.trackKey} />}
+            {audio.length > 0 && !(p.tracks && p.tracks.set.rows.length > 0) && (
               <>
                 <div className="mb-1 text-white/60">Sound track{audio.length > 1 ? "s" : ""}</div>
                 {audio.length > 1 && (

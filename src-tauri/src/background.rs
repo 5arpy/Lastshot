@@ -350,19 +350,25 @@ fn profiles(app: &AppHandle, state: &AppState, r: &mut Run, s: &Settings, exe: &
         None if active.as_deref().is_some_and(|a| a != "default") => "default".to_string(),
         None => return,
     };
-    let applied = {
+    let (applied, restart) = {
         let mut w = state.settings.write();
+        let before = w.clone();
         let Some(p) = w.profile_by_id(&target).cloned() else { return };
         w.apply_profile_values(&p);
         state.engine.set_buffer_seconds(w.buffer_seconds);
         if let Err(e) = w.save() {
             log::warn!("[background] profile not saved: {e}");
         }
-        (p.name.clone(), w.clone())
+        ((p.name.clone(), w.clone()), before.engine_changed(&w))
     };
     r.last_apply = Some(now);
     let _ = app.emit(crate::commands::EVT_SETTINGS, &applied.1);
     set_active_profile(app, Some(target));
+    // The profile's frame rate and quality run now, not at the next start
+    // (the replay keeps what it holds; a recording is never cut).
+    if restart && state.engine.is_running() {
+        crate::recording::restart_engine_soon(app);
+    }
     crate::recording::notice(app, format!("{} profile active ({exe})", applied.0), "info");
 }
 

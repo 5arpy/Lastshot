@@ -1,4 +1,5 @@
 import { openInTab } from "../lib/openGesture";
+import { usePopupLayer } from "./Popup";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { attachDismiss, useFitInWindow } from "../lib/popupDismiss";
 import { fs, type DriveInfo } from "../lib/files";
@@ -7,6 +8,7 @@ import { cn } from "../utils/cn";
 import * as X from "../lib/explorer";
 import type { Pin } from "../lib/pins";
 import type { DiskInfo } from "../lib/types";
+import { Portal } from "../lib/layers";
 
 /**
  * The navigation pane of the Clips explorer, like File Explorer's: Quick access
@@ -371,6 +373,7 @@ function ExplorerNav(props: Props) {
     if (!menu) return;
     return attachDismiss({ close: () => setMenu(null) });
   }, [menu]);
+  usePopupLayer(() => setMenu(null), menuRef, !!menu, { capture: true });
   useFitInWindow(menuRef, !!menu, [menu]);
   useEffect(() => {
     if (menu) menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
@@ -547,8 +550,8 @@ function ExplorerNav(props: Props) {
           className="m-1.5 mt-0 space-y-1 rounded-md border border-line bg-surface px-2.5 py-2 text-left hover:border-line-3"
         >
           <span className="flex items-baseline justify-between gap-2 text-[11px]">
-            <span className="font-semibold text-ink">Drive {disk.root.replace(/\\$/, "")}</span>
-            <span className={cn("font-mono", low ? "text-warn" : "text-ink-3")}>{formatBytes(disk.freeBytes)} free</span>
+            <span className="min-w-0 truncate font-semibold text-ink">Drive {disk.root.replace(/\\$/, "")}</span>
+            <span className={cn("shrink-0 whitespace-nowrap font-mono", low ? "text-warn" : "text-ink-3")}>{formatBytes(disk.freeBytes)} free</span>
           </span>
           <span className="flex h-1.5 overflow-hidden rounded-full bg-surface-4">
             <span className="h-full bg-accent" style={{ width: `${Math.max(0.5, (props.clipBytes / total) * 100)}%` }} />
@@ -558,7 +561,8 @@ function ExplorerNav(props: Props) {
         </button>
       )}
       {menu && (
-        <div
+        <Portal>
+<div
           ref={menuRef}
           role="menu"
           onMouseDown={(e) => e.stopPropagation()}
@@ -573,7 +577,7 @@ function ExplorerNav(props: Props) {
             e.stopPropagation();
           }}
           style={{ left: menu.x, top: menu.y }}
-          className="fixed z-50 w-52 rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl"
+          className="fixed z-[1000] w-52 rounded-lg border border-line-3 bg-surface-2 py-1 text-[12px] shadow-xl"
         >
           {menuItems(menu.row).map((m, i) =>
             m === "-" ? (
@@ -595,6 +599,7 @@ function ExplorerNav(props: Props) {
             ),
           )}
         </div>
+</Portal>
       )}
     </nav>
   );

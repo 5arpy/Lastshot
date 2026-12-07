@@ -39,6 +39,8 @@ pub struct FsEntry {
     pub dir: bool,
     pub size: u64,
     pub modified_ms: i64,
+    /// When it was made (0 = unknown; `ct:` searches read it).
+    pub created_ms: i64,
     pub hidden: bool,
     pub readonly: bool,
 }
@@ -90,6 +92,12 @@ pub fn entry_of(e: &std::fs::DirEntry) -> Option<FsEntry> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let created_ms = md
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
     Some(FsEntry {
         path: e.path().to_string_lossy().to_string(),
         hidden: attrs & 0x6 != 0 || name.starts_with('$') || name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db"),
@@ -97,6 +105,7 @@ pub fn entry_of(e: &std::fs::DirEntry) -> Option<FsEntry> {
         size: if dir { 0 } else { md.len() },
         dir,
         modified_ms,
+        created_ms,
         name,
     })
 }

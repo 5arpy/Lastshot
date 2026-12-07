@@ -2,11 +2,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ClipMetadata } from "../lib/types";
 import { clock } from "../lib/timefmt";
+import { describeQuery, matchClip, matchName, parseQuery } from "../lib/explorer";
 import { formatRelativeTime } from "../lib/format";
 import { cn } from "../utils/cn";
 import { CloseX } from "../components/Popup";
 import { Thumb } from "../fileview/thumbs";
 import type { NoteInfo, Hit } from "./api";
+import { Portal } from "../lib/layers";
 
 function Frame({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   useEffect(() => {
@@ -20,9 +22,11 @@ function Frame({ title, onClose, children }: { title: string; onClose: () => voi
     return () => window.removeEventListener("keydown", k, true);
   }, [onClose]);
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/30 pt-[12vh]" onMouseDown={(e) => e.target === e.currentTarget && onClose()} role="dialog" aria-modal="true" aria-label={title}>
+    <Portal>
+<div className="fixed inset-0 z-[900] flex items-start justify-center bg-black/30 pt-[12vh]" onMouseDown={(e) => e.target === e.currentTarget && onClose()} role="dialog" aria-modal="true" aria-label={title}>
       <div className="relative flex max-h-[70vh] w-[min(560px,92vw)] flex-col overflow-hidden rounded-xl border border-pop-line bg-pop shadow-2xl">{children}<CloseX corner onClick={onClose} /></div>
     </div>
+</Portal>
   );
 }
 
@@ -100,13 +104,14 @@ export function PickList({ title, placeholder, rows, onQuery, onClose, empty }: 
 export function ClipPicker({ clips, onPick, onClose }: { clips: ClipMetadata[]; onPick: (c: ClipMetadata) => void; onClose: () => void }) {
   const [q, setQ] = useState("");
   const rows = useMemo<Row[]>(() => {
-    const w = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const pq = parseQuery(q);
     return clips
-      .filter((c) => !c.writing && w.every((x) => `${c.title} ${c.game ?? ""} ${c.tags.join(" ")}`.toLowerCase().includes(x)))
+      .filter((c) => !c.writing && matchClip(pq, c))
       .slice(0, 80)
       .map((c) => ({ key: c.path, title: c.title, sub: [c.game, clock(c.duration_seconds), formatRelativeTime(c.created_unix_ms)].filter(Boolean).join("  ·  "), thumb: { path: c.path, have: c.thumbnail }, run: () => onPick(c) }));
   }, [clips, q, onPick]);
-  return <PickList title="Add a clip to the note" placeholder="Search your clips by name, game or tag" rows={rows} onQuery={setQ} onClose={onClose} empty={clips.length ? "No clip matches." : "No clips yet. Save one with your replay key, then add it here."} />;
+  // The picker is the whole library (no folder in view), so it filters only: the same words as every box (game:x, tag:y, .mp4, >20mb, -word).
+  return <PickList title="Add a clip to the note" placeholder="Search all your clips: name, game:, tag:, .mp4, >20mb" rows={rows} onQuery={setQ} onClose={onClose} empty={clips.length ? `No clip matches ${describeQuery(q.trim()).sentence || q.trim()}` : "No clips yet. Save one with your replay key, then add it here."} />;
 }
 
 /** Ctrl+P: every note, the clips of the library, and the text hits across notes, in one list. */
@@ -118,7 +123,7 @@ export function Switcher({ notes, clips, hits, onQuery, onNote, onClip, onClose 
     const seen = new Set<string>();
     const ns = [...notes].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.modifiedMs - a.modifiedMs);
     for (const n of ns) {
-      if (w.length && !w.every((x) => `${n.name} ${n.title} ${n.folder} ${n.tags.join(" ")}`.toLowerCase().includes(x))) continue;
+      if (w.length && !matchName(q, n.name, false, [n.title, n.folder, ...n.tags].join(" | "))) continue;
       seen.add(n.id);
       out.push({ key: `n:${n.id}`, title: n.name, sub: n.folder || n.preview, badge: n.pinned ? "pinned" : n.folder ? undefined : undefined, run: (t) => onNote(n.id, t) });
       if (out.length >= 30) break;
@@ -129,7 +134,7 @@ export function Switcher({ notes, clips, hits, onQuery, onNote, onClip, onClose 
       let shown = 0;
       for (const c of clips) {
         if (shown >= 8) break;
-        if (c.writing || !w.every((x) => `${c.title} ${c.game ?? ""}`.toLowerCase().includes(x))) continue;
+        if (c.writing || !matchClip(q, c)) continue;
         shown++;
         out.push({ key: `c:${c.path}`, title: c.title, sub: [c.game, clock(c.duration_seconds)].filter(Boolean).join("  ·  "), badge: "clip", thumb: { path: c.path, have: c.thumbnail }, run: (t) => onClip(c, t) });
       }

@@ -47,6 +47,9 @@ pub struct StreamInfo {
     pub header: Vec<u8>,
     /// (sample rate, channels, bitrate) of the AAC track, if any.
     pub audio: Option<(u32, u16, u32)>,
+    /// Separate sound tracks after the mix, by name ("Valorant", "Discord",
+    /// "Mic"), each in the mix's format. Empty: the mix alone.
+    pub parts: Vec<String>,
 }
 
 enum Out {
@@ -77,6 +80,9 @@ pub struct StreamWriter {
     /// How many samples a plain file will hold (a replay knows): the room
     /// kept for its index.
     expect_samples: Option<u64>,
+    /// Per separate track: something other than silence was written. A
+    /// track that stayed silent is left out of the finished MP4.
+    heard: Vec<bool>,
 }
 
 /// Video ticks per second: exact frame steps for whole frame rates.
@@ -92,7 +98,8 @@ impl StreamWriter {
     /// Nothing is created on disk until the first key frame.
     pub fn new(path: &Path, format: Format, mode: Mode, info: StreamInfo) -> Self {
         let vts = video_timescale(info.fps_num, info.fps_den);
-        Self { path: path.to_path_buf(), format, mode, info, vts, out: None, video_frames: 0, audio_frames: 0, end_hns: 0, expect_samples: None }
+        let heard = vec![false; info.parts.len()];
+        Self { path: path.to_path_buf(), format, mode, info, vts, out: None, video_frames: 0, audio_frames: 0, end_hns: 0, expect_samples: None, heard }
     }
 
     /// The number of samples (video and sound) that will be written, when
@@ -161,6 +168,56 @@ impl StreamWriter {
         Ok(true)
     }
 
+    /// One AAC frame of separate sound track k (0 = the first after the
+    /// mix), at pts_hns file time. Skipped like write_audio.
+    pub fn write_part(&mut self, k: usize, data: &[u8], pts_hns: i64, dur_hns: i64) -> io::Result<bool> {
+        let Some((rate, ..)) = self.info.audio else {
+            return Ok(false);
+        };
+        if k >= self.info.parts.len() || pts_hns < 0 || data.is_empty() {
+            return Ok(false);
+        }
+        let track = 2 + k;
+        let dts = hns_to_ticks(pts_hns, rate);
+        let dur = hns_to_ticks(dur_hns.max(1), rate).clamp(1, u32::MAX as i64) as u32;
+        let fill = |b: &mut Vec<u8>| b.extend_from_slice(data);
+        match self.out.as_mut() {
+            Some(Out::Mp4(w)) => {
+                w.write_sample(track, dts, 0, true, dur, fill)?;
+            }
+            Some(Out::Mkv(w)) => w.write_sample(track, dts, true, dur, fill)?,
+            None => return Ok(false),
+        }
+        if !self.heard[k] && !codec::is_silent_aac(data) {
+            self.heard[k] = true;
+        }
+        Ok(true)
+    }
+
+    /// Which separate tracks had sound so far (the rest are left out).
+    pub fn heard(&self) -> &[bool] {
+        &self.heard
+    }
+
+    /// The separate sound tracks this file has (names, in order).
+    pub fn parts(&self) -> &[String] {
+        &self.info.parts
+    }
+
+    /// Names the separate sound tracks again before the file is finished
+    /// (MP4: the finished index; an MKV keeps the names it started with).
+    pub fn rename_parts(&mut self, names: &[String]) {
+        for (k, n) in names.iter().enumerate().take(self.info.parts.len()) {
+            if n.is_empty() {
+                continue;
+            }
+            self.info.parts[k] = n.clone();
+            if let Some(Out::Mp4(w)) = self.out.as_mut() {
+                w.rename(2 + k, n.clone());
+            }
+        }
+    }
+
     fn open(&mut self, keyframe: &[u8]) -> io::Result<()> {
         let i = &self.info;
         let config = codec::video_config(i.codec, &i.header, keyframe)
@@ -170,7 +227,12 @@ impl StreamWriter {
         video.bitrate = i.bitrate;
         let mut tracks = vec![video];
         if let Some((rate, channels, bitrate)) = i.audio {
-            tracks.push(TrackConfig::aac(rate, channels, bitrate));
+            let mix = TrackConfig::aac(rate, channels, bitrate);
+            // Named only beside separate tracks (a lone track needs no name).
+            tracks.push(if i.parts.is_empty() { mix } else { mix.named("Mix") });
+            for p in &i.parts {
+                tracks.push(TrackConfig::aac(rate, channels, bitrate).named(p.clone()));
+            }
         }
         self.out = Some(match self.format {
             Format::Mp4 => Out::Mp4(Mp4Writer::create_with(&self.path, self.mode, tracks, self.expect_samples.map(super::mp4::moov_reserve_for))?),
@@ -209,7 +271,16 @@ impl StreamWriter {
         let (video_frames, audio_frames, seconds) = (self.video_frames, self.audio_frames, self.seconds());
         match self.out {
             None => Ok(None),
-            Some(Out::Mp4(w)) => {
+            Some(Out::Mp4(mut w)) => {
+                // A separate track nothing was heard on (Discord open but
+                // nobody talking) is left out: no silent "Voice chat" track.
+                // One kind of sound alone is the mix already: no copy of it.
+                let lone = self.heard.iter().filter(|h| **h).count() < 2;
+                for (k, heard) in self.heard.iter().enumerate() {
+                    if !heard || lone {
+                        w.leave_out(2 + k);
+                    }
+                }
                 let f = w.finish()?;
                 Ok(Some(Written { bytes: f.bytes, seconds: f.seconds.max(seconds), video_frames, audio_frames }))
             }
@@ -255,6 +326,7 @@ mod tests {
             bitrate: 1_000_000,
             header: s.header(),
             audio: audio.then_some((48_000, 2, 192_000)),
+            parts: Vec::new(),
         }
     }
 

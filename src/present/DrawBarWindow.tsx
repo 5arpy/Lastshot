@@ -1,3 +1,4 @@
+import { isTextField } from "../lib/keyFocus";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isTauri, lastshot } from "../lib/bridge";
 import { setShortcutOverrides } from "../lib/shortcuts";
@@ -136,7 +137,7 @@ export default function DrawBarWindow() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+      if (isTextField(t)) return;
       if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
       e.preventDefault();
       if (isTauri()) void lastshot.drawBarCmd({ t: "key", key: e.key, code: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey });

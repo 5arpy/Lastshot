@@ -69,7 +69,7 @@ export interface TreeOpts {
   groupMs: number;
 }
 
-export const DEFAULT_TREE: TreeOpts = { mode: "tree", maxNodes: 200, maxBytes: 64 * 1024 * 1024, groupMs: 700 };
+export const DEFAULT_TREE: TreeOpts = { mode: "tree", maxNodes: 200, maxBytes: 64 * 1024 * 1024, groupMs: 600 };
 
 export interface CommitIn<S> {
   label: string;

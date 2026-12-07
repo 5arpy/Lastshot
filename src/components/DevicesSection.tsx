@@ -25,6 +25,8 @@ import AppsList from "./AppsList";
 import GuardQuestion from "./GuardQuestion";
 import SoundKeysTab from "./SoundKeysTab";
 import { errSentence, errText } from "../lib/errors";
+import { applySound, PUTBACK_EVENT, putBackData, putBackLabel } from "../lib/history/ops";
+import { scopeHere } from "../lib/history/scope";
 
 /**
  * Audio → Devices: Lastshot in place of Windows' sound settings. Default
@@ -334,17 +336,41 @@ function AutoChanges({
   const [all, setAll] = useState(false);
   const [back, setBack] = useState<Change[] | null>(null);
   const list: AutoChange[] = view.changes ?? [];
+  // A put-back is a step of the Settings history (card T16): Ctrl+Z gives the change back, Ctrl+Y puts it
+  // back again. `again` = that step was undone, so the row shows the change and its Undo once more.
+  const [again, setAgain] = useState<Record<number, boolean>>({});
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ id: number; back: boolean }>).detail;
+      setAgain((a) => ({ ...a, [d.id]: !d.back }));
+      void guard.status().then(onView, () => undefined);
+    };
+    window.addEventListener(PUTBACK_EVENT, on);
+    return () => window.removeEventListener(PUTBACK_EVENT, on);
+  }, [onView]);
   const snap = view.latestAuto ?? null;
   if (list.length === 0 && !(snap && pro.guardApi)) return null;
   const shown = all ? list : list.slice(0, 3);
-  const undo = (c: AutoChange) =>
-    guard
-      .undo(c.id)
-      .then((v) => {
-        onView(v);
-        onToast("ok", "Undone", c.text);
-      })
-      .catch((e) => onToast("err", "Could not undo it", errSentence(e)));
+  const undo = async (c: AutoChange, at: Element) => {
+    if (!c.undo) return;
+    // The step goes to the history of the place the button is in (the Sound tab: its Ctrl+Z), taken before the row changes.
+    const scope = scopeHere(at);
+    const label = putBackLabel(c.undo);
+    try {
+      const data = await putBackData(c.id, c.undo, view.defaults ?? []);
+      if (c.undone && again[c.id] && data) {
+        // The guard put it back once already (its own undo runs once): the plain setters do it this time.
+        await applySound(data.after);
+        void guard.status().then(onView, () => undefined);
+      } else onView(await guard.undo(c.id));
+      setAgain((a) => ({ ...a, [c.id]: false }));
+      if (data) scope.recordCmd(label, { kind: "guard.putBack", data }, { noGroup: true });
+      else scope.irreversible(label, "Windows has no way to move an app's sound back without leaving a rule; pick the device in the app's row");
+      onToast("ok", `Undone: ${c.text}`, data ? "Ctrl+Z gives the change back" : "");
+    } catch (e) {
+      onToast("err", "Could not undo it", errSentence(e));
+    }
+  };
   return (
     <div className="mb-3 rounded-lg border border-line bg-surface-2 px-3 py-2" data-testid="auto-changes">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -414,15 +440,15 @@ function AutoChanges({
         <ul className="mt-1.5 space-y-1">
           {shown.map((c) => (
             <li key={c.id} className="flex items-center gap-2 text-[11px]">
-              <span className="w-14 shrink-0 text-ink-4">{timeLabel(c.time)}</span>
-              <span className={cn("min-w-0 flex-1", c.undone ? "text-ink-4 line-through" : "text-ink-3")}>{c.text}</span>
-              {c.undone ? (
+              <span className="shrink-0 whitespace-nowrap tabular-nums text-ink-4">{timeLabel(c.time)}</span>
+              <span className={cn("min-w-0 flex-1", c.undone && !again[c.id] ? "text-ink-4 line-through" : "text-ink-3")}>{c.text}</span>
+              {c.undone && !again[c.id] ? (
                 <span className="shrink-0 text-ink-4">Undone</span>
               ) : (
                 c.undo && (
                   <button
                     type="button"
-                    onClick={() => void undo(c)}
+                    onClick={(e) => void undo(c, e.currentTarget)}
                     className="shrink-0 rounded border border-line bg-surface-3 px-2 py-0.5 font-semibold text-ink-2 hover:text-ink"
                   >
                     Undo

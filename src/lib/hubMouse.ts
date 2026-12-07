@@ -24,6 +24,7 @@
  * handled once per frame.
  */
 import { lastshot } from "./bridge";
+import { wheelMoves, wheelPolicy } from "./valueControl";
 
 /**
  * The real :hover and :active never fire without a real mouse on the page:
@@ -103,6 +104,8 @@ export function stepField(el: Element, up: boolean): boolean {
 export function stepSlider(el: Element, up: boolean): boolean {
   const sl = el.closest<HTMLElement>('[role="slider"]');
   if (!sl || sl.getAttribute("aria-disabled") === "true") return false;
+  // The same wheel setting as everywhere (Settings: "Mouse wheel over a value"): the volume alone, every value, or none.
+  if (!wheelMoves(wheelPolicy(), { focused: false, alt: false, alone: sl.hasAttribute("data-wheel-alone") })) return false;
   sl.dispatchEvent(new KeyboardEvent("keydown", { key: up ? "ArrowUp" : "ArrowDown", bubbles: true, cancelable: true }));
   return true;
 }

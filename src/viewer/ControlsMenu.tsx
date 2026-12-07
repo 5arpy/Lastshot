@@ -4,8 +4,10 @@
  * there is room, scrolls when there is not. Arrows move, Enter runs, Esc closes.
  */
 import { useEffect, useRef } from "react";
+import { usePopupLayer } from "../components/Popup";
 import { cn } from "../utils/cn";
 import { attachDismiss, useFitInWindow } from "../lib/popupDismiss";
+import { Portal } from "../lib/layers";
 
 export interface MenuRow {
   label: string;
@@ -14,6 +16,8 @@ export interface MenuRow {
   /** Shown with a check mark (a toggle that is on). */
   on?: boolean;
   off?: boolean;
+  /** Left out of the menu: a row that can never apply to this file (video-only rows on a picture). */
+  hide?: boolean;
   danger?: boolean;
   run: () => void;
 }
@@ -51,10 +55,12 @@ export default function ControlsMenu({
     };
   }, []);
   useFitInWindow(ref);
+  // Esc is the stack's (one layer per press, from anywhere while this is the top one); the focus goes back through `back` below.
+  usePopupLayer(onClose, ref, true, { anywhere: true, restore: false });
   const onKey = (e: React.KeyboardEvent) => {
     const list = Array.from(ref.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
     const i = list.indexOf(document.activeElement as HTMLButtonElement);
-    if (e.key === "Escape" || e.key === "Tab") onClose();
+    if (e.key === "Tab") onClose();
     else if (e.key === "ArrowDown") list[(i + 1) % list.length]?.focus();
     else if (e.key === "ArrowUp") list[(i - 1 + list.length) % list.length]?.focus();
     else if (e.key === "Home") list[0]?.focus();
@@ -78,7 +84,8 @@ export default function ControlsMenu({
     ? { left, width: W, top: anchor.bottom + 6, maxHeight: window.innerHeight - anchor.bottom - 14 }
     : { left, width: W, bottom: window.innerHeight - anchor.top + 6, maxHeight: anchor.top - 14 };
   return (
-    <div
+    <Portal>
+<div
       ref={ref}
       role="menu"
       aria-label={label}
@@ -86,7 +93,7 @@ export default function ControlsMenu({
       onContextMenu={(e) => e.preventDefault()}
       onKeyDown={onKey}
       style={{ ...style, gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))` }}
-      className="fixed z-[80] overflow-y-auto rounded-lg border border-line-3 bg-surface-2 p-1.5 text-[12px] shadow-xl grid items-start gap-x-1.5"
+      className="fixed z-[1000] overflow-y-auto rounded-lg border border-line-3 bg-surface-2 p-1.5 text-[12px] shadow-xl grid items-start gap-x-1.5"
       data-testid="viewer-controls-menu"
     >
       {cols.map((col, ci) => (
@@ -121,5 +128,6 @@ export default function ControlsMenu({
         </div>
       ))}
     </div>
+</Portal>
   );
 }

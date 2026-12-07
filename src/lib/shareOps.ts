@@ -33,6 +33,8 @@ export interface ShareHandlers {
   copy: () => void;
   /** Shrink (or copy as it is when it fits) under `limitMb`. */
   shrink: (limitMb: number) => void;
+  /** Send to a Discord channel (its index in Settings; -1 opens Settings), shrunk to `limitMb` when it does not fit. Left out where a host cannot send (the rows then hide). */
+  discord?: (limitMb: number, channel: number) => void;
   /** Open the editor with the clip: Export… or Make vertical short. */
   edit: (intent: EditorIntent) => void;
   toast: (tone: "ok" | "info" | "err", title: string, body?: string) => void;
@@ -40,7 +42,7 @@ export interface ShareHandlers {
 }
 
 /** The facts of the clip, or of its marked part (its size is estimated by length). */
-export function shareInput(s: ShareSubject, limitMb: number, part: SharePart | null | undefined, native: boolean): ShareInput {
+export function shareInput(s: ShareSubject, limitMb: number, part: SharePart | null | undefined, native: boolean, channels?: string[]): ShareInput {
   const whole = !part || (part.start <= 0.05 && part.end >= s.seconds - 0.05);
   const seconds = whole ? s.seconds : Math.max(0.1, part!.end - part!.start);
   return {
@@ -49,6 +51,7 @@ export function shareInput(s: ShareSubject, limitMb: number, part: SharePart | n
     part: !whole,
     video: s.video,
     native,
+    channels,
   };
 }
 
@@ -56,6 +59,7 @@ export function shareOps(s: ShareSubject, part: SharePart | null | undefined, h:
   return {
     copy: () => h.copy(),
     shrink: (mb) => h.shrink(mb),
+    discord: h.discord ? (mb, channel) => h.discord!(mb, channel ?? -1) : undefined,
     export: () => h.edit("export"),
     vertical: () => h.edit("vertical"),
     gif: (mb) => {

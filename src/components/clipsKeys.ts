@@ -37,6 +37,7 @@ export const CLIPS_KEYS: { id: string; keys: string; label: string; group: strin
   { id: "move-to", keys: "Ctrl+Shift+M", label: "Move to…", group: "Files" },
   { id: "copy-to", keys: "Ctrl+Shift+Y", label: "Copy to…", group: "Files" },
   { id: "copy-path", keys: "Ctrl+Shift+C", label: "Copy path", group: "Files" },
+  { id: "show-folder", keys: "Ctrl+Shift+L", label: "Show in folder (open file location)", group: "Files" },
   { id: "undo", keys: "Ctrl+Z", label: "Undo", group: "Files" },
   { id: "redo", keys: "Ctrl+Y | Ctrl+Shift+Z", label: "Redo", group: "Files" },
   { id: "properties", keys: "Alt+Enter", label: "Properties", group: "Files" },

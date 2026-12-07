@@ -4,6 +4,8 @@
  * `TextAskHost`; a second one while one is open answers the first with null.
  * Used by the shared clip actions (Rename, Tag) on surfaces with no field of their own.
  */
+import type { NameRules } from "./checkName";
+
 export interface TextAskOpts {
   title: string;
   /** The primary button names the act: "Rename", "Add tag". */
@@ -13,6 +15,8 @@ export interface TextAskOpts {
   placeholder?: string;
   /** Selects only the part before the extension (a file name). */
   stem?: boolean;
+  /** The name rules (checkName): a problem is said inside the dialog and the button waits. Omit for free text. */
+  rules?: NameRules;
 }
 interface Pending extends TextAskOpts {
   resolve: (text: string | null) => void;

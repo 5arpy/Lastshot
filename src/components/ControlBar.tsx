@@ -59,8 +59,8 @@ const ICON = "h-4 w-4 fill-none stroke-current";
 
 /** 12.3 MB / 1.24 GB */
 function sizeText(bytes: number): string {
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
-  return `${(bytes / 1e6).toFixed(bytes >= 1e8 ? 0 : 1)} MB`;
+  if (bytes >= 2 ** 30) return `${(bytes / 2 ** 30).toFixed(2)} GB`;
+  return `${(bytes / 2 ** 20).toFixed(bytes >= 1e8 ? 0 : 1)} MB`;
 }
 
 /**

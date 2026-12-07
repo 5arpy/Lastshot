@@ -213,180 +213,19 @@ export function recentClips(clips: readonly ClipMetadata[], now = Date.now()): E
     .map((clip) => ({ kind: "clip" as const, clip }));
 }
 
-/**
- * A search as typed (the same rules as the Rust side, src-tauri/src/fs_search.rs):
- * words (all must match), "a phrase", -not, wildcards (*.mp4, r?d*), ext:png,jpg,
- * is:folder or is:file.
- */
-export interface SearchQuery {
-  words: string[];
-  not: string[];
-  globs: RegExp[];
-  exts: string[];
-  kind: "any" | "file" | "folder";
-  /** `size:>100mb`, `size:large` (bytes; a size filter leaves folders out, like Explorer). */
-  minSize?: number;
-  maxSize?: number;
-  /** `date:today`, `date:7d`, `date:>2026-01-01` (ms since 1970, resolved on the local clock). */
-  after?: number;
-  before?: number;
-  /** `game:valorant` (a clip's game; on disk, part of the name). */
-  games: string[];
-}
+/** The search grammar lives in ./searchQuery (one parser for every box); re-exported so callers keep importing from here. */
+import { parseQuery, queryEmpty, entryMatches } from "./searchQuery";
+export { KIND_EXTS, parseSize, parseDate, dateRange, parseQuery, queryEmpty, entryMatches, nameMatches, matchName, matchDiskEntry, describeQuery, diskQuery } from "./searchQuery";
+import type { SearchQuery } from "./searchQuery";
+export type { SearchQuery, Facts } from "./searchQuery";
 
-/** `kind:` words and the extensions they stand for. */
-export const KIND_EXTS: Record<string, string[]> = {
-  video: ["mp4", "mkv", "mov", "webm", "avi", "wmv", "flv", "m4v", "ts", "mts"],
-  picture: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "svg", "ico"],
-  audio: ["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma"],
-  document: ["txt", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "md", "rtf", "csv", "json", "odt"],
-  archive: ["zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst"],
-  app: ["exe", "msi", "lnk", "bat", "cmd", "ps1"],
-};
-const KIND_ALIAS: Record<string, string> = {
-  video: "video", videos: "video", movie: "video", clip: "video", clips: "video",
-  picture: "picture", pictures: "picture", image: "picture", images: "picture", photo: "picture", photos: "picture", pic: "picture", screenshot: "picture", screenshots: "picture",
-  audio: "audio", music: "audio", sound: "audio", song: "audio", songs: "audio",
-  doc: "document", docs: "document", document: "document", documents: "document", text: "document",
-  archive: "archive", archives: "archive", zip: "archive", compressed: "archive",
-  app: "app", apps: "app", program: "app", programs: "app",
-};
+/** What a search may test on a clip (its title, game and tags are words too). */
+export const clipFacts = (c: ClipMetadata) => ({ path: c.path, extra: [c.title, clipGame(c), ...c.tags].join(" | "), size: c.size_bytes, modified: c.created_unix_ms, created: c.created_unix_ms, game: clipGame(c), tags: c.tags, duration: c.duration_seconds, res: c.height });
 
-/** `100mb`, `1.5 GB`, `20k`, `512` → bytes (null when it is not a size). */
-export function parseSize(s: string): number | null {
-  const m = /^(\d+(?:\.\d+)?)\s*(k|m|g|t)?i?b?$/i.exec(s.trim());
-  if (!m) return null;
-  const unit = (m[2] ?? "").toLowerCase();
-  const mult = unit === "k" ? 1024 : unit === "m" ? 1024 ** 2 : unit === "g" ? 1024 ** 3 : unit === "t" ? 1024 ** 4 : 1;
-  return Math.round(parseFloat(m[1]) * mult);
-}
-const SIZE_WORDS: Record<string, [number | undefined, number | undefined]> = {
-  empty: [undefined, 0],
-  tiny: [undefined, 16 * 1024],
-  small: [undefined, 1024 ** 2],
-  medium: [1024 ** 2, 128 * 1024 ** 2],
-  large: [128 * 1024 ** 2, 1024 ** 3],
-  huge: [1024 ** 3, 4 * 1024 ** 3],
-  gigantic: [4 * 1024 ** 3, undefined],
-};
-
-/** Local midnight of the day `now` is in. */
-const dayStart = (now: number) => {
-  const d = new Date(now);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
-};
-/** `today`, `yesterday`, `week`, `month`, `year`, `7d`, `2w`, `3m`, `>2026-01-01`, `<2026-01-01`, `2026-11-30` → [after, before). */
-export function parseDate(v: string, now = Date.now()): [number | undefined, number | undefined] | null {
-  const DAY = 86_400_000;
-  const t = dayStart(now);
-  switch (v) {
-    case "today":
-      return [t, undefined];
-    case "yesterday":
-      return [t - DAY, t];
-    case "week":
-    case "thisweek":
-      return [t - 6 * DAY, undefined];
-    case "month":
-    case "thismonth": {
-      const d = new Date(now);
-      return [new Date(d.getFullYear(), d.getMonth(), 1).getTime(), undefined];
-    }
-    case "year":
-    case "thisyear":
-      return [new Date(new Date(now).getFullYear(), 0, 1).getTime(), undefined];
-  }
-  const rel = /^(\d+)(d|w|m|y)$/.exec(v);
-  if (rel) {
-    const n = parseInt(rel[1], 10);
-    const days = rel[2] === "d" ? n : rel[2] === "w" ? n * 7 : rel[2] === "m" ? n * 30 : n * 365;
-    return [t - (days - 1) * DAY, undefined];
-  }
-  const abs = /^(>=?|<=?)?(\d{4})-(\d{1,2})(?:-(\d{1,2}))?$/.exec(v);
-  if (abs) {
-    const from = new Date(+abs[2], +abs[3] - 1, abs[4] ? +abs[4] : 1).getTime();
-    const to = abs[4] ? from + DAY : new Date(+abs[2], +abs[3], 1).getTime();
-    if (abs[1]?.startsWith(">")) return [abs[1] === ">=" ? from : to, undefined];
-    if (abs[1]?.startsWith("<")) return [undefined, abs[1] === "<=" ? to : from];
-    return [from, to];
-  }
-  return null;
-}
-
-export function parseQuery(input: string, now = Date.now()): SearchQuery {
-  const out: SearchQuery = { words: [], not: [], globs: [], exts: [], kind: "any", games: [] };
-  const toks: string[] = [];
-  let cur = "";
-  let quoted = false;
-  for (const c of input) {
-    if (c === '"') quoted = !quoted;
-    else if (/\s/.test(c) && !quoted) {
-      if (cur) toks.push(cur);
-      cur = "";
-    } else cur += c;
-  }
-  if (cur) toks.push(cur);
-  for (const t of toks) {
-    const l = t.toLowerCase();
-    const ext = /^(?:ext|type):(.*)$/.exec(l);
-    const is = /^(?:is|kind):(.*)$/.exec(l);
-    const size = /^size:(.*)$/.exec(l);
-    const date = /^(?:date|modified|dm):(.*)$/.exec(l);
-    const game = /^game:(.+)$/.exec(l);
-    if (ext) out.exts.push(...ext[1].split(/[,;|]/).map((e) => e.trim().replace(/^[.*]+/, "")).filter(Boolean));
-    else if (is) {
-      for (const k of is[1].split(/[,;|]/)) {
-        if (/^(folders?|dir|directory)$/.test(k)) out.kind = "folder";
-        else if (/^files?$/.test(k)) out.kind = "file";
-        else if (KIND_ALIAS[k]) out.exts.push(...KIND_EXTS[KIND_ALIAS[k]]);
-      }
-    } else if (size) {
-      const v = size[1];
-      const w = SIZE_WORDS[v];
-      const cmp = /^(>=?|<=?)(.+)$/.exec(v);
-      if (w) [out.minSize, out.maxSize] = w;
-      else if (cmp && parseSize(cmp[2]) !== null) {
-        if (cmp[1].startsWith(">")) out.minSize = parseSize(cmp[2])!;
-        else out.maxSize = parseSize(cmp[2])!;
-      }
-    } else if (date) {
-      const r = parseDate(date[1], now);
-      if (r) [out.after, out.before] = r;
-    } else if (game) out.games.push(game[1]);
-    else if (l.length > 1 && l.startsWith("-")) out.not.push(l.slice(1));
-    else if (/[*?]/.test(l)) out.globs.push(new RegExp("^" + l.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "s"));
-    else out.words.push(l);
-  }
-  return out;
-}
-
-/** Nothing to look for yet (only "-x" or "ext:" with no value). */
-export const queryEmpty = (q: SearchQuery) =>
-  !q.words.length && !q.globs.length && !q.exts.length && q.kind === "any" && !q.games.length && q.minSize === undefined && q.maxSize === undefined && q.after === undefined && q.before === undefined;
-
-/** The name test plus size, date and game (`game` = a clip's game; files on disk have none and match by name). */
-export function entryMatches(q: SearchQuery, name: string, dir: boolean, o: { extra?: string; size?: number; modified?: number; game?: string } = {}): boolean {
-  if ((q.minSize !== undefined || q.maxSize !== undefined) && (dir || o.size === undefined || (q.minSize !== undefined && o.size < q.minSize) || (q.maxSize !== undefined && o.size > q.maxSize))) return false;
-  if ((q.after !== undefined || q.before !== undefined) && (o.modified === undefined || (q.after !== undefined && o.modified < q.after) || (q.before !== undefined && o.modified >= q.before))) return false;
-  if (q.games.length) {
-    const g = (o.game ?? "").toLowerCase();
-    const lower = name.toLowerCase();
-    if (!q.games.every((x) => (g ? g.includes(x) : lower.includes(x)))) return false;
-  }
-  return nameMatches(q, name, dir, o.extra ?? "");
-}
-
-/** Whether a name fits; `extra` is more text the words may also match (a clip's game, tags). */
-export function nameMatches(q: SearchQuery, name: string, dir: boolean, extra = ""): boolean {
-  if ((q.kind === "file" && dir) || (q.kind === "folder" && !dir)) return false;
-  const lower = name.toLowerCase();
-  if (q.exts.length) {
-    const i = lower.lastIndexOf(".");
-    if (dir || i < 0 || !q.exts.includes(lower.slice(i + 1))) return false;
-  }
-  const hay = extra ? lower + " | " + extra.toLowerCase() : lower;
-  return q.words.every((w) => hay.includes(w)) && !q.not.some((w) => lower.includes(w)) && q.globs.every((g) => g.test(lower));
+/** One clip against one typed query (every box that lists clips: hub, pickers, media bin, library). A parsed query is reused by passing it. */
+export function matchClip(q: string | SearchQuery, c: ClipMetadata): boolean {
+  const pq = typeof q === "string" ? parseQuery(q) : q;
+  return entryMatches(pq, c.file_name, false, clipFacts(c));
 }
 
 /** Search: in the current folder (and its subfolders), or everywhere. */
@@ -394,7 +233,7 @@ export function searchClips(clips: readonly ClipMetadata[], q: string, within: s
   const pq = parseQuery(q);
   if (queryEmpty(pq)) return [];
   return clips
-    .filter((c) => (!within || isInside(c.path, within)) && entryMatches(pq, c.file_name, false, { extra: [c.title, clipGame(c), ...c.tags].join(" | "), size: c.size_bytes, modified: c.created_unix_ms, game: clipGame(c) }))
+    .filter((c) => (!within || isInside(c.path, within)) && entryMatches(pq, c.file_name, false, clipFacts(c)))
     .sort(byNewest)
     .map((clip) => ({ kind: "clip" as const, clip }));
 }
@@ -628,6 +467,7 @@ export interface Listed {
   dir: boolean;
   size: number;
   modifiedMs: number;
+  createdMs?: number;
   readonly?: boolean;
 }
 
@@ -777,6 +617,23 @@ export function scopeAt(scope: SearchScope, loc: Loc): SearchScope {
 export const SCOPE_KEY = "lastshot.files.searchScope";
 export const RECENT_KEY = "lastshot.files.recentSearches";
 
+/** Settings > Files > "Search looks in": where a search in a folder starts ("below" unless the user chose only that folder). */
+export const LOOKS_IN_KEY = "lastshot.files.searchLooksIn";
+export function readLooksIn(): "here" | "below" {
+  try {
+    return localStorage.getItem(LOOKS_IN_KEY) === "here" ? "here" : "below";
+  } catch {
+    return "below";
+  }
+}
+export function writeLooksIn(v: "here" | "below"): void {
+  try {
+    localStorage.setItem(LOOKS_IN_KEY, v);
+  } catch {
+    /* not remembered */
+  }
+}
+
 export function readScope(): SearchScope {
   try {
     const v = localStorage.getItem(SCOPE_KEY);
@@ -811,12 +668,27 @@ export function rememberSearch(q: string): string[] {
 }
 
 /** A search a new Files tab starts with ("open the results in a new tab"); the tab that opens next takes it. */
+// Also kept in localStorage for a few seconds: the hub (another window) hands its search to the main window's new Files tab.
 let pendingSearch: { q: string; scope: SearchScope; loc: Loc; at: number } | null = null;
-export const setPendingSearch = (q: string, scope: SearchScope, loc: Loc) => void (pendingSearch = { q, scope, loc, at: Date.now() });
+const PENDING_KEY = "lastshot.pendingSearch";
+export const setPendingSearch = (q: string, scope: SearchScope, loc: Loc) => {
+  pendingSearch = { q, scope, loc, at: Date.now() };
+  try {
+    localStorage.setItem(PENDING_KEY, JSON.stringify(pendingSearch));
+  } catch {
+    /* this window only */
+  }
+};
 export function takePendingSearch(): { q: string; scope: SearchScope; loc: Loc } | null {
-  const p = pendingSearch;
+  let p = pendingSearch;
   pendingSearch = null;
-  return p && Date.now() - p.at < 8000 ? p : null;
+  try {
+    if (!p) p = JSON.parse(localStorage.getItem(PENDING_KEY) || "null");
+    localStorage.removeItem(PENDING_KEY);
+  } catch {
+    /* nothing kept */
+  }
+  return p && typeof p.q === "string" && Date.now() - p.at < 8000 ? p : null;
 }
 
 /** The same item once (by path), first one wins. */

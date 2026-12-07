@@ -18,11 +18,12 @@ export interface ClipFacts {
   hasAudio: boolean;
 }
 
-/** Decimal MB: Discord, mail and browsers all count 1 MB as 1,000,000 bytes. */
-export const MB = 1_000_000;
+/** MB as Explorer counts it (1 KB = 1024 B), the same unit as every size we show and as Discord's limit (20 MiB). */
+import { MB } from "./format";
+export { MB };
 
 /** The limits offered at the point of action; Settings' value is the default (F04). */
-export const LIMIT_CHOICES = [10, 25, 50, 100] as const;
+export const LIMIT_CHOICES = [10, 20, 50, 100] as const;
 
 // ---- the same numbers as media/shrink.rs (keep them in step) -------------------------------------
 const AUDIO_BPS = 96_000;
@@ -93,7 +94,7 @@ export function mbText(bytes: number): string {
   const mb = bytes / MB;
   if (mb >= 10) return `${Math.round(mb)} MB`;
   if (mb >= 1) return `${mb.toFixed(1).replace(/\.0$/, "")} MB`;
-  return `${Math.max(1, Math.round(bytes / 1000))} KB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 /** "1280×720 · 30 fps". */
@@ -122,7 +123,7 @@ export function planLine(_facts: ClipFacts, limitMb: number, plan: SharePlan): s
 
 // ---- the menu ------------------------------------------------------------------------------------
 
-export type ShareId = "copy" | "shrink" | "export" | "vertical" | "gif" | "caption";
+export type ShareId = "copy" | "shrink" | "export" | "vertical" | "gif" | "caption" | "discord";
 
 export interface ShareRow {
   id: ShareId;
@@ -135,6 +136,8 @@ export interface ShareRow {
   off?: boolean;
   /** Why it is off (the tooltip). */
   why?: string;
+  /** Send to Discord: the channel's index in Settings; -1 = none set up yet (the row opens Settings). */
+  channel?: number;
 }
 
 export interface ShareInput {
@@ -146,6 +149,8 @@ export interface ShareInput {
   video: boolean;
   /** Running in the app (the browser preview cannot encode). */
   native: boolean;
+  /** The names of the Discord channels set up in Settings (one Send row each). */
+  channels?: string[];
 }
 
 /** The rows of the one Share menu, in order. Hosts attach the handlers by `id`. */
@@ -157,7 +162,7 @@ export function shareRows(i: ShareInput): ShareRow[] {
   // A file Lastshot has not measured (not in the library): the size is unknown, so the plan can only say what it will try.
   const known = i.facts.sizeBytes > 0;
   const over = known && i.facts.sizeBytes > i.limitMb * MB;
-  return [
+  const rows: ShareRow[] = [
     { id: "copy", label: i.part ? "Copy part" : "Copy", hint: `${what} as it is${known ? ` (${mbText(i.facts.sizeBytes)})` : ""}: paste it with Ctrl+V`, badge: over ? `${mbText(i.facts.sizeBytes)} > ${i.limitMb} MB` : undefined, tone: over ? "warn" : undefined },
     {
       id: "shrink",
@@ -173,6 +178,30 @@ export function shareRows(i: ShareInput): ShareRow[] {
     { id: "gif", label: "GIF…", hint: "A looping picture for chats, sized to fit a limit", off: !!noVideo || !!needApp, why: noVideo ?? needApp },
     { id: "caption", label: "Copy caption", hint: "Title, game and hashtags on the clipboard", off: false },
   ];
+  const names = i.channels ?? [];
+  if (!names.length) {
+    rows.push({ id: "discord", label: "Send to a Discord channel…", hint: "Add a channel in Settings", channel: -1 });
+    return rows;
+  }
+  // What the send uploads: the clip as it is when it fits, else the same shrink as the Shrink row.
+  const sendHint = !known
+    ? `Sent as it is when it fits ${i.limitMb} MB, else made smaller first`
+    : plan.kind === "as-is"
+      ? `Sent as it is (${mbText(plan.bytes)}), nothing re-encoded`
+      : planLine(i.facts, i.limitMb, plan);
+  names.forEach((name, n) =>
+    rows.push({
+      id: "discord",
+      label: `Send to Discord · ${name}`,
+      hint: sendHint,
+      badge: known ? sizeBadge(i.facts, i.limitMb, plan) : undefined,
+      tone: plan.kind === "too-long" ? "warn" : "ok",
+      channel: n,
+      off: !!needApp || plan.kind === "too-long" || (!i.video && over),
+      why: needApp ?? (plan.kind === "too-long" ? planLine(i.facts, i.limitMb, plan) : !i.video && over ? `Over ${i.limitMb} MB, and only a video can be made smaller` : undefined),
+    }),
+  );
+  return rows;
 }
 
 // ---- remembered choices --------------------------------------------------------------------------

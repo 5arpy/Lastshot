@@ -7,6 +7,7 @@
  * re-encode when the edit allows it); a preset is one click; every value
  * can still be typed.
  */
+import { MB } from "../lib/format";
 import { type Background, type EdProject, type Quality, exportPlan, outputFps, outputSize } from "./project";
 
 export type Res = "project" | 2160 | 1440 | 1080 | 720 | 480;
@@ -143,7 +144,7 @@ export const AUDIO_BPS = 160_000;
 
 /** About how big a re-encode comes out, bytes (a size aim gives at most that). */
 export function estimateBytes(seconds: number, w: number, h: number, fps: number, s: Pick<ExportSettings, "quality" | "targetMb">, sound: boolean): number {
-  if (s.targetMb) return Math.min(s.targetMb * 1e6, ((videoBps(w, h, fps, s.quality) + (sound ? AUDIO_BPS : 0)) * seconds) / 8);
+  if (s.targetMb) return Math.min(s.targetMb * MB, ((videoBps(w, h, fps, s.quality) + (sound ? AUDIO_BPS : 0)) * seconds) / 8);
   return ((videoBps(w, h, fps, s.quality) + (sound ? AUDIO_BPS : 0)) * seconds) / 8;
 }
 

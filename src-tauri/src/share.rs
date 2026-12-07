@@ -71,9 +71,9 @@ pub async fn shrink_clip(
     keep: bool,
     limit_mb: Option<f32>,
 ) -> Result<ShareResult, String> {
-    // The Share menu can pick a limit for this one share (10, 25, 50, your own); Settings is the default.
+    // The Share menu can pick a limit for this one share (10, 20, 50, your own); Settings is the default.
     let target_mb = limit_mb.filter(|v| v.is_finite() && *v >= 1.0).unwrap_or_else(|| state.settings.read().share_size_mb).clamp(1.0, 2000.0);
-    let target_bytes = (target_mb as f64 * 1_000_000.0) as u64;
+    let target_bytes = (target_mb as f64 * 1_048_576.0) as u64;
     let source = PathBuf::from(&path);
     let dir = if keep {
         state.edit_dir_for(&source)
@@ -138,14 +138,31 @@ fn share_part(
         engine: String::new(),
     };
     let mut note = None;
-    match shrink::share_route(bytes, probe.duration_seconds as f64, start as f64, end.map(|e| e as f64), limit) {
+    let route = shrink::share_route(bytes, probe.duration_seconds as f64, start as f64, end.map(|e| e as f64), limit);
+    // The whole clip with separate tracks: the mix alone goes (smaller, what Discord plays),
+    // unless "Keep the tracks when sharing" is on. It may fit where the file with its tracks did not.
+    let whole = start <= 0.0 && end.is_none_or(|e| e >= probe.duration_seconds - 0.05);
+    if whole && !matches!(route, shrink::ShareRoute::Encode) || matches!(route, shrink::ShareRoute::AsIs) {
+        match crate::media::library::share_whole(source, dest) {
+            Ok(Some(size)) if size <= limit => {
+                progress(1.0);
+                return Ok((result(dest, size, probe.duration_seconds), None));
+            }
+            Ok(Some(_)) => {
+                let _ = std::fs::File::create(dest);
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("[lastshot] share: the mix-only copy failed ({e})"),
+        }
+    }
+    match route {
         shrink::ShareRoute::AsIs => {
             progress(1.0);
             return Ok((result(source, bytes, probe.duration_seconds), None));
         }
         shrink::ShareRoute::Trim => {
             let stop = end.unwrap_or(probe.duration_seconds).min(probe.duration_seconds);
-            match crate::media::library::trim_stream_copy(source, dest, start.max(0.0), stop) {
+            match crate::media::library::trim_for_share(source, dest, start.max(0.0), stop) {
                 Ok(t) if t.size_bytes <= limit => {
                     progress(1.0);
                     return Ok((result(dest, t.size_bytes, t.duration_seconds), None));
@@ -229,7 +246,7 @@ pub async fn export_clip(
     let (target, place) = match mode.as_str() {
         "share" => {
             let mb = state.settings.read().share_size_mb.clamp(1.0, 2000.0);
-            let bytes = (mb as f64 * 1_000_000.0) as u64;
+            let bytes = (mb as f64 * 1_048_576.0) as u64;
             (Target::Size(bytes), Place::Share { dir: crate::paths::share_temp_dir(), bytes })
         }
         "save" => {

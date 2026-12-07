@@ -21,7 +21,7 @@ export interface HistorySettings {
   whenStale: "skip" | "stop";
 }
 
-export const DEFAULT_HISTORY_SETTINGS: HistorySettings = { mode: "tree", depth: 200, memoryMb: 64, keep: true, keepKb: 1024, groupMs: 700, whenStale: "skip" };
+export const DEFAULT_HISTORY_SETTINGS: HistorySettings = { mode: "tree", depth: 200, memoryMb: 64, keep: true, keepKb: 1024, groupMs: 600, whenStale: "skip" };
 
 export const HISTORY_LIMITS = {
   depth: { min: 5, max: 2000 },

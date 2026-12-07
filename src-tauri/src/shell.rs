@@ -963,6 +963,21 @@ pub fn bring_to_front(win: &WebviewWindow) {
         log::info!("[focus] {} not brought to the front: a full-screen app is in front ({})", win.label(), k.name());
         return;
     }
+    raise(win);
+}
+
+/// Brings `win` to the front because the user asked for it with a click (the
+/// tray icon, its menu, a notification): even with a full-screen app in
+/// front (`open_safe::open_asked`).
+pub fn bring_to_front_asked(win: &WebviewWindow) {
+    if crate::startup::test_offscreen() {
+        show_quietly(win);
+        return;
+    }
+    raise(win);
+}
+
+fn raise(win: &WebviewWindow) {
     let _ = win.unminimize();
     let _ = win.show();
     #[cfg(windows)]
@@ -973,6 +988,10 @@ pub fn bring_to_front(win: &WebviewWindow) {
             let _ = SetForegroundWindow(HWND(h.0 as _));
         }
     }
+    // The window in front is not enough: the keys go to the page only once
+    // WebView2 has the keyboard focus (user 2026-12-07: a replay opened from
+    // the capture hub over a game came up, and Space , . did nothing).
+    let _ = win.as_ref().set_focus();
 }
 
 /// Shows a window without taking the focus.
@@ -1442,6 +1461,14 @@ pub fn reuse_viewer(app: &AppHandle, address: &str, is_file: impl Fn(&str) -> bo
     true
 }
 
+/// `open_soon` for a click in the tray menu (Settings, Shortcuts, About):
+/// the user's own ask, so the window comes up now even with a full-screen
+/// game in front, on a screen free of it when there is one.
+pub fn open_soon_asked(app: &AppHandle, address: String) {
+    crate::startup::show_main_asked(app);
+    open_soon(app, address);
+}
+
 /// Opens `address` from the engine side (tray, command line, a file opened
 /// with Lastshot): in a tab of the main window, which comes up.
 pub fn open_soon(app: &AppHandle, address: String) {
@@ -1560,10 +1587,25 @@ pub fn shell_close_tab(app: AppHandle, tab: String) -> Result<ShellLayout, Strin
     Ok(out)
 }
 
-/// Reopens the last closed tab (in its window when still open). Returns its id.
+/// The addresses of the recently closed tabs, newest first ("Recently closed" in Search tabs).
 #[tauri::command]
-pub async fn shell_reopen_closed(app: AppHandle) -> Result<Option<String>, String> {
-    let Some(c) = CLOSED.lock().pop() else { return Ok(None) };
+pub fn shell_closed_list() -> Vec<String> {
+    CLOSED.lock().iter().rev().map(|c| c.tab.address.clone()).collect()
+}
+
+/// Reopens a closed tab (in its window when still open): the newest, or the one at `index` of
+/// shell_closed_list. It leaves the list, so Ctrl+Shift+T never brings it back twice. Returns its id.
+#[tauri::command]
+pub async fn shell_reopen_closed(app: AppHandle, index: Option<usize>) -> Result<Option<String>, String> {
+    let c = {
+        let mut list = CLOSED.lock();
+        let n = list.len();
+        let i = index.unwrap_or(0);
+        if i >= n {
+            return Ok(None);
+        }
+        list.remove(n - 1 - i)
+    };
     let mut got = (String::new(), MAIN.to_string());
     change(&app, true, |l| {
         got = l.reopen(&c);

@@ -58,3 +58,12 @@ describe("grouped menu", () => {
     expect(tree.every((n) => n === "-" || !n.sub)).toBe(true);
   });
 });
+
+describe("play as a playlist", () => {
+  const h = { "play-together": () => undefined } as ClipHandlers;
+  const rowsOf = (paths: string[]) => buildClipMenu("files", subjectOf(paths, { library: () => true }), h).filter((r): r is Row => r !== "-");
+  it("is in the Files menu only with two or more items, and names the count", () => {
+    expect(rowsOf(["/a/1.mp4"]).some((r) => r.id === "play-together")).toBe(false);
+    expect(rowsOf(["/a/1.mp4", "/a/2.mp4"]).find((r) => r.id === "play-together")?.label).toBe("Play 2 as a playlist");
+  });
+});

@@ -59,13 +59,25 @@ pub async fn viewer_media_info(path: String) -> Result<crate::media::container::
 /// temp folder, for the Viewer's audio-track switch. Made once per file and track; reused after.
 #[tauri::command]
 pub async fn audio_variant(app: AppHandle, path: String, pick: usize) -> Result<String, String> {
+    temp_track_copy(app, path, pick, true).await
+}
+
+/// The `pick`-th sound track of a clip alone (no picture, stream copy, about 1.2 MB a
+/// minute) in the temp folder: the Viewer plays it beside the video to mute, solo or mix a
+/// clip's tracks (the mix, the game, voice chat, the mic). Made once per file and track.
+#[tauri::command]
+pub async fn sound_track_file(app: AppHandle, path: String, pick: usize) -> Result<String, String> {
+    temp_track_copy(app, path, pick, false).await
+}
+
+async fn temp_track_copy(app: AppHandle, path: String, pick: usize, video: bool) -> Result<String, String> {
     use std::hash::{Hash, Hasher};
     let src = std::path::PathBuf::from(&path);
     let meta = std::fs::metadata(&src).map_err(|e| e.to_string())?;
     let dir = std::env::temp_dir().join("lastshot-viewer-audio");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&path, meta.len(), meta.modified().ok(), pick).hash(&mut h);
+    (&path, meta.len(), meta.modified().ok(), pick, video).hash(&mut h);
     let dst = dir.join(format!("{:016x}.mp4", h.finish()));
     // Old copies (a week) are swept now and then.
     if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -78,7 +90,7 @@ pub async fn audio_variant(app: AppHandle, path: String, pick: usize) -> Result<
     }
     if !dst.is_file() {
         let (s, d) = (src.clone(), dst.clone());
-        tauri::async_runtime::spawn_blocking(move || crate::media::container::remux::remux_pick(&s, &d, Some(pick), &mut |_| {}).map_err(|e| e.to_string()))
+        tauri::async_runtime::spawn_blocking(move || if video { crate::media::container::remux::remux_pick(&s, &d, Some(pick), &mut |_| {}) } else { crate::media::container::remux::remux_sound(&s, &d, pick, &mut |_| {}) }.map_err(|e| e.to_string()))
             .await
             .map_err(|e| e.to_string())??;
     }
@@ -245,8 +257,10 @@ pub struct ExportProgress {
 /// - `route: "render"`: the full `project` (effects, text, speed...).
 ///
 /// `dest`: `"clips"` (a new clip, added to Clips), `"share"` (the temp share
-/// folder, then the clipboard), `"file"` (exactly `file`; written beside it
-/// first and moved in when complete, so a stopped export leaves nothing).
+/// folder, then the clipboard), `"send"` (the temp share folder, not the
+/// clipboard: the caller sends the file on, e.g. to a Discord channel),
+/// `"file"` (exactly `file`; written beside it first and moved in when
+/// complete, so a stopped export leaves nothing).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportArgs {
@@ -431,9 +445,13 @@ fn copy_part(source: &Path, start: f32, end: Option<f32>, limit: Option<u64>, de
         return Ok((file(dest, t.size_bytes, t.duration_seconds), "copy".into(), None));
     };
     let note = match shrink::share_route(bytes, probe.duration_seconds as f64, start as f64, end.map(|e| e as f64), limit) {
-        shrink::ShareRoute::AsIs if as_is => return Ok((file(source, bytes, probe.duration_seconds), "as-is".into(), None)),
+        shrink::ShareRoute::AsIs if as_is => match crate::media::library::share_whole(source, dest) {
+            // Separate tracks: the mix alone goes, unless "Keep the tracks when sharing" is on.
+            Ok(Some(size)) => return Ok((file(dest, size, probe.duration_seconds), "copy".into(), None)),
+            _ => return Ok((file(source, bytes, probe.duration_seconds), "as-is".into(), None)),
+        },
         shrink::ShareRoute::Encode => None,
-        _ => match crate::media::library::trim_stream_copy(source, dest, start.max(0.0), stop) {
+        _ => match crate::media::library::trim_for_share(source, dest, start.max(0.0), stop) {
             Ok(t) if t.size_bytes <= limit => return Ok((file(dest, t.size_bytes, t.duration_seconds), "copy".into(), None)),
             Ok(_) => Some("The cut did not fit as it is, so it was made smaller to fit, which takes longer.".to_string()),
             Err(e) => {
@@ -452,7 +470,7 @@ fn copy_part(source: &Path, start: f32, end: Option<f32>, limit: Option<u64>, de
 /// Progress goes out as `lastshot://editor-export` ({key, progress, pass}).
 #[tauri::command]
 pub async fn editor_export(app: AppHandle, state: State<'_, AppState>, args: ExportArgs) -> Result<ExportDone, String> {
-    let limit = args.target_mb.filter(|mb| mb.is_finite() && *mb > 0.0).map(|mb| (mb.clamp(1.0, 4000.0) * 1_000_000.0) as u64);
+    let limit = args.target_mb.filter(|mb| mb.is_finite() && *mb > 0.0).map(|mb| (mb.clamp(1.0, 4000.0) * 1_048_576.0) as u64);
     let first_source = match args.route.as_str() {
         "copy" => Some(PathBuf::from(args.path.as_deref().ok_or("nothing to export")?)),
         "segments" => Some(args.segments.as_ref().and_then(|s| s.first()).ok_or("nothing to export")?.path.clone()),
@@ -469,7 +487,7 @@ pub async fn editor_export(app: AppHandle, state: State<'_, AppState>, args: Exp
             },
             None,
         ),
-        "share" => (crate::paths::share_temp_dir(), None),
+        "share" | "send" => (crate::paths::share_temp_dir(), None),
         "file" => {
             let f = check_video_dest(args.file.as_deref().unwrap_or(""))?;
             (f.parent().map(Path::to_path_buf).unwrap_or_default(), Some(f))
@@ -478,7 +496,8 @@ pub async fn editor_export(app: AppHandle, state: State<'_, AppState>, args: Exp
     };
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let stem = edit_stem(args.name.as_deref(), &stamp);
-    let share = dest_kind == "share";
+    // A send is made like a share (the clip itself when it already fits) but never put on the clipboard.
+    let share = dest_kind == "share" || dest_kind == "send";
     let h = app.clone();
     let t0 = std::time::Instant::now();
     let ExportArgs { key, route, path, start, end, segments, crop, project, .. } = args;
@@ -560,6 +579,9 @@ pub async fn editor_export(app: AppHandle, state: State<'_, AppState>, args: Exp
         file.file_name = target.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         return Ok(ExportDone { file, route: how, note, copy_warning: None, clip: None, over });
     }
+    if dest_kind == "send" {
+        return Ok(ExportDone { file, route: how, note, copy_warning: None, clip: None, over });
+    }
     if share {
         let p = PathBuf::from(&file.path);
         let r = tauri::async_runtime::spawn_blocking(move || crate::commands::clipboard::copy_files(&[p]))
@@ -592,7 +614,7 @@ pub async fn editor_export(app: AppHandle, state: State<'_, AppState>, args: Exp
 /// once more smaller. Still over: a note says by how much.
 pub fn render_fit(p: &mut compose::Project, dest: &Path, limit: Option<u64>, report: &mut dyn FnMut(f32)) -> Result<(compose::RenderResult, Option<String>), String> {
     if let Some(b) = limit {
-        p.target_mb = Some(b as f64 / 1_000_000.0);
+        p.target_mb = Some(b as f64 / 1_048_576.0);
     }
     let mut r = compose::render(p, dest, report).map_err(|e| e.to_string())?;
     let mut note = None;
@@ -619,7 +641,7 @@ const OVER: &str = "It came out at";
 
 fn over_note(got: u64, limit: u64) -> String {
     let mb = |b: u64| {
-        let v = b as f64 / 1_000_000.0;
+        let v = b as f64 / 1_048_576.0;
         if v < 1.0 { format!("{v:.2} MB") } else if (v - v.round()).abs() < 0.05 { format!("{} MB", v.round()) } else { format!("{v:.1} MB") }
     };
     format!("{OVER} {}, a little over the {} aim. Make it shorter, or pick a smaller size or frame rate.", mb(got), mb(limit))
@@ -699,7 +721,7 @@ mod tests {
     fn a_size_aim_that_came_out_over_is_retried_smaller_and_said() {
         assert!((smaller_aim(10_000_000, 11_000_000) - 0.818).abs() < 0.01);
         assert_eq!(smaller_aim(10_000_000, 100_000_000), 0.3);
-        assert_eq!(over_note(10_400_000, 10_000_000), "It came out at 10.4 MB, a little over the 10 MB aim. Make it shorter, or pick a smaller size or frame rate.");
+        assert_eq!(over_note(10_901_504, 10_485_760), "It came out at 10.4 MB, a little over the 10 MB aim. Make it shorter, or pick a smaller size or frame rate.");
     }
 
     #[test]

@@ -1,0 +1,31 @@
+{
+  "_": "One source for the search tables, read by src/lib (import) and src-tauri/src/fs_search.rs (include_str!). Size words are Windows 10/11 Explorer's ranges in bytes, inclusive [lo, hi], null = open.",
+  "kinds": {
+    "video": ["mp4", "mkv", "mov", "webm", "avi", "wmv", "flv", "m4v", "ts", "mts"],
+    "picture": ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "svg", "ico"],
+    "audio": ["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "wma"],
+    "document": ["txt", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "md", "rtf", "csv", "json", "odt"],
+    "archive": ["zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst"],
+    "app": ["exe", "msi", "lnk", "bat", "cmd", "ps1"]
+  },
+  "aliases": {
+    "video": "video", "videos": "video", "movie": "video", "movies": "video", "clip": "video", "clips": "video",
+    "picture": "picture", "pictures": "picture", "image": "picture", "images": "picture", "photo": "picture", "photos": "picture", "pic": "picture", "pics": "picture", "screenshot": "picture", "screenshots": "picture",
+    "audio": "audio", "music": "audio", "sound": "audio", "sounds": "audio", "song": "audio", "songs": "audio",
+    "doc": "document", "docs": "document", "document": "document", "documents": "document", "text": "document",
+    "archive": "archive", "archives": "archive", "zip": "archive", "compressed": "archive",
+    "app": "app", "apps": "app", "program": "app", "programs": "app", "exe": "app"
+  },
+  "macros": { "audio": "audio", "video": "video", "image": "picture", "pic": "picture", "doc": "document", "zip": "archive", "exe": "app" },
+  "folderWords": ["folder", "folders", "dir", "directory"],
+  "fileWords": ["file", "files"],
+  "sizeWords": {
+    "empty": [0, 0],
+    "tiny": [1, 16384],
+    "small": [16385, 1048576],
+    "medium": [1048577, 134217728],
+    "large": [134217729, 1073741824],
+    "huge": [1073741825, 4294967296],
+    "gigantic": [4294967297, null]
+  }
+}

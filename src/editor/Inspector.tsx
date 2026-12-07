@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
+import ColorField from "../components/ColorField";
 import StyleControls, { type ArrangeActions } from "../annotate/StyleControls";
 import { editorKey, editorTip } from "./keyTables";
 import type { Shape, Style, Tool } from "../annotate/shapes";
@@ -14,6 +15,8 @@ import NumberField from "../components/NumberField";
 import { baseBox, boxOf, placement, type PicBox } from "./compose";
 import { ANCHORS, MAX_FACTOR, type Anchor, picFromBox, resizeTo } from "./transform";
 import { Ico, I, Section, Seg, Slide } from "./ui";
+import { NameBox } from "../components/NameBox";
+import ClipSoundTracks from "./ClipSoundTracks";
 
 /**
  * The right-hand panel: what the selection is and its settings. Good
@@ -113,6 +116,7 @@ function SpeedSection({ items, onSpeed, onFreeze, patch }: { items: EdItem[]; on
           max={MAX_SPEED}
           step={0.05}
           digits={2}
+          defaultValue={1}
           onChange={(v) => onSpeed(v)}
           aria-label="Clip speed (1 = normal)"
           testid="speed-input"
@@ -162,37 +166,26 @@ function PictureFades({ items, patch }: { items: EdItem[]; patch: InspectorProps
   );
 }
 
-function TimeField({ label, value, fps, onCommit }: { label: string; value: number; fps: number; onCommit: (v: number) => void }) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const [bad, setBad] = useState(false);
-  const cancel = useRef(false);
+function TimeField({ label, value, fps, onCommit, defaultValue }: { label: string; value: number; fps: number; onCommit: (v: number) => void; defaultValue?: number }) {
+  // The shared number field with a timecode face: type 1:05.10, 65.2, "+2" or "-0.5" (from now); arrows a frame (Ctrl or Page: ten); drag the number; Shift fine; double-click resets where there is a default; right-click menu.
+  const f = Math.max(1, fps);
   return (
-    <label className="flex items-center justify-between gap-2 text-[11px] text-ink-3" title={bad ? "That was not a time, so it was left as it was. Try 1:05.10, 65.2 or +2" : "Type a time (1:05.10, 65.2) or +2 / -0.5 to move by that much"}>
+    <label className="flex items-center justify-between gap-2 text-[11px] text-ink-3" title="Type a time (1:05.10, 65.2) or +2 / -0.5 to move by that much. Drag the number, arrows step a frame.">
       {label}
-      <input
-        value={draft ?? timecode(value, fps)}
-        placeholder="1:05.10"
-        onChange={(e) => (setDraft(e.target.value), setBad(false))}
-        onFocus={(e) => e.target.select()}
-        onBlur={() => {
-          // Esc cancels: the typed text must not be applied.
-          if (draft !== null && !cancel.current) {
-            const t = parseTime(draft, value);
-            if (t !== null && t >= 0) onCommit(t);
-            else if (draft.trim() && draft !== timecode(value, fps)) setBad(true);
-          }
-          cancel.current = false;
-          setDraft(null);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-          if (e.key === "Escape") {
-            cancel.current = true;
-            setDraft(null);
-            (e.target as HTMLInputElement).blur();
-          }
-        }}
-        className={cn("w-24 rounded border bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none", bad ? "border-danger" : "border-line")}
+      <NumberField
+        aria-label={label}
+        value={value}
+        min={0}
+        max={86400}
+        step={1 / f}
+        fineStep={1 / f}
+        digits={3}
+        unit="s"
+        defaultValue={defaultValue}
+        format={(v) => timecode(v, f)}
+        parseText={(t, now) => parseTime(t, now) ?? undefined}
+        onChange={onCommit}
+        className="w-24 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
       />
     </label>
   );
@@ -218,6 +211,8 @@ function AudioSection({ items, patch, onDetach, onExport }: { items: EdItem[]; p
   const db = (v: number) => (v > 0 ? 20 * Math.log10(v) : -Infinity);
   // A fade is no longer than half the clip (the picture's fades follow the same rule): a 2 s clip cannot get a 10 s fade.
   const fadeMax = Math.max(0.1, Math.min(10, items[0].duration / 2));
+  // The selected clips' files: their tracks can be chosen when the files have the same tracks.
+  const paths = items.every((i) => i.path) ? items.map((i) => i.path!) : [];
   return (
     <Section id="audio" title="Audio" extra={<span className="font-mono text-[10px] text-ink-4">{fx.muted ? "muted" : `${Math.round(fx.volume * 100)} %`}</span>}>
       <div className="flex flex-wrap gap-1">
@@ -233,6 +228,7 @@ function AudioSection({ items, patch, onDetach, onExport }: { items: EdItem[]; p
           </Toggle>
         )}
       </div>
+      {paths.length > 0 && <ClipSoundTracks paths={paths} tracks={fx.tracks} onChange={(t, commit, label) => set({ tracks: t }, commit, label)} />}
       <Slide
         label={`Volume (${Number.isFinite(db(fx.volume)) ? `${db(fx.volume) >= 0 ? "+" : ""}${db(fx.volume).toFixed(1)} dB` : "off"})`}
         value={fx.volume * 100}
@@ -380,7 +376,7 @@ function PictureSection({ p, items, patch, onCrop }: { p: EdProject; items: EdIt
         <div className="flex items-end gap-1">
           <label className="min-w-0 flex-1 text-[10.5px] text-ink-3">
             Width (px)
-            <NumberField value={Math.round(g0.box.w)} min={8} max={maxSide} step={1} digits={0} onChange={setW} aria-label="Picture width in px" testid="pic-w" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+            <NumberField value={Math.round(g0.box.w)} min={8} max={maxSide} step={1} digits={0} onChange={setW} defaultValue={Math.round(g0.base.w)} unit="px" aria-label="Picture width in px" testid="pic-w" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
           </label>
           <button
             type="button"
@@ -395,7 +391,7 @@ function PictureSection({ p, items, patch, onCrop }: { p: EdProject; items: EdIt
           </button>
           <label className="min-w-0 flex-1 text-[10.5px] text-ink-3">
             Height (px)
-            <NumberField value={Math.round(g0.box.h)} min={8} max={maxSide} step={1} digits={0} onChange={setH} aria-label="Picture height in px" testid="pic-h" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+            <NumberField value={Math.round(g0.box.h)} min={8} max={maxSide} step={1} digits={0} onChange={setH} defaultValue={Math.round(g0.base.h)} unit="px" aria-label="Picture height in px" testid="pic-h" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
           </label>
         </div>
         <div className="flex items-center gap-2">
@@ -418,15 +414,15 @@ function PictureSection({ p, items, patch, onCrop }: { p: EdProject; items: EdIt
         <div className="grid grid-cols-3 gap-1">
           <label className="text-[10.5px] text-ink-3">
             X (px)
-            <NumberField value={Math.round(g0.box.cx)} min={-FW * 3} max={FW * 4} step={1} digits={0} onChange={(v) => edit((b) => ({ ...b, cx: v }), true, "Move")} aria-label="Picture centre X in px" testid="pic-x" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+            <NumberField value={Math.round(g0.box.cx)} min={-FW * 3} max={FW * 4} step={1} digits={0} onChange={(v) => edit((b) => ({ ...b, cx: v }), true, "Move")} defaultValue={Math.round(FW / 2)} unit="px" aria-label="Picture centre X in px" testid="pic-x" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
           </label>
           <label className="text-[10.5px] text-ink-3">
             Y (px)
-            <NumberField value={Math.round(g0.box.cy)} min={-FH * 3} max={FH * 4} step={1} digits={0} onChange={(v) => edit((b) => ({ ...b, cy: v }), true, "Move")} aria-label="Picture centre Y in px" testid="pic-y" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+            <NumberField value={Math.round(g0.box.cy)} min={-FH * 3} max={FH * 4} step={1} digits={0} onChange={(v) => edit((b) => ({ ...b, cy: v }), true, "Move")} defaultValue={Math.round(FH / 2)} unit="px" aria-label="Picture centre Y in px" testid="pic-y" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
           </label>
           <label className="text-[10.5px] text-ink-3">
             Turn (°)
-            <NumberField value={Math.round((q.angle ?? 0) * 10) / 10} min={-360} max={360} step={1} digits={1} onChange={(v) => set({ angle: v || undefined }, true, "Turn")} aria-label="Picture angle in degrees" testid="pic-angle" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
+            <NumberField value={Math.round((q.angle ?? 0) * 10) / 10} min={-360} max={360} step={1} digits={1} onChange={(v) => set({ angle: v || undefined }, true, "Turn")} aria-label="Picture angle in degrees" testid="pic-angle" defaultValue={0} unit="°" className="mt-0.5 w-full rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none" />
           </label>
         </div>
         <div className="flex flex-wrap gap-1">
@@ -482,28 +478,17 @@ function PictureSection({ p, items, patch, onCrop }: { p: EdProject; items: EdIt
 }
 
 function ClipFile({ clip, a, flushMs }: { clip: ClipMetadata; a: ClipActions; flushMs?: number }) {
-  const [name, setName] = useState<string | null>(null);
-  const [tag, setTag] = useState("");
   const [sure, setSure] = useState(false);
   const row = "flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-[11.5px] text-ink-2 hover:bg-surface-4 hover:text-ink";
   return (
     <Section id="clipfile" title="Clip file">
       <div className="flex items-center gap-1">
-        <input
-          value={name ?? clip.title}
-          onChange={(e) => setName(e.target.value)}
-          onBlur={() => {
-            if (name !== null && name.trim() && name.trim() !== clip.title) a.rename(name.trim());
-            setName(null);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-            if (e.key === "Escape") {
-              setName(null);
-              (e.target as HTMLInputElement).blur();
-            }
-          }}
+        <NameBox
+          value={clip.title}
+          autoFocus={false}
+          label="Clip name"
           title="Rename the file"
+          onCommit={(v) => a.rename(v)}
           className="min-w-0 flex-1 rounded border border-line bg-surface-2 px-1.5 py-1 text-[12px] text-ink focus:border-accent focus:outline-none"
         />
         <button type="button" onClick={a.favorite} title={clip.favorite ? "Remove the star" : "Star this clip"} className={cn("grid h-7 w-7 place-items-center rounded", clip.favorite ? "text-amber-400" : "text-ink-4 hover:text-ink")}>
@@ -527,16 +512,14 @@ function ClipFile({ clip, a, flushMs }: { clip: ClipMetadata; a: ClipActions; fl
             </button>
           </span>
         ))}
-        <input
-          value={tag}
+        <NameBox
+          key={clip.tags.join("|")}
+          value=""
+          autoFocus={false}
           placeholder="+ tag"
-          onChange={(e) => setTag(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && tag.trim()) {
-              if (!clip.tags.includes(tag.trim())) a.tags([...clip.tags, tag.trim()]);
-              setTag("");
-            }
-          }}
+          label="Add a tag"
+          rules={{ free: true, max: 40, taken: clip.tags }}
+          onCommit={(v) => a.tags([...clip.tags, v])}
           className="w-20 rounded border border-transparent bg-transparent px-1 text-[11px] text-ink-2 placeholder:text-ink-4 hover:border-line focus:border-accent focus:outline-none"
         />
       </div>
@@ -600,7 +583,7 @@ export default function Inspector(P: InspectorProps) {
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-6">
         {sel.length === 1 && (
           <Section id="timing" title="Timing">
-            <TimeField label="Starts at" value={sel[0].start} fps={P.fps} onCommit={(t) => P.onMoveTo(sel[0].id, t)} />
+            <TimeField label="Starts at" value={sel[0].start} fps={P.fps} defaultValue={0} onCommit={(t) => P.onMoveTo(sel[0].id, t)} />
             <TimeField
               label="Length"
               value={sel[0].duration}
@@ -660,8 +643,8 @@ export default function Inspector(P: InspectorProps) {
               />
               {(customSize || (p.size !== "auto" && !SIZES.some((s) => s.v === sizeKey))) && (
                 <div className="flex items-center gap-1 text-[11px] text-ink-3">
-                  <NumIn value={out.w} onCommit={(w) => P.patchProject({ size: { w, h: out.h } }, "Output size")} /> ×
-                  <NumIn value={out.h} onCommit={(h) => P.patchProject({ size: { w: out.w, h } }, "Output size")} /> px
+                  <NumIn label="Output width in px" value={out.w} onCommit={(w) => P.patchProject({ size: { w, h: out.h } }, "Output size")} /> ×
+                  <NumIn label="Output height in px" value={out.h} onCommit={(h) => P.patchProject({ size: { w: out.w, h } }, "Output size")} /> px
                 </div>
               )}
               <div className="font-mono text-[10.5px] text-ink-4">
@@ -689,7 +672,7 @@ export default function Inspector(P: InspectorProps) {
               />
               {p.bg?.kind === "color" && (
                 <label className="flex items-center gap-2 text-[11px] text-ink-3">
-                  <input type="color" value={p.bg.color ?? "#1f2430"} onChange={(e) => P.patchProject({ bg: { kind: "color", color: e.target.value } }, "Background colour")} className="h-6 w-10 cursor-pointer rounded border border-line bg-transparent" aria-label="Background colour" />
+                  <ColorField value={p.bg.color ?? "#1f2430"} defaultValue="#1f2430" onChange={(c) => P.patchProject({ bg: { kind: "color", color: c } }, "Background colour")} className="h-6 w-10 shrink-0 rounded border border-line" aria-label="Background colour" />
                   <span className="font-mono">{p.bg.color ?? "#1f2430"}</span>
                 </label>
               )}
@@ -711,8 +694,8 @@ export default function Inspector(P: InspectorProps) {
             {P.clip && P.clipActions && <ClipFile clip={P.clip} a={P.clipActions} flushMs={P.flushMs} />}
             {P.defaults && (
               <Section id="defaults" title="Editor defaults" defaultOpen={false}>
-                <SecIn label="Picture length" value={P.defaults.stillSec} onCommit={P.defaults.setStillSec} title="How long a picture lasts when you add it" />
-                <SecIn label="Object length" value={P.defaults.shapeSec} onCommit={P.defaults.setShapeSec} title="How long text, boxes and arrows show when you draw them" />
+                <SecIn label="Picture length" value={P.defaults.stillSec} onCommit={P.defaults.setStillSec} title="How long a picture lasts when you add it" def={5} />
+                <SecIn label="Object length" value={P.defaults.shapeSec} onCommit={P.defaults.setShapeSec} title="How long text, boxes and arrows show when you draw them" def={4} />
                 <div className="text-[11px] text-ink-3">Track height</div>
                 <Seg
                   value={P.defaults.rowSize}
@@ -744,43 +727,18 @@ export default function Inspector(P: InspectorProps) {
   );
 }
 
-function SecIn({ label, value, onCommit, title }: { label: string; value: number; onCommit: (v: number) => void; title: string }) {
-  const [d, setD] = useState<string | null>(null);
+function SecIn({ label, value, onCommit, title, def }: { label: string; value: number; onCommit: (v: number) => void; title: string; def: number }) {
   return (
     <label className="flex items-center justify-between gap-2 text-[11px] text-ink-3" title={title}>
       {label}
       <span className="flex items-center gap-1">
-        <input
-          value={d ?? String(value)}
-          onChange={(e) => setD(e.target.value)}
-          onFocus={(e) => e.target.select()}
-          onBlur={() => {
-            const n = Number(d);
-            if (d !== null && Number.isFinite(n) && n >= 0.5 && n <= 600) onCommit(Math.round(n * 10) / 10);
-            setD(null);
-          }}
-          onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-          className="w-14 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
-        />
+        <NumberField aria-label={`${label} in seconds`} value={value} min={0.5} max={600} step={0.5} digits={1} unit="s" defaultValue={def} onChange={(n) => onCommit(Math.round(n * 10) / 10)} className="w-14 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none" />
         s
       </span>
     </label>
   );
 }
 
-function NumIn({ value, onCommit }: { value: number; onCommit: (v: number) => void }) {
-  const [d, setD] = useState<string | null>(null);
-  return (
-    <input
-      value={d ?? String(value)}
-      onChange={(e) => setD(e.target.value)}
-      onBlur={() => {
-        const n = Math.round(Number(d));
-        if (d !== null && Number.isFinite(n) && n >= 16 && n <= 7680) onCommit(n);
-        setD(null);
-      }}
-      onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-      className="w-16 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
-    />
-  );
+function NumIn({ value, onCommit, label }: { value: number; onCommit: (v: number) => void; label: string }) {
+  return <NumberField aria-label={label} value={value} min={16} max={7680} step={1} digits={0} unit="px" onChange={(n) => onCommit(Math.round(n))} className="w-16 rounded border border-line bg-surface-2 px-1.5 py-0.5 text-right font-mono text-[11px] text-ink focus:border-accent focus:outline-none" />;
 }

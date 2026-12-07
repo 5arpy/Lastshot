@@ -23,6 +23,7 @@
 pub mod calm;
 pub mod keys;
 pub mod model;
+pub mod picks;
 pub mod recovery;
 pub mod store;
 pub mod win;
@@ -360,9 +361,12 @@ fn set_default(app: &AppHandle, flow: Flow, roles: &[Role], id: &str) -> Result<
         mark_own(app, format!("d{flow}{r}"));
         if let Err(e) = devices::set_default_endpoint(id, *r) {
             // Shown for 2 min (status line) and logged; it no longer stays
-            // red until a restart after the next write works.
-            failed(app, format!("Lastshot could not change the default {} ({e})", flow_name(flow)));
-            return Err(e);
+            // red until a restart after the next write works. The words say
+            // what to do, not only Windows' code.
+            let name = active(flow).into_iter().find(|(i, _)| i == id).map(|(_, n)| n).unwrap_or_default();
+            let plain = crate::audio_routing::owner::plain_default_error(&e, &name);
+            failed(app, format!("Lastshot could not change the default {}: {plain}", flow_name(flow)));
+            return Err(plain);
         }
     }
     if let Some(g) = guard(app) {
@@ -671,7 +675,7 @@ fn withdraw_stale(app: &AppHandle) {
         return;
     }
     let alive: HashSet<u32> = app_output::processes().into_iter().map(|(p, _)| p).collect();
-    let sessions = win::sessions(false);
+    let sessions = win::settled(win::sessions(false));
     let app_now = |pid: u32, render: bool| sessions.iter().find(|s| s.pid == pid && s.render == render).map(|s| s.device_id.clone());
     let gone: Vec<(u64, u32, String)> = {
         let st = g.st.lock();
@@ -963,6 +967,12 @@ pub fn answer(app: &AppHandle, id: u64, choice: &str) -> Result<(), String> {
                 auto_snapshot(app, "Before putting your default back", None);
                 set_default(app, *flow, roles, mine)?;
                 fixed(app, format!("Put your default {} back on {mine_name}", flow_name(*flow)));
+            } else if let Question::Default { new, new_name, .. } = &p.q {
+                // "Keep" is the user's pick in Windows: it becomes the preferred one, so the guard
+                // never asks about (or fights) the same choice again.
+                let mut gs = settings(app);
+                gs.prefer_first(*flow, roles, &DevicePick { id: new.clone(), name: new_name.clone() });
+                save_settings(app, gs)?;
             }
             log(app, "default", what, new_name.clone(), if restore { mine_name.clone() } else { new_name.clone() }, Cause::User, if restore { "restored (your answer)" } else { "kept (your answer)" });
         }
@@ -1246,7 +1256,8 @@ fn apply_preferred(app: &AppHandle, gs: &GuardSettings) {
 fn check_apps(app: &AppHandle) {
     let Some(g) = guard(app) else { return };
     let gs = settings(app);
-    let sessions = win::sessions(false);
+    let all_sessions = win::sessions(false);
+    let sessions = win::settled(all_sessions.clone());
     let procs = app_output::processes();
     let alive: HashSet<u32> = procs.iter().map(|(p, _)| *p).collect();
     {
@@ -1311,13 +1322,16 @@ fn check_apps(app: &AppHandle) {
         }
     }
     // Solo is the user's own switch: kept whether or not the guard is on.
-    solo_keep(app, &sessions);
+    solo_keep(app, &all_sessions);
     if !gs.enabled {
         g.st.lock().calm.sweep(now_t, &HashSet::new());
         return;
     }
     let (act_r, act_c) = (active(0), active(1));
     let mut present: HashSet<calm::Pair> = HashSet::new();
+    // Sessions that are off their route this pass: only a process with none left is forgotten (a sibling session
+    // back on the route must not reset it: that was the 3 s loop of questions and mutes).
+    let mut off_route: HashSet<(u32, bool)> = HashSet::new();
     for s in &sessions {
         if g.st.lock().hands_off.contains(&(s.pid, s.render)) {
             continue;
@@ -1326,12 +1340,18 @@ fn check_apps(app: &AppHandle) {
         let Some(want) = want else { continue };
         let Some((_, want_id)) = pick_connected(std::slice::from_ref(&want), if s.render { &act_r } else { &act_c }) else { continue };
         if s.device_id == want_id {
-            if g.st.lock().strict_muted.contains_key(&s.pid) {
+            // Strict mute only ends when NO session of this process is off its route.
+            let still_off = sessions.iter().any(|o| o.pid == s.pid && o.render == s.render && o.device_id != want_id && !own_pick_of(app, o, &sessions, &want_id));
+            if !still_off && g.st.lock().strict_muted.contains_key(&s.pid) {
                 unmute_strict(app, s.pid);
             }
-            g.st.lock().handled.remove(&(s.pid, s.render));
             continue;
         }
+        // The app's own choice (Discord's Output Device, OBS monitoring): not Windows' move, not ours to fix.
+        if own_pick_of(app, s, &sessions, &want_id) {
+            continue;
+        }
+        off_route.insert((s.pid, s.render));
         // Settled? answered? flipping? One verdict per app and output pair.
         let pair = calm::Pair::new(&s.exe, s.render, &want_id, &s.device_id);
         present.insert(pair.clone());
@@ -1408,6 +1428,18 @@ fn check_apps(app: &AppHandle) {
         }
     }
     g.st.lock().calm.sweep(now_t, &present);
+    g.st.lock().handled.retain(|k, _| off_route.contains(k));
+}
+
+/// This session sits on its app's own choice of output: its Windows setting already says `want_id`
+/// and a session of the same app is on `want_id` (see `picks`).
+fn own_pick_of(_app: &AppHandle, s: &win::Session, sessions: &[win::Session], want_id: &str) -> bool {
+    if !s.render || s.device_id == want_id {
+        return false;
+    }
+    let routed = app_output::get_app_device(s.pid, true).ok().flatten();
+    let devs: Vec<&str> = sessions.iter().filter(|o| o.render && o.exe.eq_ignore_ascii_case(&s.exe)).map(|o| o.device_id.as_str()).collect();
+    picks::is_own_pick(&s.device_id, want_id, routed.as_deref(), &devs)
 }
 
 /// One app on a device it should not be on.
@@ -2260,11 +2292,19 @@ pub struct AppView {
     pub peak: f32,
     /// Where its sound goes / comes from now.
     pub output_now: Option<String>,
+    /// Every output its sessions are on now (playing ones first choice).
+    pub outputs_now: Vec<String>,
     pub input_now: Option<String>,
     pub output: Option<DevicePick>,
     pub input: Option<DevicePick>,
     pub pref: Option<AppPref>,
     pub solo: bool,
+    /// What Windows' own per-app setting says for it now (None = follows the default), read from the system,
+    /// not from a playing session: a change made in Windows' App volume and device preferences shows at once.
+    pub routed: Option<String>,
+    /// Outputs holding sessions of this app that are not where Windows routes it, while it is also on its route:
+    /// the app picks its own device for them.
+    pub own_picks: Vec<String>,
 }
 
 /// Running apps with sound, with live volume, mute and level.
@@ -2275,6 +2315,7 @@ pub async fn guard_apps(app: AppHandle) -> Result<Vec<AppView>, String> {
         let solo = guard(&app).and_then(|g| g.st.lock().solo.as_ref().map(|s| s.0.clone()));
         let me = std::process::id();
         let mut by: Vec<AppView> = Vec::new();
+        let mut idle_outputs: Vec<Vec<String>> = Vec::new();
         let own = crate::audio_routing::owner::own_exe();
         for s in win::sessions(true)
             .into_iter()
@@ -2292,12 +2333,16 @@ pub async fn guard_apps(app: AppHandle) -> Result<Vec<AppView>, String> {
                         mute: false,
                         peak: 0.0,
                         output_now: None,
+                        outputs_now: Vec::new(),
                         input_now: None,
                         output: wanted_output(&app, &s.exe),
                         input: gs.app(&s.exe).and_then(|a| a.input.clone()),
                         pref: gs.app(&s.exe).cloned(),
                         solo: solo.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&s.exe)),
+                        routed: None,
+                        own_picks: Vec::new(),
                     });
+                    idle_outputs.push(Vec::new());
                     by.len() - 1
                 }
             };
@@ -2313,6 +2358,7 @@ pub async fn guard_apps(app: AppHandle) -> Result<Vec<AppView>, String> {
                 if s.active || a.output_now.is_none() {
                     a.output_now = Some(s.device_id.clone());
                 }
+                note_output(&mut a.outputs_now, &mut idle_outputs[i], &s.device_id, s.active);
             } else {
                 a.recording |= s.active;
                 if s.active || a.input_now.is_none() {
@@ -2320,10 +2366,51 @@ pub async fn guard_apps(app: AppHandle) -> Result<Vec<AppView>, String> {
                 }
             }
         }
+        // Nothing playing: where its open (quiet) sessions are.
+        for (a, idle) in by.iter_mut().zip(idle_outputs) {
+            if a.outputs_now.is_empty() {
+                a.outputs_now = idle;
+            }
+        }
+        let default_out = devices::snapshot_defaults().into_iter().find(|d| d.flow == 0 && d.role == 0).map(|d| d.id);
+        for a in by.iter_mut() {
+            a.routed = a.pids.iter().find_map(|p| routed_cached(*p));
+            let route = a.routed.clone().or_else(|| a.output.as_ref().map(|o| o.id.clone())).or_else(|| default_out.clone());
+            if let Some(route) = route {
+                a.own_picks = picks::own_picks(&route, &a.outputs_now);
+            }
+        }
         by.sort_by_key(|a| a.exe.to_lowercase());
         by
     })
     .await
+}
+
+/// Windows' per-app output of one process, read at most every 1.5 s (the Audio tab asks 10 times a second).
+fn routed_cached(pid: u32) -> Option<String> {
+    use std::sync::OnceLock;
+    static C: OnceLock<Mutex<(Option<Instant>, HashMap<u32, Option<String>>)>> = OnceLock::new();
+    let c = C.get_or_init(|| Mutex::new((None, HashMap::new())));
+    let mut c = c.lock();
+    if c.0.is_none_or(|t| t.elapsed() > Duration::from_millis(1500)) {
+        *c = (Some(Instant::now()), HashMap::new());
+    }
+    if let Some(v) = c.1.get(&pid) {
+        return v.clone();
+    }
+    let v = app_output::get_output(pid).ok().flatten();
+    c.1.insert(pid, v.clone());
+    v
+}
+
+/// Where an app's playback sessions are: the outputs with a session that
+/// plays now (`active`), else the outputs holding only quiet ones. One app
+/// can sit on two outputs (a browser's child processes), so it is a list.
+fn note_output(playing: &mut Vec<String>, idle: &mut Vec<String>, device: &str, active: bool) {
+    let list = if active { playing } else { idle };
+    if !list.iter().any(|d| d == device) {
+        list.push(device.to_string());
+    }
 }
 
 /// Sets an app's microphone (Some = that device, None = Windows default).
@@ -2495,6 +2582,20 @@ mod fixd_tests {
 
     fn app_q(pid: u32, now: &str) -> Question {
         Question::App { exe: "Widgets.exe".into(), pid, pids: vec![pid], render: true, mine: "vb1".into(), mine_name: "VB1".into(), now: now.into(), now_name: now.to_uppercase() }
+    }
+
+    #[test]
+    fn an_app_on_two_outputs_plays_where_its_active_sessions_are() {
+        // Brave: a quiet old session on vb3, the real sound on vb1 (the user's case).
+        let (mut playing, mut idle) = (Vec::new(), Vec::new());
+        note_output(&mut playing, &mut idle, "vb3", false);
+        note_output(&mut playing, &mut idle, "vb1", true);
+        note_output(&mut playing, &mut idle, "vb1", true);
+        assert_eq!(playing, ["vb1"]);
+        assert_eq!(idle, ["vb3"]);
+        // Two playing outputs are both listed, once each.
+        note_output(&mut playing, &mut idle, "aux", true);
+        assert_eq!(playing, ["vb1", "aux"]);
     }
 
     #[test]

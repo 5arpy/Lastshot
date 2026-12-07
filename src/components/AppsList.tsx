@@ -1,11 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import pro from "lastshot-pro";
-import { audio, isVoicemeeterDevice, type AppOutputRule } from "../lib/audio";
+import { audio, isVoicemeeterDevice, prettyAppName, type AppOutputRule } from "../lib/audio";
 import { lastshot } from "../lib/bridge";
+import { appPlace, justMoved, noteMove, ownPickHelp, shortDev, WHY_WORDS } from "../lib/appPlace";
 import { deviceName, guard, type AppView, type Endpoint, type GuardSettings, type GuardView, type Policy, type RuleStatus } from "../lib/devices";
 import { cn } from "../utils/cn";
 import { errText } from "../lib/errors";
 import { Knob } from "./ValueControl";
+import { useFoldEsc } from "./ui";
+import LastshotSoundRow from "./LastshotSoundRow";
+import { openPage } from "../lib/shell";
+import { appAudioLabel, preview, toggleApp } from "../lib/recordSources";
+import type { AppAudio, SourcesView } from "../lib/types";
+
+/** A sound router's own row (its copy of every app's sound is never recorded twice). */
+const isRouterExe = (exe: string) => /^(voicemeeter|audiorepeater|steelseriessonar)/i.test(exe);
+
+/** What clips record, as the Audio page reads it from the settings. */
+type ClipChoice = { on: boolean; choice: AppAudio; own: boolean };
+
+/** The app row's More / Less: an open row is a layer on the Esc stack (card T38). */
+function MoreButton({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+  const root = useRef<HTMLElement | null>(null);
+  useFoldEsc(open, onToggle, root);
+  return (
+    <button
+      type="button"
+      ref={(el) => {
+        root.current = el ? ((el.closest("[data-testid^='app-']") as HTMLElement | null) ?? el.parentElement) : null;
+      }}
+      aria-expanded={open}
+      onClick={onToggle}
+      className="ml-auto shrink-0 rounded-md border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
+    >
+      {open ? "Less" : "More"}
+    </button>
+  );
+}
 
 type Toast = (tone: "ok" | "err" | "warn" | "info", title: string, body?: string) => void;
 
@@ -40,10 +71,12 @@ export default function AppsList({
   // Remembered "this app on that output" rules and how each stands: every 5 s while shown.
   const [rules, setRules] = useState<AppOutputRule[]>([]);
   const [ruleState, setRuleState] = useState<RuleStatus[]>([]);
+  const [clip, setClip] = useState<ClipChoice | null>(null);
   const readRules = useCallback(async () => {
     try {
       const [s, st] = await Promise.all([lastshot.getSettings(), guard.ruleStatus().catch(() => [] as RuleStatus[])]);
       setRuleState(st);
+      setClip({ on: !!s.captureSystemAudio, choice: s.appAudio ?? { kind: "all" }, own: !!s.recordOwnSound });
       setRules((((s as unknown as { appOutputs?: AppOutputRule[] }).appOutputs ?? []) as AppOutputRule[]) ?? []);
     } catch {
       /* the lists stay as they were */
@@ -58,9 +91,10 @@ export default function AppsList({
 
   const sendApp = async (a: AppView, id: string | null) => {
     try {
+      noteMove(a.exe);
       await audio.setAppOutput(a.exe, id);
       const name = id ? view.render.find((d) => d.id === id)?.name ?? "that output" : "Windows' default output";
-      onToast("ok", `${a.exe.replace(/\.exe$/i, "")} now plays on ${name}`);
+      onToast("ok", `${prettyAppName(a.exe)} now plays on ${name}`);
       void readRules();
     } catch (e) {
       onToast("err", "Could not change the app's output", errText(e));
@@ -92,8 +126,112 @@ export default function AppsList({
   const defOut = view.defaults.find((d) => d.flow === 0 && d.role === 0);
   const notRunning = rules.filter((r) => !apps.some((a) => a.exe.toLowerCase() === r.exe.toLowerCase()));
 
+  // Who the next clip hears, by the same rule as Settings' picker (where each app plays now).
+  const router = apps.find((a) => isRouterExe(a.exe));
+  const clipView: SourcesView = {
+    outputs: view.render.map((d) => ({ id: d.id, name: d.name, isDefault: d.id === defOut?.id, db: -100, routerInput: isVoicemeeterDevice(d.name) || /vb-audio|virtual cable|sonar/i.test(d.name) })),
+    apps: apps
+      .filter((a) => !isRouterExe(a.exe))
+      .map((a) => ({ exe: a.exe, name: prettyAppName(a.exe), db: -100, outputs: (a.outputsNow?.length ? a.outputsNow : a.outputNow ? [a.outputNow] : []).filter((id) => view.render.some((d) => d.id === id)) })),
+    mics: [],
+    perApp: true,
+    router: router ? prettyAppName(router.exe) : null,
+  };
+  const inClips = clip?.on ? preview(clip.choice, clipView, clip.own) : null;
+  const choiceLabel = clip ? appAudioLabel(clip.choice, view.render) : "";
+  const setClipApp = async (exe: string, include: boolean) => {
+    if (!clip) return;
+    const next = toggleApp(clip.choice, exe, include, clipView);
+    try {
+      const s = await lastshot.updateSettings({ appAudio: next });
+      setClip({ on: !!s.captureSystemAudio, choice: s.appAudio ?? next, own: !!s.recordOwnSound });
+      onToast("ok", include ? `${prettyAppName(exe)} is in clips now` : `${prettyAppName(exe)} is left out of clips`, `PC sound records: ${appAudioLabel(next, view.render)}`);
+    } catch (e) {
+      onToast("err", "Could not change what clips record", errText(e));
+    }
+  };
+  const clipLine = clip && (
+    <div className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-ink-3" data-testid="clips-record">
+      <span>
+        Clips record: <span className="font-medium text-ink-2">{clip.on ? choiceLabel : "no PC sound (off)"}</span>
+        {clip.on && clip.own ? <span className="text-ink-4">, Lastshot's own sound too</span> : null}
+      </span>
+      <button type="button" data-open="lastshot://settings/audio" onClick={() => void openPage("lastshot://settings/audio")} className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] font-semibold text-ink-3 hover:text-ink">
+        Change
+      </button>
+      <span className="text-[11px] text-ink-4">Separate from where each app plays: "Plays on" moves the sound you hear, not what clips record.</span>
+    </div>
+  );
+  const setOwnInClips = async (on: boolean) => {
+    try {
+      const s = await lastshot.updateSettings({ recordOwnSound: on });
+      setClip({ on: !!s.captureSystemAudio, choice: s.appAudio ?? { kind: "all" }, own: !!s.recordOwnSound });
+      onToast("ok", on ? "Lastshot's own sound is in clips now" : "Lastshot's own sound is left out of clips", on ? "The viewer, previews and the save ding go into the next clip." : undefined);
+    } catch (e) {
+      onToast("err", "Could not change what clips record", errText(e));
+    }
+  };
+  const ownChip = clip?.on ? (
+    <button
+      type="button"
+      data-testid="lastshot-in-clips"
+      data-in={clip.own ? "1" : "0"}
+      aria-pressed={clip.own}
+      onClick={() => void setOwnInClips(!clip.own)}
+      title={clip.own ? "Lastshot's own sound (viewer, previews, the save ding) goes into clips. Click to leave it out." : "Lastshot's own sound is left out of clips, so watching a clip never ends up in the next one. Click to put it in."}
+      className={cn("rounded-full px-2 py-0.5 text-[10px] font-semibold", clip.own ? "bg-accent/15 text-accent-fg" : "border border-dashed border-line text-ink-4 hover:text-ink")}
+    >
+      {clip.own ? "in clips" : "not in clips"}
+    </button>
+  ) : null;
+  const clipChip = (exe: string) => {
+    if (!inClips || !clip) return null;
+    if (isRouterExe(exe)) {
+      return (
+        <span data-testid="in-clips" data-in="router" className="text-[11px] text-ink-4" title="Its copy of your apps' sound is left out of clips, so nothing is in them twice">
+          its copy left out of clips
+        </span>
+      );
+    }
+    const x = inClips.apps.find((p) => p.exe === exe);
+    if (!x) return null;
+    const m = clip.choice.kind;
+    const byOutput = m === "outputs" || m === "defaultOutput";
+    const locked = byOutput && x.inClip;
+    return (
+      <button
+        type="button"
+        data-testid="in-clips"
+        data-in={x.inClip ? "1" : "0"}
+        aria-pressed={x.inClip}
+        disabled={locked}
+        onClick={() => void setClipApp(exe, !x.inClip)}
+        title={
+          locked
+            ? `In clips because it plays on ${x.on.join(" and ")}, an output clips record. Change it in Settings, Audio.`
+            : x.inClip
+              ? "In the next clip. Click to leave it out."
+              : `Not in clips (${x.why}). Click to put it in.`
+        }
+        className={cn(
+          "rounded-full px-2 py-0.5 text-[10px] font-semibold",
+          x.inClip ? "bg-accent/15 text-accent-fg" : "border border-dashed border-line text-ink-4 hover:text-ink",
+          locked && "cursor-default",
+        )}
+      >
+        {x.inClip ? "in clips" : "not in clips"}
+      </button>
+    );
+  };
+
   if (apps.length === 0 && notRunning.length === 0) {
-    return <p className="py-3 text-[12px] text-ink-4">No app has sound open right now. Apps show up here once they play or record.</p>;
+    return (
+      <div data-testid="apps-list">
+        {clipLine}
+        <LastshotSoundRow onToast={onToast} clipChip={ownChip} />
+        <p className="border-t border-line py-3 text-[12px] text-ink-4">No other app has sound open right now. Apps show up here once they play or record.</p>
+      </div>
+    );
   }
   return (
     <div data-testid="apps-list">
@@ -114,10 +252,12 @@ export default function AppsList({
           </button>
         </div>
       )}
+      {clipLine}
       <div className="divide-y divide-line">
+        <LastshotSoundRow onToast={onToast} clipChip={ownChip} />
         {apps.map((a) => {
           const v = vol[a.exe] ?? a.volume;
-          const name = a.exe.replace(/\.exe$/i, "");
+          const name = prettyAppName(a.exe);
           const policy = a.pref?.policy ?? "";
           const open = !!more[a.exe];
           const keysTarget = view.settings.volTarget.toLowerCase() === a.exe.toLowerCase();
@@ -125,16 +265,20 @@ export default function AppsList({
           // A move Windows refused: the box shows where it really plays, not what was asked.
           const failedMove = st?.state === "failed";
           // Where it really plays right now, when that differs from the rule: the box and the question must say the same fact.
-          const realNow = a.output && a.outputNow && view.render.some((d) => d.id === a.outputNow) && a.outputNow !== a.output.id ? a.outputNow : null;
+          const playing = (a.outputsNow?.length ? a.outputsNow : a.outputNow ? [a.outputNow] : []).filter((id) => view.render.some((d) => d.id === id));
+          // The box shows the ROUTE (Windows' own setting, else the rule just set), not whichever session is open.
+          const place = appPlace(a, view.render.map((d) => d.id), defOut?.id, failedMove, justMoved(a.exe));
+          const devName = (id: string) => shortDev(deviceName(id, view.render));
+          const help = place.own.length > 0 ? ownPickHelp(a.exe, name) : null;
           return (
             <div key={a.exe} className="py-2.5" data-testid={`app-${a.exe}`}>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-                <div className="flex w-[170px] min-w-0 items-center gap-2">
+                <div className="flex w-[196px] min-w-0 items-center gap-2">
                   <span
                     title={a.playing || a.recording ? "Making sound now" : "Quiet"}
                     className={cn("h-2 w-2 shrink-0 rounded-full", a.playing || a.recording ? "bg-emerald-400" : "bg-ink-5/50")}
                   />
-                  <span className="truncate text-[13px] font-medium text-ink" title={a.exe}>
+                  <span className="truncate text-[13px] font-medium text-ink" title={name}>
                     {name}
                   </span>
                   {a.pids.length > 1 && <span className="font-mono text-[10px] text-ink-4">×{a.pids.length}</span>}
@@ -143,14 +287,7 @@ export default function AppsList({
                       keys
                     </span>
                   )}
-                  <button
-                      type="button"
-                      aria-expanded={open}
-                      onClick={() => setMore((m) => ({ ...m, [a.exe]: !open }))}
-                      className="ml-auto shrink-0 rounded-md border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink"
-                    >
-                      {open ? "Less" : "More"}
-                    </button>
+                  <MoreButton open={open} onToggle={() => setMore((m) => ({ ...m, [a.exe]: !open }))} />
                 </div>
                 <Bar level={a.mute ? 0 : a.peak} />
                 <span className="flex items-center gap-1.5">
@@ -189,14 +326,44 @@ export default function AppsList({
                 </button>
                 <label className="flex items-center gap-1.5 text-[12px] text-ink-3" title="Where this app plays. Remembered, and set again whenever the app starts.">
                   Plays on
-                  <OutputSelect list={view.render} cableIds={new Set(view.cableIds)} value={realNow ?? a.output?.id ?? null} defName={defOut?.name} onChange={(id) => void sendApp(a, id)} />
-                  {realNow && a.output && (
-                    <span data-testid={failedMove ? "not-applied" : "rule-note"} className={cn("text-[11px]", failedMove ? "text-danger" : "text-ink-4")} title={failedMove ? "Windows would not move it, so this is where it really plays" : "Your rule for this app; it is not what plays right now"}>
-                      {failedMove ? `wanted ${a.output.name.split(" (")[0]}, not applied` : `Rule: ${a.output.name.split(" (")[0]}`}
+                  <OutputSelect list={view.render} cableIds={new Set(view.cableIds)} value={place.value} defName={defOut?.name} goneName={a.output && a.output.id === place.value ? shortDev(a.output.name) : undefined} onChange={(id) => void sendApp(a, id)} />
+                  {failedMove && a.output && (
+                    <span data-testid="not-applied" className="text-[11px] text-danger" title="Windows would not move it, so this is where it really plays">
+                      {`wanted ${shortDev(a.output.name)}, not applied`}
+                    </span>
+                  )}
+                  <span data-testid="plays-why" className="text-[11px] text-ink-4" title={place.routeIgnored ? `Windows' setting for this app says ${devName(place.routeIgnored)}, but its sound is here: the app picked this output itself.` : "Where its sound is right now, read from Windows' live sessions"}>
+                    {place.routeIgnored ? `${WHY_WORDS[place.why]} (Windows says ${devName(place.routeIgnored)})` : WHY_WORDS[place.why]}
+                  </span>
+                  {clipChip(a.exe)}
+                  {place.ruleDiffers && a.output && (
+                    <span data-testid="rule-note" className="text-[11px] text-ink-4" title="What you set for this app; Windows' own setting says something else now">
+                      {`Set to ${shortDev(a.output.name)}`}
                     </span>
                   )}
                 </label>
               </div>
+              {help && (
+                <div data-testid="plays-own" className="mt-1 flex max-w-[640px] flex-wrap items-center gap-x-2 gap-y-1 pl-[18px] text-[11px] text-warn" title={help.how}>
+                  <span>
+                    {help.who} sends part of its sound to {place.own.map(devName).join(" and ")}: Windows' choice cannot move that.
+                  </span>
+                  <button type="button" onClick={() => void sendApp(a, place.own[0])} className="rounded border border-line bg-surface-2 px-2 py-0.5 font-semibold text-ink-3 hover:text-ink" data-testid="plays-own-use">
+                    Use {devName(place.own[0])} for all of {name}
+                  </button>
+                  <span className="basis-full text-ink-4">{help.how}</span>
+                </div>
+              )}
+              {!help && place.lagging.length > 0 && (
+                <p data-testid="plays-lagging" className="mt-1 pl-[18px] text-[11px] text-ink-4">
+                  Its sound is still on {place.lagging.map(devName).join(" and ")}: {name} moves at its next sound.
+                </p>
+              )}
+              {place.value && a.output && a.output.id === place.value && !view.render.some((d) => d.id === place.value) && (
+                <p data-testid="plays-gone" className="mt-1 pl-[18px] text-[11px] text-warn">
+                  {shortDev(a.output.name)} is not connected: {name} plays on the Windows default until it is back.
+                </p>
+              )}
               <RuleLine st={st} onRetry={() => void retry(a.exe)} />
               {open && (
                 <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 pl-[18px] text-[12px] text-ink-3" data-testid={`more-${a.exe}`}>
@@ -275,8 +442,8 @@ export default function AppsList({
                     </label>
                   )}
                   <span className="text-[11px] text-ink-4">
-                    {a.outputNow && <>plays on {deviceName(a.outputNow, view.render)}</>}
-                    {a.outputNow && a.inputNow && " · "}
+                    {playing.length > 0 && <>plays on {playing.map((id) => deviceName(id, view.render)).join(" and ")}</>}
+                    {playing.length > 0 && a.inputNow && " · "}
                     {a.inputNow && <>records {deviceName(a.inputNow, view.capture)}</>}
                   </span>
                 </div>
@@ -291,7 +458,7 @@ export default function AppsList({
           {notRunning.map((r) => (
             <div key={r.exe} className="flex items-center justify-between gap-3 py-1 text-[12px]">
               <span className="min-w-0 text-ink-2">
-                {r.exe.replace(/\.exe$/i, "")} → <span className="text-ink-3">{r.deviceName || "an output"}</span>
+                {prettyAppName(r.exe)} → <span className="text-ink-3">{r.deviceName || "an output"}</span>
                 <RuleLine st={ruleState.find((x) => x.exe.toLowerCase() === r.exe.toLowerCase())} onRetry={() => void retry(r.exe)} />
               </span>
               <button type="button" onClick={() => void forget(r.exe)} className="rounded border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-ink-3 hover:text-ink">
@@ -342,6 +509,7 @@ function OutputSelect({
   cableIds,
   value,
   defName,
+  goneName,
   onChange,
 }: {
   list: Endpoint[];
@@ -349,6 +517,8 @@ function OutputSelect({
   cableIds: Set<string>;
   value: string | null;
   defName?: string;
+  /** The picked device's own name, for the box when it is unplugged. */
+  goneName?: string;
   onChange: (id: string | null) => void;
 }) {
   const vm = list.filter((d) => isVoicemeeterDevice(d.name));
@@ -371,8 +541,8 @@ function OutputSelect({
       onChange={(e) => onChange(e.target.value || null)}
       className="max-w-[260px] rounded-md border border-line bg-surface-2 px-2 py-0.5 text-[12px] text-ink"
     >
-      <option value="">{defName ? `Windows default (${defName})` : "Default (Windows' output)"}</option>
-      {missing && <option value={value}>A device that is not connected</option>}
+      <option value="">{defName ? `Windows default (${defName.replace(/\s*\(.*\)\s*$/, "") || defName})` : "Default (Windows' output)"}</option>
+      {missing && <option value={value}>{goneName ? `${goneName} (not connected)` : "A device that is not connected"}</option>}
       {group("Voicemeeter", vm)}
       {group("Lastshot cables", cab)}
       {group("Other outputs", other)}

@@ -166,6 +166,7 @@ export default function NoteTree(p: TreeProps) {
       <div className="flex shrink-0 items-center gap-1 px-2 pb-1 pt-2">
         <div className="relative min-w-0 flex-1">
           <input
+            data-live-box=""
             ref={p.searchRef}
             value={p.query}
             onChange={(e) => p.onQuery(e.target.value)}

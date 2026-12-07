@@ -10,8 +10,14 @@ import { actTargets, arrowTarget, clickSelect } from "./binSelect";
 import { editorTip } from "./keyTables";
 import EmptyState from "../components/EmptyState";
 import { buildClipMenuTree, subjectOf, type MenuNode, type ClipHandlers } from "../lib/clipActions";
+import { describeQuery, matchClip, matchDiskEntry, matchName, parseQuery, queryEmpty } from "../lib/explorer";
+import { rustQuery } from "../lib/fileSearch";
+import { fs } from "../lib/files";
+import { FilterFindSwitch } from "../components/ExplorerUi";
 import { sharedHandlers } from "../lib/clipOps";
 import { lastshot } from "../lib/bridge";
+import SearchStatus from "../components/SearchStatus";
+import { advance, NO_PROGRESS, type SearchProgress } from "../lib/searchProgress";
 
 /**
  * The media list: library clips and the files this project uses. Drag one
@@ -40,6 +46,7 @@ type Row = { path: string; name: string; sub: string; thumb: string | null | und
 
 export default function MediaBin({
   clips,
+  searchRoots,
   p,
   onAdd,
   onImport,
@@ -50,6 +57,8 @@ export default function MediaBin({
   say,
 }: {
   clips: ClipMetadata[];
+  /** Where Find looks (the clips folder and the linked folders). */
+  searchRoots?: string[];
   p: EdProject;
   /** Changes when clips were sent to the bin: show "In project". */
   focusProject?: number;
@@ -68,17 +77,52 @@ export default function MediaBin({
   }, [focusProject]);
   const [sort, setSort] = usePersist<"newest" | "name" | "longest" | "starred">("binSort", "newest");
   const [q, setQ] = useState("");
+  // Filter (the clips list, in place) or Find (every file below the clips folders: music, pictures, videos not in the library). Never sticky.
+  const [find, setFind] = useState(false);
+  const [found, setFound] = useState<{ q: string; rows: Row[]; done: boolean; prog: SearchProgress }>({ q: "", rows: [], done: true, prog: NO_PROGRESS });
+  // The query whose search was stopped (its results stay).
+  const [stoppedQ, setStoppedQ] = useState("");
+  const finding = tab === "library" && find && !!q.trim() && !queryEmpty(parseQuery(q)) && !!searchRoots?.length;
+  useEffect(() => {
+    if (!finding || !searchRoots) return;
+    const text = q.trim();
+    const pq = parseQuery(text);
+    let rows: Row[] = [];
+    let prog = NO_PROGRESS;
+    if (stoppedQ === text) {
+      setFound((f) => (f.q === text ? { ...f, done: true } : f));
+      return;
+    }
+    setFound({ q: text, rows: [], done: false, prog });
+    const id = window.setTimeout(() => {
+      cancel = fs.searchStream(searchRoots, rustQuery(text), (b) => {
+        const root = (path: string) => searchRoots.find((r) => path.toLowerCase().startsWith(r.toLowerCase())) ?? "";
+        rows = rows.concat(
+          b.items
+            .filter((x) => !x.dir && matchDiskEntry(pq, { name: x.name, path: x.path, dir: false, size: x.size, modified: x.modifiedMs > 0 ? x.modifiedMs : undefined, created: x.createdMs && x.createdMs > 0 ? x.createdMs : undefined }))
+            .map((x) => ({ path: x.path, name: x.name, sub: x.path.replace(/[\\/][^\\/]*$/, "").slice(root(x.path).length).replace(/^[\\/]+/, "") || baseName(root(x.path)) || "Save folder", thumb: clips.find((c) => c.path === x.path)?.thumbnail ?? null, fav: false, when: x.modifiedMs, len: 0 })),
+        );
+        prog = advance(prog, b);
+        setFound({ q: text, rows: rows.slice(0, 500), done: b.done, prog });
+      }, { limit: 500 });
+    }, 120);
+    let cancel = () => undefined as void;
+    return () => {
+      window.clearTimeout(id);
+      cancel();
+    };
+  }, [finding, q, stoppedQ, searchRoots?.join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
   const used = useMemo(() => {
     const seen = new Map<string, number>();
     for (const i of p.tl.items) if (i.path) seen.set(i.path, (seen.get(i.path) ?? 0) + 1);
     return seen;
   }, [p.tl.items]);
   const list = useMemo((): Row[] => {
-    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-    const match = (s: string) => words.every((w) => s.toLowerCase().includes(w));
+    const pq = parseQuery(q);
+    if (finding) return found.q === q.trim() ? found.rows : [];
     if (tab === "library") {
       const rows: Row[] = clips
-        .filter((c) => match(`${c.title} ${c.file_name} ${c.game ?? ""} ${c.tags.join(" ")}`))
+        .filter((c) => matchClip(pq, c))
         .map((c) => ({ path: c.path, name: c.title, sub: `${formatDuration(c.duration_seconds)} · ${formatRelativeTime(c.created_unix_ms)}`, thumb: c.thumbnail, fav: !!c.favorite, when: c.created_unix_ms, len: c.duration_seconds }));
       const by: Record<typeof sort, (a: Row, b: Row) => number> = {
         newest: (a, b) => b.when - a.when,
@@ -92,9 +136,11 @@ export default function MediaBin({
     const binned = [...(p.bin ?? [])].reverse();
     const all = [...new Set([...binned, ...used.keys()])];
     return all
-      .filter((path) => match(baseName(path)))
+      .filter((path) => matchName(q, baseName(path)))
       .map((path) => ({ path, name: baseName(path), sub: used.has(path) ? `used ${used.get(path)}×` : "not on the timeline yet", thumb: clips.find((c) => c.path === path)?.thumbnail ?? null, fav: false, when: 0, len: 0 }));
-  }, [tab, clips, used, q, p.bin, sort]);
+  }, [tab, clips, used, q, p.bin, sort, finding, found]);
+  const qSentence = describeQuery(q.trim()).sentence || q.trim();
+  const total = tab === "library" ? clips.length : new Set([...(p.bin ?? []), ...used.keys()]).size;
 
   // Selection (click, Ctrl+click, Shift+click) and one keyboard cursor.
   const order = useMemo(() => list.map((m) => m.path), [list]);
@@ -143,15 +189,36 @@ export default function MediaBin({
         </button>
       </div>
       <div className="flex items-center gap-1 px-2 py-1.5">
-        <input
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          placeholder={tab === "library" ? "Search clips, games, tags" : "Search files"}
-          aria-label="Search the media"
-          className="min-w-0 flex-1 rounded-md border border-line bg-surface-2 px-2 py-1 text-[11.5px] text-ink placeholder:text-ink-4 focus:border-accent focus:outline-none"
-        />
-        {tab === "library" && (
-          <select value={sort} onChange={(e) => setSort(e.target.value as typeof sort)} title="Sort the clips" aria-label="Sort the clips" className="w-[86px] shrink-0 rounded-md border border-line bg-surface-2 px-1 py-1 text-[11px] text-ink-2 focus:border-accent focus:outline-none">
+        <span className="relative flex min-w-0 flex-1 items-center">
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f" && tab === "library" && searchRoots?.length) {
+                e.preventDefault();
+                e.stopPropagation();
+                setFind((v) => !v);
+              } else if ((e.key === "Enter" || e.key === "ArrowDown") && list[0]) {
+                // Enter or Down: into the cards, on the first one (Enter there adds it at the playhead).
+                e.preventDefault();
+                setSelState({ sel: [list[0].path], anchor: list[0].path });
+                focusCard(list[0].path);
+              }
+            }}
+            placeholder={tab === "project" ? "Filter the project's files" : find ? "Find files in your Save and Added folders" : "Filter clips, games, tags"}
+            aria-label="Search the media"
+            title={find ? "Find: every file in your Save and Added folders (music, pictures, videos), .mp3, kind:music, >20mb. Ctrl+F: back to filter" : "Filter: the clips list as you type (game:x, tag:y, .mp4, >20mb, -word). Ctrl+F: find files in your Save and Added folders"}
+            className="min-w-0 flex-1 rounded-md border border-line bg-surface-2 py-1 pl-2 pr-6 text-[11.5px] text-ink placeholder:text-ink-4 focus:border-accent focus:outline-none"
+          />
+          {q && (
+            <button type="button" aria-label="Clear search" title="Clear the search" onMouseDown={(e) => e.preventDefault()} onClick={() => setQ("")} className="absolute right-1 grid h-5 w-5 place-items-center rounded text-[10px] text-ink-3 hover:bg-surface-4 hover:text-ink">
+              ✕
+            </button>
+          )}
+        </span>
+        {tab === "library" && !!searchRoots?.length && <FilterFindSwitch find={find} onFlip={() => setFind((v) => !v)} findTip="Find: every file in your Save and Added folders" filterTip="Filter: the clips list only" />}
+        {tab === "library" && !find && (
+          <select value={sort} onChange={(e) => setSort(e.target.value as typeof sort)} title="Sort the clips" aria-label="Sort the clips" className="w-[72px] shrink-0 rounded-md border border-line bg-surface-2 px-1 py-1 text-[11px] text-ink-2 focus:border-accent focus:outline-none">
             <option value="newest">Newest</option>
             <option value="name">Name</option>
             <option value="longest">Longest</option>
@@ -160,15 +227,36 @@ export default function MediaBin({
         )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-        {list.length === 0 && (
+        {q.trim() && finding && found.q === q.trim() && (
+          <div className="mb-1.5 flex min-w-0 text-[10.5px] text-ink-4" data-testid="editor-bin-count" title={qSentence}>
+            <SearchStatus
+              place="your Save and Added folders"
+              p={found.prog}
+              found={list.length}
+              running={!found.done}
+              stopped={stoppedQ === q.trim()}
+              onStop={() => setStoppedQ(q.trim())}
+              onAgain={() => setStoppedQ("")}
+              className={undefined}
+              done={`${list.length} found in your Save and Added folders`}
+            />
+          </div>
+        )}
+        {q.trim() && !finding && list.length > 0 && (
+          <div className="mb-1.5 text-[10.5px] text-ink-4" data-testid="editor-bin-count" title={qSentence}>
+            {`${list.length} of ${total}`}
+          </div>
+        )}
+        {list.length === 0 && !(finding && !found.done) && !(finding && found.q !== q.trim()) && !(finding && stoppedQ === q.trim()) && (
           <EmptyState
             compact
             testid="editor-bin-empty"
-            title={q ? "No files match." : tab === "library" ? "No clips yet." : "Nothing here yet."}
+            title={q ? (finding ? `Nothing matches ${qSentence} in your Save and Added folders` : `No ${tab === "library" ? "clip" : "file"} matches ${qSentence}`) : tab === "library" ? "No clips yet." : "Nothing here yet."}
             why={q ? undefined : tab === "library" ? "Use Save replay, or add videos, pictures and audio." : "Files you send to the editor (Send to editor, in the viewer's menu) and files on the timeline show here."}
-            actions={q ? [{ label: "Clear search", run: () => setQ("") }] : [{ label: "Add files", run: onImport }]}
+            actions={q ? [{ label: "Clear search", run: () => setQ("") }, ...(tab === "library" && !find && searchRoots?.length ? [{ label: "Find files", run: () => setFind(true) }] : [])] : [{ label: "Add files", run: onImport }]}
           />
         )}
+
         <div ref={gridRef} role="listbox" aria-multiselectable="true" aria-label="Media" className="grid grid-cols-[repeat(auto-fill,minmax(112px,1fr))] gap-2">
           {list.map((m, idx) => {
             const picked = selState.sel.includes(m.path);
@@ -204,8 +292,8 @@ export default function MediaBin({
                   if (e.key === "Enter") {
                     e.preventDefault();
                     onAdd(actTargets(order, selState.sel, m.path));
-                  } else if (e.key === " ") {
-                    // Space plays in the editor; on a card it picks (Ctrl+click's twin).
+                  } else if (e.key === " " && (e.ctrlKey || e.metaKey)) {
+                    // Space plays in the editor, whatever was clicked last; Ctrl+Space picks a card (Ctrl+click's twin).
                     e.preventDefault();
                     e.stopPropagation();
                     setSelState((s) => clickSelect(order, s, m.path, { ctrl: true }));

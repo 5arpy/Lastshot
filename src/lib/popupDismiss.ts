@@ -121,13 +121,15 @@ export function fitOffsets(r: { left: number; top: number; right: number; bottom
  * scrolls. Uses the CSS `translate` property, so a popup's own transform stays.
  * Call after layout; it first undoes its own earlier shift.
  */
-export function fitInWindow(el: HTMLElement, margin = 6): void {
+export function fitInWindow(el: HTMLElement, margin = 6, rightEdge?: () => number | undefined): void {
   if (el.dataset.fitMaxH === undefined) el.dataset.fitMaxH = el.style.maxHeight;
   el.style.translate = "";
   el.style.maxHeight = el.dataset.fitMaxH;
   const first = el.getBoundingClientRect();
   if (!first.width && !first.height) return;
-  const vw = window.innerWidth;
+  // `rightEdge`: where the free area ends when something (the viewer's side panel) covers the right of the window.
+  const edge = rightEdge?.();
+  const vw = edge !== undefined && edge > margin * 2 ? Math.min(window.innerWidth, edge) : window.innerWidth;
   const vh = window.innerHeight;
   const { maxH } = fitOffsets(first, vw, vh, margin);
   if (maxH !== null) {
@@ -139,12 +141,12 @@ export function fitInWindow(el: HTMLElement, margin = 6): void {
 }
 
 /** Keeps a popup inside the window while it is open and when the window changes size. */
-export function useFitInWindow(ref: { current: HTMLElement | null }, active = true, deps: readonly unknown[] = []): void {
+export function useFitInWindow(ref: { current: HTMLElement | null }, active = true, deps: readonly unknown[] = [], rightEdge?: () => number | undefined): void {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!active || !el) return;
-    fitInWindow(el);
-    const again = () => ref.current && fitInWindow(ref.current);
+    fitInWindow(el, 6, rightEdge);
+    const again = () => ref.current && fitInWindow(ref.current, 6, rightEdge);
     window.addEventListener("resize", again);
     // Content that arrives later (a list that loads) changes the size.
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(again) : null;

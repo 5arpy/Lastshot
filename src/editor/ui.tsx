@@ -1,7 +1,7 @@
 /** Small building blocks for the editor (theme-aware, compact). */
 import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { attachDismiss, openerNow } from "../lib/popupDismiss";
-import { createPortal } from "react-dom";
+import { Portal } from "../lib/layers";
 import { cn } from "../utils/cn";
 import { Slider } from "../components/ValueControl";
 import NumberField from "../components/NumberField";
@@ -195,16 +195,23 @@ export function Menu({ at, items, onClose, minWidth = 220 }: { at: { x: number; 
     { capture: true },
   );
   const menuKeys = useMenuKeys(ref, onClose, leaveSub);
+  // Every row off (a track kind at its limit): the menu itself takes focus, so Esc still reaches it and focus can return.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && !el.contains(document.activeElement)) el.focus({ preventScroll: true });
+  }, []);
   // An outside press closes it; a press on the control that opened it only closes (no re-open).
   const opener = useRef<Element | null>(openerNow());
   useEffect(() => attachDismiss({ close: onClose, opener: opener.current, inside: (t) => !!ref.current?.contains(t as Node), onResize: false }), [onClose]);
-  return createPortal(
+  return (
+    <Portal>
     <div
       ref={ref}
       role="menu"
+      tabIndex={-1}
       data-popup-layer=""
       onKeyDown={menuKeys}
-      className="animate-pop fixed z-[80] rounded-lg border border-line-2 bg-surface py-1 text-[12px] shadow-2xl"
+      className="animate-pop fixed z-[1000] rounded-lg border border-line-2 bg-surface py-1 text-[12px] shadow-2xl"
       style={{ left: pos.x, top: pos.y, minWidth }}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -266,8 +273,8 @@ export function Menu({ at, items, onClose, minWidth = 220 }: { at: { x: number; 
           </div>
         ),
       )}
-    </div>,
-    document.body,
+    </div>
+    </Portal>
   );
 }
 
@@ -337,7 +344,9 @@ export function Slide({
         value={Math.min(max, Math.max(min, value))}
         defaultValue={reset}
         loudness={loudness}
-        aria-label={label}
+        aria-label={label.replace(/\s*\(.*\)\s*$/, "")}
+        id={`editor:${label.replace(/\s*\(.*\)\s*$/, "").toLowerCase().replace(/[^a-z0-9]+/g, "-")}`}
+        hostUndo
         onChange={(v) => {
           dirty.current = true;
           onChange(v);

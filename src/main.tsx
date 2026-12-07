@@ -7,8 +7,15 @@ import { currentWindowLabel, lastshot } from "./lib/bridge";
 import { setShortcutOverrides } from "./lib/shortcuts";
 import { initTheme } from "./lib/theme";
 import { installBrowserKeyGuard } from "./lib/browserKeys";
+import { installSink } from "./lib/sink";
+import { installKeyFocus } from "./lib/keyFocus";
+import { installCutTips } from "./lib/cutTips";
 import { installRightClickCancel } from "./lib/rightClick";
 import { barIdOf, frameIdOf } from "./popout/frames";
+import { loadGuard, startGuard } from "./lib/uiGuard";
+
+// The UI watchdog's beat starts first: a page that hangs in its first render is still seen (ui_guard.rs).
+startGuard();
 
 // The screenshot overlay runs in its own window ("snip"), kept loaded and
 // hidden between opens (SnipHost); `?snip` opens it in a plain browser for
@@ -33,9 +40,18 @@ const frameId = frameIdOf(currentWindowLabel(), location.search);
 // A pop-out frame detached control bar (`framebar-<id>`).
 const barFrameId = barIdOf(currentWindowLabel(), location.search);
 
+// Dev only, `?stub=1`: the UI driver's stand-in for the backend. `import.meta.env.DEV` is false in a build, so the
+// import and the whole src/stub folder drop out of it.
+if (import.meta.env.DEV && params.has("stub")) await import("./stub/install");
+
 initTheme();
+// Every window: its sound plays where Lastshot's output (and this window's own choice) says.
+installSink();
 // Every window: no browser keys or menus (reload, print, zoom, devtools…).
 installBrowserKeyGuard();
+// Every window: who owns a key (a click never keeps the keys; Tab gives a control its own).
+installKeyFocus();
+installCutTips();
 // Every window: a right-click while a menu is open only closes it.
 installRightClickCancel();
 // Windows with keys (the app's, frames): the user's rebound shortcuts, kept current.
@@ -44,7 +60,8 @@ if (lastshot.isTauri() && !isSnip && !isBar && !isPresent && !isDrawBar) {
   void lastshot.onSettings((s) => setShortcutOverrides(s.shortcuts));
 }
 
-createRoot(document.getElementById("root")!).render(
+// The held tabs are known before any tab mounts (a tab that froze last time never loads on its own).
+const mount = () => createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ErrorBoundary>
       {barFrameId ? (
@@ -82,3 +99,4 @@ createRoot(document.getElementById("root")!).render(
     </ErrorBoundary>
   </StrictMode>
 );
+void loadGuard().then(mount, mount);

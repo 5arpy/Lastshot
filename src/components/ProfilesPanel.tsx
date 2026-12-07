@@ -7,6 +7,7 @@ import type {
 } from "../lib/types";
 import { cn } from "../utils/cn";
 import { Row, Toggle } from "./ui";
+import PresetOrCustom from "./PresetOrCustom";
 
 interface Props {
   settings: AppSettings;
@@ -136,6 +137,7 @@ function ProfileEditor({
     });
   };
 
+  const fieldCls = "w-16 rounded border border-line bg-app px-1.5 py-1 text-right font-mono text-[11px] text-ink outline-none focus:border-accent";
   const selectCls =
     "rounded border border-line bg-app px-2 py-1 font-mono text-[11px] text-ink outline-none focus:border-accent";
 
@@ -159,34 +161,38 @@ function ProfileEditor({
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
         <label className="flex items-center gap-1.5 font-mono text-[11px] text-ink-3">
           Length
-          <select
-            name="profile-buffer"
+          <PresetOrCustom
+            testid="profile-buffer"
             value={bufferSeconds}
-            onChange={(e) => setBufferSeconds(Number(e.target.value))}
+            presets={[15, 30, 60, 120, 300].map((v) => ({ value: v, label: v >= 60 ? `${v / 60}m` : `${v}s` }))}
+            min={5}
+            max={3600}
+            step={5}
+            unit="s"
+            defaultValue={60}
+            onChange={setBufferSeconds}
+            aria-label="Replay length"
             className={selectCls}
-          >
-            {[15, 30, 60, 120, 300].map((s) => (
-              <option key={s} value={s} className="bg-app">
-                {s >= 60 ? `${s / 60}m` : `${s}s`}
-              </option>
-            ))}
-          </select>
+            fieldClassName={fieldCls}
+          />
         </label>
 
         <label className="flex items-center gap-1.5 font-mono text-[11px] text-ink-3">
           FPS
-          <select
-            name="profile-fps"
+          <PresetOrCustom
+            testid="profile-fps"
             value={targetFps}
-            onChange={(e) => setTargetFps(Number(e.target.value))}
+            presets={[30, 60, 120, 144].map((v) => ({ value: v, label: String(v) }))}
+            min={1}
+            max={240}
+            step={1}
+            unit="fps"
+            defaultValue={60}
+            onChange={setTargetFps}
+            aria-label="Frames per second"
             className={selectCls}
-          >
-            {[30, 60, 120, 144].map((f) => (
-              <option key={f} value={f} className="bg-app">
-                {f}
-              </option>
-            ))}
-          </select>
+            fieldClassName={fieldCls}
+          />
         </label>
 
         <label className="flex items-center gap-1.5 font-mono text-[11px] text-ink-3">
@@ -204,18 +210,22 @@ function ProfileEditor({
 
         <label className="flex items-center gap-1.5 font-mono text-[11px] text-ink-3">
           Bitrate
-          <select
-            name="profile-bitrate"
+          <PresetOrCustom
+            testid="profile-bitrate"
             value={bitrateKbps}
-            onChange={(e) => setBitrateKbps(Number(e.target.value))}
+            presets={[8_000, 12_000, 20_000, 30_000, 50_000].map((v) => ({ value: v, label: `${(v / 1000).toFixed(0)} Mb/s` }))}
+            min={1}
+            max={150}
+            step={0.5}
+            digits={1}
+            scale={1000}
+            unit=" Mb/s"
+            defaultValue={12_000}
+            onChange={setBitrateKbps}
+            aria-label="Bitrate"
             className={selectCls}
-          >
-            {[8_000, 12_000, 20_000, 30_000, 50_000].map((b) => (
-              <option key={b} value={b} className="bg-app">
-                {(b / 1000).toFixed(0)} Mb/s
-              </option>
-            ))}
-          </select>
+            fieldClassName={fieldCls}
+          />
         </label>
       </div>
 

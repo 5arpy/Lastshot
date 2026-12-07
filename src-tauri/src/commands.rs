@@ -33,6 +33,7 @@ impl AppState {
         settings.seed_default_profiles();
         let _ = settings.save(); // persist the stock profiles once
         crate::media::voice::set_clean_voice(settings.clean_voice);
+        crate::media::ring_budget::set_shorten(settings.adaptive_eco);
         Self {
             engine: Arc::new(CaptureEngine::new()),
             settings: RwLock::new(settings),
@@ -566,7 +567,12 @@ pub async fn trim_clip(
             .map_err(|e| e.to_string())?;
 
         if overwrite {
-            std::fs::rename(&dest, &source).map_err(|e| e.to_string())?;
+            // Never over the clip directly: the original is kept beside it (the
+            // viewer's overwrite journal) and goes to the Recycle Bin at the next start.
+            if let Err(e) = crate::quick_edit::swap(&source, &dest, &source, &crate::quick_edit::journal()) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e);
+            }
             result.path = source.to_string_lossy().to_string();
             result.file_name = source
                 .file_name()
@@ -927,6 +933,27 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
     Ok(state.settings.read().clone())
 }
 
+/// Discord channels as saved: names trimmed (a blank one gets a plain name),
+/// links cleaned to `https://host/api/.../webhooks/<id>/<token>[?thread_id=N]`, links that are
+/// not Discord webhooks and repeats dropped, at most 20.
+pub(crate) fn clean_discord_channels(list: Vec<crate::settings::DiscordChannel>) -> Vec<crate::settings::DiscordChannel> {
+    let mut out: Vec<crate::settings::DiscordChannel> = Vec::new();
+    for c in list {
+        let Ok((host, path)) = crate::discord_send::validate_webhook(&c.url) else { continue };
+        let url = format!("https://{host}{path}");
+        if out.iter().any(|o| o.url == url) {
+            continue;
+        }
+        let name: String = c.name.trim().chars().take(80).collect();
+        let name = if name.is_empty() { "Discord channel".to_string() } else { name };
+        out.push(crate::settings::DiscordChannel { name, url });
+        if out.len() == 20 {
+            break;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
@@ -986,9 +1013,25 @@ pub struct SettingsPatch {
     pub discord_show_game: Option<bool>,
     pub discord_show_button: Option<bool>,
     pub discord_show_idle: Option<bool>,
+    pub discord_second_card: Option<bool>,
+    /// Per game card settings (T67): hide, its own line, its own name.
+    pub discord_game_cards: Option<Vec<crate::settings::GameCard>>,
+    /// "Away" after N minutes idle (T69); 0 = off; at most a day.
+    pub discord_away_minutes: Option<u32>,
+    /// What the card does while away: hide or away (Keep and Automatic count as hide).
+    pub discord_away_mode: Option<crate::settings::AwayMode>,
+    /// Notifications wait while Discord streams the screen (T71).
+    pub discord_hide_toasts_streaming: Option<bool>,
+    pub discord_games: Option<Vec<String>>,
+    pub discord_not_games: Option<Vec<String>>,
+    pub discord_learned: Option<Vec<String>>,
     pub game_volume: Option<u32>,
     pub mic_volume: Option<u32>,
     pub mic_device_id: Option<String>,
+    pub mic_device_ids: Option<Vec<String>>,
+    pub record_own_sound: Option<bool>,
+    pub separate_tracks: Option<bool>,
+    pub share_tracks: Option<bool>,
     pub clean_voice: Option<bool>,
     pub adaptive_eco: Option<bool>,
     pub eco_battery_threshold_pct: Option<u32>,
@@ -996,6 +1039,7 @@ pub struct SettingsPatch {
     pub check_updates_on_startup: Option<bool>,
     pub update_track: Option<String>,
     pub share_size_mb: Option<f32>,
+    pub discord_channels: Option<Vec<crate::settings::DiscordChannel>>,
     pub hotkey_snip: Option<String>,
     pub snip_save_to_folder: Option<bool>,
     pub library_folders: Option<Vec<String>>,
@@ -1045,6 +1089,7 @@ pub struct SettingsPatch {
     pub record_if_exists: Option<String>,
     pub disk_reserve_mb: Option<u32>,
     pub streamer_mode: Option<bool>,
+    pub wheel_policy: Option<String>,
     /// In-app shortcut rebindings (the whole map).
     pub shortcuts: Option<std::collections::BTreeMap<String, String>>,
     pub ui_scale: Option<f64>,
@@ -1099,6 +1144,8 @@ pub fn update_settings(
     // `settings.json` disagreeing — e.g. the hotkey re-registered with the OS
     // but the new combo never persisted, so it silently reverted on restart.
     let mut s = state.settings.read().clone();
+    // What the engine runs now, to restart it when the patch changes that.
+    let before = s.clone();
 
     // Hotkeys must be re-registered with the OS before we persist them — if
     // another app owns the combo the whole patch fails and nothing is written.
@@ -1324,6 +1371,12 @@ pub fn update_settings(
     if let Some(v) = patch.streamer_mode {
         s.streamer_mode = v;
     }
+    // Anything but the three known choices keeps what was there (an old or hand-edited file).
+    if let Some(v) = patch.wheel_policy {
+        if matches!(v.as_str(), "volume" | "all" | "never") {
+            s.wheel_policy = v;
+        }
+    }
     // An old or hand-edited file (Settings > Import sends it whole) must not
     // fail as a whole over one of these: "bar" (the removed quick bar) means
     // the hub, a number out of range is clamped, and a value nobody knows is
@@ -1388,8 +1441,10 @@ pub fn update_settings(
     if let Some(v) = patch.monitor_index {
         s.monitor_index = v;
     }
+    // What PC sound records is applied live (the sound planner switches its
+    // streams within 100 ms), so it neither restarts the engine nor needs a
+    // running recording stopped.
     let source_changed = patch.capture_source.as_ref().map(|v| *v != s.capture_source).unwrap_or(false)
-        || patch.app_audio.as_ref().map(|v| *v != s.app_audio).unwrap_or(false)
         || patch.capture_cursor.map(|v| v != s.capture_cursor).unwrap_or(false)
         || patch.display_method.map(|v| v != s.display_method).unwrap_or(false);
     if source_changed && state.engine.recording_status().is_some() {
@@ -1591,6 +1646,33 @@ pub fn update_settings(
     if let Some(v) = patch.discord_show_idle {
         s.discord_show_idle = v;
     }
+    if let Some(v) = patch.discord_second_card {
+        s.discord_second_card = v;
+    }
+    if let Some(v) = patch.discord_game_cards.clone() {
+        s.discord_game_cards = crate::settings::GameCard::clean_all(v);
+    }
+    if let Some(v) = patch.discord_away_minutes {
+        s.discord_away_minutes = v.min(24 * 60);
+    }
+    if let Some(v) = patch.discord_away_mode {
+        s.discord_away_mode = if v == crate::settings::AwayMode::Away { v } else { crate::settings::AwayMode::Hide };
+    }
+    if let Some(v) = patch.discord_hide_toasts_streaming {
+        s.discord_hide_toasts_streaming = v;
+    }
+    if let Some(v) = patch.discord_games.clone() {
+        s.discord_games = crate::game_detect::exe_list(v);
+    }
+    if let Some(v) = patch.discord_not_games.clone() {
+        s.discord_not_games = crate::game_detect::exe_list(v);
+        // Not a game wins: off the learned list too.
+        let not = s.discord_not_games.clone();
+        s.discord_learned.retain(|e| !not.contains(e));
+    }
+    if let Some(v) = patch.discord_learned.clone() {
+        s.discord_learned = crate::game_detect::exe_list(v);
+    }
     if let Some(v) = patch.game_volume {
         s.game_volume = v.clamp(0, 100);
     }
@@ -1631,6 +1713,9 @@ pub fn update_settings(
         }
         s.share_size_mb = v.clamp(1.0, 2000.0);
     }
+    if let Some(v) = patch.discord_channels {
+        s.discord_channels = clean_discord_channels(v);
+    }
     if let Some(v) = patch.snip_save_to_folder {
         s.snip_save_to_folder = v;
     }
@@ -1651,6 +1736,9 @@ pub fn update_settings(
     // ---- live side effects, applied only after the patch is durable ----
     if patch.replay_ram_limit_mb.is_some() {
         state.engine.set_ram_limit_mb(s.replay_ram_limit_mb);
+    }
+    if patch.adaptive_eco.is_some() {
+        crate::media::ring_budget::set_shorten(s.adaptive_eco);
     }
     if patch.buffer_seconds.is_some() {
         state.engine.set_buffer_seconds(s.buffer_seconds);
@@ -1701,10 +1789,37 @@ pub fn update_settings(
     if patch.mic_device_id.is_some() {
         state.engine.set_mic_device(s.mic_device_id.clone());
     }
+    if let Some(v) = patch.mic_device_ids.clone() {
+        let mut clean: Vec<String> = Vec::new();
+        for id in v.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()) {
+            if !clean.contains(&id) {
+                clean.push(id);
+            }
+        }
+        s.mic_device_ids = clean;
+    }
+    if let Some(v) = patch.record_own_sound {
+        s.record_own_sound = v;
+    }
+    if patch.app_audio.is_some() || patch.mic_device_ids.is_some() || patch.record_own_sound.is_some() {
+        crate::media::audio::set_sources(s.app_audio.clone(), s.mic_device_ids.clone(), s.record_own_sound);
+    }
+    if let Some(v) = patch.separate_tracks {
+        s.separate_tracks = v;
+        crate::media::audio::set_separate(v);
+    }
+    if let Some(v) = patch.share_tracks {
+        s.share_tracks = v;
+        crate::media::audio::set_share_tracks(v);
+    }
 
     *state.settings.write() = s.clone();
-    if patch.discord_presence.is_some() || patch.discord_show_game.is_some() || patch.discord_show_button.is_some() || patch.discord_show_idle.is_some() {
+    if patch.discord_presence.is_some() || patch.discord_show_game.is_some() || patch.discord_show_button.is_some() || patch.discord_show_idle.is_some() || patch.discord_second_card.is_some() || patch.discord_games.is_some() || patch.discord_not_games.is_some() || patch.discord_learned.is_some() || patch.discord_game_cards.is_some() || patch.discord_away_minutes.is_some() || patch.discord_away_mode.is_some() {
         crate::discord::poke();
+    }
+    // Quiet while streaming turned off mid-stream: what waited shows now.
+    if patch.discord_hide_toasts_streaming == Some(false) {
+        crate::toast::show_held(&app);
     }
     // Every window (tabs in their own windows too) shows the same settings.
     let _ = app.emit(EVT_SETTINGS, &s);
@@ -1712,8 +1827,12 @@ pub fn update_settings(
         crate::shell::apply_scale_all(&app, s.ui_scale);
     }
     // A new source takes effect at once: restart a running engine with it
-    // (off the main thread; the replay keeps its history).
-    if source_changed && state.engine.is_running() {
+    // (off the main thread; the replay keeps its history). So do the frame
+    // rate, quality, codec, Light recording, monitor and sound quality
+    // (`engine_changed`): what Home says is what the next clip gets, never
+    // "applies after a restart" (user, 2026-12-07). During a screen recording
+    // the restart waits until it stops (restart_engine_soon never cuts it).
+    if (source_changed || before.engine_changed(&s)) && state.engine.is_running() {
         crate::recording::restart_engine_soon(&app);
     }
     // Only when it really changed (Import and Reset send every key).
@@ -1961,6 +2080,15 @@ pub fn get_discord_status() -> crate::discord::Status {
     crate::discord::status()
 }
 
+/// "Retry" under a refusal in Settings › Discord status (T40): forgets
+/// Discord's refusal and sends the card again now, on the game's pid first
+/// (paced: never past Discord's 5 per 20 s). The new status follows on the
+/// next `get_discord_status`.
+#[tauri::command]
+pub fn retry_discord() {
+    crate::discord::retry()
+}
+
 #[tauri::command]
 pub fn get_profiles(state: State<'_, AppState>) -> Result<Vec<CaptureProfile>, String> {
     Ok(state.settings.read().profiles.clone())
@@ -2046,24 +2174,31 @@ pub fn set_profile_map(
 }
 
 /// Applies a profile right now: the buffer window changes live on the running
-/// engine, fps/bitrate/codec are persisted and take effect on the next engine
-/// start (same contract as the APPLY & RESTART ENGINE button).
+/// engine, and a new frame rate, bitrate or codec restarts it at once (the
+/// replay keeps what it holds; during a recording it waits for the stop).
 #[tauri::command]
 pub fn apply_profile(
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<Settings, String> {
-    let mut s = state.settings.write();
-    let profile = s
-        .profile_by_id(&profile_id)
-        .cloned()
-        .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
-    s.apply_profile_values(&profile);
-    state.engine.set_buffer_seconds(s.buffer_seconds);
-    s.save()?;
+    let (out, restart) = {
+        let mut s = state.settings.write();
+        let before = s.clone();
+        let profile = s
+            .profile_by_id(&profile_id)
+            .cloned()
+            .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
+        s.apply_profile_values(&profile);
+        state.engine.set_buffer_seconds(s.buffer_seconds);
+        s.save()?;
+        (s.clone(), before.engine_changed(&s))
+    };
     crate::background::set_active_profile(&app, Some(profile_id));
-    Ok(s.clone())
+    if restart && state.engine.is_running() {
+        crate::recording::restart_engine_soon(&app);
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -2228,7 +2363,7 @@ mod tests {
     fn every_setting_has_a_patch_field_or_its_own_command() {
         // Settings with their own command, not part of update_settings.
         const OWN_COMMAND: &[&str] = &[
-            "appOutputs", "appOutputsNotice", "appOutputsRetired", "audioGuard", "cables", "popoutPlaces", "profileMap", "profiles",
+            "appOutputs", "appOutputsNotice", "appOutputsRetired", "lastshotSound", "audioGuard", "cables", "popoutPlaces", "profileMap", "profiles",
             "quickBarAt", "shell", "snipKeys", "saveKeys", "snipRule", "startModulesRule", "modulesRule",
             // No page writes it and nothing reads it; old files carry it (kept, see settings.rs).
             "snipInFullscreen",
@@ -2240,6 +2375,10 @@ mod tests {
             "hubBlindTold",
             // Files' This PC index (Plus): its own command starts, stops and deletes the index.
             "pcIndex",
+            // Written by the Discord watcher once, when it clears the old learned list.
+            "discordLearnedV",
+            // Written by the Discord watcher once, when it moves an old profile onto the away rule (discord.rs).
+            "discordAwayV",
         ];
         let src = include_str!("commands.rs");
         // From the struct's name to its first closing brace at line start

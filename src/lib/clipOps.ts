@@ -52,7 +52,7 @@ export function copyPathText(paths: string[], ctx: OpsCtx): void {
 
 /** Rename: asks for the new name (the part before the extension is selected), renames, refreshes. Returns the new path, or null. */
 export async function renameWithAsk(path: string, ctx: OpsCtx): Promise<string | null> {
-  const name = await askText({ title: "Rename", ok: "Rename", value: base(path), stem: true });
+  const name = await askText({ title: "Rename", ok: "Rename", value: base(path), stem: true, rules: {} });
   if (!name || name === base(path)) return null;
   try {
     const np = await lastshot.renameLibraryItem(path, name);
@@ -135,7 +135,7 @@ export function sharedHandlers(ctx: OpsCtx): ClipHandlers {
         .catch((e) => ctx.say("err", "Could not star the clip", errSentence(e)));
     },
     tag: (s) =>
-      void askText({ title: "Add a tag", ok: "Add tag", placeholder: "for example: ace" }).then((t) => {
+      void askText({ title: "Add a tag", ok: "Add tag", placeholder: "for example: ace", rules: { free: true, max: 24 } }).then((t) => {
         const tag = t?.trim().replace(/^#/, "").slice(0, 24);
         if (!tag) return;
         const had = hasTagNow(s.paths, tag);
@@ -149,7 +149,7 @@ export function sharedHandlers(ctx: OpsCtx): ClipHandlers {
           .catch((e) => ctx.say("err", "Could not update tags", errSentence(e)));
       }),
     untag: (s) =>
-      void askText({ title: "Remove a tag", ok: "Remove tag", placeholder: "the tag to take off" }).then((t) => {
+      void askText({ title: "Remove a tag", ok: "Remove tag", placeholder: "the tag to take off", rules: { free: true, max: 24 } }).then((t) => {
         const tag = t?.trim().replace(/^#/, "");
         if (!tag) return;
         const had = hasTagNow(s.paths, tag);

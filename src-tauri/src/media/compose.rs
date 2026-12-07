@@ -20,6 +20,8 @@ use super::compose_fx::{self, Stretch};
 use super::compose_px::{self, CropF, Pose};
 use super::recorder::{RecorderError, RResult, HNS_PER_SECOND};
 
+/// The loudest a sound piece can be made (800 %).
+pub const MAX_VOLUME: f32 = 8.0;
 /// Output audio format.
 pub const MIX_RATE: u32 = 48_000;
 /// Longest project the mixer takes.
@@ -255,7 +257,7 @@ pub struct AudioItem {
     pub duration: f64,
     #[serde(default)]
     pub src_in: f64,
-    /// Linear, up to 4.
+    /// Linear, up to [`MAX_VOLUME`] (8 = +18 dB, the viewer's 800 %; the mix's limiter keeps it clean).
     #[serde(default = "one")]
     pub volume: f32,
     #[serde(default)]
@@ -277,6 +279,22 @@ pub struct AudioItem {
     /// At another speed the pitch follows it (otherwise it is kept).
     #[serde(default)]
     pub pitch: bool,
+    /// Which of the file's sound tracks play, each at its own level (empty: the first track,
+    /// a Lastshot clip's mix, as every player plays it). A clip without its voice chat is
+    /// its game and mic tracks here.
+    #[serde(default)]
+    pub tracks: Vec<TrackPick>,
+}
+
+/// One of a file's sound tracks in a piece: `n` counts the file's sound tracks from 0, in the
+/// file's own order (a Lastshot clip: 0 the mix, then the game, voice chat, other apps, mic).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackPick {
+    pub n: u32,
+    /// Linear, 0..2 (1 = as recorded).
+    #[serde(default = "one")]
+    pub vol: f32,
 }
 
 impl AudioItem {
@@ -589,13 +607,22 @@ pub struct MixStream<'a> {
     next_item: usize,
     pos: usize,
     total: usize,
+    /// The limiter's peak follower (see [`limit`]).
+    env: f32,
 }
+
+/// The mix never goes past -1 dBFS: a peak limiter (instant attack, 150 ms
+/// release, both channels together) turns loud moments down instead of
+/// clipping them, so a clip boosted up to 8x keeps clean shots and voices.
+/// Below the line nothing changes.
+const LIMIT: f32 = 0.891;
+const LIMIT_RELEASE_S: f32 = 0.15;
 
 impl<'a> MixStream<'a> {
     pub fn new(items: &[AudioItem], seconds: f64, open: OpenPiece<'a>) -> MixStream<'a> {
         let mut items = items.to_vec();
         items.sort_by(|a, b| a.start.total_cmp(&b.start));
-        MixStream { items, open, live: Vec::new(), next_item: 0, pos: 0, total: (seconds * MIX_RATE as f64).ceil() as usize }
+        MixStream { items, open, live: Vec::new(), next_item: 0, pos: 0, total: (seconds * MIX_RATE as f64).ceil() as usize, env: 0.0 }
     }
 
     /// Frames in the whole mix.
@@ -643,14 +670,29 @@ impl<'a> MixStream<'a> {
             l.buf_at += used;
         }
         self.live.retain(|l| !(l.done && l.buf.is_empty()));
+        limit(&mut out, &mut self.env);
         self.pos = to;
         Ok(Mix { samples: out })
     }
 }
 
+/// The peak limiter over interleaved stereo `out`; `env` carries on between windows.
+pub fn limit(out: &mut [f32], env: &mut f32) {
+    let release = (-1.0 / (LIMIT_RELEASE_S * MIX_RATE as f32)).exp();
+    for fr in out.chunks_exact_mut(2) {
+        let peak = fr[0].abs().max(fr[1].abs());
+        *env = if peak > *env { peak } else { *env * release };
+        if *env > LIMIT {
+            let g = LIMIT / *env;
+            fr[0] *= g;
+            fr[1] *= g;
+        }
+    }
+}
+
 /// Volume at `t` seconds into an audio piece, with fade in/out.
 pub fn gain(item: &AudioItem, t: f64) -> f32 {
-    let mut g = item.volume.clamp(0.0, 4.0);
+    let mut g = item.volume.clamp(0.0, MAX_VOLUME);
     if item.fade_in > 0.0 && t < item.fade_in {
         g *= (t / item.fade_in).clamp(0.0, 1.0) as f32;
     }
@@ -953,7 +995,8 @@ mod imp {
         unsafe {
             let r = reader(path, false)?;
             let video = stream_of(&r, MFMediaType_Video);
-            let audio = stream_of(&r, MFMediaType_Audio);
+            // Sound: the file's first track (a clip's mix), not Windows' first stream (can be its mic).
+            let audio = crate::media::mftracks::first_sound(path, &r);
             if video.is_none() && audio.is_none() {
                 return Err(RecorderError::Other("This file has no picture or sound Lastshot can read.".into()));
             }
@@ -987,8 +1030,15 @@ mod imp {
     /// A reader giving 16-bit PCM of the first sound stream:
     /// `(reader, stream, rate, channels)`. None without sound.
     unsafe fn pcm_reader(path: &Path) -> RResult<Option<(IMFSourceReader, u32, u32, usize)>> {
+        pcm_reader_of(path, 0)
+    }
+
+    /// The same for the file's sound track `n` (0 = the first, in the file's own order).
+    /// None when the file has no such track.
+    unsafe fn pcm_reader_of(path: &Path, n: u32) -> RResult<Option<(IMFSourceReader, u32, u32, usize)>> {
         let r = reader(path, false)?;
-        let Some(idx) = stream_of(&r, MFMediaType_Audio) else { return Ok(None) };
+        let idx = if n == 0 { crate::media::mftracks::first_sound(path, &r) } else { crate::media::mftracks::sound_streams(path, &r).get(n as usize).copied() };
+        let Some(idx) = idx else { return Ok(None) };
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).map_err(err)?;
         r.SetStreamSelection(idx, true).map_err(err)?;
         let t = MFCreateMediaType().map_err(err)?;
@@ -1082,16 +1132,77 @@ mod imp {
         }
     }
 
-    /// A piece's decoder, or a silent one for a file without sound.
-    fn open_piece(item: &AudioItem) -> RResult<Box<dyn PieceSource>> {
-        struct Silent;
-        impl PieceSource for Silent {
-            fn next(&mut self) -> RResult<Option<Vec<[f32; 2]>>> {
-                Ok(None)
+    struct Silent;
+    impl PieceSource for Silent {
+        fn next(&mut self) -> RResult<Option<Vec<[f32; 2]>>> {
+            Ok(None)
+        }
+    }
+
+    /// Several of a file's sound tracks played together, each at its level (a clip without its
+    /// voice chat: the game and the mic). Each part gives the same number of frames in the end;
+    /// the sum hands out what every part has so far.
+    struct SumPiece {
+        parts: Vec<(Box<dyn PieceSource>, f32, Vec<[f32; 2]>, bool)>,
+    }
+
+    impl PieceSource for SumPiece {
+        fn next(&mut self) -> RResult<Option<Vec<[f32; 2]>>> {
+            loop {
+                // Every part that is still going has something buffered (or has ended).
+                for (src, _, buf, done) in &mut self.parts {
+                    while !*done && buf.is_empty() {
+                        match src.next()? {
+                            Some(f) => buf.extend_from_slice(&f),
+                            None => *done = true,
+                        }
+                    }
+                }
+                let n = self.parts.iter().filter(|p| !p.3 || !p.2.is_empty()).map(|p| p.2.len()).min().unwrap_or(0);
+                let longest = self.parts.iter().map(|p| p.2.len()).max().unwrap_or(0);
+                if longest == 0 {
+                    return Ok(None);
+                }
+                // A part that ended early counts as silence for the rest.
+                let n = if n == 0 { longest } else { n };
+                let mut out = vec![[0.0f32; 2]; n];
+                for (_, g, buf, _) in &mut self.parts {
+                    let k = n.min(buf.len());
+                    for (o, f) in out.iter_mut().zip(buf.drain(..k)) {
+                        o[0] += f[0] * *g;
+                        o[1] += f[1] * *g;
+                    }
+                }
+                if !out.is_empty() {
+                    return Ok(Some(out));
+                }
             }
         }
+    }
+
+    /// A piece's decoder (its chosen sound tracks summed), or a silent one for a file without sound.
+    fn open_piece(item: &AudioItem) -> RResult<Box<dyn PieceSource>> {
+        let picks: Vec<&TrackPick> = item.tracks.iter().filter(|t| t.vol > 0.0).collect();
+        if item.tracks.is_empty() {
+            return open_track(item, 0);
+        }
+        if picks.len() == 1 && (picks[0].vol - 1.0).abs() < 1e-6 {
+            return open_track(item, picks[0].n);
+        }
+        let mut parts = Vec::with_capacity(picks.len());
+        for t in picks {
+            parts.push((open_track(item, t.n)?, t.vol.clamp(0.0, 2.0), Vec::new(), false));
+        }
+        if parts.is_empty() {
+            return Ok(Box::new(Silent));
+        }
+        Ok(Box::new(SumPiece { parts }))
+    }
+
+    /// One sound track of a piece's file, decoded for the mix (silent when the file has no such track).
+    fn open_track(item: &AudioItem, n: u32) -> RResult<Box<dyn PieceSource>> {
         unsafe {
-            let Some((r, idx, rate, ch)) = pcm_reader(&item.path)? else { return Ok(Box::new(Silent)) };
+            let Some((r, idx, rate, ch)) = pcm_reader_of(&item.path, n)? else { return Ok(Box::new(Silent)) };
             seek(&r, item.src_in)?;
             let speed = item.speed();
             let other = (speed - 1.0).abs() > 1e-3;
@@ -1859,7 +1970,7 @@ mod imp {
         let plan_bps = ((plan.video_bps as f64 * quality_factor(p.quality.as_deref())) as u32).max(600_000).min(plan.video_bps);
         let video_bps = match p.target_mb {
             Some(mb) if mb > 0.0 => {
-                let budget = mb * 1_000_000.0 * 8.0 * 0.9 / duration.max(0.1) - audio_bps as f64;
+                let budget = mb * 1_048_576.0 * 8.0 * 0.9 / duration.max(0.1) - audio_bps as f64;
                 if budget < 150_000.0 {
                     return Err(RecorderError::Other(format!(
                         "{mb:.0} MB is too small for {duration:.0} s. Make it shorter or pick a bigger size."
@@ -2156,6 +2267,7 @@ mod tests {
             gate: None,
             rate: 1.0,
             pitch: false,
+            tracks: Vec::new(),
         }
     }
 
@@ -2292,9 +2404,11 @@ mod tests {
         let mut m = MixStream::new(&[b, a], 3.0, fake(&opened));
         let r = MIX_RATE as usize;
         let w = m.take(r).unwrap();
-        // 0.75 s: a (0.25) + b at 0.25 s into its 0.5 s fade-in (2.0 * 0.5 * 0.25).
+        // 0.75 s: a (0.25, 0.5) + b at 0.25 s into its 0.5 s fade-in (2.0 * 0.5 * (0.25, 0.5)) = (0.5, 1.0);
+        // the right channel is past -1 dBFS, so the limiter turns both down together to (0.5, 1.0) * LIMIT.
         let i = (r * 3 / 4) * 2;
-        assert!((w.samples[i] - (0.25 + 0.25)).abs() < 1e-3, "{}", w.samples[i]);
+        assert!((w.samples[i] - 0.5 * LIMIT).abs() < 1e-3, "{}", w.samples[i]);
+        assert!((w.samples[i + 1] - LIMIT).abs() < 1e-3, "{}", w.samples[i + 1]);
         m.take(3 * r).unwrap();
         assert!(m.live.is_empty());
     }

@@ -758,7 +758,7 @@ fn open_folder_toast(app: &tauri::AppHandle, title: &str, body: &str, dir: Optio
         .add_button("Open folder", "open")
         .on_activated(move |action| {
             if action.as_deref() == Some("open") {
-                crate::open_safe::open(&h, crate::open_safe::Open::Folder(open.clone()));
+                crate::open_safe::open_asked(&h, crate::open_safe::Open::Folder(open.clone()));
             }
             Ok(())
         })

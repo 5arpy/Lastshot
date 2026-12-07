@@ -13,6 +13,8 @@
 //! its hot path free of per-sample allocations (buffers are reused).
 
 pub mod codec;
+pub mod cut;
+pub mod defrag;
 pub mod faststart;
 pub mod fragindex;
 pub mod mkv;
@@ -68,11 +70,13 @@ pub struct TrackConfig {
     pub config: Vec<u8>,
     /// Average bits per second (0 = unknown).
     pub bitrate: u32,
+    /// The track's name as players list it ("Discord", "Mic"); None = unnamed.
+    pub name: Option<String>,
 }
 
 impl TrackConfig {
     pub fn video(codec: CodecId, timescale: u32, width: u32, height: u32, config: Vec<u8>) -> Self {
-        Self { codec, timescale, width, height, sample_rate: 0, channels: 0, config, bitrate: 0 }
+        Self { codec, timescale, width, height, sample_rate: 0, channels: 0, config, bitrate: 0, name: None }
     }
     pub fn aac(sample_rate: u32, channels: u16, bitrate: u32) -> Self {
         Self {
@@ -84,7 +88,13 @@ impl TrackConfig {
             channels,
             config: codec::aac_config(sample_rate, channels).to_vec(),
             bitrate,
+            name: None,
         }
+    }
+    /// The same track with a name players show ("Discord").
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
     pub fn is_video(&self) -> bool {
         self.codec.is_video()

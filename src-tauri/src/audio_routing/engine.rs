@@ -100,8 +100,9 @@ impl Engine {
         }
         let mut sessions: Option<HashSet<u32>> = None;
         let mut connected: Option<HashSet<String>> = None;
+        let own = crate::audio_self::own_pids();
         for (pid, exe) in &procs {
-            if owner::is_shared_host(exe) {
+            if own.contains(pid) || owner::is_shared_host(exe) {
                 continue;
             }
             let Some(rule) = rules.iter().find(|r| r.exe.eq_ignore_ascii_case(exe)) else { continue };

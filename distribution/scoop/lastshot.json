@@ -1,6 +1,6 @@
 {
     "version": "2.0.0",
-    "description": "Free instant replay, screen recording and snipping for Windows. Press a key and the last minute is saved.",
+    "description": "One small, fast, free app for capturing and viewing everything on Windows.",
     "homepage": "https://github.com/5arpy/Lastshot",
     "license": "MIT",
     "architecture": {

@@ -1,5 +1,5 @@
 // Second use check (card app-keys-after-click): the shared mechanisms behind findings 1, 2 and 6.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { keysElsewhere } from "../viewer/viewerGate";
 import { VIEWER_PLAIN_KEYS } from "../viewer/clipKeys";
@@ -22,6 +22,7 @@ describe("finding 1: a list beside the viewer keeps only its own keys", () => {
 describe("finding 6: cut text is tipped by one rule", () => {
   it("the app installs the rule, and the guard hovers every cut element", () => {
     expect(readFileSync("src/main.tsx", "utf8")).toMatch(/installCutTips\(\)/);
-    expect(readFileSync("../progress/tools/guards.mjs", "utf8")).toMatch(/pointerover/);
+    // The guard script lives in the private workspace, not in this repo: checked only where it exists (not on CI).
+    if (existsSync("../progress/tools/guards.mjs")) expect(readFileSync("../progress/tools/guards.mjs", "utf8")).toMatch(/pointerover/);
   });
 });

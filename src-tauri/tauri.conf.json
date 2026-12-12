@@ -68,7 +68,7 @@
         "displayLanguageSelector": false
       }
     },
-    "shortDescription": "Free instant replay, screen recording and snipping for Windows. Press a key and the last minute is saved.",
+    "shortDescription": "One small, fast, free app for capturing and viewing everything on Windows.",
     "longDescription": "Lastshot keeps the last seconds of your screen in a GPU-encoded memory buffer and saves them as an MP4 when you press a hotkey. It also has a snipping tool with quick markup, and can shrink clips to fit Discord. No account, no telemetry, no uploads. Based on ClipFlow by jaimitus and drexjgobgt."
   }
 }

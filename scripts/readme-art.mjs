@@ -655,7 +655,7 @@ FIGS.editor = (theme) => {
   f.add(f.rect(1204, 312, 312, 1, 0, t.line));
   f.add(f.text(1204, 346, "Export", { size: 18, weight: 600 }));
   f.add(f.text(1204, 378, "1080p · 60 fps · MP4", { size: 16, fill: t.ink3 }));
-  const [fit] = f.pill(1204, 394, "Fit to 10 MB", { size: 15, h: 32, fill: t.wash, stroke: t.acc, color: t.accFg });
+  const [fit] = f.pill(1204, 394, "Fit to 20 MB", { size: 15, h: 32, fill: t.wash, stroke: t.acc, color: t.accFg });
   const [g9] = f.pill(1336, 394, "9:16", { size: 15, h: 32 });
   f.add(fit, g9, f.rect(1204, 450, 312, 46, 12, t.acc), f.text(1360, 480, "Export video", { size: 17, weight: 600, fill: "#fff", anchor: "middle" }));
   // Tools row.
@@ -772,7 +772,7 @@ FIGS.discord = (theme) => {
   // Share menu.
   f.add(f.panel(60, 60, 460, 480));
   f.add(f.glyph("share", 84, 88, 20, t.accFg), f.text(114, 104, "Share", { size: 20, weight: 600 }));
-  const rows = [["copy", "Copy for Discord", "60 MB → under 10 MB"], ["chat", "Send to #clips", "your channel, one click"], ["phone", "Make a vertical short", "9:16 for phones"], ["picture", "Make a GIF", "loops anywhere"], ["file", "Export", "any size, any place"]];
+  const rows = [["copy", "Copy for Discord", "60 MB → under 20 MB"], ["chat", "Send to #clips", "your channel, one click"], ["phone", "Make a vertical short", "9:16 for phones"], ["picture", "Make a GIF", "loops anywhere"], ["file", "Export", "any size, any place"]];
   rows.forEach(([g, l, sub], i) => {
     const y = 128 + i * 80;
     f.add(f.rect(76, y, 428, 68, 12, i ? t.s2 : t.wash, i ? "" : `stroke="${t.acc}"`));

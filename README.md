@@ -42,7 +42,7 @@ Lastshot does the everyday jobs of Windows' own tools, faster and in one place, 
 
 ## <img src="assets/readme/icon-replay.svg" width="34" height="34" align="absmiddle" alt=""> Instant replay and recording
 
-**Press a key, the last minute is saved. Your game never notices.**
+**Press a key, the last minute is saved, encoded on your graphics card while you play.**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/replay-dark.svg">
@@ -51,14 +51,14 @@ Lastshot does the everyday jobs of Windows' own tools, faster and in one place, 
 
 - **Always ready.** Instant replay keeps the last minute (or up to an hour) in memory and <kbd>Alt</kbd>+<kbd>C</kbd> saves it. It is encoded on your graphics card (NVENC, AMF or Quick Sync), so your frames stay yours.
 - **Clips you can find.** Each clip is named after the game (`Arena 2026-12-12 21-04-17.mp4`) and lands in a folder per game.
-- **Record anything.** <kbd>Alt</kbd>+<kbd>R</kbd> records the screen, one window (even when it is covered) or an area, until you stop. Pick the sound: everything, only the game, or everything except one app (leave Discord out), plus your mic. Pause, mark moments, count down.
+- **Record anything.** <kbd>Alt</kbd>+<kbd>R</kbd> records the screen, one window (even when it is covered; on Windows 10, Windows draws a yellow border around it) or an area, until you stop. Pick the sound: everything, only the game, or everything except one app (leave Discord out), plus your mic. Pause, mark moments, count down.
 - **Out of the picture.** The recording bar and the "Saved" card never show up in a capture. Nothing opens over a full-screen game on your only screen: a sound plays, and a note lists what was saved when you leave the game.
 
 <a name="hub"></a>
 
 ## <img src="assets/readme/icon-hub.svg" width="34" height="34" align="absmiddle" alt=""> Capture hub
 
-**Everything behind one key, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd>, right over your game.**
+**Everything behind one key, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> (<kbd>Alt</kbd>+<kbd>S</kbd> on keyboards where AltGr+S types a letter), right over your game.**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hub-dark.svg">
@@ -127,7 +127,7 @@ Lastshot does the everyday jobs of Windows' own tools, faster and in one place, 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/editor-dark.svg">
-  <img src="assets/readme/editor-light.svg" alt="The Editor: three clips on the video track, a caption and a picture on the text track, music on the sound track, the caption NO WAY. on the preview, and Export with Fit to 10 MB." width="100%">
+  <img src="assets/readme/editor-light.svg" alt="The Editor: three clips on the video track, a caption and a picture on the text track, music on the sound track, the caption NO WAY. on the preview, and Export with Fit to 20 MB." width="100%">
 </picture>
 
 - A timeline with a video, an overlay and a sound track: trim, split (<kbd>S</kbd>), drag, undo.
@@ -173,10 +173,10 @@ Lastshot does the everyday jobs of Windows' own tools, faster and in one place, 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/discord-dark.svg">
-  <img src="assets/readme/discord-light.svg" alt="The Share menu: Copy for Discord shrinks 60 MB to under 10 MB, Send to #clips, Make a vertical short, Make a GIF, Export. A chat with the clip pasted, and a profile status that says Playing Arena, Clipping with Lastshot." width="100%">
+  <img src="assets/readme/discord-light.svg" alt="The Share menu: Copy for Discord shrinks 60 MB to under 20 MB, Send to #clips, Make a vertical short, Make a GIF, Export. A chat with the clip pasted, and a profile status that says Playing Arena, Clipping with Lastshot." width="100%">
 </picture>
 
-- **Copy for Discord** shrinks a clip under the upload limit (10 MB, or the limit you pick) and puts it on the clipboard: <kbd>Ctrl</kbd>+<kbd>V</kbd> in any chat.
+- **Copy for Discord** shrinks a clip under the upload limit (20 MB, Discord's free limit, or the one you pick) and puts it on the clipboard: <kbd>Ctrl</kbd>+<kbd>V</kbd> in any chat.
 - Send it straight to your own channels, make a GIF, or a vertical short.
 - **Discord status:** "Playing Arena · Clipping with Lastshot", through the Discord app on your PC. Off with one switch.
 
@@ -187,9 +187,9 @@ Lastshot does the everyday jobs of Windows' own tools, faster and in one place, 
   <img src="assets/readme/why-light.svg" alt="Under 10 MB: one portable exe, or a small installer. No account. Local only: no uploads, no telemetry, no ads. Game-safe: never takes the focus from a game. GPU encoding: NVENC, AMF and Quick Sync. Open source: MIT licence." width="100%">
 </picture>
 
-- **Small and fast.** One exe under 10 MB, and every tool costs nothing until you open it. Only instant replay runs in the background, and you choose how much memory it may use.
+- **Small and fast.** One exe under 10 MB. Every part you don't use can be switched off, and you choose how much memory instant replay may use.
 - **Yours.** No account, no ads, no telemetry. Everything stays on your PC.
-- **Built for competitive games.** Hardware encoding, nothing that takes the focus or draws over a full-screen game, and no keyboard or mouse hooks while you play (the hub uses one only while it is open). Lastshot never injects into a game: it captures the screen through Windows' own capture.
+- **Built for competitive games.** Hardware encoding, nothing that takes the focus from a full-screen game, and no keyboard or mouse hooks while you play (the hub uses one only while it is open). Lastshot never injects into a game: it captures the screen through Windows' own capture.
 
 <details>
 <summary><b>Coming in the next beta</b></summary>
@@ -239,8 +239,8 @@ Paid editions for creators are being built and are **not on sale yet**: Lastshot
 | <kbd>Alt</kbd>+<kbd>R</kbd> | Start / stop recording |
 | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> | Pause / resume the recording |
 | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | Screenshot an area |
-| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Capture hub |
-| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> | Fold or unfold the recording bar |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Capture hub (<kbd>Alt</kbd>+<kbd>S</kbd> where AltGr+S types a letter) |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> | Fold or unfold the recording bar (<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> where AltGr+B types a letter) |
 
 Copy text from the screen, pick a colour, draw on screen, pin part of the screen live, screenshot the window in front, mark a moment, mute the mic in clips, open or delete the last clip: give any of them a key in **Settings › Shortcuts**, and change the ones above there too. In the app, <kbd>?</kbd> lists every key.
 
@@ -271,7 +271,7 @@ No account, no telemetry, no uploads. **Privacy mode** pauses recording while a 
 <details>
 <summary><b>Can I use only part of it?</b></summary>
 
-Yes. On first start you pick what you want Lastshot for, and you can change it on Home at any time. A tool you don't use costs nothing; only instant replay runs in the background.
+Yes. On first start you pick what you want Lastshot for, and you can change it on Home at any time. Any part you don't use can be turned off there.
 </details>
 
 <details>
